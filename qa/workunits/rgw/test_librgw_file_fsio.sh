@@ -1,7 +1,9 @@
 #!/bin/sh -e
 #
-# FSIO's librgw suites:  write2, and nfsns with every group flag, against
-# a cluster serving FSIO.  Like test_librgw_file.sh, it does no
+# FSIO against a cluster serving it:  the fsio_* CLS methods through
+# librados and neorados, librgw's FSIO put path, the RADOS driver's
+# harness through the SAL, then librgw's suites, write2 and nfsns with
+# every group flag.  Like test_librgw_file.sh, it does no
 # orchestration beyond the test user and the zonegroup's features:
 # librgw's gateway is the test process, which reads the zonegroup when it
 # mounts, so no gateway restarts.  Tests that check one backend's own
@@ -50,10 +52,22 @@ if radosgw-admin realm get > /dev/null 2>&1; then
     radosgw-admin period update --commit
 fi
 
-echo "fsio 1:  write2"
+echo "fsio 1:  the CLS head test"
+ceph_test_cls_rgw_fsio_head
+
+echo "fsio 2:  the neorados CLS test"
+ceph_test_neorados_cls_rgw_fsio
+
+echo "fsio 3:  librgw's FSIO put path"
+ceph_test_librgw_file_fsio_put --uid ${LIBRGW_UID} "${K}"
+
+echo "fsio 4:  the driver's harness"
+ceph_test_rgw_fsio_rados
+
+echo "fsio 5:  write2"
 ceph_test_librgw_file_write2 --create --userid ${LIBRGW_UID} "${K}"
 
-echo "fsio 2:  nfsns, every group"
+echo "fsio 6:  nfsns, every group"
 ceph_test_librgw_file_nfsns --create --userid ${LIBRGW_UID} \
     --hier1 --dirs1 --marker1 --setattr --rename --readf --writef "${K}"
 
