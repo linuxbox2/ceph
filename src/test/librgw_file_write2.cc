@@ -4272,6 +4272,146 @@ TEST(OPEN2, PER_OPEN_CLOSED_FD_STAYS_VALID)
   (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* A name created by an open, before anything is written or published:
+ * a plain lookup on the same mount must find it.  An FSAL serializing
+ * its creates can then tell an existing name from a new one by lookup
+ * alone */
+TEST(OPEN2, CREATED_NAME_VISIBLE_BEFORE_PUBLISH)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("vis1");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis1", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  struct rgw_open_args args{};
+  args.createmode = RGW_CREATEMODE_GUARDED;
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, &args, O_RDWR, RGW_OPEN_FLAG_NONE), 0);
+
+  struct rgw_file_handle* fh2{nullptr};
+  EXPECT_EQ(rgw_lookup(fs, bucket_fh, "vis1", &fh2, nullptr, 0,
+		       RGW_LOOKUP_FLAG_NONE), 0)
+    << "a created, unpublished name is not visible to lookup";
+  if (fh2) {
+    (void) rgw_fh_rele(fs, fh2, RGW_FH_RELE_FLAG_NONE);
+  }
+
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(fd, RGW_RELEASE_FLAG_NONE), 0);
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* A guarded create of a name another open already created returns
+ * -EEXIST, though the second creator's lookup(CREATE) hands it the same
+ * handle and its open joins the first */
+TEST(OPEN2, GUARDED_CREATE_OF_AN_OPEN_NAME_FAILS)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("vis2");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis2", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  struct rgw_open_args args{};
+  args.createmode = RGW_CREATEMODE_GUARDED;
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, &args, O_RDWR, RGW_OPEN_FLAG_NONE), 0);
+
+  /* the second creator, as an FSAL's create by name would run */
+  struct rgw_file_handle* fh2{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis2", &fh2, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd2{nullptr};
+  EXPECT_EQ(rgw_open2(fs, fh2, &fd2, &args, O_RDWR, RGW_OPEN_FLAG_NONE),
+	    -EEXIST)
+    << "a guarded create joined an open which had created the name";
+  if (fd2) {
+    (void) rgw_release2(fd2, RGW_RELEASE_FLAG_NONE);
+  }
+  (void) rgw_fh_rele(fs, fh2, RGW_FH_RELE_FLAG_NONE);
+
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(fd, RGW_RELEASE_FLAG_NONE), 0);
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* the same race on the global open:  established, the name exists */
+TEST(OPEN2, GUARDED_CREATE_OF_AN_ESTABLISHED_V3_NAME_FAILS)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("vis3");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis3", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  struct rgw_open_args args{};
+  args.createmode = RGW_CREATEMODE_GUARDED;
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, &args, O_RDWR, RGW_OPEN_FLAG_V3), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+
+  struct rgw_file_handle* fh2{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis3", &fh2, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd2{nullptr};
+  EXPECT_EQ(rgw_open2(fs, fh2, &fd2, &args, O_RDWR, RGW_OPEN_FLAG_V3),
+	    -EEXIST)
+    << "a guarded V3 create joined an established global open";
+  (void) rgw_fh_rele(fs, fh2, RGW_FH_RELE_FLAG_NONE);
+
+  /* the first creator's session is untouched */
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  std::string got;
+  ASSERT_EQ(s3_read("vis3", &got), 0);
+  ASSERT_EQ(got, "AAAA");
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* UNCHECKED, in the same race, joins:  both writers' data publishes */
+TEST(OPEN2, UNCHECKED_CREATE_OF_AN_OPEN_NAME_JOINS)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("vis4");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis4", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  struct rgw_open_args args{};
+  args.createmode = RGW_CREATEMODE_GUARDED;
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, &args, O_RDWR, RGW_OPEN_FLAG_NONE), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+
+  struct rgw_file_handle* fh2{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "vis4", &fh2, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  struct rgw_open_args args2{};
+  args2.createmode = RGW_CREATEMODE_UNCHECKED;
+  rgw_open_fd fd2{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh2, &fd2, &args2, O_RDWR, RGW_OPEN_FLAG_NONE), 0);
+  ASSERT_EQ(v3_write(fd2, "BB", 4), 0);
+
+  ASSERT_EQ(rgw_close2(fd2, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(fd2, RGW_RELEASE_FLAG_NONE), 0);
+  (void) rgw_fh_rele(fs, fh2, RGW_FH_RELE_FLAG_NONE);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(fd, RGW_RELEASE_FLAG_NONE), 0);
+
+  std::string got;
+  ASSERT_EQ(s3_read("vis4", &got), 0);
+  ASSERT_EQ(got, "AAAABB");
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 TEST(OPEN2, REOPEN2)
 {
   /* NFSv4 reopen: change the access mode of an open the caller already

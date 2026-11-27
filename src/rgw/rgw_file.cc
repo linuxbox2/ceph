@@ -2279,6 +2279,17 @@ namespace rgw {
       }
       createmode = args->createmode;
 
+      /* the create disposition holds on every open, not only a file's
+       * first:  rgw_lookup(CREATE) leaves a handle creating() only where
+       * the name did not exist, and the first open to act on it clears
+       * that, under mtx -- so a guarded open of a handle not creating()
+       * names something that exists, or that another open created.
+       * Tested before create_stat(), which would put this caller's
+       * attributes on that file */
+      if ((createmode >= RGW_CREATEMODE_GUARDED) && ! creating()) {
+	return -EEXIST;
+      }
+
       /* Initial attributes go onto the handle *before* the create, because
        * encode_attrs() serialises handle state and the write below is what
        * makes them durable.  This is also how an exclusive-create verifier
@@ -2795,6 +2806,10 @@ namespace rgw {
       io_cond.wait(mtx, [g] { return ! g->finalizing; });
 
       if (g->established) {
+        /* established:  an open has acted on the name, so it exists */
+        if (args && (args->createmode >= RGW_CREATEMODE_GUARDED)) {
+          return -EEXIST;
+        }
         /* shared by every v3 client of the file:  upgraded, never
          * downgraded, since a downgrade that returned the last write open
          * would publish another caller's write */
