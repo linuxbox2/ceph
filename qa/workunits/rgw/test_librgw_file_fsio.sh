@@ -30,7 +30,11 @@ then
        --access-key $AWS_ACCESS_KEY_ID \
        --secret $AWS_SECRET_ACCESS_KEY \
        --display-name "librgw fsio test user" \
-       --email librgw-fsio@example.com || echo "librgw fsio user exists"
+       --email librgw-fsio@example.com ||
+    # a run before made the user:  this run's key added to it
+    radosgw-admin key create --uid ${LIBRGW_UID} \
+       --access-key $AWS_ACCESS_KEY_ID \
+       --secret $AWS_SECRET_ACCESS_KEY
 fi
 
 # keyring override for teuthology env
@@ -64,11 +68,14 @@ ceph_test_librgw_file_fsio_put --uid ${LIBRGW_UID} "${K}"
 echo "fsio 4:  the driver's harness"
 ceph_test_rgw_fsio_rados
 
+# each user's buckets its own, so a run as one user never meets another's
 echo "fsio 5:  write2"
-ceph_test_librgw_file_write2 --create --userid ${LIBRGW_UID} "${K}"
+ceph_test_librgw_file_write2 --create --userid ${LIBRGW_UID} \
+    --bn librgw-fsio-${LIBRGW_UID} "${K}"
 
 echo "fsio 6:  nfsns, every group"
 ceph_test_librgw_file_nfsns --create --userid ${LIBRGW_UID} \
+    --bn nfsroot-${LIBRGW_UID} \
     --hier1 --dirs1 --marker1 --setattr --rename --readf --writef "${K}"
 
 exit 0

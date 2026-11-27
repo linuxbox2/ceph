@@ -1307,15 +1307,19 @@ TEST(FsioPut, PurgeFsioKeepsAReusedTail) {
   EXPECT_FALSE(bucket_exists(bname));
 }
 
+/* whatever INIT did, undone, though it failed partway */
 TEST(FsioPut, SHUTDOWN) {
-  if (!ready) {
-    GTEST_SKIP() << "INIT failed";
+  for (auto* fh : {null_fh, versioned_fh, bucket_fh}) {
+    if (fh) {
+      rgw_fh_rele(fs, fh, 0);
+    }
   }
-  rgw_fh_rele(fs, null_fh, 0);
-  rgw_fh_rele(fs, versioned_fh, 0);
-  rgw_fh_rele(fs, bucket_fh, 0);
-  rgw_umount(fs, RGW_UMOUNT_FLAG_NONE);
-  librgw_shutdown(lrgw);
+  if (fs) {
+    rgw_umount(fs, RGW_UMOUNT_FLAG_NONE);
+  }
+  if (lrgw) {
+    librgw_shutdown(lrgw);
+  }
 }
 
 int main(int argc, char* argv[])

@@ -62,6 +62,7 @@ namespace {
 
   string bucket_name("nfsroot");
   string dirs1_bucket_name("bdirs1");
+  string rename_bucket_prefix("brename");
   string readf_name("toyland");
   string readf_out_name("rgwlib_readf.out");
   std::string writef_name{"bigbird"};
@@ -584,7 +585,7 @@ TEST(LibRGW, RGW_SETUP_RENAME1) {
     st.st_mode = 755;
 
     for (int b_ix : {0, 1}) {
-      std::string bname{"brename" + to_string(b_ix)};
+      std::string bname{rename_bucket_prefix + to_string(b_ix)};
       obj_rec brec{bname, nullptr, nullptr, nullptr};
       (void) rgw_lookup(fs, fs->root_fh, brec.name.c_str(), &brec.fh,
 			nullptr, 0, RGW_LOOKUP_FLAG_NONE);
@@ -625,6 +626,7 @@ TEST(LibRGW, RGW_INTRABUCKET_RENAME1) {
   /* rgw_rename a file within a bucket */
   if (do_rename) {
     int rc;
+    ASSERT_EQ(2u, renames_vec.size()) << "RGW_SETUP_RENAME1 failed";
     obj_rec& bdir0 = get<0>(renames_vec[0]);
     obj_rec& src_obj = get<1>(renames_vec[0])[0];
     std::string rfname{"rfile_r0"};
@@ -643,6 +645,7 @@ TEST(LibRGW, RGW_CROSSBUCKET_RENAME1) {
   /* rgw_rename a file within a bucket */
   if (do_rename) {
     int rc;
+    ASSERT_EQ(2u, renames_vec.size()) << "RGW_SETUP_RENAME1 failed";
     obj_rec& bdir0 = get<0>(renames_vec[0]);
     obj_rec& bdir1 = get<0>(renames_vec[1]);
     obj_rec& src_obj = get<1>(renames_vec[0])[1];
@@ -1111,6 +1114,11 @@ TEST(LibRGW, MARKER1_SETUP_BUCKET) {
     if (do_create) {
       ret = rgw_mkdir(fs, bucket_fh, marker_dir.c_str(), &st, create_mask,
 		      &marker_fh, RGW_MKDIR_FLAG_NONE);
+      /* --create safe on every run:  an earlier run's directory */
+      if (ret == -EEXIST) {
+	ret = rgw_lookup(fs, bucket_fh, marker_dir.c_str(), &marker_fh,
+			 nullptr, 0, RGW_LOOKUP_FLAG_NONE);
+      }
     } else {
       ret = rgw_lookup(fs, bucket_fh, marker_dir.c_str(), &marker_fh,
 		       nullptr, 0, RGW_LOOKUP_FLAG_NONE);
@@ -1285,6 +1293,11 @@ int main(int argc, char *argv[])
     } else if (ceph_argparse_witharg(args, arg_iter, &val, "--bn",
 				     (char*) nullptr)) {
       bucket_name = val;
+      /* the dirs1 and rename groups' buckets follow it, so that each
+       * --bn has buckets of its own */
+      dirs1_bucket_name = val + "-dirs1";
+      dirs1_b.name = dirs1_bucket_name;
+      rename_bucket_prefix = val + "-brename";
     } else if (ceph_argparse_witharg(args, arg_iter, &val, "--uid",
 				     (char*) nullptr)) {
       owner_uid = std::stoi(val);

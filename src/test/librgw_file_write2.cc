@@ -437,8 +437,15 @@ TEST(OPEN2, CREATE_BUCKET) {
 
     int ret = rgw_mkdir(fs, fs->root_fh, bucket_name.c_str(), &st, create_mask,
 			&fh, RGW_MKDIR_FLAG_NONE);
-    /* --create is meant to be safe on every run, not only the first */
+    /* --create is meant to be safe on every run, not only the first:  a
+     * bucket that already exists must be this user's */
     ASSERT_TRUE((ret == 0) || (ret == -EEXIST)) << "ret=" << ret;
+    if (ret == -EEXIST) {
+      ret = rgw_lookup(fs, fs->root_fh, bucket_name.c_str(), &fh,
+		       nullptr, 0, RGW_LOOKUP_FLAG_NONE);
+      ASSERT_EQ(0, ret) << bucket_name << " exists, but not as " << userid;
+      rgw_fh_rele(fs, fh, 0);
+    }
   }
 }
 
