@@ -1702,6 +1702,15 @@ namespace rgw {
     drain();
     state.flags |= FLAG_CLOSED;
 
+    /* the drain closed every open;  freeing a per-open record is its
+     * holder's, and one not released by now outlives the fs it uses.
+     * Reported, not asserted, as the sweep below is */
+    if (const auto n = unreleased_opens(); n > 0) {
+      ldpp_dout_fmt(this, 0, "{} {} per-open records never released",
+		    __func__, n);
+      sweep_leaks += n;
+    }
+
     class ObjUnref
     {
       RGWLibFS* fs;
@@ -2402,6 +2411,7 @@ namespace rgw {
       fs->ref(this);
     } else {
       open = new file::Open(*this, posix_flags);
+      open->established = true;
     }
     f->opens.push_back(*open);
     if (f->opens.size() == 1) {
@@ -2723,6 +2733,9 @@ namespace rgw {
     }
 
     lock_guard guard(mtx);
+    if (! open->global && ! open->established) {
+      return -EBADF;	/* closed, not yet released */
+    }
 
     int rc = change_open_mode(open, posix_flags);
     if (! rc) {
@@ -2960,6 +2973,9 @@ namespace rgw {
         if (unlikely(! f)) {
           return -EINVAL; // or EISDIR
         }
+        if (! open->global && ! open->established) {
+          return -EBADF;	/* closed, not yet released */
+        }
         if (open->finalizing) {
           if (! open->global) {
             return -EBADF;	/* its holder is closing it */
@@ -3045,6 +3061,9 @@ namespace rgw {
         auto f = get_if<file>(&variant_type);
         if (unlikely(! f)) {
           return -EINVAL; // or EISDIR
+        }
+        if (! open->global && ! open->established) {
+          return -EBADF;	/* closed, not yet released */
         }
         if (open->finalizing) {
           if (! open->global) {
@@ -3223,7 +3242,7 @@ namespace rgw {
 
     if (open) {
       /* last (only) writer:  publishes */
-      int rc2 = close2(open, RGW_CLOSE_FLAG_NONE);
+      int rc2 = release2(open, RGW_CLOSE_FLAG_NONE);
       if (! rc) {
         rc = rc2;
       }
@@ -3370,7 +3389,7 @@ namespace rgw {
     }
 
     /* the file's last open returned:  out of the drain's record once mtx
-     * is released, since the record's reference may be the handle's last */
+     * is released */
     bool last_open{false};
     auto* lfs = fs;
     auto unrecord = make_scope_guard([&] {
@@ -3379,14 +3398,37 @@ namespace rgw {
       }
     });
 
-    lock_guard guard(mtx); // XXX needed? probably
-
-    int rc = finalize_open(open, flags, false, &last_open);
-    if (get_if<file>(&variant_type)) {
-      delete(open);
+    lock_guard guard(mtx);
+    if (! open->established) {
+      return 0;			/* closed already */
     }
+    int rc = finalize_open(open, flags, false, &last_open);
+    open->established = false;
     return rc;
   } /* RGWFileHandle::close2 */
+
+  int RGWFileHandle::release2(file::Open* open, uint32_t flags)
+  {
+    bool last_open{false};
+    int rc{0};
+    {
+      lock_guard guard(mtx);
+      if (open->established) {
+	rc = finalize_open(open, flags, false, &last_open);
+	open->established = false;
+      }
+      ceph_assert(open->in_flight == 0);	/* the caller's i/o has returned */
+    }
+    /* the record's reference goes first:  the drain's, which closed()
+     * returns, keeps the handle until then, and an umount waiting on
+     * the drain finds no reference of the record's left */
+    auto* lfs = fs;
+    delete open;
+    if (last_open) {
+      lfs->closed(this);
+    }
+    return rc;
+  } /* RGWFileHandle::release2 */
 
   void RGWFileHandle::close_all()
   {
@@ -3426,12 +3468,14 @@ namespace rgw {
   {
     if (! global) {
       fh.get_fs()->ref(&fh);
+      fh.get_fs()->open_made();
     }
   }
 
   RGWFileHandle::file::Open::~Open()
   {
     if (! global) {
+      fh.get_fs()->open_freed();
       fh.get_fs()->unref(&fh);
     }
   }
@@ -4428,6 +4472,25 @@ int rgw_close2(rgw_open_fd open_fd, uint32_t flags)
     fs->unref(&rgw_fh);
   }
   return rc;
+}
+
+/*
+   free a per-open open_fd
+*/
+int rgw_release2(rgw_open_fd open_fd, uint32_t flags)
+{
+  if (flags != RGW_RELEASE_FLAG_NONE) {
+    return -EINVAL;
+  }
+  auto open = fd_to_open(open_fd);
+  if (! open) {
+    return -EBADF;
+  }
+  if (open->global) {
+    /* the file owns it */
+    return -EINVAL;
+  }
+  return open->fh.release2(open, RGW_CLOSE_FLAG_NONE);
 }
 
 int rgw_readdir(struct rgw_fs *rgw_fs,

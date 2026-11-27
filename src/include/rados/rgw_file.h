@@ -172,6 +172,8 @@ int rgw_register_invalidate(struct rgw_fs *rgw_fs, rgw_fh_callback_t cb,
 */
 #define RGW_UMOUNT_FLAG_NONE    0x0000
 
+/* every per-open open_fd (rgw_open2() without RGW_OPEN_FLAG_V3) is
+   released with rgw_release2() first */
 int rgw_umount(struct rgw_fs *rgw_fs, uint32_t flags);
 
 
@@ -494,8 +496,8 @@ struct rgw_open_args
       file (see rgw_call_ctx).  rgw_close2() on it finalizes it now.
     - finalized, the open_fd stays valid:  the next rgw_readv() or
       rgw_writev() on it opens it again, as read-only or read-write.
-    - the caller never frees it:  no close returns it.  rgw_reopen2() on it
-      returns -EINVAL.
+    - the caller never frees it:  rgw_release2() and rgw_reopen2() on it
+      return -EINVAL.
 */
 int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
               rgw_open_fd* open_fd /* OUT */,
@@ -546,8 +548,25 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
 int rgw_close(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	      uint32_t flags);
 
-/* on a global (RGW_OPEN_FLAG_V3) open_fd, finalizes it without freeing it */
+/*
+  end the open's session, publishing its writes when it returns the file's
+  last write open, as a close always has.  A per-open open_fd stays valid
+  until rgw_release2():  i/o on it returns -EBADF, and another rgw_close2()
+  returns 0.  On a global (RGW_OPEN_FLAG_V3) open_fd it finalizes the
+  session, and the next i/o opens it again.
+*/
 int rgw_close2(rgw_open_fd open_fd, uint32_t flags);
+
+/*
+  free a per-open open_fd, closing it first if it is not closed.  Every
+  i/o on it must have returned:  the caller orders its i/o before the
+  release.  Every per-open open_fd is released before rgw_umount();  one
+  still held at umount is reported, and using it afterwards is undefined.
+  On a global open_fd returns -EINVAL, since librgw owns it.
+*/
+#define RGW_RELEASE_FLAG_NONE 0x0000
+
+int rgw_release2(rgw_open_fd open_fd, uint32_t flags);
 
 /*
   change the access mode of an open, without returning it

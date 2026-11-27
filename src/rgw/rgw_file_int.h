@@ -252,9 +252,13 @@ namespace rgw {
          * allocated at its first V3 open and freed with the file, so the
          * rgw_open_fd a consumer holds for it stays valid.  It is
          * established and finalized in place, never freed by a close;
-         * its posix_flags hold the access mode only.  The fields below
-         * it are the global record's alone, under the handle's mtx */
+         * its posix_flags hold the access mode only */
         const bool global;
+        /* the record's session is live:  set when it is opened (a
+         * per-open record) or established (the global), cleared by its
+         * finalize.  A per-open record is freed by its release, never by
+         * a close.  Under the handle's mtx;  the fields below it to mixed
+         * are the global record's alone */
         bool established{false};
         /* the write session:  advanced at each establish and each
          * finalize, so an idle event armed for one session is a no-op
@@ -896,6 +900,8 @@ namespace rgw {
 
     int close();
     int close2(file::Open* open_hdl, uint32_t flags);
+    /* a per-open record's close, if it is not closed, and its free */
+    int release2(file::Open* open_hdl, uint32_t flags);
     /* the drain's step 3 (FSIO_RADOS_DESIGN.md §4.3):  every open closed
      * as its CLOSE would be */
     void close_all();
@@ -1129,6 +1135,8 @@ namespace rgw {
     std::condition_variable open_cv;
     std::unordered_set<RGWFileHandle*> open_fhs;
     std::atomic<bool> draining{false};
+    /* per-open records not yet released:  none should be left at umount */
+    std::atomic<uint64_t> live_opens{0};
 
     /* open_fhs, each with a reference the caller returns */
     std::vector<RGWFileHandle*> held_open_fhs();
@@ -1295,6 +1303,10 @@ namespace rgw {
     void opened(RGWFileHandle* fh);
     void closed(RGWFileHandle* fh);
     bool is_draining() const { return draining.load(); }
+    /* a per-open record made, and freed by its release */
+    void open_made() { ++live_opens; }
+    void open_freed() { --live_opens; }
+    uint64_t unreleased_opens() const { return live_opens.load(); }
 
     /* the orderly shutdown's drain (FSIO_RADOS_DESIGN.md §4.3), from
      * close() for one export, from RGWLibProcess::stop() for all;  run

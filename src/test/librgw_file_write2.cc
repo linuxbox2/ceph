@@ -286,7 +286,12 @@ namespace {
       return WriteResult(0, nb_total);
     }
 
-    int close(rgw_open_fd fd) { return rgw_close2(fd, RGW_CLOSE_FLAG_NONE); }
+    /* the close, then the release every per-open fd is owed */
+    int close(rgw_open_fd fd) {
+      int rc = rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+      int rc2 = rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+      return rc ? rc : rc2;
+    }
 
     rgw::RGWFileHandle* rgw_fh_of() { return rgw::get_rgwfh(object_fh); }
 
@@ -1692,6 +1697,11 @@ TEST(OPEN2, FLAGS_OUT_OF_NAMESPACE_REFUSED)
   ASSERT_EQ(rgw_close2(ofd, RGW_CLOSE_FLAG_NONE), 0)
       << "a refused close2 closed the open anyway";
 
+  /* rgw_release2:  flags is reserved.  A refused release must not have
+   * freed it, so the real release below has to succeed */
+  EXPECT_EQ(rgw_release2(ofd, 0x0001), -EINVAL);
+  ASSERT_EQ(rgw_release2(ofd, RGW_RELEASE_FLAG_NONE), 0);
+
   /* rgw_close:  same mask, v1 form */
   EXPECT_EQ(rgw_close(fs, fh, 0x0004), -EINVAL);
 
@@ -3062,7 +3072,15 @@ TEST(OPEN2, UMOUNT_PUBLISHES_AN_UNCLOSED_WRITE)
   }
   ASSERT_EQ(rgw_fh_rele(fs2, bfh2, RGW_FH_RELE_FLAG_NONE), 0);
   EXPECT_EQ(s3_contents(name), "PPPP");
+
+  /* a deliberate breach of the contract:  the open is never released.
+   * The drain still publishes it, and the unmount reports it.  The
+   * record outlives the fs and is never touched again -- releasing it
+   * now would use the freed fs */
+  const auto reported = rgw::RGWLibFS::sweep_leaks.load();
   ASSERT_EQ(rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE), 0);
+  EXPECT_EQ(rgw::RGWLibFS::sweep_leaks.load(), reported + 1)
+    << "the unmount did not report the unreleased per-open record";
   EXPECT_EQ(s3_contents(name), "QQPP");
   EXPECT_FALSE(shadow_exists(name));
 }
@@ -3109,7 +3127,9 @@ TEST(OPEN2, UMOUNT_WAITS_FOR_A_CLOSE_AND_FAILS_NEW_OPENS)
   b.reset();
   a.reset();
   EXPECT_EQ(rgw_fh_rele(fs2, bfh2, RGW_FH_RELE_FLAG_NONE), 0);
-  EXPECT_EQ(rgw_close2(get<1>(ofa), RGW_CLOSE_FLAG_NONE), 0);
+  /* released, not only closed:  the record's handle reference goes
+   * before the unmount reaches the cache */
+  EXPECT_EQ(rgw_release2(get<1>(ofa), RGW_RELEASE_FLAG_NONE), 0);
   umount.join();
   const auto took = std::chrono::steady_clock::now() - start;
 
@@ -4199,6 +4219,55 @@ TEST(OPEN2, PER_OPEN_CLOSE_WAITS_FOR_IO_IN_FLIGHT)
   std::string got;
   ASSERT_EQ(s3_read("pfd1", &got), 0);
   ASSERT_EQ(got, "AAAABBBB");
+
+  ASSERT_EQ(rgw_release2(fd, RGW_RELEASE_FLAG_NONE), 0);
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, PER_OPEN_CLOSED_FD_STAYS_VALID)
+{
+  /* a close ends a per-open record's session;  the record, and the
+   * handle reference it holds, last until its release */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("pfd2");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "pfd2", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  auto* rgw_fh = rgw::get_rgwfh(fh);
+  const auto baseline = rgw_fh->get_refcnt();
+
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE),
+	    0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+
+  std::string got;
+  ASSERT_EQ(s3_read("pfd2", &got), 0);
+  ASSERT_EQ(got, "AAAA");
+
+  /* closed:  no i/o, no mode change, and another close is a no-op */
+  ASSERT_EQ(v3_write(fd, "BBBB", 4), -EBADF);
+  std::string r;
+  ASSERT_EQ(v3_read(fd, 0, 4, &r), -EBADF);
+  ASSERT_EQ(rgw_reopen2(fd, O_RDONLY, RGW_OPEN_FLAG_NONE), -EBADF);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_GT(rgw_fh->get_refcnt(), baseline)
+    << "the closed record let go of its handle before its release";
+
+  ASSERT_EQ(rgw_release2(fd, RGW_RELEASE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_fh->get_refcnt(), baseline);
+  ASSERT_EQ(s3_read("pfd2", &got), 0);
+  ASSERT_EQ(got, "AAAA");
+
+  /* the global open is the file's to free */
+  rgw_open_fd gfd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &gfd, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3), 0);
+  ASSERT_EQ(rgw_release2(gfd, RGW_RELEASE_FLAG_NONE), -EINVAL);
+  ASSERT_EQ(rgw_close2(gfd, RGW_CLOSE_FLAG_NONE), 0);
 
   (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
@@ -6448,6 +6517,11 @@ TEST(OPEN2, CLEANUP) {
 TEST(OPEN2, UMOUNT) {
   if (! fs)
     return;
+
+  /* the contract:  every per-open fd released before the unmount */
+  auto* lfs = static_cast<rgw::RGWLibFS*>(fs->fs_private);
+  EXPECT_EQ(lfs->unreleased_opens(), 0u)
+    << "a test left a per-open record unreleased";
 
   int ret = rgw_umount(fs, RGW_UMOUNT_FLAG_NONE);
   ASSERT_EQ(ret, 0);
