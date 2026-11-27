@@ -1017,7 +1017,7 @@ namespace rgw {
   WRITE_CLASS_ENCODER(RGWFileHandle);
 
   inline RGWFileHandle* get_rgwfh(struct rgw_file_handle* fh) {
-    return static_cast<RGWFileHandle*>(fh->fh_private);
+    return fh ? static_cast<RGWFileHandle*>(fh->fh_private) : nullptr;
   }
 
   inline RGWFileHandle::file::Open* fd_to_open(rgw_open_fd fd) {

@@ -3609,6 +3609,10 @@ int rgw_rename(struct rgw_fs *rgw_fs,
 
   RGWFileHandle* src_fh = get_rgwfh(src);
   RGWFileHandle* dst_fh = get_rgwfh(dst);
+  if ((! src_fh) || (! dst_fh)) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->rename(src_fh, dst_fh, src_name, dst_name, flags);
 }
@@ -3621,6 +3625,10 @@ int rgw_unlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* parent = get_rgwfh(parent_fh);
+  if (! parent) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->unlink(parent, name);
 }
@@ -3820,6 +3828,10 @@ int rgw_fh_rele(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   ldpp_dout_fmt(fs, 17, "{} {}", __func__, *rgw_fh);
 
@@ -3835,6 +3847,10 @@ int rgw_getattr(struct rgw_fs *rgw_fs,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->getattr(rgw_fh, st);
 }
@@ -3848,6 +3864,10 @@ int rgw_setattr(struct rgw_fs *rgw_fs,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->setattr(rgw_fh, st, mask, flags);
 }
@@ -3859,6 +3879,10 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 		 struct rgw_file_handle *fh, uint64_t size, uint32_t flags)
 {
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   if (! rgw_fh->is_file()) {
     return -EISDIR;
@@ -3877,6 +3901,10 @@ int rgw_open(struct rgw_fs *rgw_fs,
     return -EINVAL;
   }
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   /* the stateless (NFSv3) open:  no open token is returned to the
    * ULP, so librgw keeps the Open on the file handle and reclaims it
@@ -3939,6 +3967,10 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     return -EINVAL;
   }
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   if (!rgw_fh->is_file())
     return -EISDIR;
@@ -3959,6 +3991,10 @@ int rgw_close(struct rgw_fs *rgw_fs,
     return -EINVAL;
   }
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
   int rc;
 
   if (rgw_fh->get_global_open()) {
@@ -4096,6 +4132,10 @@ int rgw_read(struct rgw_fs *rgw_fs,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   RGWFileHandle::first_open fo;
   bool fsio{false};
@@ -4145,6 +4185,10 @@ int rgw_readlink(struct rgw_fs *rgw_fs,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->readlink(rgw_fh, offset, length, bytes_read, buffer, flags);
 }
@@ -4158,6 +4202,10 @@ int rgw_write(struct rgw_fs *rgw_fs,
 	      uint32_t flags)
 {
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
   int rc;
 
   *bytes_written = 0;
@@ -4237,6 +4285,10 @@ int rgw_fsync(struct rgw_fs *rgw_fs, struct rgw_file_handle *handle,
 	      uint32_t flags)
 {
   RGWFileHandle* rgw_fh = get_rgwfh(handle);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   /* FSAL_RGW calls this for a stable (FILE_SYNC) write, so it has to
    * be a real fsync of the shadow, not a no-op */
@@ -4247,6 +4299,10 @@ int rgw_commit(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	       uint64_t offset, uint64_t length, uint32_t flags)
 {
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return rgw_fh->commit(offset, length, RGWFileHandle::FLAG_NONE);
 }
@@ -4261,6 +4317,10 @@ int rgw_getxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->getxattrs(rgw_fh, attrs, cb, cb_arg, flags);
 }
@@ -4271,6 +4331,10 @@ int rgw_lsxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->lsxattrs(rgw_fh, filter_prefix, cb, cb_arg, flags);
 }
@@ -4280,6 +4344,10 @@ int rgw_setxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->setxattrs(rgw_fh, attrs, flags);
 }
@@ -4289,6 +4357,10 @@ int rgw_rmxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
 
   return fs->rmxattrs(rgw_fh, attrs, flags);
 }
