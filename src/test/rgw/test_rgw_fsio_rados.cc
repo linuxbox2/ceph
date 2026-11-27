@@ -40,6 +40,7 @@
 #include "rgw/rgw_common.h"
 #include "rgw/rgw_hex.h"
 #include "rgw/rgw_object_ownership.h"
+#include "rgw/rgw_perf_counters.h"
 #include "rgw/rgw_tag.h"
 #include "rgw/rgw_xml.h"
 #include "rgw/rgw_req_context.h"
@@ -67,6 +68,8 @@ public:
     cct = rgw_global_init(nullptr, args, CEPH_ENTITY_TYPE_CLIENT,
 			  CODE_ENVIRONMENT_UTILITY, 0);
     common_init_finish(g_ceph_context);
+    /* as AppMain does:  each test checks fsio_destroyed_open */
+    ASSERT_EQ(0, rgw_perf_start(g_ceph_context));
     dpp = std::make_unique<DoutPrefix>(g_ceph_context, ceph_subsys_rgw,
 				       "fsio rados test: ");
     pool = std::make_unique<ceph::async::io_context_pool>(
@@ -105,9 +108,11 @@ class FSIORados : public ::testing::Test {
 protected:
   std::unique_ptr<rgw::sal::Bucket> bucket;
   ACLOwner owner;
+  uint64_t destroyed_open = 0;
 
   void SetUp() override {
     ASSERT_NE(nullptr, env->driver);
+    destroyed_open = perfcounter->get(l_rgw_fsio_destroyed_open);
     owner.id = rgw_user{"", "fsio-rados-test"};
     owner.display_name = "fsio rados test";
     rgw_bucket b;
@@ -124,6 +129,8 @@ protected:
   }
 
   void TearDown() override {
+    EXPECT_EQ(destroyed_open, perfcounter->get(l_rgw_fsio_destroyed_open))
+      << "an FSIO object destroyed while open";
     if (bucket) {
       /* a writer a test leaves open holds FSIO state the bucket's removal
        * refuses;  the purge strips it (shadow chunks leak until step 10) */
@@ -699,6 +706,7 @@ TEST_F(FSIORados, WriterConstructsShadow)
   std::string back;
   ASSERT_EQ(0, get("obj", &back));
   EXPECT_EQ(data, back);
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* a second writer binds the ready shadow and constructs nothing */
@@ -723,6 +731,8 @@ TEST_F(FSIORados, SecondWriterJoinsTheShadow)
   for (auto* f : {rados_fsio(fh1), rados_fsio(fh2)}) {
     EXPECT_EQ(1u, rec.opens->handles.at(f->handle().handle).chunk_sets.at(id).writers);
   }
+  ASSERT_EQ(0, fh2->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, fh1->close(env->dpp.get(), 0));
 }
 
 /* a writer's join after an S3 PUT builds its shadow from the new content
@@ -743,6 +753,8 @@ TEST_F(FSIORados, GuardRetriesAfterAPut)
     EXPECT_EQ(*bytes_of(c), *cl) << clone_of(c, id).oid;
     EXPECT_EQ('2', (*cl)[0]);
   }
+  ASSERT_EQ(0, fh2->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, fh1->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 4, element 2:  reads (FSIO design §2.7).  Each
@@ -762,6 +774,8 @@ TEST_F(FSIORados, DestroyedWhileOpenPublishes)
     h = rados_fsio(w)->handle();
     ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
   }
+  EXPECT_EQ(destroyed_open + 1, perfcounter->get(l_rgw_fsio_destroyed_open));
+  ++destroyed_open;
   std::string now;
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_EQ('Z', now[4 * MiB]);
@@ -786,6 +800,7 @@ TEST_F(FSIORados, ReaderReadsThePublished)
   EXPECT_EQ(a.substr(3 * MiB + MiB / 2, 2 * MiB + 10), out);
   EXPECT_EQ(a.substr(9 * MiB - 10), read(fh, 9 * MiB - 10, 100));
   EXPECT_EQ("", read(fh, 9 * MiB, 10));
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* §2.3:  a reader keeps reading the content it opened after an S3 PUT
@@ -806,6 +821,7 @@ TEST_F(FSIORados, ReaderKeepsItsContentAcrossAnOverwrite)
   const auto& moved = rados_fsio(fh)->moved_segment();
   ASSERT_TRUE(moved) << "the head segment was read from the new head";
   EXPECT_NE(std::string::npos, moved->find("~fsio_G")) << *moved;
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* a writer reads its shadow:  a change made in a shadow chunk is seen by
@@ -825,6 +841,8 @@ TEST_F(FSIORados, WriterReadsTheShadow)
   auto r = open("obj", false);
   ASSERT_TRUE(r);
   EXPECT_EQ(a.substr(4 * MiB, 3), read(r, 4 * MiB, 3));
+  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* Z11:  a shadow chunk missing inside the size reads as zeros */
@@ -840,6 +858,7 @@ TEST_F(FSIORados, MissingShadowChunkReadsAsZeros)
   EXPECT_EQ(a.substr(4 * MiB - 5, 5), read(w, 4 * MiB - 5, 5));
   EXPECT_EQ(std::string(MiB, '\0'), read(w, 4 * MiB, MiB));
   EXPECT_EQ(a.substr(8 * MiB, 5), read(w, 8 * MiB, 5));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* a published stripe missing is a fault, not a hole:  no published object
@@ -854,6 +873,7 @@ TEST_F(FSIORados, MissingPublishedStripeFails)
   remove_raw(chunks[1]);
   std::string out;
   EXPECT_EQ(-EIO, read(fh, 4 * MiB, {10}, &out));
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 4, element 3:  writes (FSIO design §2.7, §3.7) */
@@ -885,6 +905,7 @@ TEST_F(FSIORados, WriteWithinTheShadow)
   std::string now;
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_TRUE(now == a) << "a shadow write reached the published content";
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §3.7:  an append reserves ahead, the run doubling, so it costs a few
@@ -902,6 +923,7 @@ TEST_F(FSIORados, AppendReservesAhead)
   ASSERT_EQ(1u, ext.size());
   EXPECT_EQ(0u, ext[0].first);
   EXPECT_GE(ext[0].last, 40u);
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* Z11:  a far write adds a run of its own, never the span before it, and
@@ -920,6 +942,7 @@ TEST_F(FSIORados, FarWriteAddsARun)
   EXPECT_EQ(1015u, ext[1].last);
   EXPECT_EQ("z", read(w, far, 1));
   EXPECT_EQ(std::string(4096, '\0'), read(w, far - 4096, 4096));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §3.7:  a write to a chunk carrying the chunk write fence returns -EIO;
@@ -944,6 +967,7 @@ TEST_F(FSIORados, WriteToAFencedChunkFails)
   }
   EXPECT_EQ(-EIO, write(w, 4 * MiB + 10, {"no"}));
   EXPECT_EQ(0, write(w, 8 * MiB + 10, {"yes"}));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 4, element 4:  the size hint (FSIO design §2.7, §3.3,
@@ -963,6 +987,8 @@ TEST_F(FSIORados, HintMergesByMax)
   EXPECT_EQ(20 * MiB, size_hint_of("obj", id));
   ASSERT_EQ(0, rados_fsio(w2)->report_hint(env->dpp.get()));
   EXPECT_EQ(20 * MiB, size_hint_of("obj", id));
+  ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
 }
 
 /* §2.7:  a report after another handle's truncate is stale;  the writer
@@ -1004,6 +1030,7 @@ TEST_F(FSIORados, StaleHintRebasesFromTheChunk)
   ASSERT_EQ(0, rados_fsio(w)->report_hint(env->dpp.get()));
   EXPECT_EQ(9 * MiB + 3 * MiB / 4 + 1, size_hint_of("obj", id));
   EXPECT_EQ("", read(w, 10 * MiB, 1));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §7:  a writer reports as it writes only while another handle is open in
@@ -1025,6 +1052,9 @@ TEST_F(FSIORados, ReportsOnlyWhileWatched)
   EXPECT_EQ(9 * MiB + 1,
 	    size_hint_of("watched", rados_fsio(w2)->writing_to()));
   g_conf().set_val_or_die("rgw_fsio_hint_interval", "3");
+  ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 5:  fstat and ftruncate (FSIO design §2.7, §3.3) */
@@ -1038,6 +1068,7 @@ TEST_F(FSIORados, ReaderStatIsTheContent)
   EXPECT_EQ(int64_t(9 * MiB), size_of(r));
   ASSERT_EQ(0, put("obj", pattern(5 * MiB, 2)));
   EXPECT_EQ(int64_t(9 * MiB), size_of(r));
+  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
 }
 
 /* a writer sees its own writes' end */
@@ -1049,6 +1080,7 @@ TEST_F(FSIORados, WriterStatFollowsItsWrites)
   EXPECT_EQ(int64_t(9 * MiB), size_of(w));
   ASSERT_EQ(0, write(w, 20 * MiB - 1, {"e"}));
   EXPECT_EQ(int64_t(20 * MiB), size_of(w));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §4.5:  concurrent writes on one handle, disjoint, across six chunks:
@@ -1252,6 +1284,7 @@ TEST_F(FSIORados, TruncateDownRemovesChunksPastTheEnd)
   std::string now;
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_TRUE(now == a);
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §2.7:  a truncate up makes the new end's chunk, the rest reading as
@@ -1270,6 +1303,7 @@ TEST_F(FSIORados, TruncateUpExtendsTheEndChunk)
   EXPECT_EQ(30 * MiB, size_hint_of("obj", hdl->writing_to()));
   EXPECT_EQ(std::string(4096, '\0'), read(w, 25 * MiB, 4096));
   EXPECT_EQ(std::string(10, '\0'), read(w, 30 * MiB - 10, 100));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* the head clone carries the attributes and the pseudo-manifest:  a
@@ -1295,6 +1329,7 @@ TEST_F(FSIORados, TruncateToZeroKeepsTheHeadClone)
   EXPECT_FALSE(bytes_of(c1));
   EXPECT_EQ(0, size_of(w));
   EXPECT_EQ("", read(w, 0, 10));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* Z16:  each chunk step carries the chunk write fence's check */
@@ -1316,6 +1351,7 @@ TEST_F(FSIORados, TruncateOfAFencedChunkFails)
   }
   EXPECT_EQ(-EIO, w->ftruncate(env->dpp.get(), 5 * MiB, 0));
   EXPECT_TRUE(bytes_of(c2)) << "a fenced chunk was removed";
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §3.3:  a truncate applied but its reply lost (sent twice, the second
@@ -1336,6 +1372,7 @@ TEST_F(FSIORados, TruncateHeardTwiceRebases)
   ASSERT_EQ(0, write(w, 6 * MiB, {"z"}));
   EXPECT_EQ(int64_t(6 * MiB + 1), size_of(w));
   EXPECT_EQ(6 * MiB + 1, size_hint_of("obj", id));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 6:  manifest-form GC entries (FSIO design §8).  The
@@ -1575,9 +1612,10 @@ TEST_F(FSIORadosGC, ExpandedWhenTheFeatureIsOff)
   EXPECT_TRUE(gc_entries(hd.tag).empty());
 }
 
-/* with the feature on, one manifest-form entry;  GC expands it while it
- * deletes:  an FSIO shadow's chunks over its extent, past the manifest's
- * end too, and its attribute clone, the published content untouched */
+/* with the feature on, a discarded shadow's collection queues one
+ * manifest-form entry, tagged with its id;  GC expands it while it
+ * deletes:  the shadow's chunks over its extent, past the manifest's end
+ * too, and its attribute clone, the published content untouched */
 TEST_F(FSIORadosGC, ManifestEntryWhenTheFeatureIsOn)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -1592,12 +1630,10 @@ TEST_F(FSIORadosGC, ManifestEntryWhenTheFeatureIsOn)
   for (const auto& c : shadow) {
     ASSERT_TRUE(bytes_of(c)) << c.oid;
   }
-  const auto hd = head_info("obj");
-  cls_rgw_fsio_gc_shadow sh{id, extent_of("obj", id)};
   rados()->gc_manifest_override(true);
-  const std::string tag = "fsio-gc-test";
-  ASSERT_EQ(0, rados()->send_manifest_to_gc(env->dpp.get(), hd.manifest,
-					    hd.obj, sh, tag, null_yield));
+  ASSERT_EQ(0, w->close(env->dpp.get(),
+			rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD));
+  const std::string tag = id.to_str();
   auto es = gc_entries(tag);
   ASSERT_EQ(1u, es.size());
   EXPECT_TRUE(es[0].is_manifest());
@@ -1653,14 +1689,11 @@ TEST_F(FSIORadosGC, NoVersion2WhileOff)
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   const auto id = rados_fsio(w)->writing_to();
-  const auto hd = head_info("obj");
   rados()->gc_manifest_override(false);
-  const std::string tag = "fsio-gc-off";
-  ASSERT_EQ(0, rados()->send_manifest_to_gc(
-	      env->dpp.get(), hd.manifest, hd.obj,
-	      cls_rgw_fsio_gc_shadow{id, extent_of("obj", id)}, tag,
-	      null_yield));
-  auto es = gc_entries(tag);
+  /* a discarded shadow's collection */
+  ASSERT_EQ(0, w->close(env->dpp.get(),
+			rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD));
+  auto es = gc_entries(id.to_str());
   ASSERT_FALSE(es.empty());
   for (const auto& e : es) {
     EXPECT_FALSE(e.is_manifest());
@@ -1848,6 +1881,7 @@ TEST_F(FSIORados, BeginWriteMovesTheReaderToTheShadow)
   EXPECT_EQ(1u, mine.at(shadow).readers);
   EXPECT_EQ(1u, mine.at(shadow).writers);
   EXPECT_FALSE(mine.count(published) && mine.at(published).readers);
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* §3.4:  a writer that is not the last gives up its writer open;  the
@@ -2392,6 +2426,8 @@ TEST_F(FSIORadosAttrs, WriterRecordsItsIdentity)
   ASSERT_TRUE(r);
   ASSERT_EQ(0, r->begin_write(env->dpp.get(), 0, &other));
   EXPECT_EQ(to_string(other), identity_of("obj", rados_fsio(r)->handle()));
+  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §3.5, X14:  the owner and ACL a PUT by the writer without ACL headers
@@ -2622,6 +2658,8 @@ TEST_F(FSIORadosCreate, ExclusiveAndPlainOpens)
   x.reset();
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
   EXPECT_EQ(0, open_flags("new", FO::OPEN_FLAG_NONE, &x));
+  ASSERT_EQ(0, x->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* the create's attributes reach the published object */
@@ -2895,6 +2933,7 @@ TEST_F(FSIORadosWait, JoinWaitsForReady)
       EXPECT_FALSE(bytes_of(clone_of(c, constructing))) << c.oid;
     }
   }
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* plan 9g:  where a small file's session goes, in the bench step beside
@@ -3292,6 +3331,7 @@ TEST_F(FSIORadosVersioned, VersionedWriterClonesTheInstance)
   std::string back;
   ASSERT_EQ(0, get("obj", &back));
   EXPECT_EQ(data, back);
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* an open after a new version counts itself on the new instance */
@@ -3310,6 +3350,7 @@ TEST_F(FSIORadosVersioned, VersionedOpenAfterAPutBindsTheNewVersion)
   auto oc = ocnt_of(instance_of("obj", i2));
   ASSERT_TRUE(oc);
   EXPECT_EQ(1u, oc->holders.count(hdl->handle()));
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* §2.5a:  the OLH naming the null version, the open joins the head as an
@@ -3330,6 +3371,7 @@ TEST_F(FSIORadosVersioned, NullVersionOpensAsUnversioned)
   ASSERT_TRUE(rec.opens);
   EXPECT_EQ(1u, rec.opens->handles.at(hdl->handle().handle)
 		  .chunk_sets.at(hdl->bound()).readers);
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* §4.1 step 1:  a handle counted on a version that was rewritten in place
@@ -3381,6 +3423,7 @@ TEST_F(FSIORadosVersioned, WriterConstructsFromTheDeferredSibling)
       EXPECT_FALSE(bytes_of(clone_of(c, id))) << "a clone of new " << c.oid;
     }
   }
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* §2.5:  a reader on a version keeps reading it after a put makes a newer
@@ -3408,6 +3451,7 @@ TEST_F(FSIORadosVersioned, VersionedReaderReadsTheInstance)
   const auto& moved = rados_fsio(fh)->moved_segment();
   ASSERT_TRUE(moved) << "the head segment was read from the rewritten head";
   EXPECT_NE(std::string::npos, moved->find("~fsio_G")) << *moved;
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 8f:  the versioned publish (FSIO design §4.2):  the
@@ -3549,8 +3593,9 @@ TEST_F(FSIORadosVersionedPublish, ReleaseBeforeTheInstanceWrite)
   const auto h = rados_fsio(w)->handle();
   const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
-  /* its attribute clone gone:  the publish cannot read its attributes */
-  remove_raw(clone_of(instance_of("obj", i1), id));
+  /* its attribute clone unreadable:  the publish cannot read its
+   * attributes */
+  rados_fsio(w)->fail_attr_read();
   EXPECT_GT(0, w->end_write(env->dpp.get(), 0));
   const auto p = rados_fsio(w)->placed_instance();
   EXPECT_FALSE(bytes_of(instance_of("obj", p))) << "the placeholder was left";
@@ -3559,6 +3604,7 @@ TEST_F(FSIORadosVersionedPublish, ReleaseBeforeTheInstanceWrite)
 			      cls_rgw_fsio_hint_kind::PUBLISH));
   EXPECT_EQ(i1, olh_instance("obj"));
   EXPECT_EQ(std::optional(cls_rgw_fsio_cs_state::READY), state_of(id));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* §4.2:  an instance write whose reply is lost is decided by the
@@ -3592,6 +3638,9 @@ TEST_F(FSIORadosVersionedPublish, AmbiguousInstanceWriteThatDidNot)
   EXPECT_EQ(i1, olh_instance("obj"));
   EXPECT_EQ((std::set<std::string>{i1}), versions("obj"));
   EXPECT_EQ(std::optional(cls_rgw_fsio_cs_state::READY), state_of(id));
+  /* the shadow ready again:  the close's publish completes */
+  rados_fsio(w)->lose_instance_reply(0);
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
 /* Z34:  a version removed between the instance write and the link leaves

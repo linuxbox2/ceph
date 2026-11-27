@@ -37,6 +37,7 @@
 #include "common/dout_fmt.h"
 #include "common/errno.h"
 #include "rgw_lc.h"
+#include "rgw_perf_counters.h"
 
 #define dout_subsys ceph_subsys_rgw
 #define dout_context g_ceph_context
@@ -6549,6 +6550,9 @@ NSFSObject::NSFSFSIOObject::~NSFSFSIOObject()
   if (shadow_fd >= 0 || shadow_dir_fd >= 0) {
     ldpp_dout_fmt(&dp, 0, "ERROR: {}: destroyed while open, closing {}",
 		  __func__, leaf_name);
+    if (perfcounter) {
+      perfcounter->inc(l_rgw_fsio_destroyed_open);
+    }
   }
   close(&dp, CLOSE_FLAG_NONE);
 }

@@ -30,6 +30,7 @@
 #include "rgw_fsio_hints.h"
 #include "rgw_obj_manifest.h"
 #include "rgw_object_ownership.h"
+#include "rgw_perf_counters.h"
 #include "rgw_rados.h"
 #include "services/svc_zone.h"
 #include "rgw_sal_rados.h"
@@ -2012,6 +2013,9 @@ RadosFSIOObject::~RadosFSIOObject()
   const DoutPrefix dp(store->ctx(), dout_subsys, "rgw fsio: ");
   ldpp_dout_fmt(&dp, 0, "ERROR: {}: destroyed while open, closing {}",
 		__func__, key);
+  if (perfcounter) {
+    perfcounter->inc(l_rgw_fsio_destroyed_open);
+  }
   close(&dp, CLOSE_FLAG_NONE);
 }
 
@@ -2239,6 +2243,9 @@ int RadosFSIOObject::attr_clone(
   const DoutPrefixProvider* dpp, std::string* oid, neorados::IOContext* ioc,
   boost::container::flat_map<std::string, ceph::buffer::list>* xattrs)
 {
+  if (std::exchange(fail_attrs, false)) {
+    return -EIO;		// test:  fail_attr_read()
+  }
   const auto& marker = info.bucket.marker;
   const auto& base = counted ? inst_oid : head_oid;
   auto aioc = counted ? inst_ioc : head_ioc;

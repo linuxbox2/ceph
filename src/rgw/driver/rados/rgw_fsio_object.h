@@ -131,6 +131,9 @@ public:
    * applied, 2 without sending it;  the publish decides from the
    * instance head (§4.2) */
   void lose_instance_reply(int how) { lose_instance = how; }
+  /* test only:  the next read of its attribute clone returns -EIO, as
+   * if unreadable, so a publish fails before its instance write (W10) */
+  void fail_attr_read() { fail_attrs = true; }
   /* test only:  called between the instance write and the link (Z34) */
   void after_instance_write(fu2::unique_function<void()> f) {
     instance_written = std::move(f);
@@ -441,6 +444,7 @@ private:
   bool lose_reply = false;	// test only:  lose_publish_reply()
   fu2::unique_function<void(const ceph::buffer::list&)> tags_read;	// test only
   int lose_instance = 0;	// test only:  lose_instance_reply()
+  bool fail_attrs = false;	// test only:  fail_attr_read()
   int busy_calls = 0;		// test only:  busy_publish_calls()
   /* a versioned publish written and not yet linked:  its intent and
    * epoch, which the next end_write() completes with (W10) */
