@@ -2861,8 +2861,8 @@ bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
       return false;
     }
     /* neorados is its own client:  a pool RGW just created may not be
-     * in its OSDMap yet, so on ENOENT it waits for the latest map and
-     * asks again */
+     * in its OSDMap yet, nor a flag set since (allow_ec_overwrites), so
+     * before it declines it waits for the latest map and asks again */
     /* §7:  Crimson has no CLONE_TO;  EC needs overwrites, for in-place
      * shadow writes */
     auto unsupported = [&]() -> std::optional<bool> {
@@ -2874,7 +2874,7 @@ bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
       }
     };
     auto bad = unsupported();
-    if (!bad) {
+    if (!bad || *bad) {
       boost::system::error_code ec;
       if (y) {
         neo.wait_for_latest_osd_map(y.get_yield_context()[ec]);
