@@ -252,6 +252,32 @@ int rgw_unlink(struct rgw_fs *rgw_fs,
 	       uint32_t flags);
 
 /*
+  Per-call facts a caller may pass.  Optional throughout:  a NULL context,
+  or a zero field, means "unknown".  Zero the structure and set what you
+  know.  Versioned with the interface as a whole, as rgw_open_args is.
+
+  client_tag
+      An opaque identity of the client a call is made for, stable for that
+      client -- for instance a hash of its address and the caller's uid.
+      librgw only compares tags for equality.  It decides one thing today:
+      an unlink of a file whose global open (RGW_OPEN_FLAG_V3, below) holds
+      a write session as its last writer discards that session if no two
+      different tags wrote to it and the remover's tag is zero or is the
+      one writer's;  otherwise the session is published before the unlink.
+      A caller which never sets a tag is treated as one writer throughout,
+      so its unlinks discard.
+*/
+struct rgw_call_ctx
+{
+  uint64_t client_tag;
+};
+
+/* rgw_unlink, with the remover's rgw_call_ctx (NULL:  unknown) */
+int rgw_unlink2(struct rgw_fs *rgw_fs,
+		struct rgw_file_handle *parent_fh, const char* path,
+		const struct rgw_call_ctx* ctx, uint32_t flags);
+
+/*
  * object versions (S3 versioning), for librgw clients beyond NFS
  */
 #define RGW_VERSIONING_ENABLED    0x0001
@@ -451,6 +477,25 @@ struct rgw_open_args
   args may be NULL, in which case the create disposition is taken from
   RGW_OPEN_FLAG_CREATE and O_EXCL as it always was.  When
   args->createmode is not RGW_CREATEMODE_NONE it governs instead.
+
+  With RGW_OPEN_FLAG_V3 the call returns the file's global open:  one
+  stateless open per file, shared by every caller and every V3 open of it,
+  for a protocol with no open or close of its own (NFSv3, or NFSv4 I/O on
+  an anonymous stateid).  Every V3 rgw_open2 of a file returns the same
+  open_fd, valid for as long as the caller holds its reference on fh.
+  librgw owns it:
+
+    - it is only ever upgraded.  A V3 open asking for write makes it a
+      writer;  one asking for read changes nothing, since another caller
+      may be writing through it.
+    - librgw finalizes it -- publishing a write session -- when it goes
+      idle (rgw_nfs_stateless_finalize_secs after its last write, or after
+      its last read if it is read-only), at umount, and at an unlink of the
+      file (see rgw_call_ctx).  rgw_close2() on it finalizes it now.
+    - finalized, the open_fd stays valid:  the next rgw_readv() or
+      rgw_writev() on it opens it again, as read-only or read-write.
+    - the caller never frees it:  no close returns it.  rgw_reopen2() on it
+      returns -EINVAL.
 */
 int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
               rgw_open_fd* open_fd /* OUT */,
@@ -501,6 +546,7 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
 int rgw_close(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	      uint32_t flags);
 
+/* on a global (RGW_OPEN_FLAG_V3) open_fd, finalizes it without freeing it */
 int rgw_close2(rgw_open_fd open_fd, uint32_t flags);
 
 /*
@@ -555,6 +601,12 @@ int rgw_writev(rgw_open_fd open_fd,
                const struct iovec* iov, int iov_cnt,
                uint64_t offset, uint64_t* bytes_written,
                uint32_t flags);
+
+/* rgw_writev, with the writer's rgw_call_ctx (NULL:  unknown) */
+int rgw_writev2(rgw_open_fd open_fd,
+                const struct iovec* iov, int iov_cnt,
+                uint64_t offset, uint64_t* bytes_written,
+                const struct rgw_call_ctx* ctx, uint32_t flags);
 /*
    sync written data
 */

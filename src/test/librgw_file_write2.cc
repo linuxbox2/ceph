@@ -3795,6 +3795,267 @@ TEST(OPEN2, STATELESS_READ_RECLAIMED)
   g_conf().apply_changes(nullptr);
 }
 
+/* The file's global (RGW_OPEN_FLAG_V3) open, as an rgw_open_fd:  one per
+ * file, shared by every V3 open, finalized by librgw and opened again by
+ * its next i/o, never freed by a close. */
+static int v3_write(rgw_open_fd fd, const std::string& data, uint64_t off,
+		    const struct rgw_call_ctx* ctx = nullptr)
+{
+  struct iovec iov{const_cast<char*>(data.data()), data.size()};
+  uint64_t n{0};
+  int rc = rgw_writev2(fd, &iov, 1, off, &n, ctx, RGW_WRITE_FLAG_NONE);
+  return ((rc == 0) && (n != data.size())) ? -EIO : rc;
+}
+
+static int v3_read(rgw_open_fd fd, uint64_t off, size_t len, std::string* out)
+{
+  out->assign(len, '\0');
+  struct iovec iov{out->data(), len};
+  uint64_t n{0};
+  int rc = rgw_readv(fd, &iov, 1, off, &n, RGW_READ_FLAG_NONE);
+  out->resize(n);
+  return rc;
+}
+
+static void set_finalize_secs(const char* secs)
+{
+  g_conf().set_val("rgw_nfs_stateless_finalize_secs", secs);
+  g_conf().apply_changes(nullptr);
+}
+
+TEST(OPEN2, GLOBAL_FD_SHARED_AND_STABLE)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("gfd1");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd1", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr}, fd2{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
+		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_NE(fd, nullptr);
+  /* every V3 open of the file is the one open */
+  ASSERT_EQ(rgw_open2(fs, fh, &fd2, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3), 0);
+  ASSERT_EQ(fd2, fd);
+
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+  ASSERT_TRUE(shadow_exists("gfd1"));
+
+  /* rgw_close2 finalizes:  published, and the fd still good */
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  std::string got;
+  ASSERT_EQ(s3_read("gfd1", &got), 0);
+  ASSERT_EQ(got, "AAAA");
+  ASSERT_EQ(rgw::get_rgwfh(fh)->get_global_open(), nullptr);
+
+  /* the next write opens it again */
+  ASSERT_EQ(v3_write(fd, "BBBB", 4), 0);
+  ASSERT_NE(rgw::get_rgwfh(fh)->get_global_open(), nullptr);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(s3_read("gfd1", &got), 0);
+  ASSERT_EQ(got, "AAAABBBB");
+
+  /* and the next read */
+  std::string r;
+  ASSERT_EQ(v3_read(fd, 0, 8, &r), 0);
+  ASSERT_EQ(r, "AAAABBBB");
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  /* a close never freed it:  another is a no-op */
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  /* its mode is its i/o's, not a caller's */
+  ASSERT_EQ(rgw_reopen2(fd, O_RDWR, RGW_OPEN_FLAG_NONE), -EINVAL);
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, GLOBAL_FD_STALE_EVENT_IGNORED)
+{
+  /* the idle event armed for one write session outlives a finalize;
+   * firing during the next session, it must leave that session alone */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  set_finalize_secs("1");
+  reset_object("gfd2");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd2", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
+		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+  /* finalized with its 1 s event still pending */
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+
+  set_finalize_secs("30");
+  ASSERT_EQ(v3_write(fd, "BBBB", 4), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+
+  ASSERT_TRUE(shadow_exists("gfd2"))
+    << "an earlier session's idle event ended this one";
+  std::string got;
+  ASSERT_EQ(s3_read("gfd2", &got), 0);
+  ASSERT_EQ(got, "AAAA");
+
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(s3_read("gfd2", &got), 0);
+  ASSERT_EQ(got, "AAAABBBB");
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  set_finalize_secs("300");
+}
+
+TEST(OPEN2, GLOBAL_FD_UPGRADES_NEVER_DOWNGRADES)
+{
+  /* a read establishes it read-only;  a write upgrades it;  a later
+   * read-only V3 open, which may be another client's, changes nothing --
+   * a downgrade would publish the write */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("gfd3");
+  {
+    std::unique_ptr<Open2Helper> o2h =
+	std::make_unique<Open2Helper>(fs, bucket_fh);
+    ASSERT_EQ(get<0>(o2h->lookup("gfd3")), 0);
+    auto ofw = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+    ASSERT_EQ(get<0>(ofw), 0);
+    ASSERT_EQ(get<0>(o2h->write(get<1>(ofw), std::string("XXXX"), 0, 4)), 0);
+    ASSERT_EQ(o2h->close(get<1>(ofw)), 0);
+  }
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd3", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_NONE), 0);
+  rgw_open_fd fd{nullptr}, fd2{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3), 0);
+  std::string r;
+  ASSERT_EQ(v3_read(fd, 0, 4, &r), 0);
+  ASSERT_EQ(r, "XXXX");
+
+  ASSERT_EQ(v3_write(fd, "YYYY", 0), 0);
+  ASSERT_EQ(rgw_open2(fs, fh, &fd2, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3), 0);
+  ASSERT_EQ(fd2, fd);
+  ASSERT_TRUE(shadow_exists("gfd3")) << "a read-only V3 open published";
+  std::string got;
+  ASSERT_EQ(s3_read("gfd3", &got), 0);
+  ASSERT_EQ(got, "XXXX");
+
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(s3_read("gfd3", &got), 0);
+  ASSERT_EQ(got, "YYYY");
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, GLOBAL_READS_DO_NOT_DEFER_A_WRITE)
+{
+  /* only writes defer a write session's idle finalize:  a reader
+   * polling the file does not keep the write from publishing */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  set_finalize_secs("1");
+  reset_object("gfd4");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd4", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
+		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(fd, "ZZZZ", 0), 0);
+
+  bool published = false;
+  for (int i = 0; i < 40; ++i) {
+    std::string r, got;
+    ASSERT_EQ(v3_read(fd, 0, 4, &r), 0);
+    ASSERT_EQ(r, "ZZZZ");
+    if ((s3_read("gfd4", &got) == 0) && (got == "ZZZZ")) {
+      published = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  ASSERT_TRUE(published) << "reads kept the write session open";
+
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  set_finalize_secs("300");
+}
+
+TEST(OPEN2, GLOBAL_TRUNC_ACTS_ONCE)
+{
+  /* O_TRUNC acts for the open that asked, not again when a later i/o
+   * opens the record again */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("gfd5");
+  {
+    std::unique_ptr<Open2Helper> o2h =
+	std::make_unique<Open2Helper>(fs, bucket_fh);
+    ASSERT_EQ(get<0>(o2h->lookup("gfd5")), 0);
+    auto ofw = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+    ASSERT_EQ(get<0>(ofw), 0);
+    ASSERT_EQ(get<0>(o2h->write(get<1>(ofw), std::string("XXXXXXXX"), 0, 8)),
+	      0);
+    ASSERT_EQ(o2h->close(get<1>(ofw)), 0);
+  }
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd5", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_NONE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR|O_TRUNC,
+		      RGW_OPEN_FLAG_V3), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  std::string got;
+  ASSERT_EQ(s3_read("gfd5", &got), 0);
+  ASSERT_EQ(got, "AAAA");
+
+  ASSERT_EQ(v3_write(fd, "BB", 4), 0);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(s3_read("gfd5", &got), 0);
+  ASSERT_EQ(got, "AAAABB");
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, GLOBAL_UNLINK_ENDS_THE_SESSION)
+{
+  /* a v3 client which never closes removes a file it is writing:  the
+   * file stays gone, rather than coming back at the idle finalize */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  set_finalize_secs("1");
+  reset_object("gfd6");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd6", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
+		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+  ASSERT_EQ(rgw_unlink(fs, bucket_fh, "gfd6", RGW_UNLINK_FLAG_NONE), 0);
+  ASSERT_EQ(rgw::get_rgwfh(fh)->get_global_open(), nullptr);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  std::string got;
+  ASSERT_EQ(s3_read("gfd6", &got), -ENOENT) << "the removed file came back";
+  ASSERT_FALSE(shadow_exists("gfd6"));
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  set_finalize_secs("300");
+}
+
 TEST(OPEN2, REOPEN2)
 {
   /* NFSv4 reopen: change the access mode of an open the caller already
@@ -5691,6 +5952,70 @@ static void ver_write(const char* key, const std::string& body)
   ASSERT_EQ(get<0>(ofw), 0);
   ASSERT_EQ(get<0>(o2h->write(get<1>(ofw), body, 0, body.length())), 0);
   ASSERT_EQ(o2h->close(get<1>(ofw)), 0);
+}
+
+/* An unlink of a file whose global open holds a write session, on a
+ * versioned bucket, where discarding and publishing differ:  a published
+ * session leaves a version under the delete marker, a discarded one
+ * leaves only the marker.  The writer tag decides:  the session is
+ * discarded only when the remover was its one writer, an unknown (0) tag
+ * counting as the same writer. */
+static void ver_unlink_case(const char* key, uint64_t tag_a, uint64_t tag_b,
+			    uint64_t remover, bool want_published)
+{
+  const DoutPrefix dp(g_ceph_context, dout_subsys, "write2 test: ");
+  ASSERT_NO_FATAL_FAILURE(ver_write(key, "OLD"));
+  const int before = ver_count(&dp, key);
+  ASSERT_GE(before, 1);
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, ver_bucket_fh, key, &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_NONE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_V3), 0);
+  const struct rgw_call_ctx a{tag_a}, b{tag_b}, r{remover};
+  ASSERT_EQ(v3_write(fd, "NEW1", 0, &a), 0);
+  ASSERT_EQ(v3_write(fd, "NEW2", 4, &b), 0);
+  ASSERT_EQ(rgw_unlink2(fs, ver_bucket_fh, key, &r, RGW_UNLINK_FLAG_NONE), 0);
+
+  /* the delete marker, and the session's version if it was published */
+  EXPECT_EQ(ver_count(&dp, key), before + (want_published ? 2 : 1));
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, VER_UNLINK_V3_SOLE_WRITER_DISCARDS)
+{
+  if (! ver_bucket_fh) {
+    GTEST_SKIP() << "versioned bucket unavailable";
+  }
+  ver_unlink_case("vgfd1", 7, 7, 7, false);
+}
+
+TEST(OPEN2, VER_UNLINK_V3_UNTAGGED_DISCARDS)
+{
+  if (! ver_bucket_fh) {
+    GTEST_SKIP() << "versioned bucket unavailable";
+  }
+  /* a consumer that knows nothing of tags:  assume-same */
+  ver_unlink_case("vgfd2", 0, 0, 0, false);
+}
+
+TEST(OPEN2, VER_UNLINK_V3_OTHER_REMOVER_PUBLISHES)
+{
+  if (! ver_bucket_fh) {
+    GTEST_SKIP() << "versioned bucket unavailable";
+  }
+  ver_unlink_case("vgfd3", 7, 7, 9, true);
+}
+
+TEST(OPEN2, VER_UNLINK_V3_MIXED_WRITERS_PUBLISH)
+{
+  if (! ver_bucket_fh) {
+    GTEST_SKIP() << "versioned bucket unavailable";
+  }
+  /* two writers:  not the remover's alone to discard, even its own */
+  ver_unlink_case("vgfd4", 7, 9, 7, true);
 }
 
 TEST(OPEN2, VER_SUSPEND_PRESERVES_ENABLED_VERSIONS)

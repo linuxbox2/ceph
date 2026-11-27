@@ -500,12 +500,16 @@ namespace rgw {
     return rc;
   }
 
-  int RGWLibFS::unlink(RGWFileHandle* rgw_fh, const char* name, uint32_t flags)
+  int RGWLibFS::unlink(RGWFileHandle* rgw_fh, const char* name, uint32_t flags,
+		       const struct rgw_call_ctx* ctx)
   {
     int rc = 0;
     BucketStats bs;
     RGWFileHandle* parent = nullptr;
     RGWFileHandle* bkt_fh = nullptr;
+    /* the global record's finalize:  what to return once mtx is released */
+    bool fin_last_open{false};
+    bool fin_drop_ref{false};
 
     if (unlikely(flags & RGWFileHandle::FLAG_UNLINK_THIS)) {
       /* LOCKED */
@@ -587,12 +591,26 @@ namespace rgw {
 	  return(-ENOTEMPTY);
 	}
 	oname += "/";
+      } else {
+	/* a v3 write session ends before its object does:  discarded if the
+	 * remover was its only writer, else published first (the writer-tag
+	 * rules) */
+	(void) rgw_fh->finalize_global_for_unlink(ctx ? ctx->client_tag : 0,
+						  &fin_last_open,
+						  &fin_drop_ref);
       }
       RGWDeleteObjRequest req(cct, user->clone(), parent->bucket_name(), oname);
       rc = g_rgwlib->get_fe()->execute_req(&req);
       if (! rc) {
 	rc = req.get_ret();
       }
+    }
+
+    /* the finalize above discarded a session whose create was never
+     * published:  the discard removed the name, so the delete had nothing
+     * left to remove */
+    if ((rc == -ENOENT) && fin_drop_ref) {
+      rc = 0;
     }
 
     /* ENOENT when raced with other s3 gateway */
@@ -613,6 +631,12 @@ namespace rgw {
     }
 
     rgw_fh->mtx.unlock();
+    if (fin_last_open) {
+      closed(rgw_fh);
+    }
+    if (fin_drop_ref) {
+      unref(rgw_fh);
+    }
     unref(rgw_fh);
 
     return rc;
@@ -2071,8 +2095,10 @@ namespace rgw {
 	f->write_req = nullptr;
         return -EIO;
       } else {
-	if (stateless_open())  {
-	  /* start write timer */
+	if (stateless_open() &&
+	    ! (f->global_open && f->global_open->established))  {
+	  /* start write timer;  a global record's idle event finishes the
+	   * transaction instead */
 	  f->write_req->timer_id =
 	    RGWLibFS::write_timer.add_event(
 	      std::chrono::seconds(RGWLibFS::write_completion_interval_s),
@@ -2107,7 +2133,7 @@ namespace rgw {
       size_t min_size = off + len;
       if (min_size > get_size())
 	set_size(min_size);
-      if (stateless_open()) {
+      if (stateless_open() && f->write_req->timer_id) {
 	/* bump write timer */
 	RGWLibFS::write_timer.adjust_event(
 	  f->write_req->timer_id, std::chrono::seconds(10));
@@ -2186,7 +2212,7 @@ namespace rgw {
   int RGWFileHandle::do_open(file::Open** out, uint32_t posix_flags,
                              uint32_t rgw_openflags,
                              const struct rgw_open_args* args,
-                             first_open* fo)
+                             first_open* fo, file::Open* reuse)
   {
 
     /*
@@ -2361,8 +2387,19 @@ namespace rgw {
 
     } /* have fsio */
 
-    /* save on open list */
-    auto open = new file::Open(*this, posix_flags);
+    /* save on open list.  A global record is established in place:  its
+     * access mode only (O_TRUNC and O_EXCL acted for this call and are
+     * not kept), and the reference an Open's constructor would take */
+    file::Open* open{reuse};
+    if (open) {
+      /* read-only or read-write:  a shared record is never write-only,
+       * which would refuse every other caller's read */
+      open->posix_flags = write_open ? O_RDWR : O_RDONLY;
+      open->closing = false;
+      fs->ref(this);
+    } else {
+      open = new file::Open(*this, posix_flags);
+    }
     f->opens.push_back(*open);
     if (f->opens.size() == 1) {
       fs->opened(this);
@@ -2489,6 +2526,11 @@ namespace rgw {
       f->versioned_bucket
 	? conf->rgw_nfs_stateless_finalize_versioned_secs
 	: conf->rgw_nfs_stateless_finalize_secs);
+    if (! f->fsio_path) {
+      /* no FSIO view:  the legacy write transaction's interval, which
+       * finished a stateless writer's object before this record did */
+      interval = std::chrono::seconds(RGWLibFS::write_completion_interval_s);
+    }
 
     /* tests which assert on reference counts pin the timer's contribution
      * to a known constant;  see RGWLibFS::StatelessTimerMode */
@@ -2505,8 +2547,11 @@ namespace rgw {
       return;
     }
 
+    /* the event is this write session's:  gen tells it apart from any
+     * session established after a finalize it outlives */
+    const uint64_t gen = f->global_open ? f->global_open->gen : 0;
     f->stateless_timer_id =
-      RGWLibFS::write_timer.add_event(interval, StatelessFinalize(*this));
+      RGWLibFS::write_timer.add_event(interval, StatelessFinalize(*this, gen));
     if (RGWLibFS::stateless_ledger.load(std::memory_order_relaxed)) {
       /* Gated on the ledger, not on the mode:  the barrier's own mode
        * runs as NORMAL until it fires, so gating on the mode recorded
@@ -2688,7 +2733,9 @@ namespace rgw {
 
   int RGWFileHandle::open_global(uint32_t posix_flags,
                                  uint32_t rgw_openflags,
-                                 first_open* fo)
+                                 first_open* fo,
+                                 const struct rgw_open_args* args,
+                                 file::Open** out)
   {
     if (!is_file()) {
       return -EINVAL;
@@ -2698,68 +2745,192 @@ namespace rgw {
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw open_global: ");
 
-    /* chosen before the lock is taken:  the request takes locks of its
-     * own and does i/o, and holding a handle mutex across a driver call
-     * is a hazard we do not need */
+    const bool want_write = (posix_flags & (O_WRONLY | O_RDWR));
     first_open own;
-    if (! fo) {
-      bool fsio;
-      if (int rc = choose_path(posix_flags, rgw_openflags, &own, &fsio);
-          rc < 0) {
+
+    /* a pass ends without an answer only when the request choose_path()
+     * ran had nothing to hand over -- another open existed, and has
+     * since gone -- so asking again settles it;  bounded regardless */
+    for (int pass = 0; pass < 4; ++pass) {
+      /* chosen before the lock is taken:  the request takes locks of its
+       * own and does i/o, and holding a handle mutex across a driver call
+       * is a hazard we do not need */
+      if (! fo || (pass > 0)) {
+        own = first_open{};
+        bool fsio;
+        if (int rc = choose_path(posix_flags, rgw_openflags, &own, &fsio);
+            rc < 0) {
+          return rc;
+        }
+        fo = &own;
+      }
+
+      lock_guard guard(mtx);
+
+      file* f = get_if<file>(&variant_type);
+      if (! f) {
+        return -EISDIR;
+      }
+      if (! f->global_open) {
+        f->global_open = new file::Open(*this, O_RDONLY, true /* global */);
+      }
+      file::Open* g = f->global_open;
+
+      if (g->established) {
+        /* shared by every v3 client of the file:  upgraded, never
+         * downgraded, since a downgrade that returned the last write open
+         * would publish another caller's write */
+        if (want_write && ! g->is_write_open()) {
+          if (int rc = change_open_mode(g, O_RDWR); rc < 0) {
+            return rc;
+          }
+        }
+        if (want_write && (posix_flags & O_TRUNC) && f->fsio_hdl) {
+          if (int rc = f->fsio_hdl->ftruncate(&dp, 0, 0); rc < 0) {
+            return rc;
+          }
+        }
+        if (args && args->attr_mask) {
+          /* the record exists, so its attributes are a setattr */
+          create_stat(args->attrs, args->attr_mask);
+          if (args->attr_mask & RGW_SETATTR_SIZE) {
+            if (f->fsio_hdl) {
+              if (int rc = f->fsio_hdl->ftruncate(&dp, args->attrs->st_size, 0);
+                  rc < 0) {
+                return rc;
+              }
+            }
+            set_size(args->attrs->st_size);
+          }
+        }
+        if (args && args->attrs_out) {
+          (void) stat(args->attrs_out, FLAG_LOCKED);
+        }
+        if (want_write) {
+          arm_stateless_timer();
+        }
+        if (out) {
+          *out = g;
+        }
+        return 0;
+      }
+
+      if (deleted()) {
+        return -ESTALE;
+      }
+
+      /* choose_path() answered from an open which has since closed:  its
+       * first_open is empty and there is no FSIO handle to join */
+      if (f->fsio_path && ! f->fsio_hdl && ! fo->sal_object) {
+        continue;
+      }
+
+      file::Open* opened{nullptr};
+      if (int rc = do_open(&opened, posix_flags, rgw_openflags | RGW_OPEN_FLAG_V3,
+                           args, fo, g); rc < 0) {
         return rc;
       }
-      fo = &own;
-    }
-
-    lock_guard guard(mtx);
-
-    file* f = get_if<file>(&variant_type);
-    if (! f) {
-      return -EISDIR;
-    }
-
-    if (f->global_open) {
-      int rc = change_open_mode(f->global_open, posix_flags);
-      if (! rc) {
-        arm_stateless_timer();
-      }
-      return rc;
-    }
-
-    file::Open* open{nullptr};
-    int rc = do_open(&open, posix_flags, rgw_openflags, nullptr, fo);
-    if (! rc) {
-      f->global_open = open;
-      flags |= FLAG_STATELESS_OPEN;
+      /* a new write session:  its own idle event, matched by gen */
+      g->established = true;
+      ++g->gen;
+      g->sole_writer = 0;
+      g->mixed = false;
+      f->stateless_timer_id = 0;
       /* every stateless open is armed, not just a writer's:  nothing
        * else reclaims one.  v4 tells us when it is done;  v3 does not,
        * so we infer the close, and the cost of inferring it is a held
        * descriptor and a pinned handle until the idle interval */
       arm_stateless_timer();
+      if (out) {
+        *out = g;
+      }
+      return 0;
     }
-    return rc;
+    ldpp_dout_fmt(&dp, 1, "{} {}: no open to join after repeated passes",
+                  __func__, object_name());
+    return -EAGAIN;
   } /* RGWFileHandle::open_global */
 
-  int RGWFileHandle::close_global(uint32_t flags)
+  /* mtx must be held */
+  int RGWFileHandle::finalize_global(uint32_t flags, uint64_t gen,
+                                     bool discard, bool* last_open,
+                                     bool* drop_ref)
   {
-    file::Open* open{nullptr};
+    *last_open = false;
+    *drop_ref = false;
+    file* f = get_if<file>(&variant_type);
+    if (! f || ! f->global_open) {
+      return 0;
+    }
+    file::Open* g = f->global_open;
+    /* idempotent, and an idle event armed for an earlier session is a
+     * no-op:  the pending event holds a reference on this handle and
+     * releases it when it runs, so it is left to fire rather than
+     * cancelled */
+    if (! g->established || (gen && (gen != g->gen))) {
+      return 0;
+    }
+    int rc = finalize_open(g, flags, discard, last_open);
+    g->established = false;
+    ++g->gen;
+    f->stateless_timer_id = 0;
+    if (rc < 0) {
+      /* a v3 client never closes, so its COMMIT is where it can hear */
+      g->publish_err = rc;
+    }
+    *drop_ref = true;
+    return rc;
+  } /* RGWFileHandle::finalize_global */
+
+  /* mtx must be held */
+  int RGWFileHandle::finalize_global_for_unlink(uint64_t remover_tag,
+                                                bool* last_open,
+                                                bool* drop_ref)
+  {
+    *last_open = false;
+    *drop_ref = false;
+    file* f = get_if<file>(&variant_type);
+    if (! f || ! f->global_open || ! f->global_open->established) {
+      return 0;
+    }
+    file::Open* g = f->global_open;
+    /* the writer-tag rules:  the client removing the file may discard a
+     * session only it wrote to;  anyone else's data is published first.
+     * Unknown tags (0) are taken as the same writer */
+    const bool last_writer = g->is_write_open() && (f->write_opens == 1);
+    const bool discard = last_writer && ! g->mixed &&
+      ((remover_tag == 0) || (g->sole_writer == 0) ||
+       (g->sole_writer == remover_tag));
+    return finalize_global(RGW_CLOSE_FLAG_NONE, 0, discard, last_open,
+                           drop_ref);
+  } /* RGWFileHandle::finalize_global_for_unlink */
+
+  int RGWFileHandle::close_global(uint32_t flags, uint64_t gen)
+  {
+    bool last_open{false};
+    bool drop_ref{false};
+    int rc{0};
     {
       lock_guard guard(mtx);
-      file* f = get_if<file>(&variant_type);
-      if (! f || ! f->global_open) {
-        return 0;
-      }
-      open = f->global_open;
-      open->closing = true;
-      f->global_open = nullptr;
-      /* the idle event holds a reference on this handle and releases
-       * it when it runs, so it is left to fire rather than cancelled;
-       * a spurious firing is a no-op */
-      f->stateless_timer_id = 0;
+      rc = finalize_global(flags, gen, false, &last_open, &drop_ref);
     }
-    /* close2 takes mtx, and publishes if this was the last writer */
-    return close2(open, flags);
+    /* out of the drain's record, then the record's own reference, which
+     * may be the handle's last */
+    if (last_open) {
+      fs->closed(this);
+    }
+    if (drop_ref) {
+      fs->unref(this);
+    }
+    return rc;
   } /* RGWFileHandle::close_global */
+
+  /* A global record's i/o.  Finalized, or (for a write) read-only, it is
+   * established or upgraded first, outside mtx;  a finalize landing while
+   * the i/o is in flight closes the FSIO handle it snapshotted, which
+   * returns -EBADF, so that one i/o is retried on the session established
+   * after it.  A per-open record has neither:  its holder closes it. */
+  static constexpr int global_io_attempts = 3;
 
   int RGWFileHandle::readv(file::Open* open,
                            const struct iovec* iov, int iov_cnt,
@@ -2767,67 +2938,151 @@ namespace rgw {
                            uint64_t* bytes_read,
                            uint32_t flags)
   {
-    if (open->posix_flags & O_WRONLY) {
-      return -EBADF;
-    }
-
-    /* snapshot the handle:  a concurrent close (the idle reaper, or
-     * the ULP) may drop the file's reference while i/o is in flight */
-    std::shared_ptr<sal::Object::FSIOObject> hdl;
-    {
-      lock_guard guard(mtx);
-      auto f = get_if<file>(&variant_type);
-      if (unlikely(! f)) {
-        return -EINVAL; // or EISDIR
+    *bytes_read = 0;
+    for (int attempt = 0; attempt < global_io_attempts; ++attempt) {
+      /* snapshot the handle:  a concurrent close (the idle reaper, or
+       * the ULP) may drop the file's reference while i/o is in flight */
+      std::shared_ptr<sal::Object::FSIOObject> hdl;
+      uint64_t gen{0};
+      bool legacy{false};
+      {
+        unique_lock guard(mtx);
+        auto f = get_if<file>(&variant_type);
+        if (unlikely(! f)) {
+          return -EINVAL; // or EISDIR
+        }
+        if (open->global && ! open->established) {
+          guard.unlock();
+          if (int rc = open_global(O_RDONLY, RGW_OPEN_FLAG_V3); rc < 0) {
+            return rc;
+          }
+          continue;
+        }
+        if (open->posix_flags & O_WRONLY) {
+          return -EBADF;
+        }
+        if (open->global && ! open->is_write_open()) {
+          /* only a read-only record's reads defer its finalize:  a
+           * writer's session ends at the interval after its last write,
+           * however long readers keep reading */
+          arm_stateless_timer();
+        }
+        hdl = f->fsio_hdl;
+        gen = open->gen;
+        legacy = ! f->fsio_path;
       }
-      hdl = f->fsio_hdl;
-      if (f->global_open == open) {
-        /* activity on the stateless open defers reclamation.  the guard
-         * matters:  a stateful open is never the global one, so this
-         * keeps timer events to handles under v3 access rather than
-         * arming one for every read */
-        arm_stateless_timer();
+
+      if (legacy) {
+        /* no FSIO view on this bucket:  the read a handle-based
+         * rgw_read() makes */
+        for (int i = 0; i < iov_cnt; ++i) {
+          size_t nread{0};
+          int rc = fs->read(this, offset + *bytes_read, iov[i].iov_len,
+                            &nread, iov[i].iov_base, flags);
+          if (rc < 0) {
+            return rc;
+          }
+          *bytes_read += nread;
+          if (nread < iov[i].iov_len) {
+            break;
+          }
+        }
+        return 0;
       }
-    }
 
-    if (! hdl) {
-      return -EBADF;
-    }
+      if (! hdl) {
+        return -EBADF;
+      }
 
-    return hdl->preadv(iov, iov_cnt, offset, bytes_read, flags);
+      int rc = hdl->preadv(iov, iov_cnt, offset, bytes_read, flags);
+      if ((rc == -EBADF) && open->global) {
+        lock_guard guard(mtx);
+        if (open->gen != gen) {
+          continue;
+        }
+      }
+      return rc;
+    }
+    return -EBADF;
   } /* readv */
 
   int RGWFileHandle::writev(file::Open* open,
                             const struct iovec* iov, int iov_cnt,
                             uint64_t offset,
                             uint64_t* bytes_written,
-                            uint32_t flags)
+                            uint32_t flags,
+                            const struct rgw_call_ctx* ctx)
   {
-    if (! open->is_write_open()) {
-      return -EBADF;
-    }
-
-    std::shared_ptr<sal::Object::FSIOObject> hdl;
-    {
-      lock_guard guard(mtx);
-      auto f = get_if<file>(&variant_type);
-      if (unlikely(! f)) {
-        return -EINVAL; // or EISDIR
+    *bytes_written = 0;
+    for (int attempt = 0; attempt < global_io_attempts; ++attempt) {
+      std::shared_ptr<sal::Object::FSIOObject> hdl;
+      uint64_t gen{0};
+      bool legacy{false};
+      {
+        unique_lock guard(mtx);
+        auto f = get_if<file>(&variant_type);
+        if (unlikely(! f)) {
+          return -EINVAL; // or EISDIR
+        }
+        if (open->global &&
+            (! open->established || ! open->is_write_open())) {
+          guard.unlock();
+          if (int rc = open_global(O_RDWR, RGW_OPEN_FLAG_V3); rc < 0) {
+            return rc;
+          }
+          continue;
+        }
+        if (! open->is_write_open()) {
+          return -EBADF;
+        }
+        if (open->global) {
+          /* the session's writers, for an unlink's finalize */
+          if (ctx && ctx->client_tag) {
+            if (! open->sole_writer) {
+              open->sole_writer = ctx->client_tag;
+            } else if (open->sole_writer != ctx->client_tag) {
+              open->mixed = true;
+            }
+          }
+          /* activity on the stateless open defers the idle finalizer */
+          arm_stateless_timer();
+        }
+        /* no shadow check:  every write lies between the handle's
+         * begin_write() and its end_write() */
+        hdl = f->fsio_hdl;
+        gen = open->gen;
+        legacy = ! f->fsio_path;
       }
-      /* no shadow check:  every write lies between the handle's
-       * begin_write() and its end_write() */
-      hdl = f->fsio_hdl;
-      if (f->global_open == open) {
-        /* activity on the stateless open defers the idle finalizer */
-        arm_stateless_timer();
+
+      if (legacy) {
+        /* no FSIO view on this bucket:  the legacy write transaction,
+         * which the open's finalize (or close) finishes */
+        for (int i = 0; i < iov_cnt; ++i) {
+          size_t nwritten{0};
+          int rc = write(offset + *bytes_written, iov[i].iov_len, &nwritten,
+                         iov[i].iov_base);
+          if (rc < 0) {
+            return rc;
+          }
+          *bytes_written += nwritten;
+        }
+        return 0;
       }
-    }
 
-    if (! hdl) {
-      return -EBADF;
-    }
+      if (! hdl) {
+        return -EBADF;
+      }
 
-    return hdl->pwritev(iov, iov_cnt, offset, bytes_written, flags);
+      int rc = hdl->pwritev(iov, iov_cnt, offset, bytes_written, flags);
+      if ((rc == -EBADF) && open->global) {
+        lock_guard guard(mtx);
+        if (open->gen != gen) {
+          continue;
+        }
+      }
+      return rc;
+    }
+    return -EBADF;
   } /* writev */
 
   int RGWFileHandle::commit(uint64_t offset, uint64_t length, uint32_t flags)
@@ -2841,6 +3096,11 @@ namespace rgw {
       auto f = get_if<file>(&variant_type);
       if (! f) {
         return 0; /* not a file--nothing to make durable */
+      }
+      if (f->global_open && f->global_open->publish_err) {
+        /* an idle finalize failed to publish a v3 writer's data:  the
+         * client's COMMIT is the first call that can tell it, once */
+        return std::exchange(f->global_open->publish_err, 0);
       }
       hdl = f->fsio_hdl;
     }
@@ -2941,32 +3201,29 @@ namespace rgw {
     return rc;
   } /* RGWFileHandle::close */
 
-  int RGWFileHandle::close2(file::Open* open, uint32_t flags)
+  /* mtx must be held */
+  int RGWFileHandle::finalize_open(file::Open* open, uint32_t flags,
+                                   bool discard, bool* last_open)
   {
     int rc{0};
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw close2: ");
 
+    *last_open = false;
+
     bool read_open = open->is_read_open();
     bool write_open = open->is_write_open();
 
     uint32_t close_flags{rgw::sal::Object::FSIOObject::CLOSE_FLAG_NONE};
+    uint32_t write_flags{rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE};
 
     if (unlikely(flags & RGW_CLOSE_FLAG_DETACH)) {
       close_flags |= rgw::sal::Object::FSIOObject::CLOSE_FLAG_DETACH;
     }
-
-    /* the file's last open returned:  out of the drain's record once mtx
-     * is released, since the record's reference may be the handle's last */
-    bool last_open{false};
-    auto* lfs = fs;
-    auto unrecord = make_scope_guard([&] {
-      if (last_open) {
-	lfs->closed(this);
-      }
-    });
-
-    lock_guard guard(mtx); // XXX needed? probably
+    if (discard) {
+      close_flags |= rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD;
+      write_flags |= rgw::sal::Object::FSIOObject::WRITE_FLAG_DISCARD;
+    }
 
     auto f = std::get_if<file>(&variant_type);
     if (f) {
@@ -2988,12 +3245,20 @@ namespace rgw {
           if (f->fsio_hdl && ! deleted()) {
             write_unix_attrs();
             if (f->read_opens > 0) {
-              publish_rc = f->fsio_hdl->end_write(&dp,
-                        rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE);
+              publish_rc = f->fsio_hdl->end_write(&dp, write_flags);
               if (!!publish_rc) {
                 ldpp_dout_fmt(&dp, 0, "{} {} failed to publish fsio handle ",
 			      __func__, object_name());
               }
+            }
+          } else if (! f->fsio_path) {
+            /* no FSIO view:  the last writer finishes the legacy write
+             * transaction its writes started, or abandons it */
+            if (discard) {
+              delete f->write_req;
+              f->write_req = nullptr;
+            } else {
+              publish_rc = write_finish(FLAG_LOCKED);
             }
           }
           if (f->read_opens == 0) {
@@ -3037,10 +3302,35 @@ namespace rgw {
       /* remove from opens list */
       auto it = file::open_list::s_iterator_to(*open);
       f->opens.erase(it);
-      delete(open);
-      last_open = f->opens.empty();
+      *last_open = f->opens.empty();
     }
 
+    return rc;
+  } /* RGWFileHandle::finalize_open */
+
+  int RGWFileHandle::close2(file::Open* open, uint32_t flags)
+  {
+    if (open->global) {
+      /* finalized, never freed:  the file owns it */
+      return close_global(flags);
+    }
+
+    /* the file's last open returned:  out of the drain's record once mtx
+     * is released, since the record's reference may be the handle's last */
+    bool last_open{false};
+    auto* lfs = fs;
+    auto unrecord = make_scope_guard([&] {
+      if (last_open) {
+	lfs->closed(this);
+      }
+    });
+
+    lock_guard guard(mtx); // XXX needed? probably
+
+    int rc = finalize_open(open, flags, false, &last_open);
+    if (get_if<file>(&variant_type)) {
+      delete(open);
+    }
     return rc;
   } /* RGWFileHandle::close2 */
 
@@ -3076,19 +3366,28 @@ namespace rgw {
     }
   } /* RGWFileHandle::close_all */
 
-  RGWFileHandle::file::Open::Open(RGWFileHandle& _fh, uint32_t _posix_flags)
-    : fh(_fh), posix_flags(_posix_flags)
+  RGWFileHandle::file::Open::Open(RGWFileHandle& _fh, uint32_t _posix_flags,
+				  bool _global)
+    : fh(_fh), posix_flags(_posix_flags), global(_global)
   {
-    fh.get_fs()->ref(&fh);
+    if (! global) {
+      fh.get_fs()->ref(&fh);
+    }
   }
 
   RGWFileHandle::file::Open::~Open()
   {
-    fh.get_fs()->unref(&fh);
+    if (! global) {
+      fh.get_fs()->unref(&fh);
+    }
   }
 
   RGWFileHandle::file::~file()
   {
+    /* an established record holds a reference, so the file cannot be
+     * destroyed under one */
+    ceph_assert(! global_open || ! global_open->established);
+    delete global_open;
     delete write_req;
   }
 
@@ -3633,6 +3932,20 @@ int rgw_unlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   return fs->unlink(parent, name);
 }
 
+int rgw_unlink2(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
+		const char *name, const struct rgw_call_ctx* ctx,
+		uint32_t flags)
+{
+  RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
+  RGWFileHandle* parent = get_rgwfh(parent_fh);
+  if (! parent) {
+    /* bad handle */
+    return -EINVAL;
+  }
+
+  return fs->unlink(parent, name, RGWFileHandle::FLAG_NONE, ctx);
+}
+
 /*
   object versions (S3 versioning)
 */
@@ -3976,7 +4289,13 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     return -EISDIR;
 
   RGWFileHandle::file::Open* open{nullptr};
-  auto rc = rgw_fh->open2(&open, posix_flags, flags, args);
+  int rc;
+  if (flags & RGW_OPEN_FLAG_V3) {
+    /* the file's global open:  shared, persistent, librgw's to finalize */
+    rc = rgw_fh->open_global(posix_flags, flags, nullptr, args, &open);
+  } else {
+    rc = rgw_fh->open2(&open, posix_flags, flags, args);
+  }
   *open_fd = open_to_fd(open);
   return rc;
 }
@@ -3998,6 +4317,7 @@ int rgw_close(struct rgw_fs *rgw_fs,
   int rc;
 
   if (rgw_fh->get_global_open()) {
+    /* established:  finalized now */
     rc = rgw_fh->close_global(flags);
   } else {
     /* legacy (non-FSIO) write transaction, if any */
@@ -4027,6 +4347,10 @@ int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags)
   if (! open) {
     return -EBADF;
   }
+  if (open->global) {
+    /* shared by every caller of the file:  its mode follows its i/o */
+    return -EINVAL;
+  }
 
   return open->fh.reopen2(open, posix_flags);
 }
@@ -4037,6 +4361,9 @@ int rgw_close2(rgw_open_fd open_fd, uint32_t flags)
     return -EINVAL;
   }
   auto open = fd_to_open(open_fd);
+  if (! open) {
+    return -EBADF;
+  }
 
   auto& rgw_fh = open->fh;
   auto fs = rgw_fh.get_fs();
@@ -4147,18 +4474,17 @@ int rgw_read(struct rgw_fs *rgw_fs,
   }
   if (fsio) {
     /* stateless read:  attach to the shadow if one exists, else to
-     * the published object;  a reader never creates a shadow */
-    auto* open = rgw_fh->get_global_open();
-    if (! open) {
-      int rc = rgw_fh->open_global(O_RDONLY, RGW_OPEN_FLAG_V3, &fo);
-      if (!! rc) {
-	return rc;
-      }
-      open = rgw_fh->get_global_open();
+     * the published object;  a reader never creates a shadow.  The
+     * record is the file's, so its pointer outlives a finalize */
+    RGWFileHandle::file::Open* open{nullptr};
+    int rc = rgw_fh->open_global(O_RDONLY, RGW_OPEN_FLAG_V3, &fo, nullptr,
+				 &open);
+    if (!! rc) {
+      return rc;
     }
     struct iovec iov{buffer, length};
     uint64_t nread{0};
-    int rc = rgw_fh->readv(open, &iov, 1, offset, &nread, flags);
+    rc = rgw_fh->readv(open, &iov, 1, offset, &nread, flags);
     *bytes_read = nread;
     return rc;
   }
@@ -4172,6 +4498,9 @@ int rgw_readv(rgw_open_fd open_fd,
               uint32_t flags)
 {
   auto open = rgw::fd_to_open(open_fd);
+  if (! open) {
+    return -EBADF;
+  }
   return open->fh.readv(open, iov, iov_cnt, offset, bytes_read, flags);
 }
 
@@ -4227,20 +4556,22 @@ int rgw_write(struct rgw_fs *rgw_fs,
   }
 
   if (fsio) {
-    auto* open = rgw_fh->get_global_open();
-    if (! open || ! open->is_write_open()) {
-      if (! (flags & RGW_OPEN_FLAG_V3) && ! open) {
-	return -EPERM;
-      }
-      rc = rgw_fh->open_global(O_RDWR, flags, &fo);
-      if (!! rc) {
-	return rc;
-      }
-      open = rgw_fh->get_global_open();
+    /* a v4 write needs an open already;  a v3 one establishes the
+     * file's global record, or upgrades it to write */
+    if (! (flags & RGW_OPEN_FLAG_V3) && ! rgw_fh->get_global_open()) {
+      return -EPERM;
+    }
+    RGWFileHandle::file::Open* open{nullptr};
+    rc = rgw_fh->open_global(O_RDWR, flags, &fo, nullptr, &open);
+    if (!! rc) {
+      return rc;
     }
     struct iovec iov{buffer, length};
     uint64_t nwritten{0};
-    rc = rgw_fh->writev(open, &iov, 1, offset, &nwritten, flags);
+    /* flags here are rgw_write()'s, in the open namespace;  the write
+     * takes none */
+    rc = rgw_fh->writev(open, &iov, 1, offset, &nwritten,
+			RGW_WRITE_FLAG_NONE);
     *bytes_written = nwritten;
     return rc;
   }
@@ -4259,21 +4590,35 @@ int rgw_write(struct rgw_fs *rgw_fs,
   return rc;
 } /* rgw_write */
 
+int rgw_writev2(rgw_open_fd open_fd,
+                const struct iovec* iov, int iov_cnt,
+                uint64_t offset, uint64_t* bytes_written,
+                const struct rgw_call_ctx* ctx, uint32_t flags)
+{
+  *bytes_written = 0;
+
+  auto open = fd_to_open(open_fd);
+  if (! open) {
+    return -EBADF;
+  }
+  auto rgw_fh = &(open->fh);
+
+  if (! rgw_fh->is_file())
+    return -EISDIR;
+
+  /* open_fd is a live open token, so no implicit open is required;  a
+   * finalized global one is opened again by writev() */
+  return rgw_fh->writev(open, iov, iov_cnt, offset, bytes_written, flags,
+			ctx);
+}
+
 int rgw_writev(rgw_open_fd open_fd,
                const struct iovec* iov, int iov_cnt,
                uint64_t offset, uint64_t* bytes_written,
                uint32_t flags)
 {
-  auto open = fd_to_open(open_fd);
-  auto rgw_fh = &(open->fh);
-
-  *bytes_written = 0;
-
-  if (! rgw_fh->is_file())
-    return -EISDIR;
-
-  /* open_fd is a live open token, so no implicit open is required */
-  return rgw_fh->writev(open, iov, iov_cnt, offset, bytes_written, flags);
+  return rgw_writev2(open_fd, iov, iov_cnt, offset, bytes_written, nullptr,
+		     flags);
 }
 
 

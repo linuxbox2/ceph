@@ -246,7 +246,28 @@ namespace rgw {
          * releases before it takes it again:  the drain skips it */
         bool closing{false};
 
-        Open(RGWFileHandle& _fh, uint32_t _posix_flags);
+        /* the file's global (stateless, NFSv3) open:  one per file,
+         * allocated at its first V3 open and freed with the file, so the
+         * rgw_open_fd a consumer holds for it stays valid.  It is
+         * established and finalized in place, never freed by a close;
+         * its posix_flags hold the access mode only.  The fields below
+         * it are the global record's alone, under the handle's mtx */
+        const bool global;
+        bool established{false};
+        /* the write session:  advanced at each establish and each
+         * finalize, so an idle event armed for one session is a no-op
+         * in any other */
+        uint64_t gen{0};
+        /* a finalize's failed publish, until COMMIT returns it */
+        int publish_err{0};
+        /* the session's one known writer (rgw_call_ctx::client_tag), 0
+         * while none is known;  mixed once a second known writer wrote */
+        uint64_t sole_writer{0};
+        bool mixed{false};
+
+        /* a global record takes no handle reference here:  it holds one
+         * only while established, taken and returned explicitly */
+        Open(RGWFileHandle& _fh, uint32_t _posix_flags, bool _global = false);
         ~Open();
 
         inline bool is_read_open()
@@ -265,9 +286,10 @@ namespace rgw {
                                          &Open::file_open_hook>>;
       open_list opens;
 
-      /* the stateless (NFSv3) open, if one is active;  librgw owns
-       * its lifetime and never exposes it as an rgw_open_fd */
-    Open* global_open{nullptr};
+      /* the global (stateless, NFSv3) record, once a V3 open made it:
+       * on opens only while established;  owned here and freed with the
+       * file;  returned by rgw_open2(RGW_OPEN_FLAG_V3) as an rgw_open_fd */
+      Open* global_open{nullptr};
       uint64_t stateless_timer_id{0};
 
       /* whether this open's bucket is versioned, resolved once when the
@@ -795,29 +817,57 @@ namespace rgw {
               uint32_t rgw_openflags,
               const struct rgw_open_args* args = nullptr);
 
-    /* stateless (NFSv3) open tracking:  at most one Open per file
-     * handle, created on demand and reclaimed by close or by the
-     * idle reaper */
+    /* the global (stateless, NFSv3) record:  one per file, established
+     * on demand and finalized by the idle event, rgw_close2(), the
+     * drain or an unlink;  never freed until the file is.  open_global()
+     * establishes it, or upgrades it to write -- never downgrades, since
+     * every v3 client of the file shares it -- and returns it in *out.
+     * mtx not held */
     int open_global(uint32_t posix_flags, uint32_t rgw_openflags,
-                    first_open* fo = nullptr);
-    int close_global(uint32_t flags);
+                    first_open* fo = nullptr,
+                    const struct rgw_open_args* args = nullptr,
+                    file::Open** out = nullptr);
+    /* finalize the established record;  gen nonzero:  only that write
+     * session's.  Idempotent.  mtx not held */
+    int close_global(uint32_t flags, uint64_t gen = 0);
+    /* mtx must be held.  The finalize itself:  *drop_ref (the record's
+     * reference) and *last_open (the drain's record) are the caller's to
+     * return once mtx is released */
+    int finalize_global(uint32_t flags, uint64_t gen, bool discard,
+                        bool* last_open, bool* drop_ref);
+    /* mtx must be held.  An unlink's finalize of the record:  discards
+     * the session when the record is its last writer and the writer-tag
+     * rules allow, else publishes */
+    int finalize_global_for_unlink(uint64_t remover_tag, bool* last_open,
+                                   bool* drop_ref);
 
     /* change the access mode of an existing open (NFSv4 reopen) */
     int reopen2(file::Open* open_hdl, uint32_t posix_flags);
     /* mtx must be held */
     int change_open_mode(file::Open* open_hdl, uint32_t posix_flags);
 
+    /* the global record while established, else nullptr */
     file::Open* get_global_open() {
       lock_guard guard(mtx);
       auto f = std::get_if<file>(&variant_type);
-      return f ? f->global_open : nullptr;
+      return (f && f->global_open && f->global_open->established)
+	? f->global_open : nullptr;
     }
 
-    /* mtx must be held */
+    /* mtx must be held.  reuse:  a global record to establish in place
+     * of allocating an Open */
     int do_open(file::Open** /* out */, uint32_t posix_flags,
                 uint32_t rgw_openflags,
                 const struct rgw_open_args* args = nullptr,
-                first_open* fo = nullptr);
+                first_open* fo = nullptr,
+                file::Open* reuse = nullptr);
+    /* mtx must be held.  close2()'s work on one open short of freeing it:
+     * the counts, the publish (or with discard, the discard) when it
+     * returns the last write open, the FSIO handle's close or the legacy
+     * write's finish when it returns the last open, and its removal from
+     * opens;  *last_open when the file has no open left */
+    int finalize_open(file::Open* open, uint32_t flags, bool discard,
+                      bool* last_open);
     void arm_stateless_timer();
     /* mtx must be held */
     void discard_shadow();
@@ -827,7 +877,8 @@ namespace rgw {
               uint64_t offset, uint64_t* bytes_read, uint32_t flags);
 
     int writev(file::Open* open_hdl, const struct iovec* iov, int iov_cnt,
-               uint64_t offset, uint64_t* bytes_written, uint32_t flags);
+               uint64_t offset, uint64_t* bytes_written, uint32_t flags,
+               const struct rgw_call_ctx* ctx = nullptr);
 
     int close();
     int close2(file::Open* open_hdl, uint32_t flags);
@@ -1119,8 +1170,13 @@ namespace rgw {
     struct StatelessFinalize
     {
       RGWFileHandle& rgw_fh;
+      /* the write session this event was armed for:  an event left
+       * pending by a finalize must not end a session established
+       * since */
+      uint64_t gen;
 
-      explicit StatelessFinalize(RGWFileHandle& _fh) : rgw_fh(_fh) {
+      StatelessFinalize(RGWFileHandle& _fh, uint64_t _gen)
+	: rgw_fh(_fh), gen(_gen) {
 	/* the ledger entry and the reference are taken together, so an
 	 * observer holding stateless_pin_mtx never sees one without the
 	 * other.  only this constructor takes a reference--a copy of the
@@ -1134,7 +1190,7 @@ namespace rgw {
 	 * anywhere outside librgw, so nothing is invalidated by releasing
 	 * it, and a later read or write simply reopens.  publishing is
 	 * part of the close when a writer is the last one out */
-	rgw_fh.close_global(RGWFileHandle::FLAG_NONE);
+	rgw_fh.close_global(RGWFileHandle::FLAG_NONE, gen);
 	unpin_stateless(&rgw_fh);
       }
     };
@@ -1547,8 +1603,11 @@ namespace rgw {
     MkObjResult mkdir(RGWFileHandle* parent, const char *name, struct stat *st,
 		      uint32_t mask, uint32_t flags);
 
+    /* ctx:  the remover's writer tag, for the global record's finalize
+     * (rgw_unlink2());  NULL is "unknown" */
     int unlink(RGWFileHandle* rgw_fh, const char *name,
-	       uint32_t flags = FLAG_NONE);
+	       uint32_t flags = FLAG_NONE,
+	       const struct rgw_call_ctx* ctx = nullptr);
 
     /* find existing RGWFileHandle */
     RGWFileHandle* lookup_handle(struct rgw_fh_hk fh_hk) {
