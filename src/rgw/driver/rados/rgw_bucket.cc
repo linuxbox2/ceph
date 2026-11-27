@@ -1522,6 +1522,24 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
     return -ERR_PERMANENT_REDIRECT;
   }
 
+  /* FSIO's state is a RADOS driver's:  any other has none to purge.
+   * Tested before the forward, so the master does not remove a bucket
+   * this zone then fails to */
+#ifdef WITH_RADOSGW_RADOS
+  auto* rados_store = dynamic_cast<rgw::sal::RadosStore*>(driver);
+#endif
+  if (op_state.will_purge_fsio()) {
+#ifdef WITH_RADOSGW_RADOS
+    if (! rados_store) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: --purge-fsio needs the RADOS driver");
+      return -ENOTSUP;
+    }
+#else
+    ldpp_dout_fmt(dpp, 0, "ERROR: --purge-fsio needs the RADOS driver");
+    return -ENOTSUP;
+#endif
+  }
+
   // forward to master first
   const std::string delpath = "/admin/bucket";
   RGWEnv env;
@@ -1551,8 +1569,9 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
 
   /* FSIO_RADOS_DESIGN.md §6.5:  FSIO's state first, so the purge's hint
    * check passes;  the live content is then the purge's */
+#ifdef WITH_RADOSGW_RADOS
   if (op_state.will_purge_fsio()) {
-    ret = static_cast<rgw::sal::RadosStore*>(driver)->getRados()->fsio_purge(
+    ret = rados_store->getRados()->fsio_purge(
       dpp, bucket->get_info(), y);
     if (ret < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: failed to purge the bucket's FSIO state: "
@@ -1560,6 +1579,7 @@ int RGWBucketAdminOp::remove_bucket(rgw::sal::Driver* driver, const rgw::SiteCon
       return ret;
     }
   }
+#endif
 
   if (bypass_gc)
     ret = bucket->remove_bypass_gc(op_state.get_max_aio(), keep_index_consistent, y, dpp);
