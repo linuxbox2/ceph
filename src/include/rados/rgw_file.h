@@ -17,6 +17,7 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>   /* struct iovec, for rgw_readv/rgw_writev */
 #include <stdint.h>
 #include <stdbool.h>
 
