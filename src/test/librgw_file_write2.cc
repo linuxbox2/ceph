@@ -21,6 +21,9 @@
 #include <sys/statvfs.h>
 #include <thread>
 #include <chrono>
+#include <future>
+#include <mutex>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <ranges>
@@ -4054,6 +4057,150 @@ TEST(OPEN2, GLOBAL_UNLINK_ENDS_THE_SESSION)
 
   (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
   set_finalize_secs("300");
+}
+
+/* Parks the next i/o admitted on any record, after its admission and
+ * before it is issued, until the test releases it:  a finalize is then
+ * known to be racing an i/o in flight */
+struct IoPark {
+  static inline std::mutex mtx;
+  static inline std::condition_variable cv;
+  static inline bool armed{false};
+  static inline bool parked{false};
+  static inline bool released{false};
+
+  static void hook(rgw::RGWFileHandle::file::Open*) {
+    std::unique_lock l{mtx};
+    if (! armed) {
+      return;
+    }
+    armed = false;
+    parked = true;
+    cv.notify_all();
+    cv.wait(l, [] { return released; });
+  }
+
+  IoPark() {
+    std::lock_guard l{mtx};
+    armed = true;
+    parked = false;
+    released = false;
+    rgw::RGWFileHandle::io_admitted_hook = &IoPark::hook;
+  }
+  ~IoPark() {
+    release();
+    rgw::RGWFileHandle::io_admitted_hook = nullptr;
+  }
+  bool wait_parked() {
+    std::unique_lock l{mtx};
+    return cv.wait_for(l, std::chrono::seconds(10), [] { return parked; });
+  }
+  void release() {
+    std::lock_guard l{mtx};
+    released = true;
+    cv.notify_all();
+  }
+};
+
+TEST(OPEN2, GLOBAL_FINALIZE_WAITS_FOR_IO_IN_FLIGHT)
+{
+  /* a finalize ends the session only once the i/o already admitted on
+   * the record has returned:  the write in flight is in what it
+   * publishes */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("gfd7");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gfd7", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
+		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+
+  int wrc{-1};
+  std::future<int> fin;
+  {
+    /* EXPECTs, not ASSERTs, until the writer is released and joined */
+    IoPark park;
+    std::thread writer([&] { wrc = v3_write(fd, "BBBB", 4); });
+    const bool parked = park.wait_parked();
+    EXPECT_TRUE(parked);
+    if (parked) {
+      fin = std::async(std::launch::async, [&] {
+	return rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+      });
+      EXPECT_EQ(fin.wait_for(std::chrono::milliseconds(500)),
+		std::future_status::timeout)
+	<< "the finalize ended the session under a write in flight";
+    }
+    park.release();
+    writer.join();
+  }
+  ASSERT_EQ(wrc, 0);
+  ASSERT_TRUE(fin.valid());
+  ASSERT_EQ(fin.get(), 0);
+
+  std::string got;
+  ASSERT_EQ(s3_read("gfd7", &got), 0);
+  ASSERT_EQ(got, "AAAABBBB");
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, PER_OPEN_CLOSE_WAITS_FOR_IO_IN_FLIGHT)
+{
+  /* a per-open record's close waits for its i/o in flight;  an i/o
+   * arriving while it waits returns -EBADF */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("pfd1");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "pfd1", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE),
+	    0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+
+  int wrc{-1};
+  std::future<int> fin;
+  {
+    /* EXPECTs, not ASSERTs, until the writer is released and joined */
+    IoPark park;
+    std::thread writer([&] { wrc = v3_write(fd, "BBBB", 4); });
+    const bool parked = park.wait_parked();
+    EXPECT_TRUE(parked);
+    if (parked) {
+      fin = std::async(std::launch::async, [&] {
+	return rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+      });
+      const bool waiting =
+	(fin.wait_for(std::chrono::milliseconds(500)) ==
+	 std::future_status::timeout);
+      EXPECT_TRUE(waiting)
+	<< "the close ended the session under a write in flight";
+      if (waiting) {
+	/* the record is closing, not yet freed */
+	EXPECT_EQ(v3_write(fd, "CCCC", 8), -EBADF);
+      }
+    }
+    park.release();
+    writer.join();
+  }
+  ASSERT_EQ(wrc, 0);
+  ASSERT_TRUE(fin.valid());
+  ASSERT_EQ(fin.get(), 0);
+
+  std::string got;
+  ASSERT_EQ(s3_read("pfd1", &got), 0);
+  ASSERT_EQ(got, "AAAABBBB");
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
 TEST(OPEN2, REOPEN2)

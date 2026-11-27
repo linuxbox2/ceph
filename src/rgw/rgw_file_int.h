@@ -197,6 +197,8 @@ namespace rgw {
   {
     struct rgw_file_handle fh;
     std::mutex mtx;
+    /* a record's i/o drained, or its finalize done */
+    std::condition_variable_any io_cond;
 
     RGWLibFS* fs;
     RGWFileHandle* bucket;
@@ -264,6 +266,11 @@ namespace rgw {
          * while none is known;  mixed once a second known writer wrote */
         uint64_t sole_writer{0};
         bool mixed{false};
+        /* i/o admitted on the record and not yet returned, and a finalize
+         * waiting for it:  a session ends with none in flight, and none is
+         * admitted while it waits.  Both under the handle's mtx */
+        uint32_t in_flight{0};
+        bool finalizing{false};
 
         /* a global record takes no handle reference here:  it holds one
          * only while established, taken and returned explicitly */
@@ -854,6 +861,11 @@ namespace rgw {
 	? f->global_open : nullptr;
     }
 
+    /* tests only:  run once an i/o is admitted on a record, before it is
+     * issued, outside mtx;  a test parks the i/o here to race a finalize
+     * against it */
+    static std::atomic<void (*)(file::Open*)> io_admitted_hook;
+
     /* mtx must be held.  reuse:  a global record to establish in place
      * of allocating an Open */
     int do_open(file::Open** /* out */, uint32_t posix_flags,
@@ -868,6 +880,8 @@ namespace rgw {
      * opens;  *last_open when the file has no open left */
     int finalize_open(file::Open* open, uint32_t flags, bool discard,
                       bool* last_open);
+    /* an i/o admitted on the record has returned */
+    void io_done(file::Open* open);
     void arm_stateless_timer();
     /* mtx must be held */
     void discard_shadow();

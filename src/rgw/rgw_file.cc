@@ -62,6 +62,9 @@ namespace rgw {
   bool RGWLibFS::sweep_on_drain = false;
   std::atomic<uint64_t> RGWLibFS::sweep_leaks{0};
 
+  std::atomic<void (*)(RGWFileHandle::file::Open*)>
+    RGWFileHandle::io_admitted_hook{nullptr};
+
   void RGWLibFS::pin_stateless(RGWFileHandle* fh)
   {
     if (likely(! stateless_ledger.load(std::memory_order_relaxed))) {
@@ -2775,6 +2778,8 @@ namespace rgw {
         f->global_open = new file::Open(*this, O_RDONLY, true /* global */);
       }
       file::Open* g = f->global_open;
+      /* a session that is ending is established again once it has ended */
+      io_cond.wait(mtx, [g] { return ! g->finalizing; });
 
       if (g->established) {
         /* shared by every v3 client of the file:  upgraded, never
@@ -2863,6 +2868,9 @@ namespace rgw {
       return 0;
     }
     file::Open* g = f->global_open;
+    /* a second finalize (the idle event, an unlink, a close) waits for
+     * the first, then finds the session ended */
+    io_cond.wait(mtx, [g] { return ! g->finalizing; });
     /* idempotent, and an idle event armed for an earlier session is a
      * no-op:  the pending event holds a reference on this handle and
      * releases it when it runs, so it is left to fire rather than
@@ -2925,11 +2933,12 @@ namespace rgw {
     return rc;
   } /* RGWFileHandle::close_global */
 
-  /* A global record's i/o.  Finalized, or (for a write) read-only, it is
-   * established or upgraded first, outside mtx;  a finalize landing while
-   * the i/o is in flight closes the FSIO handle it snapshotted, which
-   * returns -EBADF, so that one i/o is retried on the session established
-   * after it.  A per-open record has neither:  its holder closes it. */
+  /* A record's i/o is counted on it from admission to return;  a finalize
+   * waits for the count to drain and admits none meanwhile.  A global
+   * record's i/o arriving during a finalize goes to the session
+   * established after it;  a per-open record's returns -EBADF.  A global
+   * record finalized, or (for a write) read-only, is established or
+   * upgraded first, outside mtx. */
   static constexpr int global_io_attempts = 3;
 
   int RGWFileHandle::readv(file::Open* open,
@@ -2951,6 +2960,14 @@ namespace rgw {
         if (unlikely(! f)) {
           return -EINVAL; // or EISDIR
         }
+        if (open->finalizing) {
+          if (! open->global) {
+            return -EBADF;	/* its holder is closing it */
+          }
+          /* i/o after the session ends goes to the next one */
+          io_cond.wait(guard, [open] { return ! open->finalizing; });
+          continue;
+        }
         if (open->global && ! open->established) {
           guard.unlock();
           if (int rc = open_global(O_RDONLY, RGW_OPEN_FLAG_V3); rc < 0) {
@@ -2970,6 +2987,11 @@ namespace rgw {
         hdl = f->fsio_hdl;
         gen = open->gen;
         legacy = ! f->fsio_path;
+        ++open->in_flight;
+      }
+      auto admitted = make_scope_guard([this, open] { io_done(open); });
+      if (auto hook = io_admitted_hook.load(); unlikely(hook != nullptr)) {
+        hook(open);
       }
 
       if (legacy) {
@@ -3024,6 +3046,14 @@ namespace rgw {
         if (unlikely(! f)) {
           return -EINVAL; // or EISDIR
         }
+        if (open->finalizing) {
+          if (! open->global) {
+            return -EBADF;	/* its holder is closing it */
+          }
+          /* i/o after the session ends goes to the next one */
+          io_cond.wait(guard, [open] { return ! open->finalizing; });
+          continue;
+        }
         if (open->global &&
             (! open->established || ! open->is_write_open())) {
           guard.unlock();
@@ -3052,6 +3082,11 @@ namespace rgw {
         hdl = f->fsio_hdl;
         gen = open->gen;
         legacy = ! f->fsio_path;
+        ++open->in_flight;
+      }
+      auto admitted = make_scope_guard([this, open] { io_done(open); });
+      if (auto hook = io_admitted_hook.load(); unlikely(hook != nullptr)) {
+        hook(open);
       }
 
       if (legacy) {
@@ -3084,6 +3119,14 @@ namespace rgw {
     }
     return -EBADF;
   } /* writev */
+
+  void RGWFileHandle::io_done(file::Open* open)
+  {
+    lock_guard guard(mtx);
+    if ((--open->in_flight == 0) && open->finalizing) {
+      io_cond.notify_all();
+    }
+  } /* RGWFileHandle::io_done */
 
   int RGWFileHandle::commit(uint64_t offset, uint64_t length, uint32_t flags)
   {
@@ -3210,6 +3253,17 @@ namespace rgw {
     const DoutPrefix dp(cct, dout_subsys, "rgw close2: ");
 
     *last_open = false;
+
+    /* the session ends with no i/o on the record:  neither FSIO backend
+     * orders an i/o in flight against the end of its session (RADOS
+     * tests the session before it counts the i/o;  nsfs closes the fd
+     * under it) */
+    open->finalizing = true;
+    io_cond.wait(mtx, [open] { return open->in_flight == 0; });
+    auto finalized = make_scope_guard([this, open] {
+      open->finalizing = false;
+      io_cond.notify_all();
+    });
 
     bool read_open = open->is_read_open();
     bool write_open = open->is_write_open();
