@@ -788,10 +788,8 @@ target_link_libraries(rgw_a
   PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
-    heap_profiler
     ${CRYPTO_LIBS}
     ${ARROW_LIBRARIES}
     ${ARROW_FLIGHT_LIBRARIES}
@@ -828,7 +826,6 @@ if(WITH_RADOSGW_STANDALONE)
     PRIVATE
     rgw_schedulers
     kmip
-    heap_profiler
     legacy-option-headers
     common_utf8 global
     ${CRYPTO_LIBS}
@@ -891,6 +888,7 @@ target_include_directories(radosgw
 target_link_libraries(radosgw PRIVATE
   legacy-option-headers
   ${rgw_libs}
+  heap_profiler
   ${ALLOC_LIBS})
 
 if(WITH_RADOSGW_FDB)
@@ -955,6 +953,7 @@ if(WITH_RADOSGW_STANDALONE)
   target_link_libraries(rgw-standalone PRIVATE
     legacy-option-headers
     rgw_a_standalone
+    heap_profiler
     ${ALLOC_LIBS})
 
   install(TARGETS rgw-standalone DESTINATION bin)
