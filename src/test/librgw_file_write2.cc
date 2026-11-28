@@ -787,6 +787,56 @@ TEST(OPEN2, CREATEMODE_GUARDED_REFUSES_EXISTING)
   }
 }
 
+/* A create through rgw_lookup(RGW_LOOKUP_FLAG_CREATE) + rgw_open2 moves the
+ * parent's mtime and ctime, as rgw_create() does.  ganesha derives the NFSv4
+ * change attribute from the later of mtime and ctime, and a client that sees
+ * a directory's change attribute hold still keeps listing it from its cache:
+ * files created over NFS did not appear until the server restarted.  A
+ * create that fails leaves the parent's times alone. */
+TEST(OPEN2, CREATE_ADVANCES_PARENT_TIMES)
+{
+  const std::string name{"o2-parent-times"};
+  (void) rgw_unlink(fs, bucket_fh, name.c_str(), RGW_UNLINK_FLAG_NONE);
+
+  auto ns = [](const struct timespec& t) {
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  };
+
+  struct stat st{};
+  st.st_mode = 0644;
+
+  struct stat before{};
+  ASSERT_EQ(rgw_getattr(fs, bucket_fh, &before, RGW_GETATTR_FLAG_NONE), 0);
+  {
+    Open2Helper o2h(fs, bucket_fh);
+    ASSERT_EQ(get<0>(o2h.lookup(name)), 0);
+    auto args = cm_args(RGW_CREATEMODE_GUARDED, &st, RGW_SETATTR_MODE);
+    auto ofw = o2h.open(O_RDWR, RGW_OPEN_FLAG_NONE, &args);
+    ASSERT_EQ(get<0>(ofw), 0);
+    ASSERT_EQ(o2h.close(get<1>(ofw)), 0);
+  }
+  struct stat after{};
+  ASSERT_EQ(rgw_getattr(fs, bucket_fh, &after, RGW_GETATTR_FLAG_NONE), 0);
+  EXPECT_GT(ns(after.st_ctim), ns(before.st_ctim))
+      << "a create left the parent's ctime unchanged";
+  EXPECT_GT(ns(after.st_mtim), ns(before.st_mtim))
+      << "a create left the parent's mtime unchanged";
+
+  /* the name exists now:  GUARDED returns -EEXIST, and nothing moves */
+  before = after;
+  {
+    Open2Helper o2h(fs, bucket_fh);
+    ASSERT_EQ(get<0>(o2h.lookup(name)), 0);
+    auto args = cm_args(RGW_CREATEMODE_GUARDED, &st, RGW_SETATTR_MODE);
+    EXPECT_EQ(get<0>(o2h.open(O_RDWR, RGW_OPEN_FLAG_NONE, &args)), -EEXIST);
+  }
+  ASSERT_EQ(rgw_getattr(fs, bucket_fh, &after, RGW_GETATTR_FLAG_NONE), 0);
+  EXPECT_EQ(ns(after.st_ctim), ns(before.st_ctim))
+      << "a failed create moved the parent's ctime";
+  EXPECT_EQ(ns(after.st_mtim), ns(before.st_mtim))
+      << "a failed create moved the parent's mtime";
+}
+
 TEST(OPEN2, CREATEMODE_ATTRS_ARE_DURABLE_BEFORE_PUBLISH)
 {
   const std::string name{"cm-durable"};

@@ -2441,6 +2441,15 @@ namespace rgw {
       (f->write_opens)++;
     }
 
+    if (creating()) {
+      /* the parent's times move as RGWLibFS::create() moves them;  clients
+       * revalidate a directory by its change attribute, which ganesha
+       * derives from mtime and ctime */
+      const auto ts = real_clock::to_timespec(real_clock::now());
+      parent->set_mtime(ts);
+      parent->set_ctime(ts);
+    }
+
     /* The create intent recorded by rgw_lookup(RGW_LOOKUP_FLAG_CREATE) has
      * now been acted on, whichever API got here.  Cleared in do_open()
      * rather than at an entry point because rgw_open() and rgw_open2() both
