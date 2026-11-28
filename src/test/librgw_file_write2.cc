@@ -1860,6 +1860,22 @@ TEST(OPEN2, SETATTR1)
   ASSERT_EQ(st2.st_size, (off_t)data.length());
 }
 
+/* setattr on the namespace root does nothing and succeeds, as it does on a
+ * bucket.  It used to fall through to a set-attrs request with no bucket,
+ * which returned -EIO:  "touch" on an NFS mount of the root failed */
+TEST(OPEN2, SETATTR_ROOT)
+{
+  struct stat st{};
+  ASSERT_EQ(clock_gettime(CLOCK_REALTIME, &st.st_mtim), 0);
+  st.st_atim = st.st_mtim;
+  EXPECT_EQ(rgw_setattr(fs, fs->root_fh, &st,
+			RGW_SETATTR_ATIME | RGW_SETATTR_MTIME,
+			RGW_SETATTR_FLAG_NONE), 0);
+  EXPECT_EQ(rgw_setattr(fs, bucket_fh, &st,
+			RGW_SETATTR_ATIME | RGW_SETATTR_MTIME,
+			RGW_SETATTR_FLAG_NONE), 0);
+}
+
 TEST(OPEN2, SETATTR_REOPEN)
 {
   /* reopen a published object and verify attrs */
