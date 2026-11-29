@@ -1430,6 +1430,10 @@ static void dump_object_metadata(const DoutPrefixProvider* dpp, req_state * cons
       dump_header(s, "X-Object-Meta-Static-Large-Object", "True");
     } else if (strncmp(name, RGW_ATTR_META_PREFIX,
 		       sizeof(RGW_ATTR_META_PREFIX)-1) == 0) {
+      if (!rgw_user_meta_is_http_safe(name + sizeof(RGW_ATTR_PREFIX) - 1,
+                                      kv.second)) {
+        continue;
+      }
       name += sizeof(RGW_ATTR_META_PREFIX) - 1;
       dump_header_prefixed(s, "X-Object-Meta-",
                            camelcase_dash_http_attr(name, false), kv.second);

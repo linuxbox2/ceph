@@ -26,6 +26,7 @@
 #include "common/Clock.h"
 #include "common/convenience.h"
 #include "common/strtol.h"
+#include "common/utf8.h"
 #include "include/str_list.h"
 #include "include/timegm.h"
 #include "rgw_crypt_sanitize.h"
@@ -3426,4 +3427,32 @@ get_iam_policy_from_attr(CephContext* cct,
   } else {
     return boost::none;
   }
+}
+
+static bool is_http_tchar(unsigned char c)
+{
+  if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z')) {
+    return true;
+  }
+  switch (c) {
+  case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+  case '+': case '-': case '.': case '^': case '_': case '`': case '|':
+  case '~':
+    return true;
+  }
+  return false;
+}
+
+bool rgw_user_meta_is_http_safe(std::string_view name,
+                                const ceph::buffer::list& val)
+{
+  if (name.empty() ||
+      !std::all_of(name.begin(), name.end(),
+                   [](char c) { return is_http_tchar(c); })) {
+    return false;
+  }
+  const std::string v = rgw_bl_str(val);
+  return v.find('\0') == std::string::npos &&
+    check_for_control_characters(v.data(), v.length()) == 0;
 }

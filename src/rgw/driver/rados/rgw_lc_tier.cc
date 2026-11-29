@@ -284,6 +284,10 @@ static void init_headers(map<string, bufferlist>& attrs,
       headers[aiter->second] = rgw_bl_str(kv.second);
     } else if (strncmp(name, RGW_ATTR_META_PREFIX,
           sizeof(RGW_ATTR_META_PREFIX)-1) == 0) {
+      if (!rgw_user_meta_is_http_safe(name + sizeof(RGW_ATTR_PREFIX) - 1,
+                                      kv.second)) {
+        continue;
+      }
       name += sizeof(RGW_ATTR_META_PREFIX) - 1;
       headers[fmt::format("{}{}", RGW_ATTR_META_PREFIX, name)] = rgw_bl_str(kv.second);
     } else if (strcmp(name,RGW_ATTR_CONTENT_TYPE) == 0) {

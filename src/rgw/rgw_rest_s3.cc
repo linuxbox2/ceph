@@ -686,6 +686,7 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
       }
     }
 
+    long long missing_meta = 0;
     for (auto iter = attrs.begin(); iter != attrs.end(); ++iter) {
       const char *name = iter->first.c_str();
       map<string, string>::iterator aiter = rgw_to_http_attrs.find(name);
@@ -727,6 +728,10 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
 			 sizeof(RGW_ATTR_META_PREFIX)-1) == 0) {
         /* User custom metadata. */
         name += sizeof(RGW_ATTR_PREFIX) - 1;
+        if (!rgw_user_meta_is_http_safe(name, iter->second)) {
+          ++missing_meta;
+          continue;
+        }
         dump_header(s, name, iter->second);
       } else if (iter->first.compare(RGW_ATTR_TAGS) == 0) {
         RGWObjTags obj_tags;
@@ -756,6 +761,9 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
           ldpp_dout(this, 0) << "ERROR: failed to decode RGWObjectLegalHold" << dendl;
         }
       }
+    }
+    if (missing_meta > 0) {
+      dump_header(s, "x-amz-missing-meta", missing_meta);
     }
   }
 

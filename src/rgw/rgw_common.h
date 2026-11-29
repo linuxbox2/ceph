@@ -2310,6 +2310,13 @@ static inline std::string rgw_bl_str(const ceph::buffer::list& bl)
   return s;
 }
 
+/// Whether a user metadata entry can be sent as an x-amz-meta- header:  its
+/// name an HTTP token, its value free of control characters.  S3 returns
+/// neither kind and counts them in x-amz-missing-meta.  An S3 PUT cannot
+/// store one, but librgw and a filesystem backend's xattrs can.
+bool rgw_user_meta_is_http_safe(std::string_view name,
+                                const ceph::buffer::list& val);
+
 template <typename T>
 int decode_bl(const bufferlist& bl, T& t)
 {
