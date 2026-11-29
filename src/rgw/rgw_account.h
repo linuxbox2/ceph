@@ -31,6 +31,10 @@ namespace rgw { class ARN; }
 
 namespace rgw::account {
 
+// account ids start with 'RGW' followed by 17 numeric digits
+inline constexpr std::string_view id_prefix = "RGW";
+inline constexpr std::size_t id_len = 20;
+
 /// generate a randomized account id in a specific format
 std::string generate_id(CephContext* cct);
 

@@ -33,10 +33,6 @@
 
 namespace rgw::account {
 
-// account ids start with 'RGW' followed by 17 numeric digits
-static constexpr std::string_view id_prefix = "RGW";
-static constexpr std::size_t id_len = 20;
-
 std::string generate_id(CephContext* cct)
 {
   // fill with random numeric digits
@@ -44,32 +40,6 @@ std::string generate_id(CephContext* cct)
   // overwrite the prefix bytes
   std::copy(id_prefix.begin(), id_prefix.end(), id.begin());
   return id;
-}
-
-bool validate_id(std::string_view id, std::string* err_msg)
-{
-  if (id.size() != id_len) {
-    if (err_msg) {
-      *err_msg = fmt::format("account id must be {} bytes long", id_len);
-    }
-    return false;
-  }
-  if (id.compare(0, id_prefix.size(), id_prefix) != 0) {
-    if (err_msg) {
-      *err_msg = fmt::format("account id must start with {}", id_prefix);
-    }
-    return false;
-  }
-  auto suffix = id.substr(id_prefix.size());
-  // all remaining bytes must be digits
-  constexpr auto digit = [] (int c) { return std::isdigit(c); };
-  if (!std::all_of(suffix.begin(), suffix.end(), digit)) {
-    if (err_msg) {
-      *err_msg = "account id must end with numeric digits";
-    }
-    return false;
-  }
-  return true;
 }
 
 bool validate_name(std::string_view name, std::string* err_msg)

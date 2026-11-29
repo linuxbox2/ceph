@@ -50,6 +50,7 @@ set(librgw_common_srcs
   rgw_acl.cc
   rgw_acl_s3.cc
   rgw_acl_swift.cc
+  rgw_acl_types.cc
   rgw_aio.cc
   rgw_aio_throttle.cc
   rgw_asio_thread.cc
@@ -127,6 +128,7 @@ set(librgw_common_srcs
   rgw_mime.cc
   rgw_tools.cc
   rgw_user.cc
+  rgw_user_types.cc
   rgw_website.cc
   rgw_xml.cc
   rgw_torrent.cc
