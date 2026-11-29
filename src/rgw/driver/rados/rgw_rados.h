@@ -965,6 +965,9 @@ public:
         const fsio_publish_spec *fsio_publish = nullptr;
         cls_rgw_fsio_replace_ret *fsio_published = nullptr;
         const fsio_instance_spec *fsio_instance = nullptr;
+        /* an in-place rewrite of the existing head (transition, rewrite,
+         * restore):  guard on its ID tag for an instance too */
+        bool guard_instance = false;
 
         MetaParams() : mtime(NULL), rmattrs(NULL), data(NULL), manifest(NULL), ptag(NULL),
                  remove_objs(NULL), category(RGWObjCategory::Main), flags(0),
@@ -1409,7 +1412,8 @@ public:
                optional_yield y,
                uint64_t src_accounted_size = 0,
                bool log_op = true,
-               bool *pcanceled = nullptr);
+               bool *pcanceled = nullptr,
+               bool guard_instance = false);
 
   int transition_obj(RGWObjectCtx& obj_ctx,
                      RGWBucketInfo& bucket_info,

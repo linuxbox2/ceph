@@ -172,6 +172,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   const std::optional<uint64_t> olh_epoch;
   const std::string unique_tag;
   bufferlist first_chunk; // written with the head in complete()
+  bool guard_instance = false;
 
   int process_first_chunk(bufferlist&& data, rgw::sal::DataProcessor **processor) override;
  public:
@@ -187,6 +188,11 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
                               owner, obj_ctx, _head_obj, dpp, y, trace),
       olh_epoch(olh_epoch), unique_tag(unique_tag)
   {}
+
+  // guard the head write on the ID tag even for an instance:  an in-place
+  // rewrite (transition, rewrite, restore) must not revert a change made
+  // after it read the head
+  void set_guard_instance(bool g) { guard_instance = g; }
 
   // prepare a trivial manifest
   int prepare(optional_yield y) override;

@@ -153,6 +153,32 @@ def put_lifecycle_rule(client, bucket_name, rule_id, target_class, days=0):
     log.info(f'Set lifecycle rule {rule_id}: transition to {target_class}')
 
 
+def put_noncurrent_lifecycle_rule(client, bucket_name, rule_id, target_class, days):
+    """
+    Set a lifecycle configuration with a single noncurrent-version
+    transition rule.
+    """
+    client.put_bucket_lifecycle_configuration(
+        Bucket=bucket_name,
+        LifecycleConfiguration={
+            'Rules': [
+                {
+                    'ID': rule_id,
+                    'Filter': {'Prefix': ''},
+                    'Status': 'Enabled',
+                    'NoncurrentVersionTransitions': [
+                        {
+                            'NoncurrentDays': days,
+                            'StorageClass': target_class,
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    log.info(f'Set lifecycle rule {rule_id}: noncurrent transition to {target_class}')
+
+
 def wait_for_transition(bucket_name, object_key, expected_class, timeout=LC_TIMEOUT):
     """
     Poll radosgw-admin lc process + object stat until the object
@@ -384,6 +410,117 @@ def run_failure_test_canceled_transition():
     log.info('Canceled transition test passed')
 
 
+def run_failure_test_canceled_instance_transition():
+    """
+    Overwrite a noncurrent null version, with versioning suspended, while
+    lifecycle is transitioning it.  The transition rewrites the instance
+    "null", whose head the overwrite replaces;  it must fail the ID-tag
+    guard rather than write the old content back.
+    """
+    log.info('=== Testing instance transition canceled by a concurrent overwrite ===')
+    object_key = 'test-object-canceled-null'
+    new_body = b'new null data'
+
+    conn = boto_connect(ACCESS_KEY, SECRET_KEY)
+    client = conn.meta.client
+    bucket = conn.create_bucket(Bucket=BUCKET_NAME)
+    bucket.put_object(Key=object_key, Body=b'old null data')
+    client.put_bucket_versioning(Bucket=BUCKET_NAME,
+                                 VersioningConfiguration={'Status': 'Enabled'})
+    bucket.put_object(Key=object_key, Body=b'version data')
+    client.put_bucket_versioning(Bucket=BUCKET_NAME,
+                                 VersioningConfiguration={'Status': 'Suspended'})
+    # due in 5s for radosgw-admin (1s days) but in 50s for rgw's own LC thread (10s days)
+    transition_days = 5
+    put_noncurrent_lifecycle_rule(client, BUCKET_NAME, 'nc-to-lukewarm', 'LUKEWARM',
+                                  days=transition_days)
+    time.sleep(transition_days + 1)
+
+    # hold the transition after it reads the null version and before it rewrites it
+    with tempfile.NamedTemporaryFile(suffix='.log') as lc_log:
+        def read_lc_log():
+            with open(lc_log.name, 'rb') as f:
+                return f.read()
+
+        lc = None
+        deadline = time.time() + LC_TIMEOUT
+        while b'injecting delay' not in read_lc_log():
+            if lc is None or lc.poll() is not None:
+                lc = subprocess.Popen(
+                    f'radosgw-admin lc process --bucket={BUCKET_NAME} --rgw-lc-debug-interval=1'
+                    ' --rgw-inject-delay-sec=5 --rgw-inject-delay-pattern=delay_copy_obj_data_complete'
+                    f' --debug-rgw-lifecycle=2 --log-file={lc_log.name}', shell=True)
+            assert time.time() < deadline, 'timed out waiting for the transition to start'
+            time.sleep(0.5)
+        bucket.put_object(Key=object_key, Body=new_body)
+        assert lc.wait(timeout=LC_TIMEOUT) == 0
+        out = read_lc_log()
+
+    assert b'TRANSITIONED:' not in out, 'canceled transition was reported as transitioned'
+    assert b'object changed concurrently' in out, 'canceled transition was not logged'
+    body = client.get_object(Bucket=BUCKET_NAME, Key=object_key,
+                             VersionId='null')['Body'].read()
+    assert body == new_body, 'the transition wrote the old null version back'
+
+    bucket.object_versions.all().delete()
+    bucket.delete()
+    log.info('Canceled instance transition test passed')
+
+
+def run_failure_test_canceled_version_transition():
+    """
+    Tag a version while lifecycle is transitioning it.  PutObjectTagging
+    writes a new ID tag on the instance;  the transition, which read the
+    instance before it, must fail the ID-tag guard rather than write the
+    version back without its tags.
+    """
+    log.info('=== Testing version transition canceled by a concurrent tagging ===')
+    object_key = 'test-object-canceled-version'
+    tag_set = [{'Key': 'class', 'Value': 'locked'}]
+
+    conn = boto_connect(ACCESS_KEY, SECRET_KEY)
+    client = conn.meta.client
+    bucket = conn.create_bucket(Bucket=BUCKET_NAME)
+    client.put_bucket_versioning(Bucket=BUCKET_NAME,
+                                 VersioningConfiguration={'Status': 'Enabled'})
+    version_id = bucket.put_object(Key=object_key, Body=b'version data').version_id
+    # due in 5s for radosgw-admin (1s days) but in 50s for rgw's own LC thread (10s days)
+    transition_days = 5
+    put_lifecycle_rule(client, BUCKET_NAME, 'to-lukewarm', 'LUKEWARM', days=transition_days)
+    time.sleep(transition_days + 1)
+
+    # hold the transition after it reads the version and before it rewrites it
+    with tempfile.NamedTemporaryFile(suffix='.log') as lc_log:
+        def read_lc_log():
+            with open(lc_log.name, 'rb') as f:
+                return f.read()
+
+        lc = None
+        deadline = time.time() + LC_TIMEOUT
+        while b'injecting delay' not in read_lc_log():
+            if lc is None or lc.poll() is not None:
+                lc = subprocess.Popen(
+                    f'radosgw-admin lc process --bucket={BUCKET_NAME} --rgw-lc-debug-interval=1'
+                    ' --rgw-inject-delay-sec=5 --rgw-inject-delay-pattern=delay_copy_obj_data_complete'
+                    f' --debug-rgw-lifecycle=2 --log-file={lc_log.name}', shell=True)
+            assert time.time() < deadline, 'timed out waiting for the transition to start'
+            time.sleep(0.5)
+        client.put_object_tagging(Bucket=BUCKET_NAME, Key=object_key, VersionId=version_id,
+                                  Tagging={'TagSet': tag_set})
+        assert lc.wait(timeout=LC_TIMEOUT) == 0
+        out = read_lc_log()
+
+    assert b'TRANSITIONED:' not in out, 'canceled transition was reported as transitioned'
+    assert b'object changed concurrently' in out, 'canceled transition was not logged'
+    tags = client.get_object_tagging(Bucket=BUCKET_NAME, Key=object_key,
+                                     VersionId=version_id)['TagSet']
+    assert tags == tag_set, 'the transition wrote the version back without its tags'
+
+    bucket.object_versions.all().delete()
+    bucket.delete()
+    log.info('Canceled version transition test passed')
+
+
 def main():
     encrypt = '--encrypt' in sys.argv
 
@@ -404,6 +541,8 @@ def main():
         run_happy_path_transition_tests(size_kb, encrypt)
 
     run_failure_test_canceled_transition()
+    run_failure_test_canceled_instance_transition()
+    run_failure_test_canceled_version_transition()
 
     suffix = ' (with encryption)' if encrypt else ''
     log.info(f'All lifecycle recompression tests passed{suffix}')

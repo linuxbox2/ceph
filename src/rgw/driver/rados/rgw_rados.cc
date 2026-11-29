@@ -3641,7 +3641,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     return r;
   }
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
-  bool set_attr_id_tag = guard && target->obj.key.instance.empty() && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
+  bool set_attr_id_tag = guard && (target->obj.key.instance.empty() || meta.guard_instance) && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
   target->fsio_write_keeps_tail = meta.keep_tail;
   target->fsio_publish = meta.fsio_publish;
   if (meta.fsio_instance) {
@@ -4386,7 +4386,8 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   return copy_obj_data(octx, owner, dest_bucket_info,
                        dest_bucket_info.placement_rule,
                        read_op, obj_size - 1, obj, NULL, mtime,
-                       attrset, 0, real_time(), NULL, NULL, dpp, y);
+                       attrset, 0, real_time(), NULL, NULL, dpp, y,
+                       0, true, nullptr, true /* guard_instance */);
 }
 
 
@@ -5840,7 +5841,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                optional_yield y,
                uint64_t src_accounted_size,
                bool log_op,
-               bool *pcanceled)
+               bool *pcanceled,
+               bool guard_instance)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5851,6 +5853,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   AtomicObjectProcessor aoproc(aio.get(), this, dest_bucket_info,
                                &dest_placement, owner,
                                obj_ctx, dest_obj, olh_epoch, tag, dpp, y, no_trace);
+  aoproc.set_guard_instance(guard_instance);
 
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;
@@ -6210,7 +6213,8 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
                       y,
                       0, /* src_accounted_size: unknown here, keep ofs-based size */
                       log_op,
-                      &canceled);
+                      &canceled,
+                      true /* guard_instance */);
   if (ret < 0) {
     return ret;
   }
@@ -6262,6 +6266,7 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
    */
   rgw::putobj::AtomicObjectProcessor processor(aio.get(), this, dest_bucket_info, nullptr,
                                   owner, obj_ctx, dest_obj_bi, std::nullopt, tag, dpp, y, no_trace);
+  processor.set_guard_instance(true);
  
   void (*progress_cb)(off_t, void *) = NULL;
   void *progress_data = NULL;
