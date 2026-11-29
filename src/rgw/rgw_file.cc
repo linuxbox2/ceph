@@ -1305,11 +1305,11 @@ namespace rgw {
 	  continue;
 	}
 
-	/* The terminator is representation, not value.  An S3 client never
-	 * sees it, because the HTTP layer reads the attribute with
-	 * c_str();  an NFS client should not see it either.  Values
-	 * written before this was stored consistently simply do not have
-	 * one, and are unaffected. */
+	/* The terminator is representation, not value.  An S3 write stores
+	 * one (rgw_get_request_metadata());  an S3 client never sees it,
+	 * because the HTTP layer reads the attribute with c_str(), and an
+	 * NFS client should not see it either.  A value librgw wrote has
+	 * none and is unaffected. */
 	std::string val = bl.to_str();
 	if (!val.empty() && (val.back() == '\0')) {
 	  val.pop_back();
@@ -1509,15 +1509,7 @@ namespace rgw {
 	  continue;
 	}
 	buffer::list bl;
-	/* Store it as S3 would.  rgw_get_request_metadata() appends the
-	 * terminator and counts it, so that a reader can treat the value
-	 * as a C string;  on a filesystem backend the buffer::list's bytes
-	 * are the file's xattr, so the same metadata set over NFS has to
-	 * land in the same bytes as it would over S3, or the two protocols
-	 * disagree about an object they both see.  getxattrs() takes the
-	 * terminator back off. */
 	bl.append(xattr.val.val, xattr.val.len);
-	bl.append('\0');
 	int rc = f->fsio_hdl->fsetattr(&xdp, k, bl, 0);
 	if (rc < 0) {
 	  return rc;
@@ -1545,9 +1537,7 @@ namespace rgw {
       string k = prefix_xattr_keystr(xattr.key);
       if (is_internal_meta_key(k))
 	continue;
-      /* terminated and counted, as above */
       attr_bl.append(xattr.val.val, xattr.val.len);
-      attr_bl.append('\0');
       req.emplace_attr(k.c_str(), std::move(attr_bl));
     }
 
