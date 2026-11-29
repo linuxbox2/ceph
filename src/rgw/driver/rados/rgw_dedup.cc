@@ -1037,10 +1037,19 @@ namespace rgw::dedup {
                              librados::ObjectWriteOperation *p_op)
   {
     p_op->cmpxattr(RGW_ATTR_ETAG, CEPH_OSD_CMPXATTR_OP_EQ, etag_bl);
+    /* an object with FSIO state may have opens bound to its manifest, and
+     * gaining that state moves neither tag:  skip it, and take it at a
+     * later scan */
+    cls_rgw_obj_check_attrs_prefix(*p_op, "user.rgw.fsio.", true);
     bufferlist ref_tag_bl;
     ref_tag_bl.append(p_rec->ref_tag);
     if (p_rec->s.flags.is_ref_tag_from_tail()) {
       p_op->cmpxattr(RGW_ATTR_TAIL_TAG, CEPH_OSD_CMPXATTR_OP_EQ, ref_tag_bl);
+      if (p_rec->s.flags.has_id_tag()) {
+        bufferlist id_tag_bl;
+        id_tag_bl.append(p_rec->get_id_tag());
+        p_op->cmpxattr(RGW_ATTR_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, id_tag_bl);
+      }
     }
     else {
       p_op->cmpxattr(RGW_ATTR_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, ref_tag_bl);
@@ -1517,11 +1526,23 @@ namespace rgw::dedup {
     p_rec->s.mtime_sec  = ts.tv_sec;
     p_rec->s.mtime_nsec = ts.tv_nsec;
 
+    p_rec->id_tag.clear();
+    p_rec->s.id_tag_len = 0;
     // if TAIL_TAG exists -> use it as ref-tag, eitherwise take ID_TAG
     auto itr = attrs.find(RGW_ATTR_TAIL_TAG);
     if (itr != attrs.end()) {
       p_rec->s.flags.set_ref_tag_from_tail();
       p_rec->ref_tag = itr->second.to_str();
+      // and the ID tag, which an in-place attribute change replaces while
+      // the tail tag stays:  the guard below then catches such a change
+      // made after the scan;  stored only when it differs from the tail tag
+      auto id_itr = attrs.find(RGW_ATTR_ID_TAG);
+      if (id_itr != attrs.end()) {
+        p_rec->s.flags.set_id_tag();
+        std::string id_tag = id_itr->second.to_str();
+        p_rec->id_tag = (id_tag == p_rec->ref_tag) ? std::string() : std::move(id_tag);
+        p_rec->s.id_tag_len = p_rec->id_tag.length();
+      }
     }
     else {
       itr = attrs.find(RGW_ATTR_ID_TAG);

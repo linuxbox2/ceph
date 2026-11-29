@@ -143,6 +143,10 @@ namespace rgw::dedup {
     static constexpr uint8_t RGW_RECORD_FLAG_SPLIT_HEAD      = 0x10;
     static constexpr uint8_t RGW_RECORD_FLAG_TAIL_REFTAG     = 0x20;
     static constexpr uint8_t RGW_RECORD_FLAG_REMOTE_ATTRS    = 0x40;
+    // the record holds the object's ID tag too (s.id_tag_len, id_tag):  a
+    // reader that does not know the flag ignores it and the bytes after
+    // the record's other fields, so no rec_version change is needed
+    static constexpr uint8_t RGW_RECORD_FLAG_ID_TAG          = 0x80;
   public:
     record_flags_t() : flags(0) {}
     record_flags_t(uint8_t _flags) : flags(_flags) {}
@@ -162,6 +166,8 @@ namespace rgw::dedup {
     inline void set_ref_tag_from_tail() { flags |= RGW_RECORD_FLAG_TAIL_REFTAG; }
     inline bool has_remote_attrs() const { return ((flags & RGW_RECORD_FLAG_REMOTE_ATTRS) != 0); }
     inline void set_remote_attrs() { flags |= RGW_RECORD_FLAG_REMOTE_ATTRS; }
+    inline bool has_id_tag() const { return ((flags & RGW_RECORD_FLAG_ID_TAG) != 0); }
+    inline void set_id_tag() { flags |= RGW_RECORD_FLAG_ID_TAG; }
   private:
     uint8_t flags;
   };
@@ -185,6 +191,10 @@ namespace rgw::dedup {
                  worker_stats_t *p_worker_stats,
                  md5_stats_t    *p_md5_stats) const;
     inline bool multipart_object() { return (this->s.num_parts > 0); }
+    // the ID tag recorded with RGW_RECORD_FLAG_ID_TAG
+    inline const std::string& get_id_tag() const {
+      return this->id_tag.empty() ? this->ref_tag : this->id_tag;
+    }
     struct packed_rec_t
     {
       uint64_t      hash[4];         // 4 * 8 Bytes of HASH
@@ -207,7 +217,9 @@ namespace rgw::dedup {
 
       uint8_t       rec_version;     // allows changing record format
       record_flags_t flags;           // 1 Byte flags
-      uint8_t       pad[4];
+      uint16_t      id_tag_len;      // with RGW_RECORD_FLAG_ID_TAG:  0 when the
+                                     // ID tag equals ref_tag;  else unset
+      uint8_t       pad[2];
       uint32_t      mtime_sec;       // bucket-index mtime, LE on disk
       uint32_t      mtime_nsec;
     }s;
@@ -217,6 +229,7 @@ namespace rgw::dedup {
     std::string bucket_id;
     std::string tenant_name;
     std::string ref_tag;
+    std::string id_tag;  // with RGW_RECORD_FLAG_ID_TAG:  empty when it equals ref_tag
     std::string instance;
     std::string stor_class;
     bufferlist  manifest_bl;

@@ -64,6 +64,8 @@ namespace rgw::dedup {
     this->s.ref_tag_len     = 0;
     this->s.manifest_len    = 0;
     this->s.compression_len = 0;
+    this->s.id_tag_len      = 0;
+    memset(this->s.pad, 0, sizeof(this->s.pad));
 
     this->s.shared_manifest = 0;
     memset(this->s.hash, 0, sizeof(this->s.hash));
@@ -101,6 +103,10 @@ namespace rgw::dedup {
     this->s.ref_tag_len     = CEPHTOH_16(p_rec->s.ref_tag_len);
     this->s.manifest_len    = CEPHTOH_16(p_rec->s.manifest_len);
     this->s.compression_len = CEPHTOH_16(p_rec->s.compression_len);
+    // a record without the flag may hold anything in these bytes
+    this->s.id_tag_len      = (this->s.flags.has_id_tag() &&
+                               !this->s.flags.is_fastlane()) ?
+      CEPHTOH_16(p_rec->s.id_tag_len) : 0;
 
     if (this->length() > MAX_REC_SIZE) {
       // Prevent out-of-bounds reads below on corrupt/stale data.
@@ -149,6 +155,12 @@ namespace rgw::dedup {
 
       if (this->s.compression_len > 0) {
         this->compression_bl.append(p, this->s.compression_len);
+        p += this->s.compression_len;
+      }
+
+      if (this->s.id_tag_len > 0) {
+        this->id_tag = std::string(p, this->s.id_tag_len);
+        p += this->s.id_tag_len;
       }
     }
   }
@@ -178,6 +190,9 @@ namespace rgw::dedup {
     p_rec->s.ref_tag_len     = HTOCEPH_16(this->ref_tag.length());
     p_rec->s.manifest_len    = HTOCEPH_16(this->manifest_bl.length());
     p_rec->s.compression_len = HTOCEPH_16(this->compression_bl.length());
+    p_rec->s.id_tag_len      = HTOCEPH_16(this->s.flags.has_id_tag() ?
+                                          this->id_tag.length() : 0);
+    memset(p_rec->s.pad, 0, sizeof(p_rec->s.pad));
 
     p_rec->s.mtime_sec       = HTOCEPH_32(this->s.mtime_sec);
     p_rec->s.mtime_nsec      = HTOCEPH_32(this->s.mtime_nsec);
@@ -233,6 +248,12 @@ namespace rgw::dedup {
         std::memcpy(p, p_comp, len);
         p += len;
       }
+
+      if (this->s.flags.has_id_tag()) {
+        len = this->id_tag.length();
+        std::memcpy(p, this->id_tag.data(), len);
+        p += len;
+      }
     }
     return (p - buff);
   }
@@ -249,7 +270,8 @@ namespace rgw::dedup {
             this->s.stor_class_len +
             this->s.ref_tag_len +
             this->s.manifest_len +
-            this->s.compression_len);
+            this->s.compression_len +
+            this->s.id_tag_len);
   }
 
   //---------------------------------------------------------------------------
@@ -306,6 +328,9 @@ namespace rgw::dedup {
     stream << rec.instance << "::" << rec.s.instance_len  << "\n";
     stream << rec.stor_class << "::" << rec.s.stor_class_len  << "\n";
     stream << rec.ref_tag << "::" << rec.s.ref_tag_len << "\n";
+    if (rec.s.flags.has_id_tag()) {
+      stream << rec.get_id_tag() << "::" << rec.s.id_tag_len << "\n";
+    }
     stream << "num_parts = " << rec.s.num_parts << "\n";
     stream << "obj_size  = " << rec.s.obj_bytes_size/1024 <<" KiB"  << "\n";
     stream << "MD5       = " << std::hex << rec.s.md5_high << rec.s.md5_low << "\n";
