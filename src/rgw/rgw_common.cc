@@ -3452,7 +3452,12 @@ bool rgw_user_meta_is_http_safe(std::string_view name,
                    [](char c) { return is_http_tchar(c); })) {
     return false;
   }
-  const std::string v = rgw_bl_str(val);
+  /* test what dump_header() will send:  rgw_sanitized_hdrval() drops one
+   * trailing NUL, the stored terminator, and no more */
+  std::string v = val.to_str();
+  if (!v.empty() && v.back() == '\0') {
+    v.pop_back();
+  }
   return v.find('\0') == std::string::npos &&
     check_for_control_characters(v.data(), v.length()) == 0;
 }

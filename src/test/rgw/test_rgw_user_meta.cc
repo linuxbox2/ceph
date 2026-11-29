@@ -23,9 +23,23 @@ TEST(UserMetaHttpSafe, Plain)
 
 TEST(UserMetaHttpSafe, StoredTerminator)
 {
-  /* S3 and librgw store a trailing NUL, which is not part of the value */
+  /* S3 stores a trailing NUL, which is not part of the value */
   EXPECT_TRUE(rgw_user_meta_is_http_safe("x-amz-meta-k",
                                          bl(std::string("v\0", 2))));
+  EXPECT_TRUE(rgw_user_meta_is_http_safe("x-amz-meta-k",
+                                         bl(std::string("\0", 1))));
+}
+
+TEST(UserMetaHttpSafe, NulLeftAfterTerminator)
+{
+  /* emission drops one trailing NUL only;  any left would reach the
+   * header, so the value is left out */
+  EXPECT_FALSE(rgw_user_meta_is_http_safe("x-amz-meta-k",
+                                          bl(std::string("v\0\0", 3))));
+  EXPECT_FALSE(rgw_user_meta_is_http_safe("x-amz-meta-k",
+                                          bl(std::string("\0\0", 2))));
+  EXPECT_FALSE(rgw_user_meta_is_http_safe("x-amz-meta-k",
+                                          bl(std::string("a\0b\0", 4))));
 }
 
 TEST(UserMetaHttpSafe, NonAsciiUtf8Value)
