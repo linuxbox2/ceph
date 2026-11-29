@@ -1240,6 +1240,13 @@ namespace rgw {
     return 0;
   } /* RGWLibFS::setattr */
 
+  /* RGW's own attributes under RGW_ATTR_META_PREFIX -- Swift's SLO
+   * indicator, the website subdir marker -- are not user metadata:  NFS
+   * may neither see nor set them */
+  static inline bool is_internal_meta_key(std::string_view k) {
+    return (k == RGW_ATTR_SLO_UINDICATOR) || (k == RGW_ATTR_SUBDIR_MARKER);
+  }
+
   static inline std::string prefix_xattr_keystr(const rgw_xattrstr& key) {
     std::string keystr;
     keystr.reserve(sizeof(RGW_ATTR_META_PREFIX) + key.len);
@@ -1250,6 +1257,9 @@ namespace rgw {
 
   static inline std::string_view unprefix_xattr_keystr(const std::string& key)
   {
+    if (is_internal_meta_key(key)) {
+      return std::string_view{""};
+    }
     std::string_view svk{key};
     auto pos = svk.find(RGW_ATTR_META_PREFIX);
     if (pos == std::string_view::npos) {
@@ -1495,6 +1505,9 @@ namespace rgw {
 	  continue;
 	}
 	string k = prefix_xattr_keystr(xattr.key);
+	if (is_internal_meta_key(k)) {
+	  continue;
+	}
 	buffer::list bl;
 	/* Store it as S3 would.  rgw_get_request_metadata() appends the
 	 * terminator and counts it, so that a reader can treat the value
@@ -1530,6 +1543,8 @@ namespace rgw {
 	continue;
 
       string k = prefix_xattr_keystr(xattr.key);
+      if (is_internal_meta_key(k))
+	continue;
       /* terminated and counted, as above */
       attr_bl.append(xattr.val.val, xattr.val.len);
       attr_bl.append('\0');
@@ -1566,6 +1581,9 @@ namespace rgw {
 	  continue;
 	}
 	string k = prefix_xattr_keystr(xattr.key);
+	if (is_internal_meta_key(k)) {
+	  continue;
+	}
 	int rc = f->fsio_hdl->fremovexattr(&xdp, k, 0);
 	if (rc < 0 && rc != -ENODATA) {
 	  return rc;
@@ -1586,6 +1604,8 @@ namespace rgw {
 	continue;
       }
       string k = prefix_xattr_keystr(xattr.key);
+      if (is_internal_meta_key(k))
+	continue;
       req.emplace_key(std::move(k));
     }
 

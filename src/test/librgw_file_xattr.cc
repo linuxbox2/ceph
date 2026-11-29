@@ -365,6 +365,46 @@ TEST(LibRGW, LSXATTR2) {
   ASSERT_TRUE(out_attrmap.find(key1) == out_attrmap.end());
 }
 
+TEST(LibRGW, SETXATTR_INTERNAL_KEYS) {
+
+  /* Swift's SLO indicator and the website subdir marker are stored under
+   * the x-amz-meta- prefix but are RGW's, not user metadata:  setting them
+   * over NFS must not write them, and listing must not show them */
+  ASSERT_FALSE(ovec.empty()) << "CREATE_PATH did not populate the path";
+
+  auto& dir = ovec[ovec.size()-1];
+
+  std::string slo = "static-large-object";
+  std::string subdir = "web-directory-type";
+  std::string user = "internal-keys-user";
+  std::string v = "True";
+
+  rgw_xattr xattrs[3] = {
+    {{const_cast<char*>(slo.c_str()), uint32_t(slo.length())},
+     {const_cast<char*>(v.c_str()), uint32_t(v.length())}},
+    {{const_cast<char*>(subdir.c_str()), uint32_t(subdir.length())},
+     {const_cast<char*>(v.c_str()), uint32_t(v.length())}},
+    {{const_cast<char*>(user.c_str()), uint32_t(user.length())},
+     {const_cast<char*>(v.c_str()), uint32_t(v.length())}}};
+  rgw_xattrlist xattrlist = {xattrs, 3};
+
+  int ret = rgw_setxattrs(fs, dir.fh, &xattrlist, RGW_SETXATTR_FLAG_NONE);
+  ASSERT_EQ(ret, 0);
+
+  rgw_xattrstr filter_prefix = { nullptr, 0 };
+  std::map<std::string, std::string> out_attrmap;
+  ret = rgw_lsxattrs(fs, dir.fh, &filter_prefix, getattr_cb,
+		     &out_attrmap, RGW_LSXATTR_FLAG_NONE);
+  ASSERT_EQ(ret, 0);
+  ASSERT_TRUE(out_attrmap.find(user) != out_attrmap.end());
+  ASSERT_TRUE(out_attrmap.find(slo) == out_attrmap.end());
+  ASSERT_TRUE(out_attrmap.find(subdir) == out_attrmap.end());
+
+  rgw_xattrlist rmlist = {&xattrs[2], 1};
+  ret = rgw_rmxattrs(fs, dir.fh, &rmlist, RGW_RMXATTR_FLAG_NONE);
+  ASSERT_EQ(ret, 0);
+}
+
 TEST(LibRGW, SETXATTR_EMPTY_PRESERVES) {
 
   /* An empty value means "leave this attr alone", which is what
