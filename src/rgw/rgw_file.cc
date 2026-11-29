@@ -179,6 +179,28 @@ namespace rgw {
     return (rgw_exposed_attrs.find(k) != rgw_exposed_attrs.end());
   }
 
+  /* An exposed attribute's NFS name is its key without the "user."
+   * namespace, which the NFS client supplies:  RGW_ATTR_ETAG,
+   * "user.rgw.etag", travels as "rgw.etag" and applications see
+   * user.rgw.etag.  The key itself went out as the name, so they saw
+   * user.user.rgw.etag. */
+  static constexpr std::string_view xattr_user_ns{"user."};
+
+  static inline std::optional<std::string>
+  exposed_attr_key(const rgw_xattrstr& name) {
+    std::string k{xattr_user_ns};
+    k.append(name.val, name.len);
+    if (is_exposed_attr(rgw_xattrstr{k.data(), uint32_t(k.length())})) {
+      return k;
+    }
+    return std::nullopt;
+  }
+
+  static inline std::string_view exposed_attr_name(std::string_view key) {
+    key.remove_prefix(xattr_user_ns.length());
+    return key;
+  }
+
   LookupFHResult RGWLibFS::stat_bucket(RGWFileHandle* parent, const char *path,
 				       RGWLibFS::BucketStats& bs,
 				       uint32_t flags)
@@ -1286,9 +1308,8 @@ namespace rgw {
       const DoutPrefix xdp(cct, dout_subsys, "rgw getxattrs: ");
       for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
 	auto& xattr = attrs->xattrs[ix];
-	std::string k = is_exposed_attr(xattr.key)
-	  ? std::string{xattr.key.val, xattr.key.len}
-	  : prefix_xattr_keystr(xattr.key);
+	auto ek = exposed_attr_key(xattr.key);
+	std::string k = ek ? *ek : prefix_xattr_keystr(xattr.key);
 
 	buffer::list bl;
 	int rc = f->fsio_hdl->fgetattr(&xdp, k, bl, 0);
@@ -1297,7 +1318,7 @@ namespace rgw {
 	}
 
 	std::string_view svk =
-	  is_exposed_attr(xattr.key)
+	  ek
 	  ? std::string_view{xattr.key.val, xattr.key.len}
 	  : unprefix_xattr_keystr(k);
 
@@ -1334,10 +1355,9 @@ namespace rgw {
     for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
       auto& xattr = attrs->xattrs[ix];
 
-      /* pass exposed attr keys as given, else prefix */
-      std::string k = is_exposed_attr(xattr.key)
-	? std::string{xattr.key.val, xattr.key.len}
-	: prefix_xattr_keystr(xattr.key);
+      /* map exposed attr names to their keys, else prefix */
+      auto ek = exposed_attr_key(xattr.key);
+      std::string k = ek ? *ek : prefix_xattr_keystr(xattr.key);
 
       req.emplace_key(std::move(k));
     }
@@ -1372,7 +1392,7 @@ namespace rgw {
 	std::string_view svk =
 	  is_exposed_attr(rgw_xattrstr{const_cast<char*>(k.c_str()),
 				       uint32_t(k.length())})
-	  ? k
+	  ? exposed_attr_name(k)
 	  : unprefix_xattr_keystr(k);
 
 	/* skip entries not matching prefix */
@@ -1422,7 +1442,7 @@ namespace rgw {
 	std::string_view svk =
 	  is_exposed_attr(rgw_xattrstr{const_cast<char*>(k.c_str()),
 				       uint32_t(k.length())})
-	  ? k
+	  ? exposed_attr_name(k)
 	  : unprefix_xattr_keystr(k);
 
 	if (svk.empty()) {
@@ -1457,11 +1477,11 @@ namespace rgw {
       const auto& keys = req.get_attrs();
       for (const auto& k : keys) {
 
-	/* return exposed attr keys as given, else unprefix */
+	/* return exposed attrs by their names, else unprefix */
 	std::string_view svk =
 	  is_exposed_attr(rgw_xattrstr{const_cast<char*>(k.first.c_str()),
 				       uint32_t(k.first.length())})
-	  ? k.first
+	  ? exposed_attr_name(k.first)
 	  : unprefix_xattr_keystr(k.first);
 
 	/* skip entries not matching prefix */
@@ -1501,7 +1521,7 @@ namespace rgw {
 	if (!(xattr.key.len > 0)) {
 	  continue;
 	}
-	if (is_exposed_attr(xattr.key)) {
+	if (exposed_attr_key(xattr.key)) {
 	  continue;
 	}
 	string k = prefix_xattr_keystr(xattr.key);
@@ -1522,6 +1542,7 @@ namespace rgw {
     string obj_name{rgw_fh->relative_object_name2()};
 
     RGWSetAttrsRequest req(cct, user->clone(), rgw_fh->bucket_name(), obj_name);
+    bool skipped = false;
 
     for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
       auto& xattr = attrs->xattrs[ix];
@@ -1530,20 +1551,26 @@ namespace rgw {
       if (! (xattr.key.len > 0))
 	continue;
 
-      /* reject lexical match with any exposed attr */
-      if (is_exposed_attr(xattr.key))
+      /* skip any exposed attr:  not writable, and not failed, so the
+       * rest of a batch is applied */
+      if (exposed_attr_key(xattr.key)) {
+	skipped = true;
 	continue;
+      }
 
       string k = prefix_xattr_keystr(xattr.key);
-      if (is_internal_meta_key(k))
+      if (is_internal_meta_key(k)) {
+	skipped = true;
 	continue;
+      }
       attr_bl.append(xattr.val.val, xattr.val.len);
       req.emplace_attr(k.c_str(), std::move(attr_bl));
     }
 
-    /* don't send null requests */
+    /* don't send null requests;  one made only of unwritable names
+     * succeeds, as each such name does in a batch */
     if (! (req.get_attrs().size() > 0)) {
-      return -EINVAL;
+      return skipped ? 0 : -EINVAL;
     }
 
     rc = g_rgwlib->get_fe()->execute_req(&req);
@@ -1570,6 +1597,9 @@ namespace rgw {
 	if (!(xattr.key.len > 0)) {
 	  continue;
 	}
+	if (exposed_attr_key(xattr.key)) {
+	  continue;
+	}
 	string k = prefix_xattr_keystr(xattr.key);
 	if (is_internal_meta_key(k)) {
 	  continue;
@@ -1586,6 +1616,7 @@ namespace rgw {
     string obj_name{rgw_fh->relative_object_name2()};
 
     RGWRMAttrsRequest req(cct, user->clone(), rgw_fh->bucket_name(), obj_name);
+    bool skipped = false;
 
     for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
       auto& xattr = attrs->xattrs[ix];
@@ -1593,15 +1624,24 @@ namespace rgw {
       if (! (xattr.key.len > 0)) {
 	continue;
       }
-      string k = prefix_xattr_keystr(xattr.key);
-      if (is_internal_meta_key(k))
+      /* an exposed attr is not removable, and its name must not reach a
+       * user-metadata key of the same spelling */
+      if (exposed_attr_key(xattr.key)) {
+	skipped = true;
 	continue;
+      }
+      string k = prefix_xattr_keystr(xattr.key);
+      if (is_internal_meta_key(k)) {
+	skipped = true;
+	continue;
+      }
       req.emplace_key(std::move(k));
     }
 
-    /* don't send null requests */
+    /* don't send null requests;  one made only of unwritable names
+     * succeeds, as each such name does in a batch */
     if (! (req.get_attrs().size() > 0)) {
-      return -EINVAL;
+      return skipped ? 0 : -EINVAL;
     }
 
     rc = g_rgwlib->get_fe()->execute_req(&req);

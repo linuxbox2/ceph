@@ -283,7 +283,8 @@ TEST(LibRGW, GETXATTR1) {
     {const_cast<char*>(key1.c_str()), uint32_t(key1.length())};
   rgw_xattrstr xattr_v1 = {nullptr, 0};
 
-  std::string key2 = "user.rgw.etag";
+  /* the ETag's NFS name:  the client adds "user." for applications */
+  std::string key2 = "rgw.etag";
   rgw_xattrstr xattr_k2 =
     {const_cast<char*>(key2.c_str()), uint32_t(key2.length())};
   rgw_xattrstr xattr_v2 = {nullptr, 0};
@@ -300,7 +301,7 @@ TEST(LibRGW, GETXATTR1) {
 			  RGW_GETXATTR_FLAG_NONE);
   ASSERT_EQ(ret, 0);
   /* check exposed attrs */
-  ASSERT_TRUE(out_attrmap.find("user.rgw.etag") != out_attrmap.end());
+  ASSERT_TRUE(out_attrmap.find("rgw.etag") != out_attrmap.end());
   /* check our user attr */
   ASSERT_TRUE(out_attrmap.find(key1) != out_attrmap.end());
 }
@@ -321,8 +322,9 @@ TEST(LibRGW, LSXATTR1) {
 			 &out_attrmap, RGW_LSXATTR_FLAG_NONE);
   ASSERT_EQ(ret, 0);
 
-  /* check exposed attrs */
-  ASSERT_TRUE(out_attrmap.find("user.rgw.etag") != out_attrmap.end());
+  /* check exposed attrs, listed by NFS name */
+  ASSERT_TRUE(out_attrmap.find("rgw.etag") != out_attrmap.end());
+  ASSERT_TRUE(out_attrmap.find("user.rgw.etag") == out_attrmap.end());
 }
 
 TEST(LibRGW, RMXATTR1) {
@@ -360,7 +362,7 @@ TEST(LibRGW, LSXATTR2) {
 			 &out_attrmap, RGW_LSXATTR_FLAG_NONE);
   ASSERT_EQ(ret, 0);
   /* check exposed attrs */
-  ASSERT_TRUE(out_attrmap.find("user.rgw.etag") != out_attrmap.end());
+  ASSERT_TRUE(out_attrmap.find("rgw.etag") != out_attrmap.end());
   /* verify deletion */
   ASSERT_TRUE(out_attrmap.find(key1) == out_attrmap.end());
 }
@@ -403,6 +405,52 @@ TEST(LibRGW, SETXATTR_INTERNAL_KEYS) {
   rgw_xattrlist rmlist = {&xattrs[2], 1};
   ret = rgw_rmxattrs(fs, dir.fh, &rmlist, RGW_RMXATTR_FLAG_NONE);
   ASSERT_EQ(ret, 0);
+}
+
+TEST(LibRGW, XATTR_EXPOSED_ETAG) {
+
+  /* The ETag is exposed as "rgw.etag" (applications see user.rgw.etag):
+   * readable, not writable or removable, and a set or remove naming it is
+   * ignored and succeeds, as in a batch, rather than failing */
+  ASSERT_FALSE(ovec.empty()) << "CREATE_PATH did not populate the path";
+
+  auto& dir = ovec[ovec.size()-1];
+
+  std::string name = "rgw.etag";
+  std::string bogus = "not-an-etag";
+  rgw_xattrstr xattr_k = {const_cast<char*>(name.c_str()),
+			  uint32_t(name.length())};
+
+  auto get_etag = [&](std::string& out) {
+    rgw_xattr xattr = {xattr_k, {nullptr, 0}};
+    rgw_xattrlist xattrlist = {&xattr, 1};
+    std::map<std::string, std::string> out_attrmap;
+    int ret = rgw_getxattrs(fs, dir.fh, &xattrlist, getattr_cb, &out_attrmap,
+			    RGW_GETXATTR_FLAG_NONE);
+    auto it = out_attrmap.find(name);
+    out = (it != out_attrmap.end()) ? it->second : std::string{};
+    return ret;
+  };
+
+  std::string etag;
+  ASSERT_EQ(get_etag(etag), 0);
+  ASSERT_FALSE(etag.empty());
+
+  rgw_xattr set_xattr = {xattr_k, {const_cast<char*>(bogus.c_str()),
+				   uint32_t(bogus.length())}};
+  rgw_xattrlist set_list = {&set_xattr, 1};
+  ASSERT_EQ(rgw_setxattrs(fs, dir.fh, &set_list, RGW_SETXATTR_FLAG_NONE), 0);
+
+  std::string after;
+  ASSERT_EQ(get_etag(after), 0);
+  ASSERT_EQ(after, etag);
+
+  rgw_xattr rm_xattr = {xattr_k, {nullptr, 0}};
+  rgw_xattrlist rm_list = {&rm_xattr, 1};
+  ASSERT_EQ(rgw_rmxattrs(fs, dir.fh, &rm_list, RGW_RMXATTR_FLAG_NONE), 0);
+
+  ASSERT_EQ(get_etag(after), 0);
+  ASSERT_EQ(after, etag);
 }
 
 TEST(LibRGW, SETXATTR_EMPTY_PRESERVES) {
@@ -460,7 +508,7 @@ TEST(LibRGW, SETXATTR_EMPTY_PRESERVES) {
    * lists keys and hands the callback { nullptr, 0 } for every value,
    * in both its FSIO and legacy branches, which is why LSXATTR1 and
    * LSXATTR2 assert presence only.  rgw_getxattrs() returns values. */
-  std::string etag_key{"user.rgw.etag"};
+  std::string etag_key{"rgw.etag"};
 
   rgw_xattrstr qk_a = { const_cast<char*>(key_a.c_str()),
 			uint32_t(key_a.length()) };
