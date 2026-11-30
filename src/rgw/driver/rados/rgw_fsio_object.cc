@@ -2601,6 +2601,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
        * null version, over a delete marker too (§2.5a, 8i);  in an
        * unversioned one it is no versioned op */
       wr.meta.olh_epoch = 0;
+      wr.meta.set_mtime = mtime;
       wr.meta.mtime = &mtime;
       wr.meta.ptag = &tag;
       wr.meta.owner = policy.get_owner();
@@ -2942,6 +2943,7 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
       const std::string tag = gen_rand_alphanumeric(dpp->get_cct(), 32);
       wr.meta.manifest = &p.m;
       wr.meta.flags = PUT_OBJ_CREATE;
+      wr.meta.set_mtime = p.mtime;
       wr.meta.mtime = &p.mtime;
       wr.meta.ptag = &tag;
       wr.meta.owner = p.policy.get_owner();

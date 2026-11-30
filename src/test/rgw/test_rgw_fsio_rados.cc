@@ -2382,6 +2382,29 @@ protected:
     decode(policy, it);
     return policy.get_owner().id;
   }
+  /* a RADOS object's mtime, as the OSD recorded it */
+  ceph::real_time rados_mtime(const rgw_raw_obj& raw) {
+    uint64_t size = 0;
+    ceph::real_time mtime;
+    neorados::ReadOp op;
+    op.stat(&size, &mtime);
+    neo().execute(neorados::Object{raw.oid}, ioc_of(raw.pool), std::move(op),
+		  nullptr, ceph::async::use_blocked);
+    return mtime;
+  }
+  /* the mtime, in ns, an opaque ETag carries:  "mtime-<ns>-req-<id>" */
+  static uint64_t etag_mtime_ns(const std::string& etag) {
+    const std::string pfx = "mtime-";
+    const auto end = etag.find("-req-");
+    if (!etag.starts_with(pfx) || end == std::string::npos) {
+      return 0;
+    }
+    return std::stoull(etag.substr(pfx.size(), end - pfx.size()));
+  }
+  static uint64_t ns_of(ceph::real_time t) {
+    const auto ts = ceph::real_clock::to_timespec(t);
+    return uint64_t(ts.tv_sec) * 1000000000ull + ts.tv_nsec;
+  }
   /* a write of one byte by a writer opened as who, published */
   void publish_as(const std::string& key, const rgw_owner& who) {
     auto w = open_as(key, who);
@@ -2553,6 +2576,23 @@ TEST_F(FSIORadosAttrs, PublishEtagUnderNonMd5)
   const auto s = e->to_str();
   EXPECT_TRUE(s.starts_with("mtime-")) << s;
   EXPECT_NE(std::string::npos, s.find("-req-")) << s;
+}
+
+/* the publish's head write sets the mtime it computed (§3.5, §4.6), the
+ * one the opaque ETag is built from:  it had passed it as meta.mtime, an
+ * output, so the head took the OSD's now and the ETag named a time no
+ * object carried */
+TEST_F(FSIORadosAttrs, PublishWritesItsMtime)
+{
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  g_conf().set_val_or_die("rgw_non_md5_etag", "true");
+  publish_as("obj", other);
+  g_conf().set_val_or_die("rgw_non_md5_etag", "false");
+  auto e = head_attr("obj", RGW_ATTR_ETAG);
+  ASSERT_TRUE(e);
+  const auto want = etag_mtime_ns(e->to_str());
+  ASSERT_NE(0u, want) << e->to_str();
+  EXPECT_EQ(want, ns_of(rados_mtime(head_of("obj"))));
 }
 
 /* the driver's step 8e:  creation (FSIO design §3.1 steps 0, 1 and 7,
@@ -3516,6 +3556,26 @@ protected:
     return e ? std::optional(e->state) : std::nullopt;
   }
 };
+
+/* the versioned publish's instance write sets the mtime it computed,
+ * the one its opaque ETag is built from, as the unversioned head write
+ * does (PublishWritesItsMtime) */
+TEST_F(FSIORadosVersionedPublish, VersionedPublishWritesItsMtime)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  g_conf().set_val_or_die("rgw_non_md5_etag", "true");
+  publish_as("obj", other);
+  g_conf().set_val_or_die("rgw_non_md5_etag", "false");
+  const auto i2 = olh_instance("obj");
+  ASSERT_NE(i1, i2);
+  const auto ih = instance_of("obj", i2);
+  auto e = xattr_of(ih, RGW_ATTR_ETAG);
+  ASSERT_TRUE(e);
+  const auto want = etag_mtime_ns(e->to_str());
+  ASSERT_NE(0u, want) << e->to_str();
+  EXPECT_EQ(want, ns_of(rados_mtime(ih)));
+}
 
 /* a publish makes a new version, which the OLH names;  the old version
  * keeps its bytes;  no claim, hint or FSIO record is left */
