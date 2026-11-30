@@ -2460,7 +2460,12 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     RGW_ATTR_COMPRESSION,
     RGW_ATTR_CLOUD_TIER_TYPE, RGW_ATTR_RESTORE_STATUS, RGW_ATTR_RESTORE_TYPE,
     RGW_ATTR_RESTORE_TIME, RGW_ATTR_RESTORE_EXPIRY_DATE,
-    RGW_ATTR_RESTORE_VERSIONED_EPOCH};
+    RGW_ATTR_RESTORE_VERSIONED_EPOCH,
+    /* a published object is not appendable:  an S3 append writes under
+     * the manifest's prefix and would merge into the pseudo-manifest's
+     * rules, naming clones never written (as copy_obj() copies the data
+     * of an appendable source) */
+    RGW_ATTR_APPEND_PART_NUM};
   auto& attrs = p->attrs;
   for (auto& [k, v] : xattrs) {
     if (k.starts_with("user.rgw.fsio.") || dropped.count(k)) {

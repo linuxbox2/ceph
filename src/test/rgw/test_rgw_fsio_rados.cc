@@ -2546,6 +2546,17 @@ TEST_F(FSIORadosAttrs, PublishDropsPerVersionAttributes)
   EXPECT_TRUE(head_attr("obj", RGW_ATTR_ACL));
 }
 
+/* §3.5:  a published object is not appendable:  an S3 append would
+ * write under the manifest's prefix and merge into the pseudo-manifest */
+TEST_F(FSIORadosAttrs, PublishDropsAppendPartNum)
+{
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  set_head_attr("obj", RGW_ATTR_APPEND_PART_NUM, "1");
+  ASSERT_TRUE(head_attr("obj", RGW_ATTR_APPEND_PART_NUM));
+  publish_as("obj", other);
+  EXPECT_FALSE(head_attr("obj", RGW_ATTR_APPEND_PART_NUM));
+}
+
 /* §3.5, E1:  the ETag is the published content's MD5, as an S3 PUT
  * stores it:  bare hex, no trailing NUL */
 TEST_F(FSIORadosAttrs, PublishEtagIsTheContentMd5)
