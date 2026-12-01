@@ -183,11 +183,13 @@ public:
   uint64_t chunk_writes() const { return n_chunk_writes; }
 
 private:
-  /* an object's head as a guard reads it:  its ID tag, its manifest, the
-   * head object's own size (inline data), the object's size, its mtime */
+  /* an object's head as a guard reads it:  its ID tag, its tail tag, its
+   * manifest, the head object's own size (inline data), the object's
+   * size, its mtime */
   struct Source {
     std::string oid;		// the head it was read from, or the instance's
     ceph::buffer::list id_tag;
+    ceph::buffer::list tail_tag;
     ceph::buffer::list manifest;
     uint64_t head_size = 0;
     uint64_t size = 0;
@@ -424,14 +426,14 @@ private:
   cls_rgw_fsio_id cs;		// the chunk set its reader is bound to
   cls_rgw_fsio_id wcs;		// the shadow its writer is bound to
   std::string inst;		// the instance it counts itself on
-  ceph::buffer::list counted_id_tag;	// the content it counted itself for:
-  std::string counted_gc_tag;	// its ID tag, and its tail tag else its ID tag
+  ceph::buffer::list counted_tail_tag;	// the content it counted itself for:
+  std::string counted_gc_tag;	// its tail tag, and its tail tag else its ID tag
   std::string inst_oid;
   neorados::IOContext inst_ioc;
   FSIOGeometry rgeo;		// the bound content's, read under the join's guard
   FSIOGeometry wgeo;		// the shadow's:  its source's
   std::string seg_oid;		// the bound content's inline head segment,
-  ceph::buffer::list seg_tag;	//   guarded by its ID tag
+  ceph::buffer::list seg_tag;	//   guarded by its tail tag
   std::optional<std::string> seg_moved;	// where it went, once it moved
   uint64_t wsize = 0;		// the shadow's size hint, as the join saw it
   uint64_t hwm = 0;		// the end of this handle's writes

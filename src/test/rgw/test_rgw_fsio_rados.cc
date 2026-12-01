@@ -2606,6 +2606,45 @@ TEST_F(FSIORadosAttrs, PublishWritesItsMtime)
   EXPECT_EQ(want, ns_of(rados_mtime(head_of("obj"))));
 }
 
+/* a publish is a content write:  it sets a new tail tag, as RGW's
+ * content writers do, which the head segment's readers compare */
+TEST_F(FSIORadosAttrs, PublishSetsATailTag)
+{
+  ASSERT_EQ(0, put("obj", pattern(100, 1)));
+  const auto before = head_attr("obj", RGW_ATTR_TAIL_TAG);
+  ASSERT_TRUE(before);
+  publish_as("obj", other);
+  const auto after = head_attr("obj", RGW_ATTR_TAIL_TAG);
+  ASSERT_TRUE(after) << "the publish left the head no tail tag";
+  EXPECT_NE(before->to_str(), after->to_str());
+}
+
+/* a reader of an object whose content is in its head segment keeps
+ * reading across an attribute change:  the change sets a new ID tag but
+ * leaves the tail tag, which the segment read compares */
+TEST_F(FSIORadosAttrs, ReaderReadsAcrossAnAttributeChange)
+{
+  const auto a = pattern(100, 1);
+  ASSERT_EQ(0, put("obj", a));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ(a, read(fh, 0, 100));
+  const auto id0 = head_attr("obj", RGW_ATTR_ID_TAG);
+  const auto tail0 = head_attr("obj", RGW_ATTR_TAIL_TAG);
+  ASSERT_TRUE(id0 && tail0);
+  set_tags("obj", "v1");
+  /* the change the guard must tolerate:  a new ID tag, the same tail tag */
+  const auto id1 = head_attr("obj", RGW_ATTR_ID_TAG);
+  const auto tail1 = head_attr("obj", RGW_ATTR_TAIL_TAG);
+  ASSERT_TRUE(id1 && tail1);
+  EXPECT_NE(id0->to_str(), id1->to_str()) << "the attribute change left the ID tag";
+  EXPECT_EQ(tail0->to_str(), tail1->to_str())
+    << "the attribute change moved the tail tag";
+  EXPECT_EQ(a, read(fh, 0, 100)) << "an attribute change failed the read";
+  EXPECT_FALSE(rados_fsio(fh)->moved_segment());
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+}
+
 /* the driver's step 8e:  creation (FSIO design §3.1 steps 0, 1 and 7,
  * §3.5, Z24).  A create-open of a name with no S3 object makes its head,
  * a tracking-only head marked created, and a shadow with a fresh layout;

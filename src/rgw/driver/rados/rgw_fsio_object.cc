@@ -263,6 +263,9 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
   if (auto i = attrs.find(RGW_ATTR_ID_TAG); i != attrs.end()) {
     src->id_tag = std::move(i->second);
   }
+  if (auto i = attrs.find(RGW_ATTR_TAIL_TAG); i != attrs.end()) {
+    src->tail_tag = std::move(i->second);
+  }
   if (auto i = attrs.find(RGW_ATTR_MANIFEST); i != attrs.end()) {
     src->manifest = std::move(i->second);
   }
@@ -358,7 +361,7 @@ int RadosFSIOObject::count(const DoutPrefixProvider* dpp)
     store->get_neorados().execute(neorados::Object{inst_oid}, inst_ioc,
 				  std::move(rop), nullptr,
 				  ceph::async::use_blocked[ec]);
-    counted_id_tag = idt;
+    counted_tail_tag = tailt;
     counted_gc_tag = tailt.length() ? tailt.to_str() : idt.to_str();
     return 0;
   }
@@ -664,10 +667,11 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   uint64_t size = src.size;
   if (counted) {
     /* §4.1 step 1:  the join on the OLH only allocated the shadow;  the
-     * gateway clones the instance head, guarded by the ID tag read with
-     * the count */
+     * gateway clones the instance head, guarded by the tail tag read with
+     * the count:  an attribute change sets a new ID tag but leaves the
+     * content */
     neorados::WriteOp op;
-    op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, counted_id_tag);
+    op.cmpxattr(RGW_ATTR_TAIL_TAG, neorados::cmp_op::eq, counted_tail_tag);
     op.clone_to(cls_rgw_fsio_clone_name(marker, src.head_size ? 'd' : 'a',
 					id, inst_oid),
 		CLONE_DROPS, {{"user.rgw.fsio.pm", src.manifest}});
@@ -1018,8 +1022,10 @@ int RadosFSIOObject::read_piece(const DoutPrefixProvider* dpp,
       return r;
     }
     neorados::ReadOp op;
+    /* the tail tag, which only a content write moves:  an attribute
+     * change sets a new ID tag, and no clone holds the segment then */
     if (segment && !moved && seg_tag.length()) {
-      op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, seg_tag);
+      op.cmpxattr(RGW_ATTR_TAIL_TAG, neorados::cmp_op::eq, seg_tag);
     }
     op.read(off, len, bl);
     sys::error_code ec;
@@ -1546,7 +1552,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     rgeo = g;
     rmtime = src.mtime;
     seg_oid = src.oid;
-    seg_tag = src.id_tag;
+    seg_tag = src.tail_tag;
     seg_moved.reset();
     reading = true;
     if (!writing) {
@@ -2609,6 +2615,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
       wr.meta.set_mtime = mtime;
       wr.meta.mtime = &mtime;
       wr.meta.ptag = &tag;
+      wr.meta.modify_tail = true;	// a content write:  a new tail tag
       wr.meta.owner = policy.get_owner();
       wr.meta.bucket_owner = bowner_id;
       wr.meta.fsio_publish = &spec;
@@ -2951,6 +2958,7 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
       wr.meta.set_mtime = p.mtime;
       wr.meta.mtime = &p.mtime;
       wr.meta.ptag = &tag;
+      wr.meta.modify_tail = true;	// a content write:  a new tail tag
       wr.meta.owner = p.policy.get_owner();
       wr.meta.bucket_owner = p.bowner;
       wr.meta.fsio_instance = &ispec;
