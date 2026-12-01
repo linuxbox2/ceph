@@ -35,7 +35,11 @@ install(TARGETS ceph_test_cls_rgw_stats DESTINATION ${CMAKE_INSTALL_BINDIR})
 # a model checker for FSIO's head protocol;  built only on request
 add_executable(ceph_test_cls_rgw_fsio_model EXCLUDE_FROM_ALL
   fsio_model.cc
-  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc)
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/test/fsio/fsio_attr_oracle.cc)
+target_include_directories(ceph_test_cls_rgw_fsio_model
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/test/fsio)
 target_link_libraries(ceph_test_cls_rgw_fsio_model
   cls_rgw_client
   librados

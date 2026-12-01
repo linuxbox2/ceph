@@ -197,12 +197,13 @@ struct cls_rgw_fsio_replaced_attrs {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_replaced_attrs)
 
-/* a write session's attribute flags:  its parent lineage tag,
- * `data_written`, `unpriv_written` and its last data write's time.  The
+/* a write session's attribute flags:  its parent lineage tag (none when
+ * it joined a head that carries none), `data_written`, `unpriv_written`
+ * and its last data write's time.  The
  * design keeps them in the chunk-set entry;  they are kept apart here
  * until the op layer joins the two */
 struct cls_rgw_fsio_session_attrs {
-  std::string parent_lineage_tag;
+  std::optional<std::string> parent_lineage_tag;
   bool data_written = false;
   bool unpriv_written = false;
   std::optional<ceph::real_time> last_write;
@@ -231,15 +232,22 @@ namespace cls_rgw_fsio {
 /* the attribute state at one head.  `head`, `object` and `lineage_tag`
  * are the head's as the op layer reads them;  a write that lands without
  * these functions (an S3 PUT, a copy, a Swift POST, tagging) changes
- * them directly, after attrs_replace when it replaces the content */
+ * them directly, after attrs_replace when it replaces the content.
+ * `lineage_tag` is L_h:  none on a tracking-only head, except a created
+ * one, which has the tag its creating join gave it (§3.1 step 0);  no
+ * tag is ever a session's parent, so content under none is replaced */
 struct attr_state {
   cls_rgw_fsio_attrs head;		// the head's current attributes
   bool object = false;			// the head is an S3 object
-  std::string lineage_tag;		// its content's
+  std::optional<std::string> lineage_tag;	// its content's
   /* by parent lineage tag */
   std::map<std::string, cls_rgw_fsio_replaced_attrs> replaced;
   std::map<cls_rgw_fsio_id, cls_rgw_fsio_session_attrs> sessions;
 };
+
+/* §3.1 step 0:  the creating join gives the created head its lineage
+ * tag */
+void attrs_create(attr_state& s, const std::string& lineage_tag);
 
 /* a write session begins:  its parent lineage tag the head's */
 void attrs_join(attr_state& s, const cls_rgw_fsio_id& cs);
@@ -255,14 +263,14 @@ void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
  * advanced;  a mode it leaves with a setid bit clears every session's
  * `unpriv_written`;  added to the `changes` of every replaced-content
  * record whose key is not the head's lineage tag or whose `replaced` is
- * set */
+ * set, which the tag test sets */
 void attrs_setattrs(attr_state& s, const cls_rgw_fsio_change& c,
 		    bool creation, ceph::real_time now);
 
 /* before a write that replaces the head's content or removes it
  * (§3.6):  the record of the sessions whose parent is the head's
- * content gets its attributes as `parent_attrs`, refreshed at each such
- * write while the content is still the parent's;  a removal sets
+ * content (L_h) gets its attributes as `parent_attrs`, refreshed at each
+ * such write while the content is still the parent's;  a removal sets
  * `replaced` and leaves no lineage tag, a supersede never sets it (it
  * cannot tell whether the incoming write keeps the lineage tag) */
 void attrs_replace(attr_state& s, bool removal);
@@ -279,6 +287,11 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
 			      const std::string& publisher,
 			      ceph::real_time now,
 			      const std::string& new_lineage_tag);
+
+/* a fenced finalize (§3.7):  `to` continues the session of `from`, its
+ * flags and its parent lineage tag;  again, nothing */
+void attrs_finalize(attr_state& s, const cls_rgw_fsio_id& from,
+		    const cls_rgw_fsio_id& to);
 
 /* a session ended with nothing published */
 void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs);

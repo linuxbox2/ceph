@@ -14,118 +14,20 @@
  * events the head is taken from oracle::object(), and the core sees only
  * attrs_replace() before a write that replaces or removes the content. */
 
-#include "cls/rgw/cls_rgw_fsio_attrs.h"
-#include "fsio_attr_oracle.h"
+#include "fsio_attr_convert.h"
 
 #include <sys/stat.h>
 
 #include <gtest/gtest.h>
 
-namespace o = fsio::oracle;
 using namespace cls_rgw_fsio;
+using namespace fsio_attr;
 
 namespace {
-
-ceph::real_time rt(o::Time t)
-{
-  return ceph::real_time(std::chrono::nanoseconds(t));
-}
-
-std::optional<ceph::real_time> rt(const std::optional<o::Time>& t)
-{
-  if (!t) {
-    return std::nullopt;
-  }
-  return rt(*t);
-}
-
-std::optional<o::Time> ot(const std::optional<ceph::real_time>& t)
-{
-  if (!t) {
-    return std::nullopt;
-  }
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-    t->time_since_epoch()).count();
-}
-
-cls_rgw_fsio_attrs to_core(const o::Attrs& a)
-{
-  cls_rgw_fsio_attrs c;
-  if (a.identity) {
-    c.identity = cls_rgw_fsio_identity{a.identity->uid, a.identity->gid,
-				       a.identity->mode};
-  }
-  c.mtime = rt(a.mtime);
-  c.mtime_set = rt(a.mtime_set);
-  c.mtime_server = a.mtime_server;
-  c.wtime = rt(a.wtime);
-  c.publish_time = rt(a.publish_time);
-  c.ctime = rt(a.ctime);
-  c.atime = rt(a.atime);
-  c.user_meta = a.user_meta;
-  c.sys_meta = a.sys_meta;
-  c.acl = cls_rgw_fsio_acl{a.acl.owner, a.acl.grants};
-  c.tags.append(a.tags);
-  c.delete_at = rt(a.delete_at);
-  c.delete_at_temporary = a.delete_at_temporary;
-  return c;
-}
-
-o::Attrs to_oracle(const cls_rgw_fsio_attrs& c)
-{
-  o::Attrs a;
-  if (c.identity) {
-    a.identity = o::Identity{c.identity->uid, c.identity->gid,
-			     c.identity->mode};
-  }
-  a.mtime = ot(c.mtime);
-  a.mtime_set = ot(c.mtime_set);
-  a.mtime_server = c.mtime_server;
-  a.wtime = ot(c.wtime);
-  a.publish_time = ot(c.publish_time);
-  a.ctime = ot(c.ctime);
-  a.atime = ot(c.atime);
-  a.user_meta = c.user_meta;
-  a.sys_meta = c.sys_meta;
-  a.acl = o::Acl{c.acl.owner, c.acl.grants};
-  a.tags = c.tags.to_str();
-  a.delete_at = ot(c.delete_at);
-  a.delete_at_temporary = c.delete_at_temporary;
-  return a;
-}
 
 cls_rgw_fsio_id sid(o::SessionId s)
 {
   return cls_rgw_fsio_id{s, 0};
-}
-
-cls_rgw_fsio_change to_core(const o::RgwFileChange& c)
-{
-  cls_rgw_fsio_change x;
-  x.uid = c.uid;
-  x.gid = c.gid;
-  x.mode = c.mode;
-  if (c.mtime_set) {
-    x.mtime = rt(*c.mtime_set);
-    x.mtime_set = rt(c.now);
-    x.mtime_server = c.server_time;
-  }
-  x.atime = rt(c.atime);
-  x.user_meta = c.user_meta;
-  return x;
-}
-
-std::string show(const o::Attrs& a)
-{
-  std::string s;
-  if (a.identity) {
-    s += fmt::format("uid={} gid={} mode={:o} ", a.identity->uid,
-		     a.identity->gid, a.identity->mode);
-  }
-  s += fmt::format("acl.owner={} tags={} ctime={} wtime={} delete_at={}",
-		   a.acl.owner, a.tags, a.ctime.value_or(-1),
-		   a.wtime.value_or(-1), a.delete_at.value_or(-1));
-  return s;
 }
 
 /* the history applied to the core, compared with the oracle event by
@@ -141,6 +43,11 @@ std::vector<attrs_published> run(const o::Log& log)
     SCOPED_TRACE(fmt::format("event {}", i));
     const auto& e = log[i];
     if (const auto* j = std::get_if<o::Join>(&e)) {
+      /* a writer's join of a name with no object creates it:  the
+       * created head's lineage tag (§3.1 step 0) */
+      if (j->writer && !s.object && !s.lineage_tag) {
+	attrs_create(s, fresh());
+      }
       if (j->writer) {
 	attrs_join(s, sid(j->session));
       }
@@ -396,6 +303,31 @@ TEST(FSIOAttrCore, ChownAndCreation)
   run(log);
 }
 
+/* a created head, an S3 PUT, then a DELETE:  the removal leaves no
+ * lineage tag, which is never the created head's, so the content is
+ * replaced (fsio_vectors/attrs-created-put-delete.txt) */
+TEST(FSIOAttrCore, CreatedThenPutThenDelete)
+{
+  o::Log log{o::Join{1, 1, true}};
+  o::RgwFileChange c;
+  c.uid = 0;
+  c.gid = 0;
+  c.mode = 04755;
+  c.creation = true;
+  c.privileged = true;
+  c.now = 10;
+  log.push_back(c);
+  log.push_back(o::DataWrite{1, 1, true, 20});
+  log.push_back(o::S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
+  log.push_back(o::S3Delete{40});
+  log.push_back(o::Publish{1, "nfs", 900});
+  auto p = run(log);
+  ASSERT_EQ(1u, p.size());
+  EXPECT_TRUE(p[0].replaced);
+  ASSERT_TRUE(p[0].attrs.identity);
+  EXPECT_EQ(04755u, p[0].attrs.identity->mode);
+}
+
 /* --- several sessions --- */
 
 /* another session's publish replaces the content:  the first session's
@@ -424,4 +356,25 @@ TEST(FSIOAttrCore, DiscardThenPublish)
   log.push_back(o::Discard{2});
   log.push_back(o::Publish{1, "alice", 900});
   run(log);
+}
+
+/* --- the core alone --- */
+
+/* a fenced finalize's `to` continues the session of `from`:  its
+ * unpriv_written and last write carry to the publish */
+TEST(FSIOAttrCore, FinalizeCarriesTheSession)
+{
+  attr_state s;
+  s.head.identity = cls_rgw_fsio_identity{0, 0, 04755};
+  s.object = true;
+  s.lineage_tag = "lt0";
+  const cls_rgw_fsio_id from{1, 0}, to{2, 0};
+  attrs_join(s, from);
+  attrs_data_write(s, from, false, rt(20));
+  attrs_finalize(s, from, to);
+  EXPECT_FALSE(s.sessions.count(from));
+  auto p = attrs_publish(s, to, "nfs", rt(30), "lt1");
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(0755u, p.attrs.identity->mode);
+  EXPECT_EQ(rt(20), *p.attrs.wtime);
 }

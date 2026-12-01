@@ -49,6 +49,14 @@
  * FSIO_MODEL_TAGS=1 gives the head object tags, which an S3 PUT sets and
  * tag writes change, and checks a publish keeps the tags it evaluated
  * (§3.5, C1);  unversioned.
+ * FSIO_MODEL_ATTRS=1 runs the attribute core (cls_rgw_fsio_attrs.h)
+ * beside the head protocol, with the attribute oracle's State as ghost
+ * state (src/test/fsio/fsio_attr_oracle.h):  writer joins, data writes
+ * (privileged, or not), publishes, the fenced finalize, S3 PUT, DELETE,
+ * tagging and the copy onto itself apply to both, each gateway may make
+ * one rgw_file change (a chmod setting S_ISUID, or a chown), and the
+ * head's attributes and every publish's must agree (§3.5, §4.6);  NFS
+ * publishes as "nfs", S3 as "s3";  unversioned.
  * FSIO_MODEL_SKIP_CHECK names one check of the core to skip
  * (cls_rgw_fsio_check), to show the model finds its absence.
  * FSIO_MODEL_MAX_DEPTH (200) bounds a path:  one that reaches it is a
@@ -75,7 +83,9 @@
  * a bound raised one step at a time, so the first violation found has the
  * shortest trace;  for STOP_AT_FIRST and skipped-check runs.
  * FSIO_MODEL_LIMIT (2,000,000) caps the states a run visits;  a run
- * that reaches it is a partial sample.  FSIO_MODEL_PROGRESS (100,000)
+ * that reaches it is a partial sample;  FSIO_MODEL_SECONDS, if set, caps
+ * its time the same way, for the search and the walks alike.
+ * FSIO_MODEL_PROGRESS (100,000)
  * prints a progress line every that many states.  FSIO_MODEL_PREFIX
  * names a vector, one action name per line as traces print them ('#',
  * blank and "=>" lines skipped):  the search takes those actions in
@@ -113,10 +123,12 @@
 #include "cls/rgw/cls_rgw_fsio.h"
 #include "common/split.h"
 #include "fsio_model_cluster.h"
+#include "fsio_attr_convert.h"
 
 namespace {
 
 namespace fsio = cls_rgw_fsio;
+namespace oa = ::fsio::oracle;
 using fid_t = cls_rgw_fsio_id;
 
 /* FSIO state is keyed by handle (design §2.7, Z4).  Each gateway here
@@ -301,6 +313,7 @@ struct Gw {
   std::optional<fid_t> step_drained;
   std::string step_tags;         // PUBLISH_READ:  the tags it evaluated (C1)
   uint8_t did_handoff = 0;       // 8j:  one failed publish handed off
+  uint8_t did_setattr = 0;       // FSIO_MODEL_ATTRS:  its rgw_file change
   uint8_t owe_head_hint = 0;     // PRESENCE_HINT_BEFORE_JOIN skipped:  to add
   uint8_t release_failed = 0;    // a release call failed:  keeps its hint (H1)
   std::string owe_ih_hint;       // PRESENCE_HINT_BEFORE_OCNT skipped:  to add
@@ -348,7 +361,7 @@ struct Gw {
     encode(lost_to, bl); encode(did_lose_rebind, bl); encode(did_lose_trunc, bl);
     encode((uint8_t)step, bl); encode(step_cs, bl); encode(step_r, bl);
     encode(step_born, bl); encode(step_drained, bl); encode(step_tags, bl);
-    encode(did_handoff, bl);
+    encode(did_handoff, bl); encode(did_setattr, bl);
     encode(owe_head_hint, bl); encode(owe_ih_hint, bl);
     encode(release_failed, bl);
     encode(pending, bl); encode(pending_writer, bl); encode(counted, bl);
@@ -393,6 +406,7 @@ struct Config {
   bool create = false;           // FSIO_MODEL_CREATE:  creation (§3.1, Z24)
   bool handoff = false;          // FSIO_MODEL_HANDOFF:  the hand-off (§4.2, 8j)
   bool discard = false;          // FSIO_MODEL_DISCARD:  a refused publish (§3.5, 8h)
+  bool attrs = false;            // FSIO_MODEL_ATTRS:  the attributes (§3.5, §4.6)
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
 
@@ -1158,6 +1172,15 @@ struct World {
   std::set<std::string> creates;                 // shadows a create made (Z24)
   bool suspended = false;                        // versioning suspended (§2.5a)
   uint64_t olh_epoch = 0, next_i = 2, next_epoch = 1;
+  /* FSIO_MODEL_ATTRS:  the attribute core's state, and the oracle's as
+   * ghost state;  a session is a shadow to the core, a number to the
+   * oracle, a fenced finalize's `to` taking its `from`'s;  a logical
+   * clock */
+  fsio::attr_state attrs;
+  oa::State oattrs;
+  std::map<fid_t, oa::SessionId> osession;
+  oa::SessionId next_osession = 1;
+  oa::Time clock = 0;
 
   /* a gateway passes a fresh nonce with every fsio_join, used only if
    * the call creates the header (§2.2, §3.1):  the next one is available, and taken
@@ -1217,6 +1240,20 @@ struct World {
     for (const auto& h : hints) h.encode(bl);
     encode(graced, bl); encode(suspended, bl); encode(creates, bl);
     encode(next_epoch, bl);
+    if (cfg.attrs) {
+      encode(attrs.head, bl); encode(attrs.object, bl);
+      encode(attrs.lineage_tag, bl); encode(attrs.replaced, bl);
+      encode(attrs.sessions, bl);
+      encode(fsio_attr::to_core(oattrs.head), bl); encode(oattrs.exists, bl);
+      encode(oattrs.lineage, bl); encode(oattrs.next_lineage, bl);
+      encode((uint32_t)oattrs.sessions.size(), bl);
+      for (const auto& [id, se] : oattrs.sessions) {
+	encode(id, bl); encode(se.replaced, bl);
+	encode(fsio_attr::to_core(se.view), bl);
+	encode(se.unpriv_written, bl); encode(se.last_write, bl);
+      }
+      encode(osession, bl); encode(next_osession, bl); encode(clock, bl);
+    }
     return bl.to_str();
   }
 
@@ -1361,6 +1398,137 @@ std::string ctag(const World& w, const std::string& s)
 std::string design_tags(const World& w, const std::string& s)
 {
   return !w.head.id_tag.empty() ? tok(w.head.tags) : ctag(w, s);
+}
+
+/* FSIO_MODEL_ATTRS:  the oracle's session for a shadow */
+oa::SessionId osid(World& w, const fid_t& cs)
+{
+  auto [i, added] = w.osession.try_emplace(cs, w.next_osession);
+  if (added) {
+    ++w.next_osession;
+  }
+  return i->second;
+}
+
+oa::Time tick(World& w)
+{
+  w.clock += 2;
+  return w.clock;
+}
+
+/* the head's attributes, the core's and the oracle's, agree */
+std::optional<std::string> attr_check(const World& w, const std::string& after)
+{
+  const auto got = fsio_attr::to_oracle(w.attrs.head);
+  if (got != w.oattrs.head || w.attrs.object != w.oattrs.exists) {
+    return fmt::format("attributes after {}:  the core's head {} (object "
+		       "{:d}), the oracle's {} (object {:d})", after,
+		       fsio_attr::show(got), w.attrs.object,
+		       fsio_attr::show(w.oattrs.head), w.oattrs.exists);
+  }
+  return std::nullopt;
+}
+
+/* a writer's join:  the session begins, if it is the first;  a join
+ * that created the name gave the created head its lineage tag (§3.1
+ * step 0) */
+void attr_join(World& w, const Gw& g, const fid_t& cs)
+{
+  if (!cfg.attrs) {
+    return;
+  }
+  if (w.head.hdr && w.head.hdr->created && !w.attrs.lineage_tag) {
+    fsio::attrs_create(w.attrs, fmt::format("l{}", w.next_tag++));
+  }
+  fsio::attrs_join(w.attrs, cs);
+  oa::apply(w.oattrs, oa::Join{osid(w, cs), (oa::HandleId)g.inc, true});
+}
+
+std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
+				      bool privileged)
+{
+  if (!cfg.attrs) {
+    return std::nullopt;
+  }
+  const auto now = tick(w);
+  fsio::attrs_data_write(w.attrs, cs, privileged, fsio_attr::rt(now));
+  oa::apply(w.oattrs, oa::DataWrite{osid(w, cs), (oa::HandleId)g.inc,
+				    privileged, now});
+  return attr_check(w, fmt::format("a write to {}", sname(cs)));
+}
+
+/* a publish of the session of `cs`:  what the core publishes must be
+ * what the oracle does (§3.5's "At the publish") */
+std::optional<std::string> attr_publish(World& w, const fid_t& cs)
+{
+  if (!cfg.attrs) {
+    return std::nullopt;
+  }
+  const auto s = sname(cs);
+  const auto sid = osid(w, cs);
+  if (!w.attrs.sessions.count(cs) || !w.oattrs.sessions.count(sid)) {
+    return fmt::format("{} published, no writer's join began its attribute "
+		       "session", s);
+  }
+  const auto now = tick(w);
+  const auto got = fsio::attrs_publish(w.attrs, cs, "nfs",
+				       fsio_attr::rt(now),
+				       fmt::format("l{}", w.next_tag++));
+  oa::Published want;
+  oa::apply(w.oattrs, oa::Publish{sid, "nfs", now}, &want);
+  const auto g = fsio_attr::to_oracle(got.attrs);
+  if (got.replaced != want.replaced || g != want.attrs) {
+    return fmt::format("attributes of {}'s publish:  the core's {} (replaced "
+		       "{:d}), the oracle's {} (replaced {:d})", s,
+		       fsio_attr::show(g), got.replaced,
+		       fsio_attr::show(want.attrs), want.replaced);
+  }
+  return attr_check(w, fmt::format("the publish of {}", s));
+}
+
+/* §3.7:  a fenced finalize's `to` continues the session of `from` */
+void attr_finalize(World& w, const fid_t& from, const fid_t& to)
+{
+  if (!cfg.attrs) {
+    return;
+  }
+  fsio::attrs_finalize(w.attrs, from, to);
+  const auto sid = osid(w, from);
+  w.osession[to] = sid;
+}
+
+/* another writer's write:  the core's supersede or removal first (§3.6),
+ * then the head as the oracle's "What the other writers do" leaves it,
+ * read by the op layer as the core's head */
+std::optional<std::string> attr_other(World& w, const oa::Event& e,
+				      bool supersede, bool new_content,
+				      bool removal, const char* what)
+{
+  if (!cfg.attrs) {
+    return std::nullopt;
+  }
+  if (supersede || removal) {
+    fsio::attrs_replace(w.attrs, removal);
+  }
+  oa::apply(w.oattrs, e);
+  if (!removal) {
+    w.attrs.head = fsio_attr::to_core(w.oattrs.head);
+    w.attrs.object = w.oattrs.exists;
+    if (new_content) {
+      w.attrs.lineage_tag = fmt::format("l{}", w.next_tag++);
+    }
+  }
+  return attr_check(w, what);
+}
+
+/* an S3 PUT's attributes, its tags the head's (FSIO_MODEL_TAGS) */
+oa::Attrs s3_request(const World& w, uint32_t uid, uint32_t mode)
+{
+  oa::Attrs a;
+  a.identity = oa::Identity{uid, uid, mode};
+  a.user_meta = {{"from", "s3"}};
+  a.tags = tok(w.head.tags);
+  return a;
 }
 
 void apply_remove_head(World& w, const cls_rgw_fsio_effects& fx)
@@ -1657,6 +1825,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    if (tok(w.head.tags) != want_tags) {
 	      return fmt::format("{} published with tags '{}', not '{}'", s,
 				 tok(w.head.tags), want_tags);
+	    }
+	    if (auto v = attr_publish(w, g.step_cs)) {
+	      return v;
 	    }
 	    g.step = PUBLISH_GC;
 	    g.step_r = in.r;
@@ -2081,6 +2252,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }
 	  w.took_nonce();
 	  apply_clones(w, fx, w.head_tok());   // its effects ran in the op
+	  attr_join(w, g, out.bound);
 	  if (lost) {
 	    return lose_join(g, in);
 	  }
@@ -2111,11 +2283,36 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}});
     }
   }
+  /* FSIO_MODEL_ATTRS:  one rgw_file change, privileged:  a chmod setting
+   * S_ISUID (the deliberate set, §3.5 unpriv_written), or a chown (its
+   * clear, §4.6) */
+  for (int k = 0; cfg.attrs && !g.did_setattr && w0.head.exists && k < 2;
+       ++k) {
+    acts.push_back({fmt::format("gw{} {}", glabel(g),
+				k ? "chown 0" : "chmod 4755"),
+	[gi, k](World& w) -> std::optional<std::string> {
+	  w.gws[gi].did_setattr = 1;
+	  oa::RgwFileChange c;
+	  c.privileged = true;
+	  c.now = tick(w);
+	  if (k) {
+	    c.uid = 0;
+	  } else {
+	    c.mode = 04755;
+	  }
+	  fsio::attrs_setattrs(w.attrs, fsio_attr::to_core(c), false,
+			       fsio_attr::rt(c.now));
+	  oa::apply(w.oattrs, c);
+	  return attr_check(w, "an rgw_file change");
+	}});
+  }
   for (size_t oi = 0; oi < g.opens.size(); ++oi) {
     const auto& o = g.opens[oi];
-    if (o.writer && !g.did_io) {
-      acts.push_back({fmt::format("gw{} write {}", glabel(g), o.storage),
-	  [gi, oi](World& w) -> std::optional<std::string> {
+    /* FSIO_MODEL_ATTRS:  the write by a caller without privilege, too */
+    for (int up = 0; o.writer && !g.did_io && up < (cfg.attrs ? 2 : 1); ++up) {
+      acts.push_back({fmt::format("gw{} write {}{}", glabel(g), o.storage,
+				  up ? " (unprivileged)" : ""),
+	  [gi, oi, up](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    g.did_io = 1;
 	    auto& o = g.opens[oi];
@@ -2142,7 +2339,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      ew = std::max(ew, end);
 	      g.owe_report = 1;
 	    }
-	    return std::nullopt;
+	    return attr_write(w, g, o.cs, !up);
 	  }});
     }
     if (cfg.sizes && o.writer && g.owe_report) {
@@ -3222,7 +3419,8 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	    /* a PUT replaces the tags, with tagging headers or without */
 	    w.head.tags = tok_bl(fmt::format("g{}", w.next_tag++));
 	  }
-	  return std::nullopt;
+	  return attr_other(w, oa::S3Put{"s3", s3_request(w, 2000, 0644),
+					 tick(w)}, true, true, false, "an S3 PUT");
 	}});
     /* §3.5, C1:  tag writes change only the head's tags attribute */
     if (cfg.tags && w0.head_real()) {
@@ -3230,14 +3428,16 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  [](World& w) -> std::optional<std::string> {
 	    --w.s3_budget;
 	    w.head.tags = tok_bl(fmt::format("g{}", w.next_tag++));
-	    return std::nullopt;
+	    return attr_other(w, oa::S3Tagging{tok(w.head.tags)}, false, false,
+			      false, "S3 tagging");
 	  }});
       if (w0.head.tags.length()) {
 	acts.push_back({"s3 delete-tagging",
 	    [](World& w) -> std::optional<std::string> {
 	      --w.s3_budget;
 	      w.head.tags.clear();
-	      return std::nullopt;
+	      return attr_other(w, oa::S3Tagging{}, false, false, false,
+				"an S3 tagging delete");
 	    }});
       }
     }
@@ -3261,7 +3461,9 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	    w.head.manifest = tok_bl(old);
 	    w.head.id_tag = fmt::format("t{}", w.next_tag++);
 	    w.head.tags = tags;
-	    return std::nullopt;
+	    return attr_other(w, oa::S3Copy{true, false, false, "s3", {}, {},
+					    tick(w)}, true, false, false,
+			      "an S3 copy onto itself");
 	  }});
     }
     if (w0.head_real()) {
@@ -3304,7 +3506,8 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  } else {
 	    w.head = cls_rgw_fsio_head{};
 	  }
-	  return std::nullopt;
+	  return attr_other(w, oa::S3Delete{tick(w)}, false, false, true,
+			    "an S3 DELETE");
 	}});
   }
 }
@@ -3431,6 +3634,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    w.ctags[ts] = t;
 	  }
 	  w.recloned[ts] = fs;
+	  attr_finalize(w, from, w.ex_to);
 	  w.ex = cfg.tags ? EX_FF_TAGS : EX_FF_PUBLISH;
 	  return std::nullopt;
 	}});
@@ -3505,7 +3709,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    return fmt::format("{} published with tags '{}', not '{}'", s,
 			       tok(w.head.tags), want_tags);
 	  }
-	  return std::nullopt;
+	  return attr_publish(w, w.ex_to);
 	}});
     return;
   }
@@ -4846,6 +5050,15 @@ struct Explorer {
   bool prefix_missed = false;
   std::chrono::steady_clock::time_point start =
     std::chrono::steady_clock::now();
+  /* FSIO_MODEL_SECONDS:  past it, a run stops as at the state limit */
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  bool timed_out = false;
+  bool out_of_time() {
+    if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+      timed_out = true;
+    }
+    return timed_out;
+  }
 
   void status(const std::string& lead = {}) const {
     using namespace std::chrono;
@@ -5134,6 +5347,7 @@ struct Explorer {
   uint64_t transitions = 0, revisits = 0, background_only = 0;
   Visit dfs(const World& w) {
     if (states >= limit) return {};
+    if (out_of_time()) return {};
     if (stop_at_first && !found.empty()) return {};
     if (path.size() >= max_depth) {
       report(fmt::format("path exceeds {} steps:  a cycle drawing new ids",
@@ -5301,6 +5515,14 @@ World initial(const std::string& roles, int s3_ops)
     w.head.exists = true;
     w.head.id_tag = "t0";
     w.head.manifest = tok_bl("C0");
+    if (cfg.attrs) {
+      /* C0 an S3 PUT's, setuid, so an unprivileged write has a bit to
+       * clear */
+      oa::apply(w.oattrs, oa::S3Put{"s3", s3_request(w, 1000, 04755), 0});
+      w.attrs.head = fsio_attr::to_core(w.oattrs.head);
+      w.attrs.object = true;
+      w.attrs.lineage_tag = "l0";
+    }
   }
   /* a role letter per handle;  "+" joins the next one to the previous
    * gateway, as its second FSIOObject on the head (Z4):  "w+r" is one
@@ -5345,6 +5567,9 @@ TEST(FSIOModel, Explore)
   x.commute_sample = env_int("FSIO_MODEL_COMMUTE_SAMPLE", 0);
   x.livelock = env_int("FSIO_MODEL_LIVELOCK", 1);
   x.dump = env_int("FSIO_MODEL_DUMP", 0);
+  if (auto s = env_int("FSIO_MODEL_SECONDS", 0); s > 0) {
+    x.deadline = x.start + std::chrono::seconds(s);
+  }
   if (std::getenv("FSIO_MODEL_CLUSTER") &&
       std::string(std::getenv("FSIO_MODEL_CLUSTER")) == "1") {
     if (env_int("FSIO_MODEL_WALKS", 0) <= 0 ||
@@ -5461,7 +5686,8 @@ TEST(FSIOModel, Explore)
     for (size_t k = 0; k < list.size(); ++k) {
       auto i = checks.find(list[k]);
       ASSERT_NE(i, checks.end()) << "unknown check " << list[k];
-      (k == 0 ? fsio::skipped_check : fsio::also_skipped_check) = i->second;
+      (k == 0 ? cls_rgw_fsio::skipped_check :
+       cls_rgw_fsio::also_skipped_check) = i->second;
     }
     std::cout << "skipping check " << c << "\n";
   }
@@ -5477,12 +5703,16 @@ TEST(FSIOModel, Explore)
   cfg.create = env_int("FSIO_MODEL_CREATE", 0) != 0;
   cfg.handoff = env_int("FSIO_MODEL_HANDOFF", 0) != 0;
   cfg.discard = env_int("FSIO_MODEL_DISCARD", 0) != 0;
+  cfg.attrs = env_int("FSIO_MODEL_ATTRS", 0) != 0;
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
     for (auto m : ceph::split(d, ",")) {
       cfg.dup.emplace(m);
     }
   }
   cfg.versioned = env_int("FSIO_MODEL_VERSIONED", 0);
+  ASSERT_FALSE(cfg.attrs && cfg.versioned)
+    << "FSIO_MODEL_ATTRS is unversioned:  the versioned attributes are "
+       "stage 3's";
   ASSERT_FALSE(cfg.handoff && cfg.versioned)
     << "FSIO_MODEL_HANDOFF is unversioned:  the versioned hand-off is the "
        "unit and harness tests'";
@@ -5528,6 +5758,7 @@ TEST(FSIOModel, Explore)
     for (uint64_t i = only >= 0 ? only : 0;
 	 i < (only >= 0 ? (uint64_t)only + 1 : (uint64_t)nw); ++i) {
       if (x.stop_at_first && !x.found.empty()) break;
+      if (x.out_of_time()) break;
       x.walk(w0, seed, i);
       /* the cluster tier's walks run at tens of states a second:  its
        * progress is by walks */
@@ -5536,6 +5767,10 @@ TEST(FSIOModel, Explore)
       }
     }
     x.status();
+    if (x.timed_out) {
+      std::cout << fmt::format("time limit reached after {} of {} walks\n",
+			       x.walks, nw);
+    }
     std::cout << fmt::format("{} states (sampled by {} walks, seed {}), {} end "
 			     "states, {} kinds of violation\n", x.states,
 			     x.walks, seed, x.ends, x.found.size());
@@ -5574,6 +5809,9 @@ TEST(FSIOModel, Explore)
   }
   if (x.states >= x.limit) {
     std::cout << "state limit reached:  the space was not exhausted\n";
+  }
+  if (x.timed_out) {
+    std::cout << "time limit reached:  the space was not exhausted\n";
   }
   std::cout << fmt::format("{} states{}, {} end states, {} kinds of "
 			   "violation\n", x.states,

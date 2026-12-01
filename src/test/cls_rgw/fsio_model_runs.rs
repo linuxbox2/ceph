@@ -11,7 +11,13 @@ edition = "2021"
 //! its longest run.  Each prints its summary as it ends;  its full
 //! output, traces included, goes to `<out>/<name>.log`.
 //!
-//!   fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N (8)] TIER...
+//!   fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N (8)]
+//!                      [--seconds S] TIER...
+//!
+//! --seconds caps each run's time (FSIO_MODEL_SECONDS);  a run that
+//! reaches it is a partial sample, as at the state limit.  The attribute
+//! runs (FSIO_MODEL_ATTRS) are in smoke, quick and sample, named
+//! *-attrs-*.
 //!
 //! Tiers:
 //!   smoke    small bounds over every configuration kind;  for every change
@@ -88,6 +94,9 @@ fn smoke() -> Vec<Run> {
         run("smoke-v-w+r", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "w+r"),
                              ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                              ("FSIO_MODEL_EXPIRER_CRASHES", "0")]),
+        /* §3.5, §4.6:  the attributes (FSIO_MODEL_ATTRS) */
+        run("smoke-attrs-w-s3", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1"),
+                                  ("FSIO_MODEL_ATTRS", "1")]),
     ]
 }
 
@@ -210,6 +219,17 @@ fn quick() -> Vec<Run> {
                                        ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_REOPEN", "1"),
                                        ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                                        ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
+    /* §3.5, §4.6:  the attributes (FSIO_MODEL_ATTRS, off elsewhere):  a
+     * removal, a PUT and a second removal under one session;  two
+     * sessions, one publish replacing the other's content;  creation */
+    v.push(run("quick-attrs-f-3", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "3"),
+                                    ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_RESENDS", "0")]));
+    v.push(run("quick-attrs-ww-1", &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+                                     ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_RESENDS", "0"),
+                                     ("FSIO_MODEL_ZOMBIES", "0")]));
+    v.push(run("quick-attrs-w-create", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
+                                         ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                         ("FSIO_MODEL_RESENDS", "0")]));
     v
 }
 
@@ -542,6 +562,15 @@ fn sample() -> Vec<Run> {
         ("sample-v-ww-create-marker", [v, &[("FSIO_MODEL_VSTART", "marker"),
                                             ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
                                             ("FSIO_MODEL_CREATE", "1")]].concat()),
+        /* §3.5, §4.6:  the attributes (FSIO_MODEL_ATTRS);  last, so the
+         * seeds before them stay as they were */
+        ("sample-attrs-ff-3", vec![("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "3"),
+                                   ("FSIO_MODEL_ATTRS", "1")]),
+        ("sample-attrs-wr-3-tags", vec![("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "3"),
+                                        ("FSIO_MODEL_TAGS", "1"), ("FSIO_MODEL_KEEP_TAIL", "1"),
+                                        ("FSIO_MODEL_ATTRS", "1")]),
+        ("sample-attrs-ww-create", vec![("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "2"),
+                                        ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1")]),
     ];
     configs
         .iter()
@@ -647,6 +676,7 @@ fn main() {
     let mut bin = PathBuf::from("build/bin/ceph_test_cls_rgw_fsio_model");
     let mut out = PathBuf::from("build/fsio-model-runs");
     let mut jobs = 8;               // a modest default;  --jobs N for more
+    let mut seconds: Option<u64> = None;
     let mut tiers = Vec::new();
     while !args.is_empty() {
         let a = args.remove(0);
@@ -654,11 +684,12 @@ fn main() {
             "--bin" => bin = PathBuf::from(args.remove(0)),
             "--out" => out = PathBuf::from(args.remove(0)),
             "--jobs" => jobs = args.remove(0).parse().expect("--jobs N"),
+            "--seconds" => seconds = Some(args.remove(0).parse().expect("--seconds S")),
             t => tiers.push(t.to_string()),
         }
     }
     if tiers.is_empty() {
-        eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N] \
+        eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N] [--seconds S] \
                    smoke|quick|vectors|skips|skips-search|sample|sample-skips|cluster ...");
         std::process::exit(2);
     }
@@ -712,6 +743,9 @@ fn main() {
                 ("FSIO_MODEL_LIMIT".into(), LIMIT.into()),
                 ("FSIO_MODEL_PROGRESS".into(), "1000000".into()),
             ];
+            if let Some(s) = seconds {
+                env.push(("FSIO_MODEL_SECONDS".into(), s.to_string()));
+            }
             env.extend(r.env.iter().cloned());
             let mut cmd = if r.sudo {
                 let mut c = Command::new("sudo");
@@ -744,7 +778,8 @@ fn main() {
             /* a vector whose steps no longer apply:  the model prints
              * "prefix step N ... is not available" */
             let stale = text.contains("is not available;  the actions are:");
-            let capped = states.map_or(false, |s| s.to_string() == LIMIT);
+            let capped = states.map_or(false, |s| s.to_string() == LIMIT) ||
+                text.contains("time limit reached");
             let found = kinds.map_or(false, |k| k > 0);
             let verdict = match (r.expect_violation, found, capped) {
                 (true, true, _) => "caught",

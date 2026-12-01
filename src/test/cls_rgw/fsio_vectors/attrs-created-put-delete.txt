@@ -1,0 +1,32 @@
+# attributes of S1.12's publish:  the core's acl.owner=nfs tags= ctime=10 wtime=4 delete_at=-1 (replaced 0), the oracle's uid=0 gid=0 mode=4755 acl.owner=nfs tags= ctime=10 wtime=4 delete_at=-1 (replaced 1)
+# Found by quick-attrs-w-create, 2026-12-01:  gw1 creates the name,
+# chmods it 4755, writes and closes, and dies publishing;  an S3 PUT
+# replaces the created head's content and an S3 DELETE removes the
+# PUT's;  the expirer's fenced finalize publishes the session.  The core
+# gave a created head and a removed one the same empty lineage tag, so
+# after the DELETE the session's parent was the head's tag again and it
+# published unreplaced, the tracking-only head's nothing.  A created
+# head now carries its creating join's tag and a removal leaves none,
+# which is never a parent (§3.1 step 0, §3.6).  Kept as a regression,
+# expected clean.
+# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=2 FSIO_MODEL_CREATE=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_RESENDS=0
+gw1 open-write
+gw1 ready S1.10
+gw1 chmod 4755
+gw1 write S1.10
+gw1 close-write S1.10
+gw1 publish-hint
+gw1 crash
+s3 put
+s3 delete-read
+s3 delete
+expirer grace 1
+expirer hint R1000
+expirer decide-finalize S1.10
+expirer crash
+expirer grace 100
+expirer decide-finalize S1.10
+expirer fenced-finalize S1.10
+expirer reclone S1.12
+expirer publish S1.12
+# => (clean;  was:  attributes of S1.12's publish, the core's unreplaced)

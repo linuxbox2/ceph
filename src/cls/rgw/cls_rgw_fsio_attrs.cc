@@ -113,6 +113,11 @@ bool needed(const attr_state& s, const std::string& key)
 
 } // anonymous namespace
 
+void attrs_create(attr_state& s, const std::string& lineage_tag)
+{
+  s.lineage_tag = lineage_tag;
+}
+
 void attrs_join(attr_state& s, const cls_rgw_fsio_id& cs)
 {
   auto [i, added] = s.sessions.try_emplace(cs);
@@ -150,14 +155,15 @@ void attrs_setattrs(attr_state& s, const cls_rgw_fsio_change& c,
   for (auto& [key, ra] : s.replaced) {
     if (key != s.lineage_tag || ra.replaced) {
       merge(ra.changes, c, creation);
+      ra.replaced = true;
     }
   }
 }
 
 void attrs_replace(attr_state& s, bool removal)
 {
-  if (needed(s, s.lineage_tag)) {
-    auto& ra = s.replaced[s.lineage_tag];
+  if (s.lineage_tag && needed(s, *s.lineage_tag)) {
+    auto& ra = s.replaced[*s.lineage_tag];
     if (!ra.replaced) {
       ra.parent_attrs = s.head;
     }
@@ -168,7 +174,7 @@ void attrs_replace(attr_state& s, bool removal)
   if (removal) {
     s.head = cls_rgw_fsio_attrs{};
     s.object = false;
-    s.lineage_tag.clear();
+    s.lineage_tag.reset();
   }
 }
 
@@ -179,9 +185,11 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
 {
   const auto sa = s.sessions.at(cs);
   const auto& key = sa.parent_lineage_tag;
-  auto ra = s.replaced.find(key);
+  auto ra = key ? s.replaced.find(*key) : s.replaced.end();
   attrs_published out;
-  out.replaced = key != s.lineage_tag ||
+  /* no tag is the same content as nothing:  a parent of none, or a head
+   * of none, is replaced */
+  out.replaced = !key || !s.lineage_tag || *key != *s.lineage_tag ||
     (ra != s.replaced.end() && ra->second.replaced);
 
   cls_rgw_fsio_attrs a;
@@ -224,10 +232,21 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
   s.head = a;
   s.object = true;
   s.lineage_tag = new_lineage_tag;
-  if (!needed(s, key)) {
-    s.replaced.erase(key);
+  if (key && !needed(s, *key)) {
+    s.replaced.erase(*key);
   }
   return out;
+}
+
+void attrs_finalize(attr_state& s, const cls_rgw_fsio_id& from,
+		    const cls_rgw_fsio_id& to)
+{
+  auto i = s.sessions.find(from);
+  if (i == s.sessions.end() || from == to) {
+    return;
+  }
+  s.sessions[to] = i->second;
+  s.sessions.erase(i);
 }
 
 void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs)
@@ -238,8 +257,8 @@ void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs)
   }
   const auto key = i->second.parent_lineage_tag;
   s.sessions.erase(i);
-  if (!needed(s, key)) {
-    s.replaced.erase(key);
+  if (key && !needed(s, *key)) {
+    s.replaced.erase(*key);
   }
 }
 
