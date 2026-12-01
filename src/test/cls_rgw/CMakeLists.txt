@@ -56,3 +56,15 @@ target_link_libraries(unittest_cls_rgw_fsio
   ${UNITTEST_LIBS})
 target_compile_definitions(unittest_cls_rgw_fsio PRIVATE
   CLS_RGW_FSIO_SKIP_CHECKS)
+
+# unittest_cls_rgw_fsio_attrs:  the attribute core against the oracle
+add_executable(unittest_cls_rgw_fsio_attrs
+  test_cls_rgw_fsio_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/test/fsio/fsio_attr_oracle.cc)
+target_include_directories(unittest_cls_rgw_fsio_attrs
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/test/fsio)
+add_ceph_unittest(unittest_cls_rgw_fsio_attrs)
+target_link_libraries(unittest_cls_rgw_fsio_attrs
+  ceph-common
+  ${UNITTEST_LIBS})
