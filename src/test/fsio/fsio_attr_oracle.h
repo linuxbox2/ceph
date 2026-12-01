@@ -1,0 +1,165 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
+// vim: ts=8 sw=2 smarttab
+
+/* The attribute oracle:  FSIO on RADOS's attribute tables (design §3.5,
+ * "At the publish", "What the other writers do", "By backend") as a
+ * function of what happened at one object key.
+ *
+ * It is the design's rule, stated apart from the code that implements
+ * it:  the CLS core and the driver keep incremental records (the
+ * attribute clone, replaced_attrs with parent_attrs, changes and the
+ * sticky replaced), while the oracle reads the history and applies the
+ * tables' rules to it directly, keeping no record of its own.  The
+ * model checkers compare the two:  the CLS checker (fsio_model.cc) and
+ * the live open2 checker.  It is the only code they share.
+ *
+ * So it depends on nothing either checker lacks:  no RGW types (the CLS
+ * checker links no RGW library), no CLS types (it must not mirror the
+ * core's records), no RADOS-only headers.  Its values are its own;  each
+ * checker converts its state into them.
+ *
+ * Scope:  RADOS, unversioned.  The versioned and nsfs events are added
+ * to Event as those stages are built. */
+
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace fsio::oracle {
+
+/* a time as the checker's clock assigns it, in ns;  the oracle only
+ * orders and copies times, so any strictly increasing clock serves */
+using Time = int64_t;
+
+/* an NFS identity:  RADOS stores it as the S3 Files POSIX metadata
+ * (design §4.6 Fields);  mode is the permission bits, S_ISUID, S_ISGID
+ * and S_ISVTX included, the file type not modelled */
+struct Identity {
+  uint32_t uid = 0;
+  uint32_t gid = 0;
+  uint32_t mode = 0;
+  bool operator==(const Identity&) const = default;
+};
+
+/* an ACL reduced to what the tables distinguish:  its owner and its
+ * grants, grantee to permission */
+struct Acl {
+  std::string owner;
+  std::map<std::string, std::string> grants;
+  bool operator==(const Acl&) const = default;
+};
+
+/* the ACL an S3 PUT by `owner` without ACL headers gets */
+Acl put_default_acl(const std::string& owner);
+
+/* one object's attributes, by the tables' classes */
+struct Attrs {
+  std::optional<Identity> identity;
+  /* the unix time fields */
+  std::optional<Time> mtime;
+  std::optional<Time> mtime_set;
+  bool mtime_server = false;		// the last explicit set was server-time
+  std::optional<Time> wtime;
+  std::optional<Time> publish_time;
+  std::optional<Time> ctime;
+  std::optional<Time> atime;
+  /* x-amz-meta-*, the NFS xattrs among them, the identity's keys
+   * excepted */
+  std::map<std::string, std::string> user_meta;
+  /* Content-Type and the generic headers */
+  std::map<std::string, std::string> sys_meta;
+  Acl acl;
+  std::string tags;			// a token:  the tag set as a whole
+  std::optional<Time> delete_at;
+  bool delete_at_temporary = false;	// set by a temporary restore
+  bool operator==(const Attrs&) const = default;
+};
+
+using SessionId = uint32_t;
+using HandleId = uint32_t;
+
+/* --- what happened at the object key, in order --- */
+
+/* a gateway's handle joins a write session, or reads */
+struct Join { SessionId session;  HandleId handle;  bool writer; };
+
+/* a data write in a session:  `privileged` as FSAL_RGW reports it */
+struct DataWrite {
+  SessionId session;  HandleId handle;  bool privileged;  Time now = 0;
+};
+
+/* an rgw_file attribute change, through any gateway:  the fields it sets
+ * (an absent optional leaves a field alone;  a user_meta value of
+ * nullopt removes the name) */
+struct RgwFileChange {
+  bool privileged = false;
+  bool creation = false;		// a create's attributes (§4.6)
+  std::optional<uint32_t> uid, gid, mode;
+  std::optional<Time> mtime_set;	// with `server_time`
+  bool server_time = false;
+  std::optional<Time> atime;
+  std::map<std::string, std::optional<std::string>> user_meta;
+  Time now = 0;
+};
+
+/* an S3 PUT, multipart completion or append:  new content */
+struct S3Put { std::string owner;  Attrs request;  Time now = 0; };
+
+/* a copy onto this key from another key (new content), or a self-copy
+ * (the content kept);  `replace` for the REPLACE directive, whose
+ * request names `request`'s identity only if `names_identity` */
+struct S3Copy {
+  bool self = false;
+  bool replace = false;
+  bool names_identity = false;
+  std::string owner;
+  Attrs source;				// the copy source's, for another key
+  Attrs request;
+  Time now = 0;
+};
+
+/* S3 tagging, ACL, Swift POST:  in place on the current object */
+struct S3Tagging { std::string tags; };
+struct S3PutAcl { Acl acl; };
+struct SwiftPost {
+  std::map<std::string, std::string> user_meta;	// replaces the set
+  std::map<std::string, std::string> sys_meta;
+  std::optional<Time> delete_at;
+};
+
+/* an S3 DELETE:  the object removed (unversioned) */
+struct S3Delete { Time now = 0; };
+
+/* a system rewriter:  lifecycle transition, rewrite, multisite refetch,
+ * cloud restore;  the content and lineage kept, the attributes kept, a
+ * temporary restore setting `delete_at` */
+struct Rewrite { std::optional<Time> temporary_delete_at; };
+
+/* a write session's publish, by `publisher` (the publishing identity) */
+struct Publish { SessionId session;  std::string publisher;  Time now = 0; };
+
+/* a write session ended with nothing published */
+struct Discard { SessionId session; };
+
+using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
+			   S3Tagging, S3PutAcl, SwiftPost, S3Delete, Rewrite,
+			   Publish, Discard>;
+using Log = std::vector<Event>;
+
+/* --- what must follow --- */
+
+/* the publish at log[at], which must be a Publish:  the attributes it
+ * produces, and whether the content counted as replaced */
+struct Published { Attrs attrs;  bool replaced = false; };
+Published publish(const Log& log, size_t at);
+
+/* the S3 object at the key after log[0..upto):  its attributes, or none
+ * when there is none (never created, or deleted) */
+std::optional<Attrs> object(const Log& log, size_t upto);
+
+} // namespace fsio::oracle
