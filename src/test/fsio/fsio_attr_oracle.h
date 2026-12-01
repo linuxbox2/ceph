@@ -2,16 +2,19 @@
 // vim: ts=8 sw=2 smarttab
 
 /* The attribute oracle:  FSIO on RADOS's attribute tables (design §3.5,
- * "At the publish", "What the other writers do", "By backend") as a
- * function of what happened at one object key.
+ * "At the publish", "What the other writers do", "By backend") as a fold
+ * over what happens at one object key.
  *
  * It is the design's rule, stated apart from the code that implements
- * it:  the CLS core and the driver keep incremental records (the
- * attribute clone, replaced_attrs with parent_attrs, changes and the
- * sticky replaced), while the oracle reads the history and applies the
- * tables' rules to it directly, keeping no record of its own.  The
- * model checkers compare the two:  the CLS checker (fsio_model.cc) and
- * the live open2 checker.  It is the only code they share.
+ * it.  The CLS core compacts what it keeps:  replaced-content records
+ * keyed by lineage tag and shared by the sessions with that parent,
+ * changes merged into per-attribute last values, parent_attrs refreshed
+ * at each supersede.  The oracle keeps none of that:  per open session,
+ * its own view of the replaced content, the head's attributes copied at
+ * the replacement with each later rgw_file change applied in order.  The
+ * model checkers compare the two:  the CLS checker (fsio_model.cc), which
+ * holds a State as ghost state in its World, and the live open2 checker.
+ * It is the only code they share.
  *
  * So it depends on nothing either checker lacks:  no RGW types (the CLS
  * checker links no RGW library), no CLS types (it must not mirror the
@@ -151,11 +154,42 @@ using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
 			   Publish, Discard>;
 using Log = std::vector<Event>;
 
-/* --- what must follow --- */
+/* --- the fold --- */
 
-/* the publish at log[at], which must be a Publish:  the attributes it
- * produces, and whether the content counted as replaced */
+/* an open write session as the oracle follows it:  replaced once some
+ * event gave the key content of another lineage, sticky;  then `view`,
+ * the head's attributes just before that event with every rgw_file
+ * change since applied in order */
+struct Session {
+  bool replaced = false;
+  Attrs view;
+  bool unpriv_written = false;
+  std::optional<Time> last_write;	// its last data write's
+  bool operator==(const Session&) const = default;
+};
+
+/* the key:  the head's attributes (an S3 object's, a created head's, or
+ * a tracking-only head's), whether an S3 object exists, its content's
+ * lineage (a number that changes whenever the content does), and the
+ * open write sessions */
+struct State {
+  bool exists = false;
+  Attrs head;
+  uint64_t lineage = 0;
+  uint64_t next_lineage = 1;
+  std::map<SessionId, Session> sessions;
+  bool operator==(const State&) const = default;
+};
+
+/* what a publish produces, and whether the content counted as replaced */
 struct Published { Attrs attrs;  bool replaced = false; };
+
+/* one event applied;  a Publish's result through `published` */
+void apply(State& s, const Event& e, Published* published = nullptr);
+
+/* --- over a history --- */
+
+/* the publish at log[at], which must be a Publish */
 Published publish(const Log& log, size_t at);
 
 /* the S3 object at the key after log[0..upto):  its attributes, or none
