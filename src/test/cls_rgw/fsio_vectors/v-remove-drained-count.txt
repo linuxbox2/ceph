@@ -1,0 +1,23 @@
+# leaked:  B1000,C0
+# Found by sample-v-wr-2, walk 91728 of seed 5, 2026-12-01:  a reader
+# holds I1's open count;  S3 rewrites I1 in place, its old content (C0,
+# the record B1000) deferred under the count;  the reader's close drains
+# the count and owes its GC send;  before the send, S3 removes I1.
+# remove_version removed the instance head whole whenever the count had
+# no holders, its deferred entries with it, so the send found nothing.
+# A drained count with deferred entries now keeps the head, removed,
+# until ocnt_forget (§2.5).  Kept as a regression, expected clean.
+# replay: walk
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=2
+gw2 read-olh-read
+gw2 count I1
+gw2 open-read I1
+s3 rewrite-version I1
+gw2 close-read C0
+gw2 uncount I1
+gw2 resend fsio_leave
+s3 delete-version I1
+gw1 read-olh-write
+gc C1
+gw2 ocnt-send I1
+# => (clean;  was:  leaked:  B1000,C0)

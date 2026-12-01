@@ -1635,9 +1635,20 @@ int remove_version(cls_rgw_fsio_instance_head& ih, const cls_rgw_fsio_id& r,
   if (!ih.exists || ih.id_tag.empty()) {
     return -ENOENT;
   }
-  if (!ih.ocnt || ih.ocnt->holders.empty()) {
+  if (!ih.ocnt || (ih.ocnt->holders.empty() && ih.ocnt->deferred.empty())) {
     out.keep_tail = false;
     ih = cls_rgw_fsio_instance_head{};
+    return 0;
+  }
+  if (ih.ocnt->holders.empty()) {
+    /* drained, its drainer's GC entries not yet sent:  the version goes
+     * and the caller collects its content, nobody holding it;  the count
+     * stays, its deferred entries with it, until ocnt_forget */
+    ih.ocnt->removed = true;
+    ih.id_tag.clear();
+    ih.tail_tag.clear();
+    ih.manifest.clear();
+    out.keep_tail = false;
     return 0;
   }
   cls_rgw_fsio_gen rec;

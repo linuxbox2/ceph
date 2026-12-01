@@ -1324,6 +1324,35 @@ TEST(cls_rgw_fsio_versioned, ocnt_add_to_a_removed_version_returns_gone)
   EXPECT_FALSE(absent.ocnt);
 }
 
+/* a count drained but not yet forgotten, its rewrite's old content
+ * deferred:  a removal before the drainer's send keeps the count and its
+ * deferred entries for that send (fsio_vectors/v-remove-drained-count.txt) */
+TEST(cls_rgw_fsio_versioned, remove_version_keeps_a_drained_count)
+{
+  auto ih = instance_head("C1");
+  ASSERT_EQ(0, fsio::ocnt_add(ih, GW1));
+  fsio::remove_out ro;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::rewrite_version(ih, cls_rgw_fsio_id{3000, 0}, false, ro, fx));
+  ASSERT_TRUE(ro.keep_tail);
+  fsio::ocnt_drain d;
+  ASSERT_EQ(0, fsio::ocnt_remove(ih, GW1, d));
+  ASSERT_TRUE(d.drained);                          // the send is owed
+  ASSERT_EQ(1u, ih.ocnt->deferred.size());
+  fx = {};
+  ASSERT_EQ(0, fsio::remove_version(ih, cls_rgw_fsio_id{3001, 0}, ro, fx));
+  EXPECT_FALSE(ro.keep_tail);                      // nobody holds the content
+  EXPECT_TRUE(fx.clones.empty());
+  EXPECT_TRUE(ih.exists);
+  EXPECT_TRUE(ih.id_tag.empty());
+  ASSERT_TRUE(ih.ocnt);
+  EXPECT_TRUE(ih.ocnt->removed);
+  ASSERT_EQ(1u, ih.ocnt->deferred.size());        // still there to send
+  fx = {};
+  ASSERT_EQ(0, fsio::ocnt_forget(ih, fx));
+  EXPECT_TRUE(fx.remove_head);
+}
+
 TEST(cls_rgw_fsio_versioned, remove_version_with_open_count_defers)
 {
   auto ih = instance_head("C1");
