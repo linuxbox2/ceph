@@ -17,6 +17,7 @@ install(TARGETS
 add_executable(ceph_test_cls_rgw_fsio_head
   test_cls_rgw_fsio_head.cc
   ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
   $<TARGET_OBJECTS:unit-main>)
 target_link_libraries(ceph_test_cls_rgw_fsio_head
   cls_rgw_client
@@ -37,9 +38,15 @@ add_executable(ceph_test_cls_rgw_fsio_model EXCLUDE_FROM_ALL
   fsio_model.cc
   ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc
   ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_head_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/rgw/rgw_unix_fields.cc
+  ${CMAKE_SOURCE_DIR}/src/rgw/rgw_acl_types.cc
+  ${CMAKE_SOURCE_DIR}/src/rgw/rgw_user_types.cc
   ${CMAKE_SOURCE_DIR}/src/test/fsio/fsio_attr_oracle.cc)
 target_include_directories(ceph_test_cls_rgw_fsio_model
-  PRIVATE ${CMAKE_SOURCE_DIR}/src/test/fsio)
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/test/fsio
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw/driver/rados
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw)
 target_link_libraries(ceph_test_cls_rgw_fsio_model
   cls_rgw_client
   librados
@@ -52,7 +59,8 @@ target_compile_definitions(ceph_test_cls_rgw_fsio_model PRIVATE
 
 add_executable(unittest_cls_rgw_fsio
   test_cls_rgw_fsio.cc
-  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc)
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc)
 add_ceph_unittest(unittest_cls_rgw_fsio)
 target_link_libraries(unittest_cls_rgw_fsio
   ceph-common
@@ -64,10 +72,17 @@ target_compile_definitions(unittest_cls_rgw_fsio PRIVATE
 # unittest_cls_rgw_fsio_attrs:  the attribute core against the oracle
 add_executable(unittest_cls_rgw_fsio_attrs
   test_cls_rgw_fsio_attrs.cc
+  test_cls_rgw_fsio_head_attrs.cc
   ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_head_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/rgw/rgw_unix_fields.cc
+  ${CMAKE_SOURCE_DIR}/src/rgw/rgw_acl_types.cc
+  ${CMAKE_SOURCE_DIR}/src/rgw/rgw_user_types.cc
   ${CMAKE_SOURCE_DIR}/src/test/fsio/fsio_attr_oracle.cc)
 target_include_directories(unittest_cls_rgw_fsio_attrs
-  PRIVATE ${CMAKE_SOURCE_DIR}/src/test/fsio)
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/test/fsio
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw/driver/rados
+  PRIVATE ${CMAKE_SOURCE_DIR}/src/rgw)
 add_ceph_unittest(unittest_cls_rgw_fsio_attrs)
 target_link_libraries(unittest_cls_rgw_fsio_attrs
   ceph-common

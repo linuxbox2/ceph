@@ -1,0 +1,27 @@
+# attributes of S1.13's publish:  the core's uid=1000 gid=1000 mode=755 acl.owner=nfs tags= ctime=8 wtime=2 delete_at=-1, the oracle's uid=1000 gid=1000 mode=4755 acl.owner=nfs tags= ctime=8 wtime=2 delete_at=-1 (replaced 1)
+# Found by smoke-attrs-w-s3, 2026-12-02, against an intermediate fix:
+# after the finalize a zombie's deliberate chmod 4755 clears the
+# session's unpriv_written (§3.5);  `from`'s shadow kept the flag and the
+# combined view set it again.  The one session is written to both
+# shadows.  Kept as a regression, expected clean.
+# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 write S1.12 (unprivileged)
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 partition
+gw1 resend fsio_leave
+s3 put
+expirer hint R1000
+gw1 publish S1.12
+expirer decide-finalize S1.12
+expirer crash
+expirer grace 100
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+gw1 chmod 4755
+gw1 crash
+expirer reclone S1.13
+expirer publish S1.13

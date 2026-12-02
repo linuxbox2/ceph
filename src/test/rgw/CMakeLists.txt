@@ -234,6 +234,13 @@ target_link_libraries(ceph_test_rgw_manifest
 endif()
 
 if(WITH_RADOSGW_RADOS)
+# unittest_rgw_unix_fields:  the stored formats of NFS attributes (FSIO
+# design §4.6), with no cluster
+add_executable(unittest_rgw_unix_fields test_rgw_unix_fields.cc)
+add_ceph_unittest(unittest_rgw_unix_fields)
+target_link_libraries(unittest_rgw_unix_fields test_rgw_a ${rgw_libs}
+  ${UNITTEST_LIBS})
+
 # unittest_rgw_fsio_geometry:  FSIO's chunk geometry, with no cluster
 add_executable(unittest_rgw_fsio_geometry test_rgw_fsio_geometry.cc)
 target_include_directories(unittest_rgw_fsio_geometry

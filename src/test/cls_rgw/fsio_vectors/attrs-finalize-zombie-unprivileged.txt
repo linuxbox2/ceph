@@ -1,0 +1,26 @@
+# attributes of S1.13's publish:  the core's uid=1000 gid=1000 mode=4755 acl.owner=nfs tags= ctime=8 wtime=-1 delete_at=-1, the oracle's uid=1000 gid=1000 mode=755 acl.owner=nfs tags= ctime=8 wtime=-1 delete_at=-1 (replaced 1)
+# Found by smoke-attrs-w-s3, 2026-12-02:  the zombie's write is
+# unprivileged;  its conditional clear set `from`'s unpriv_written after
+# the finalize had copied `from` into `to`, so the publish of the bytes
+# the reclone carried did not mask the mode.  While the record links
+# them, `from` and `to` are one session (§3.7):  attr_view() combines
+# them, a clear naming `from` applies to `to`.  Kept as a regression,
+# expected clean.
+# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
+gw1 open-write
+gw1 chmod 4755
+gw1 construct C0
+gw1 ready S1.12
+gw1 partition
+gw1 resend fsio_construct
+s3 put
+expirer decide-finalize S1.12
+expirer crash
+expirer grace 100
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+gw1 write S1.12 (unprivileged)
+gw1 close-write S1.12
+gw1 crash
+expirer reclone S1.13
+expirer publish S1.13

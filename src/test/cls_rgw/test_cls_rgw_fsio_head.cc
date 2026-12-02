@@ -69,13 +69,15 @@ protected:
     const auto head = MARKER + "_" + key;
     ObjectWriteOperation op;
     op.create(true);
-    buffer::list d, t, m;
+    buffer::list d, t, m, l;
     d.append("old");
     t.append("t0");
     m.append("C0");
+    l.append("l0");
     op.write_full(d);
     op.setxattr("user.rgw.idtag", t);
     op.setxattr("user.rgw.manifest", m);
+    op.setxattr("user.rgw.tail_tag", l);	// RGW's write sets one
     EXPECT_EQ(0, ioctx.operate(head, &op));
     return head;
   }
@@ -198,7 +200,7 @@ protected:
   }
   /* the publish in the head write's op, RGW's writes after it */
   int publish(const std::string& head, const cls_rgw_fsio_id& s, uint64_t r,
-	      cls_rgw_fsio_replace_ret& ret, const std::string& tags = {},
+	      cls_rgw_fsio_replace_ret& ret,
 	      std::optional<std::string> expected = std::nullopt) {
     ObjectWriteOperation op;
     buffer::list out, t, m;
@@ -206,7 +208,6 @@ protected:
     auto in = replace(fsio::replace_mode::PUBLISH, r);
     in.caller = GW1;
     in.shadow = s;
-    in.tags.append(tags);
     if (expected) {
       in.expected_tags.emplace().append(*expected);
     }
@@ -329,7 +330,7 @@ TEST_F(FsioHead, KeepTailSupersedeRecordsNoManifest)
   auto it = g.cbegin();
   decode(rec, it);
   EXPECT_EQ(0u, rec.manifest.length());
-  EXPECT_EQ("t0", rec.gc_tag);
+  EXPECT_EQ("l0", rec.gc_tag) << "the tail tag, as CloneRecordsTheTailTag";
 }
 
 /* a DELETE with a reader open:  a tracking-only head, no ID tag or
@@ -707,8 +708,8 @@ TEST_F(FsioHead, UnversionedPublishWithReader)
   EXPECT_EQ("old", read(leaf(key, 1005), io));
 }
 
-/* §3.5, Y18, Z15:  a publish keeps the committed head's tags;  onto a
- * tracking-only head it sets the tags the publisher passes */
+/* §3.5, C1, A.1:  a publish keeps the head's tags, its content
+ * unreplaced;  after a DELETE the deleted object's */
 TEST_F(FsioHead, PublishKeepsTags)
 {
   {
@@ -719,7 +720,7 @@ TEST_F(FsioHead, PublishKeepsTags)
     ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-tagging", tg));
     const auto s = write_and_close(head);
     cls_rgw_fsio_replace_ret ret;
-    ASSERT_EQ(0, publish(head, s, 1010, ret, "ignored"));
+    ASSERT_EQ(0, publish(head, s, 1010, ret));
     std::string v;
     ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-tagging", &v));
     EXPECT_EQ("tagA", v);
@@ -727,6 +728,9 @@ TEST_F(FsioHead, PublishKeepsTags)
   {
     std::string key;
     const auto head = make_head(key);
+    buffer::list tg;
+    tg.append("tagA");
+    ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-tagging", tg));
     const auto s = write_and_close(head);
     ObjectWriteOperation op;
     buffer::list out;
@@ -736,11 +740,12 @@ TEST_F(FsioHead, PublishKeepsTags)
     cls_rgw_fsio_replace_head(op, in, &out, &rval);
     ASSERT_EQ(0, ioctx.operate(head, &op, OPERATION_RETURNVEC));
     ASSERT_EQ(-ENODATA, getxattr(head, "user.rgw.idtag"));   // tracking-only
+    ASSERT_EQ(-ENODATA, getxattr(head, "user.rgw.x-amz-tagging"));
     cls_rgw_fsio_replace_ret ret;
-    ASSERT_EQ(0, publish(head, s, 1012, ret, "tagB"));
+    ASSERT_EQ(0, publish(head, s, 1012, ret));
     std::string v;
     ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-tagging", &v));
-    EXPECT_EQ("tagB", v);
+    EXPECT_EQ("tagA", v) << "the deleted object's";
   }
 }
 
@@ -759,14 +764,14 @@ TEST_F(FsioHead, PublishComparesTags)
     std::string hdr0;
     ASSERT_LE(0, getxattr(head, HDR, &hdr0));
     cls_rgw_fsio_replace_ret ret;
-    EXPECT_EQ(-ECANCELED, publish(head, s, 1020, ret, "tagC", "tagB"));
+    EXPECT_EQ(-ECANCELED, publish(head, s, 1020, ret, "tagB"));
     std::string v;
     ASSERT_LE(0, getxattr(head, "user.rgw.idtag", &v));
     EXPECT_EQ("t0", v) << "RGW's writes landed";
     std::string hdr1;
     ASSERT_LE(0, getxattr(head, HDR, &hdr1));
     EXPECT_EQ(hdr0, hdr1);
-    ASSERT_EQ(0, publish(head, s, 1020, ret, "tagC", "tagA"));
+    ASSERT_EQ(0, publish(head, s, 1020, ret, "tagA"));
     ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-tagging", &v));
     EXPECT_EQ("tagA", v);
   }
@@ -775,12 +780,15 @@ TEST_F(FsioHead, PublishComparesTags)
     const auto head = make_head(key);
     const auto s = write_and_close(head);
     cls_rgw_fsio_replace_ret ret;
-    ASSERT_EQ(0, publish(head, s, 1021, ret, "tagC", ""));
+    ASSERT_EQ(0, publish(head, s, 1021, ret, ""));
     EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.x-amz-tagging"));
   }
   {
-    std::string key;                   // tracking-only:  the passed tags
+    std::string key;                   // deleted:  the deleted object's
     const auto head = make_head(key);
+    buffer::list tg;
+    tg.append("tagA");
+    ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-tagging", tg));
     const auto s = write_and_close(head);
     ObjectWriteOperation op;
     buffer::list out;
@@ -790,11 +798,11 @@ TEST_F(FsioHead, PublishComparesTags)
     cls_rgw_fsio_replace_head(op, in, &out, &rval);
     ASSERT_EQ(0, ioctx.operate(head, &op, OPERATION_RETURNVEC));
     cls_rgw_fsio_replace_ret ret;
-    EXPECT_EQ(-ECANCELED, publish(head, s, 1023, ret, "tagB", ""));
-    ASSERT_EQ(0, publish(head, s, 1023, ret, "tagB", "tagB"));
+    EXPECT_EQ(-ECANCELED, publish(head, s, 1023, ret, ""));
+    ASSERT_EQ(0, publish(head, s, 1023, ret, "tagA"));
     std::string v;
     ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-tagging", &v));
-    EXPECT_EQ("tagB", v);
+    EXPECT_EQ("tagA", v);
   }
 }
 
@@ -1186,4 +1194,64 @@ TEST_F(FsioHead, OcntAddOnAGoneVersionReturnsHeld)
   uint64_t size;
   time_t mtime;
   EXPECT_EQ(-ENOENT, ioctx.stat(absent, &size, &mtime));
+}
+
+/* §3.9:  fsio_setattrs in the head op, the op's mtime the OSD's:  the
+ * change stored as the S3 Files POSIX metadata, the first-setattr wtime,
+ * the new ID tag, the replication trace gone;  a mtime not above the
+ * head's fails with CLS_RGW_ERR_FSIO_MTIME, its reply the head's mtime
+ * (a failed write returning its output), and changes nothing */
+TEST_F(FsioHead, SetattrsStoresTheChangeAndEnforcesTheMtime)
+{
+  std::string key;
+  const auto head = make_head(key);
+  buffer::list tr;
+  tr.append("zone-a");
+  ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.replication-trace", tr));
+  uint64_t size = 0;
+  struct timespec cur;
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  const auto head_mtime = ceph::real_clock::from_timespec(cur);
+  auto send = [&](ceph::real_time mtime, const std::string& guard,
+		  cls_rgw_fsio_setattrs_ret* ret) {
+    cls_rgw_fsio_setattrs_op in;
+    in.expected_id_tag = guard;
+    in.id_tag = "t1";
+    in.change.mode = 0100600;
+    in.change.uid = 1000;
+    in.mtime = mtime;
+    buffer::list inbl, out;
+    encode(in, inbl);
+    int rval = 0;
+    ObjectWriteOperation op;
+    auto ts = ceph::real_clock::to_timespec(mtime);
+    op.mtime2(&ts);
+    op.exec(cls::rgw::method::fsio_setattrs, inbl, &out, &rval);
+    int r = ioctx.operate(head, &op, OPERATION_RETURNVEC);
+    if (ret && out.length()) {
+      auto it = out.cbegin();
+      decode(*ret, it);
+    }
+    return r;
+  };
+  EXPECT_EQ(-ECANCELED, send(head_mtime + std::chrono::seconds(1), "t-stale",
+			     nullptr));
+  cls_rgw_fsio_setattrs_ret ret;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_MTIME, send(head_mtime, "t0", &ret));
+  EXPECT_EQ(head_mtime, ret.mtime) << "the reply of a failed write";
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.x-amz-meta-file-permissions"));
+  ASSERT_EQ(0, send(ret.mtime + std::chrono::nanoseconds(1), "t0", nullptr));
+  std::string v;
+  ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-meta-file-permissions", &v));
+  EXPECT_EQ("0100600", v);
+  ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-meta-file-owner", &v));
+  EXPECT_EQ("1000", v);
+  EXPECT_LE(0, getxattr(head, "user.rgw.unix.wtime")) << "first-setattr wtime";
+  EXPECT_LE(0, getxattr(head, "user.rgw.unix.ctime"));
+  ASSERT_LE(0, getxattr(head, "user.rgw.idtag", &v));
+  EXPECT_EQ("t1", v);
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.replication-trace"));
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  EXPECT_EQ(head_mtime + std::chrono::nanoseconds(1),
+	    ceph::real_clock::from_timespec(cur));
 }

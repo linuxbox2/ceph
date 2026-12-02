@@ -24,6 +24,9 @@
 #include "rgw_bucket.h"
 #include "rgw_zone.h"
 #include "rgw_file_int.h"
+
+static_assert(rgw::unix_fields::ATTR_UNIX1 == RGW_ATTR_UNIX1);
+static_assert(rgw::unix_fields::META_PREFIX == RGW_ATTR_META_PREFIX);
 #include "rgw_lib_frontend.h"
 #include "rgw_perf_counters.h"
 #include "common/errno.h"
@@ -298,12 +301,14 @@ namespace rgw {
 	&dp, rgw_bucket(user->get_tenant(), parent->bucket_name()),
 	&sal_bucket, null_yield);
       if (rc == 0) {
-	auto sal_object = sal_bucket->get_object(rgw_obj_key(obj_path));
+	auto* fd = sal_bucket->fsio();
 	struct stat st;
 	rgw::sal::Attrs attrs;
+	rgw::sal::FSIOView view;
 	memset(&st, 0, sizeof(st));
 
-	rc = sal_object->stat_fsio_view(&dp, &st, &attrs, 0);
+	rc = fd ? fd->stat_view(&dp, rgw_obj_key(obj_path), &st, &attrs,
+				&view, 0) : -ENOTSUP;
 	if (rc == 0) {
 	  /* st_mode carries the type, so one call disambiguates what
 	   * the fallback needs two round trips for */
@@ -319,8 +324,15 @@ namespace rgw {
 	  if (get<0>(fhr)) {
 	    RGWFileHandle* rgw_fh = get<0>(fhr);
 	    lock_guard guard(rgw_fh->mtx);
-	    rgw_fh->set_size(st.st_size);
-	    rgw_fh->set_times(st.st_mtim);
+	    if (view.valid) {
+	      /* §4.6:  the driver's identity and times, from the fields;
+	       * UNIX1 is the driver's to read */
+	      rgw_fh->set_fsio_stat(st, view);
+	      attrs.erase(RGW_ATTR_UNIX1);
+	    } else {
+	      rgw_fh->set_size(st.st_size);
+	      rgw_fh->set_times(st.st_mtim);
+	    }
 
 	    auto find_attr = [&attrs](const char* k) -> buffer::list* {
 	      auto it = attrs.find(k);
@@ -1150,6 +1162,77 @@ namespace rgw {
     return rgw_fh->stat(st);
   } /* RGWLibFS::getattr */
 
+  int RGWLibFS::fsio_change(RGWFileHandle* rgw_fh,
+			    const rgw::sal::FSIOAttrSet& set,
+			    const std::set<std::string>& remove,
+			    uint32_t flags, unique_lock& guard)
+  {
+    auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type);
+    if (! f) {
+      return -ENOTSUP;
+    }
+    const DoutPrefix dp(cct, dout_subsys, "rgw fsio_change: ");
+    std::unique_ptr<rgw::sal::Bucket> sal_bucket;
+    int rc = g_rgwlib->get_driver()->load_bucket(
+      &dp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()),
+      &sal_bucket, null_yield);
+    if (rc < 0) {
+      return rc;
+    }
+    auto* fd = sal_bucket->fsio();
+    if (! fd) {
+      return -ENOTSUP;
+    }
+    const rgw_obj_key key(rgw_fh->relative_object_name());
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    /* a handle no lookup gave a view (a create's, an open's):  its view
+     * as of now, once */
+    const bool empty = ! set.uid && ! set.gid && ! set.mode && ! set.mtime &&
+      ! set.atime && set.xattrs.empty() && remove.empty();
+    if (! empty && ! f->fsio_view.valid) {
+      rgw::sal::FSIOView view;
+      if (fd->stat_view(&dp, key, &st, nullptr, &view, 0) == 0 &&
+	  view.valid) {
+	f->fsio_view = view;
+      }
+      memset(&st, 0, sizeof(st));
+    }
+    rc = f->fsio_hdl ?
+      f->fsio_hdl->fsetattrs(&dp, set, remove, nullptr, f->fsio_view, &st,
+			     nullptr, flags) :
+      fd->setattrs(&dp, key, set, remove, nullptr, f->fsio_view, &st, nullptr,
+		   flags);
+    if (rc == -ENOTSUP && f->fsio_hdl) {
+      rc = fd->setattrs(&dp, key, set, remove, nullptr, f->fsio_view, &st,
+			nullptr, flags);
+    }
+    if (rc == -ECANCELED) {
+      /* §3.9 step 2, A.3:  the handle's view is stale, and so are the
+       * attributes ganesha checked this change against:  refresh, up-call,
+       * and have the client resend */
+      rgw::sal::FSIOView view;
+      memset(&st, 0, sizeof(st));
+      if (fd->stat_view(&dp, key, &st, nullptr, &view, 0) == 0 &&
+	  view.valid) {
+	rgw_fh->set_fsio_stat(st, view);
+      }
+      guard.unlock();
+      rgw_fh->invalidate();
+      return -EAGAIN;
+    }
+    if (rc == -ERR_FSIO_BUSY) {
+      return -EAGAIN;			// a rename, or the mtime still racing
+    }
+    if (rc == -ENOENT) {
+      return -ESTALE;			// §3.9 step 4, by handle
+    }
+    if (rc == 0 && f->fsio_view.valid) {
+      rgw_fh->set_fsio_stat(st, f->fsio_view);	// the post-change stat
+    }
+    return rc;
+  }
+
   int RGWLibFS::setattr(RGWFileHandle* rgw_fh, struct stat* st, uint32_t mask,
 			uint32_t flags)
   {
@@ -1170,7 +1253,7 @@ namespace rgw {
       truncated = true;
     }
 
-    lock_guard guard(rgw_fh->mtx);
+    unique_lock guard(rgw_fh->mtx);
 
     switch(rgw_fh->fh.fh_type) {
     case RGW_FS_TYPE_FILE:
@@ -1189,8 +1272,44 @@ namespace rgw {
 
     rgw_fh->create_stat(st, mask);
 
-    /* if FSIO handle is active, write attrs to the shadow */
+    /* §3.9:  an FSIO-served file's change goes to the object in place,
+     * open or not;  a size alone is the truncate's, done above */
     auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type);
+    const uint32_t attr_mask = mask & ~(RGW_SETATTR_SIZE | RGW_SETATTR_CTIME);
+    if (f && rgw_fh->is_file() && attr_mask) {
+      rgw::sal::FSIOAttrSet change;
+      if (mask & RGW_SETATTR_UID) {
+	change.uid = st->st_uid;
+      }
+      if (mask & RGW_SETATTR_GID) {
+	change.gid = st->st_gid;
+      }
+      if (mask & RGW_SETATTR_MODE) {
+	change.mode = st->st_mode | S_IFREG;	// as create_stat() ORs it
+	if ((st->st_mode & (S_ISUID | S_ISGID)) && f->fsio_hdl) {
+	  f->fsio_hdl->arm_setid_clear();	// §4.6:  re-armed
+	}
+      }
+      if (mask & RGW_SETATTR_MTIME) {
+	change.mtime = real_clock::from_timespec(st->st_mtim);
+      }
+      if (mask & RGW_SETATTR_ATIME) {
+	change.atime = real_clock::from_timespec(st->st_atim);
+      }
+      rc = fsio_change(rgw_fh, change, {}, 0, guard);
+      if (rc != -ENOTSUP) {
+	return rc;
+      }
+    } else if (f && rgw_fh->is_file()) {
+      /* C4:  an empty change sends nothing;  a driver that keeps its own
+       * path (-ENOTSUP) takes it below */
+      rc = fsio_change(rgw_fh, {}, {}, 0, guard);
+      if (rc != -ENOTSUP) {
+	return rc;
+      }
+    }
+
+    /* if FSIO handle is active, write attrs to the shadow */
     if (f && f->fsio_hdl) {
       rgw_fh->encode_attrs(ux_key, ux_attrs);
       rgw::sal::Attrs attrs;
@@ -1512,8 +1631,44 @@ namespace rgw {
       return -EINVAL;
     }
 
-    /* if FSIO handle is active, write xattrs to shadow */
     auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type);
+    /* §3.9:  an FSIO-served file's xattrs, in place through the driver;
+     * the S3 Files identity names reserved (§4.6) */
+    if (f && rgw_fh->is_file()) {
+      rgw::sal::FSIOAttrSet change;
+      std::set<std::string> remove;
+      bool skipped = false;
+      for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
+	auto& xattr = attrs->xattrs[ix];
+	if (!(xattr.key.len > 0)) {
+	  continue;
+	}
+	if (exposed_attr_key(xattr.key) ||
+	    rgw::unix_fields::reserved_meta_name(
+	      std::string_view{xattr.key.val, xattr.key.len})) {
+	  skipped = true;
+	  continue;
+	}
+	string k = prefix_xattr_keystr(xattr.key);
+	if (is_internal_meta_key(k)) {
+	  skipped = true;
+	  continue;
+	}
+	buffer::list bl;
+	bl.append(xattr.val.val, xattr.val.len);
+	change.xattrs[k] = std::move(bl);
+      }
+      if (change.xattrs.empty()) {
+	return skipped ? 0 : -EINVAL;
+      }
+      unique_lock guard(rgw_fh->mtx);
+      int rc = fsio_change(rgw_fh, change, remove, 0, guard);
+      if (rc != -ENOTSUP) {
+	return rc;
+      }
+    }
+
+    /* if FSIO handle is active, write xattrs to shadow */
     if (f && f->fsio_hdl) {
       const DoutPrefix xdp(cct, dout_subsys, "rgw setxattrs: ");
       for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
@@ -1588,8 +1743,41 @@ namespace rgw {
       return -EINVAL;
     }
 
-    /* if FSIO handle is active, remove xattrs from shadow */
     auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type);
+    /* §3.9:  an FSIO-served file's xattrs, removed in place */
+    if (f && rgw_fh->is_file()) {
+      rgw::sal::FSIOAttrSet change;
+      std::set<std::string> remove;
+      bool skipped = false;
+      for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
+	auto& xattr = attrs->xattrs[ix];
+	if (!(xattr.key.len > 0)) {
+	  continue;
+	}
+	if (exposed_attr_key(xattr.key) ||
+	    rgw::unix_fields::reserved_meta_name(
+	      std::string_view{xattr.key.val, xattr.key.len})) {
+	  skipped = true;
+	  continue;
+	}
+	string k = prefix_xattr_keystr(xattr.key);
+	if (is_internal_meta_key(k)) {
+	  skipped = true;
+	  continue;
+	}
+	remove.insert(std::move(k));
+      }
+      if (remove.empty()) {
+	return skipped ? 0 : -EINVAL;
+      }
+      unique_lock guard(rgw_fh->mtx);
+      int rc = fsio_change(rgw_fh, change, remove, 0, guard);
+      if (rc != -ENOTSUP) {
+	return rc;
+      }
+    }
+
+    /* if FSIO handle is active, remove xattrs from shadow */
     if (f && f->fsio_hdl) {
       const DoutPrefix xdp(cct, dout_subsys, "rgw rmxattrs: ");
       for (uint32_t ix = 0; ix < attrs->xattr_cnt; ++ix) {
@@ -2398,6 +2586,7 @@ namespace rgw {
         rgw::sal::Attrs iattrs;
         struct timespec cts[2];
         sal::Object::FSIOCreateSpec spec;
+        rgw::sal::FSIOAttrSet cset;
         sal::Object::FSIOCreateSpec* specp = nullptr;
         if (args && args->attr_mask) {
           encode_attrs(ux_key, ux_attrs);
@@ -2414,11 +2603,49 @@ namespace rgw {
               ? args->attrs->st_mtim : timespec{0, UTIME_OMIT};
             spec.times = cts;
           }
+          /* A.1, §7:  the same, as a change a driver applies in the call
+           * that creates the name */
+          const uint32_t m = args->attr_mask;
+          if (m & RGW_SETATTR_UID) {
+            cset.uid = args->attrs->st_uid;
+          }
+          if (m & RGW_SETATTR_GID) {
+            cset.gid = args->attrs->st_gid;
+          }
+          if (m & RGW_SETATTR_MODE) {
+            cset.mode = args->attrs->st_mode | S_IFREG;
+          }
+          if (m & RGW_SETATTR_MTIME) {
+            cset.mtime = real_clock::from_timespec(args->attrs->st_mtim);
+          }
+          if (m & RGW_SETATTR_ATIME) {
+            cset.atime = real_clock::from_timespec(args->attrs->st_atim);
+          }
+          spec.set = &cset;
           specp = &spec;
         }
+        auto* fd = fo->sal_bucket->fsio();
+        /* a create with no attributes of its own:  the handle's identity,
+         * which a close used to write after it, with the name instead --
+         * for a driver that takes changes in place (A.1, §7) */
+        if (! specp && fd) {
+          rgw::sal::FSIOView probe;
+          if (fd->setattrs(&dp, fo->sal_object->get_key(), {}, {}, nullptr,
+                           probe, nullptr, nullptr, 0) == 0) {
+            cset.uid = state.owner_uid;
+            cset.gid = state.owner_gid;
+            if (state.unix_mode) {
+              cset.mode = state.unix_mode | S_IFREG;
+            }
+            spec.set = &cset;
+            specp = &spec;
+          }
+        }
         const rgw_owner writer = fs->fsio_writer();
-        auto f_result = fo->sal_object->get_fsio_handle(&dp, hopen_flags,
-							specp, &writer);
+        auto f_result = fd ?
+          fd->open(&dp, fo->sal_object->get_key(), hopen_flags, specp,
+                   &writer) :
+          rgw::sal::Object::FSIOResult{-ENOTSUP, nullptr};
         created = true;
         if (!get<0>(f_result)) {
           f->sal_bucket = std::move(fo->sal_bucket);
@@ -2445,7 +2672,7 @@ namespace rgw {
         }
       }
 
-      /* O_TRUNC is consumed by get_fsio_handle only when the shadow is
+      /* O_TRUNC is consumed by FSIODriver::open() only when the shadow is
        * acquired here;  on a handle which already existed it has to be
        * applied in place, so that clients rendezvoused on the shadow
        * follow the truncation */
@@ -2674,6 +2901,10 @@ namespace rgw {
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw write_unix_attrs: ");
 
+    /* §3.9:  the publish that follows changes the head;  the handle's
+     * view is read again at its next change */
+    f->fsio_view.valid = false;
+
     struct stat shadow_st;
     if (f->fsio_hdl->fstat(&shadow_st, 0) == 0) {
       state.size = shadow_st.st_size;
@@ -2682,6 +2913,12 @@ namespace rgw {
 #else
       state.mtime = shadow_st.st_mtim;
 #endif
+    }
+
+    /* §7, A.1:  a driver that takes changes in place keeps no unix
+     * attributes in the session;  they are on the object already */
+    if (fsio_in_place(&dp)) {
+      return;
     }
 
     ceph::buffer::list ux_key, ux_attrs;
@@ -2697,6 +2934,21 @@ namespace rgw {
 		    object_name(), rc);
     }
   } /* RGWFileHandle::write_unix_attrs */
+
+  /* §7, A.1:  whether this file's driver takes attribute changes in
+   * place (FSIODriver::setattrs()):  an empty change returns 0 there,
+   * -ENOTSUP from a driver keeping its own path */
+  bool RGWFileHandle::fsio_in_place(const DoutPrefixProvider* dpp)
+  {
+    file* f = get_if<file>(&variant_type);
+    if (! f || ! f->sal_bucket) {
+      return false;
+    }
+    auto* fd = f->sal_bucket->fsio();
+    rgw::sal::FSIOView guard;
+    return fd && fd->setattrs(dpp, rgw_obj_key(relative_object_name()), {},
+			      {}, nullptr, guard, nullptr, nullptr, 0) == 0;
+  }
 
   /* mtx must be held */
   void RGWFileHandle::discard_shadow()
@@ -3201,7 +3453,9 @@ namespace rgw {
         return -EBADF;
       }
 
-      int rc = hdl->pwritev(iov, iov_cnt, offset, bytes_written, flags);
+      const uint32_t wflags = flags | ((ctx && ! ctx->privileged) ?
+        sal::Object::FSIOObject::PWRITE_FLAG_UNPRIVILEGED : 0);
+      int rc = hdl->pwritev(iov, iov_cnt, offset, bytes_written, wflags);
       if ((rc == -EBADF) && open->global) {
         lock_guard guard(mtx);
         if (open->gen != gen) {
@@ -3308,6 +3562,7 @@ namespace rgw {
         set_size(size);
         if (! open && (f->write_opens == 0)) {
           /* readers may be attached, but no writer will publish this */
+          f->fsio_view.valid = false;	// §3.9:  the publish moves the head
           rc = f->fsio_hdl->end_write(
             &dp, rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE);
         }

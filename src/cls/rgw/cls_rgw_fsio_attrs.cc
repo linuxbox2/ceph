@@ -40,18 +40,13 @@ ceph::real_time later_than(const std::optional<ceph::real_time>& prev,
 void apply(cls_rgw_fsio_attrs& a, const cls_rgw_fsio_change& c,
 	   bool creation)
 {
-  if (c.uid || c.gid || c.mode) {
-    auto id = a.identity.value_or(cls_rgw_fsio_identity{});
-    if (c.uid) id.uid = *c.uid;
-    if (c.gid) id.gid = *c.gid;
-    if (c.mode) id.mode = *c.mode;
-    if ((c.uid || c.gid) && !creation) {
-      id.mode = clear_setid(id.mode);
-    }
-    if (c.clear_setid && !c.mode) {
-      id.mode = clear_setid(id.mode);
-    }
-    a.identity = id;
+  auto& id = a.identity;
+  if (c.uid) id.set_uid(*c.uid);
+  if (c.gid) id.set_gid(*c.gid);
+  if (c.mode) id.set_mode(*c.mode);
+  if (id.has(id.MODE) && (((c.uid || c.gid) && !creation) ||
+			  (c.clear_setid && !c.mode))) {
+    id.mode = clear_setid(id.mode);
   }
   if (c.mtime) {
     a.mtime = c.mtime;
@@ -105,75 +100,44 @@ void merge(cls_rgw_fsio_change& into, const cls_rgw_fsio_change& c,
 
 bool needed(const attr_state& s, const std::string& key)
 {
-  return std::any_of(s.sessions.begin(), s.sessions.end(),
-		     [&](const auto& p) {
-		       return p.second.parent_lineage_tag == key;
-		     });
+  return s.bound.count(key) ||
+    std::any_of(s.sessions.begin(), s.sessions.end(),
+		[&](const auto& p) {
+		  return p.second.parent_lineage_tag == key;
+		});
 }
 
 } // anonymous namespace
 
-void attrs_create(attr_state& s, const std::string& lineage_tag)
-{
-  s.lineage_tag = lineage_tag;
-}
-
-void attrs_join(attr_state& s, const cls_rgw_fsio_id& cs)
-{
-  auto [i, added] = s.sessions.try_emplace(cs);
-  if (added) {
-    i->second.parent_lineage_tag = s.lineage_tag;
-  }
-}
-
-void attrs_construct(attr_state& s, const cls_rgw_fsio_id& from,
-		     const cls_rgw_fsio_id& to, attrs_built built)
-{
-  if (from == to) {
-    return;
-  }
-  auto i = s.sessions.find(from);
-  const bool had = i != s.sessions.end();
-  cls_rgw_fsio_session_attrs sa;
-  if (had) {
-    sa = i->second;
-    s.sessions.erase(i);
-  }
-  const auto old = sa.parent_lineage_tag;
-  if (s.sessions.count(to)) {
-    /* joined:  the session there is its */
-    if (old && !needed(s, *old)) {
-      s.replaced.erase(*old);
-    }
-    return;
-  }
-  if (built != attrs_built::deferred || !had) {
-    sa.parent_lineage_tag = s.lineage_tag;
-  }
-  const auto& now = sa.parent_lineage_tag;
-  if (built == attrs_built::head_rekey && old && now && *old != *now) {
-    if (auto r = s.replaced.find(*old);
-	r != s.replaced.end() && !s.replaced.count(*now)) {
-      s.replaced[*now] = r->second;
-    }
-  }
-  s.sessions[to] = sa;
-  if (old && old != now && !needed(s, *old)) {
-    s.replaced.erase(*old);
-  }
-}
-
-void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
-		      bool privileged, ceph::real_time now)
+void attrs_first_write(attr_state& s, const cls_rgw_fsio_id& cs,
+		       bool privileged, ceph::real_time now)
 {
   auto& sa = s.sessions[cs];
   sa.data_written = true;
   sa.last_write = now;
   if (!privileged) {
     sa.unpriv_written = true;
-    if (s.head.identity) {
-      s.head.identity->mode = clear_setid(s.head.identity->mode);
-    }
+  }
+}
+
+bool attrs_clear_setid(attr_state& s, const cls_rgw_fsio_id& cs)
+{
+  s.sessions[cs].unpriv_written = true;
+  auto& id = s.head.identity;
+  if (!id.has(cls_rgw_fsio_identity::MODE) ||
+      clear_setid(id.mode) == id.mode) {
+    return false;
+  }
+  id.mode = clear_setid(id.mode);
+  return true;
+}
+
+void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
+		      bool privileged, ceph::real_time now)
+{
+  attrs_first_write(s, cs, privileged, now);
+  if (!privileged) {
+    attrs_clear_setid(s, cs);
   }
 }
 
@@ -183,8 +147,8 @@ void attrs_setattrs(attr_state& s, const cls_rgw_fsio_change& c,
   apply(s.head, c, creation);
   s.head.ctime = later_than(s.head.ctime, now);
   /* a deliberate setid set:  the publish's mask no longer applies */
-  if (c.mode && s.head.identity &&
-      (s.head.identity->mode & (S_ISUID | S_ISGID))) {
+  if (c.mode && s.head.identity.has(cls_rgw_fsio_identity::MODE) &&
+      (s.head.identity.mode & (S_ISUID | S_ISGID))) {
     for (auto& [cs, sa] : s.sessions) {
       sa.unpriv_written = false;
     }
@@ -224,10 +188,7 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
   const auto& key = sa.parent_lineage_tag;
   auto ra = key ? s.replaced.find(*key) : s.replaced.end();
   attrs_published out;
-  /* no tag is the same content as nothing:  a parent of none, or a head
-   * of none, is replaced */
-  out.replaced = !key || !s.lineage_tag || *key != *s.lineage_tag ||
-    (ra != s.replaced.end() && ra->second.replaced);
+  out.replaced = fsio_content_replaced(s.lineage_tag, s.replaced, key);
 
   cls_rgw_fsio_attrs a;
   if (!out.replaced) {
@@ -254,11 +215,12 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
     a.delete_at.reset();
     a.delete_at_temporary = false;
   }
+  a.tags = fsio_publish_tags(s.lineage_tag, s.head.tags, s.replaced, key);
   a.wtime = sa.last_write;
   a.publish_time = now;
   a.ctime = later_than(s.head.ctime, now);
-  if (a.identity && sa.unpriv_written) {
-    a.identity->mode = clear_setid(a.identity->mode);
+  if (a.identity.has(cls_rgw_fsio_identity::MODE) && sa.unpriv_written) {
+    a.identity.mode = clear_setid(a.identity.mode);
   }
   out.attrs = a;
 
@@ -297,6 +259,11 @@ void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs)
   if (key && !needed(s, *key)) {
     s.replaced.erase(*key);
   }
+}
+
+void attrs_prune(attr_state& s)
+{
+  std::erase_if(s.replaced, [&](const auto& r) { return !needed(s, r.first); });
 }
 
 } // namespace cls_rgw_fsio

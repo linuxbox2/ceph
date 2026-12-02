@@ -25,6 +25,32 @@
 
 namespace rgw::sal {
 
+class RadosBucket;
+
+/* FSIO_RADOS_DESIGN.md §7, A.7:  RADOS's FSIO subinterface, for one
+ * bucket */
+class RadosFSIODriver : public FSIODriver {
+  RadosStore* store;
+  RadosBucket* bucket;
+public:
+  RadosFSIODriver(RadosStore* store, RadosBucket* bucket)
+    : store(store), bucket(bucket) {}
+  Object::FSIOResult open(const DoutPrefixProvider* dpp,
+			  const rgw_obj_key& key, uint32_t flags,
+			  const Object::FSIOCreateSpec* spec,
+			  const rgw_owner* writer) override;
+  int stat_view(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+		struct stat* st, Attrs* attrs, FSIOView* view,
+		uint32_t flags) override;
+  /* the change in the attribute core's terms, an explicit mtime's set
+   * time the gateway's (§4.6);  unversioned file heads only */
+  int setattrs(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+	       const FSIOAttrSet& set, const std::set<std::string>& remove,
+	       const struct rgw_call_ctx* ctx, FSIOView& guard,
+	       struct stat* st_out, uint64_t* change_out,
+	       uint32_t flags) override;
+};
+
 class RadosStore;
 
 /* FSIO_RADOS_DESIGN.md:  one handle's FSIO view of an object on RADOS.
@@ -92,10 +118,10 @@ public:
    * then fsio_truncate */
   int ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
 		uint32_t flags) override;
-  /* §2.4:  a writer's attributes are its shadow's attribute clone's,
-   * which the publish carries to the head;  a reader's, the content it is
-   * bound to, and it sets none (-EBADF).  FSIO's own records, under
-   * user.rgw.fsio., are neither shown nor set (-EINVAL) */
+  /* §7, A.1:  the attribute calls act on the object, not the session:
+   * the head's, exact values (§4.6, R9);  the name-by-name setters user
+   * metadata only.  FSIO's own records, under user.rgw.fsio., are neither
+   * shown nor set (-EINVAL) */
   int fgetattr(const DoutPrefixProvider* dpp, const std::string& name,
 	       buffer::list& dest, uint32_t flags) override;
   int fsetattr(const DoutPrefixProvider* dpp, const std::string& name,
@@ -106,6 +132,15 @@ public:
 		uint32_t flags) override;
   int fremovexattr(const DoutPrefixProvider* dpp, const std::string& name,
 		   uint32_t flags) override;
+  int fsetattrs(const DoutPrefixProvider* dpp, const FSIOAttrSet& set,
+		const std::set<std::string>& remove,
+		const struct rgw_call_ctx* ctx, FSIOView& guard,
+		struct stat* st_out, uint64_t* change_out,
+		uint32_t flags) override;
+
+  /* §4.6:  re-arm the conditional setid clear (the handle's own setattr
+   * set a setid bit, or it was invalidated) */
+  void arm_setid_clear() override { clear_due = true; }
 
   const cls_rgw_fsio_handle& handle() const { return h; }
   const cls_rgw_fsio_id& bound() const { return cs; }
@@ -114,7 +149,8 @@ public:
    * current shadow is being built, then the clones the reply names and
    * fsio_ready;  the handle's reader then follows its shadow.  Public for
    * the harness, which builds a shadow without a write */
-  int ensure_constructed(const DoutPrefixProvider* dpp);
+  int ensure_constructed(const DoutPrefixProvider* dpp,
+			 bool privileged = true);
   /* the version it counts itself on;  empty when unversioned, or the null
    * version */
   const std::string& instance() const { return inst; }
@@ -289,6 +325,7 @@ private:
     uint64_t size = 0;
     std::map<std::string, ceph::buffer::list> attrs;
     ceph::buffer::list clone_tags;
+    std::optional<std::string> parent_lineage_tag;	// the shadow's (§3.5)
     RGWAccessControlPolicy policy;
     rgw_owner bowner;
     RGWBucketSyncPolicyHandlerRef sync;
@@ -486,6 +523,8 @@ private:
   std::string identity;		// the writer open's, as the join records it
   uint8_t create = 0;		// a create-open's cls_rgw_fsio::create_mode
   std::map<std::string, ceph::buffer::list> create_attrs;	// its create's
+  /* A.1, §7:  its create's attributes, sent in the creating join */
+  std::optional<cls_rgw_fsio_change> creation;
   ceph::real_time wmtime;	// its last write's
   ceph::real_time rmtime;	// the bound content's
   ceph::real_time wmtime_hint;	// the shadow's, as the join saw it
@@ -505,6 +544,14 @@ private:
   /* §4.1:  its writer is bound to a shadow;  until then to the generation
    * it joined, read as its content */
   std::atomic<bool> constructed{false};
+  /* §4.6:  the conditional setid clear is due at the next unprivileged
+   * write:  the first write found a bit, or the handle was re-armed */
+  std::atomic<bool> clear_due{false};
+  int clear_setid(const DoutPrefixProvider* dpp);
+  int head_change(const DoutPrefixProvider* dpp, const FSIOAttrSet& set,
+		  const std::set<std::string>& remove);
+  int session_change(const DoutPrefixProvider* dpp, const Attrs& set,
+		     const std::set<std::string>& remove);
   ceph::mutex construct_lock = ceph::make_mutex("RadosFSIOObject::construct");
   /* §4.5:  what concurrent reads and writes share (the runs held, hwm,
    * wsize, wmtime, trunc_epoch, others, dirty, unsure, last_report,

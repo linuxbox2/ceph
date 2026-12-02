@@ -636,15 +636,29 @@ class RadosObject : public StoreObject {
     virtual int delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y) override;
     virtual bool is_expired() override;
     virtual void gen_rand_obj_instance_name() override;
-    /* FSIO_RADOS_DESIGN.md §3.1, §4.1:  the FSIO open (rgw_fsio_object.cc) */
+    /* FSIO_RADOS_DESIGN.md §3.1, §4.1:  the FSIO open (rgw_fsio_object.cc),
+     * RadosFSIODriver::open()'s */
     FSIOResult get_fsio_handle(const DoutPrefixProvider* dpp,
 			       uint32_t flags = FSIOObject::OPEN_FLAG_NONE,
 			       const FSIOCreateSpec* spec = nullptr,
-			       const rgw_owner* writer = nullptr) override;
+			       const rgw_owner* writer = nullptr);
     /* §3.1, §7:  the current shadow's hints over the published object;
-     * -ENOTSUP for a name only the S3 op path resolves */
+     * -ENOTSUP for a name only the S3 op path resolves.  §4.6:  the
+     * identity and times NFS shows, by the fields (cls_rgw_fsio::
+     * nfs_stat());  `view` the head's ID tag and RADOS mtime.
+     * RadosFSIODriver::stat_view()'s */
     int stat_fsio_view(const DoutPrefixProvider* dpp, struct stat* st,
-		       Attrs* attrs, uint32_t flags) override;
+		       Attrs* attrs, FSIOView* view, uint32_t flags);
+    /* §3.9:  an rgw_file attribute change on the unversioned head, in its
+     * own head op between the index prepare and complete:  guarded on the
+     * handle's ID tag (`*id_tag`, empty for a tracking-only head, which
+     * takes no index ops) and sent at the handle's head mtime + 1 ns
+     * (`*mtime`), resent at the head's + 1 ns on CLS_RGW_ERR_FSIO_MTIME
+     * for at most rgw_fsio_join_wait;  on success both are the head's
+     * new ones.  ECANCELED:  the handle's view is stale */
+    int fsio_setattrs_head(const DoutPrefixProvider* dpp,
+			   const cls_rgw_fsio_change& change, bool creation,
+			   std::string* id_tag, ceph::real_time* mtime);
     void get_raw_obj(rgw_raw_obj* raw_obj);
     virtual std::unique_ptr<Object> clone() override {
       return std::unique_ptr<Object>(new RadosObject(*this));
@@ -726,12 +740,22 @@ class RadosObject : public StoreObject {
     int read_attrs(const DoutPrefixProvider* dpp, RGWRados::Object::Read &read_op, optional_yield y, rgw_obj* target_obj = nullptr);
 };
 
+class RadosFSIODriver;
+
 class RadosBucket : public StoreBucket {
   protected:
     RadosStore* store;
   private:
     RGWAccessControlPolicy acls;
     std::string topics_oid() const;
+    /* §7:  the FSIO subinterface, made at first use;  a copy of the bucket
+     * makes its own, the driver naming the bucket it serves */
+    struct FSIOSlot {
+      std::shared_ptr<RadosFSIODriver> d;
+      FSIOSlot() = default;
+      FSIOSlot(const FSIOSlot&) {}
+      FSIOSlot& operator=(const FSIOSlot&) { d.reset(); return *this; }
+    } fsio_slot;
 
   public:
     RadosBucket(RadosStore *_st)
@@ -755,6 +779,7 @@ class RadosBucket : public StoreBucket {
     virtual std::unique_ptr<Object> get_object(const rgw_obj_key& k) override;
     /* FSIO_RADOS_DESIGN.md §7:  the gate, RGWRados::fsio_enabled() */
     bool have_fsio() const override;
+    FSIODriver* fsio() override;	// rgw_fsio_object.cc
     virtual int list(const DoutPrefixProvider* dpp, ListParams&, int, ListResults&, optional_yield y) override;
     virtual int remove(const DoutPrefixProvider* dpp, bool delete_children, optional_yield y) override;
     virtual int remove_bypass_gc(int concurrent_max, bool

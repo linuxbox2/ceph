@@ -50,6 +50,27 @@
 
 #define dout_subsys ceph_subsys_rgw
 
+/* FSIO_RADOS_DESIGN.md §7:  the bucket's FSIO subinterface, for an object */
+[[maybe_unused]] rgw::sal::Object::FSIOResult fsio_open(
+  rgw::sal::Object* obj, const DoutPrefixProvider* dpp, uint32_t flags = 0,
+  const rgw::sal::Object::FSIOCreateSpec* spec = nullptr,
+  const rgw_owner* writer = nullptr)
+{
+  auto* fd = obj->get_bucket()->fsio();
+  if (!fd) {
+    return {-ENOTSUP, nullptr};
+  }
+  return fd->open(dpp, obj->get_key(), flags, spec, writer);
+}
+[[maybe_unused]] int fsio_stat(rgw::sal::Object* obj,
+			       const DoutPrefixProvider* dpp, struct stat* st,
+			       rgw::sal::Attrs* attrs, uint32_t flags)
+{
+  auto* fd = obj->get_bucket()->fsio();
+  return fd ? fd->stat_view(dpp, obj->get_key(), st, attrs, nullptr, flags)
+	    : -ENOTSUP;
+}
+
 namespace {
 
 /* the driver, brought up once for the run as a gateway's is, but with
@@ -299,8 +320,7 @@ protected:
   std::unique_ptr<rgw::sal::Object::FSIOObject> open(const std::string& key,
 						      bool writer) {
     auto obj = bucket->get_object(rgw_obj_key(key));
-    auto [r, fh] = obj->get_fsio_handle(
-      env->dpp.get(), writer ? rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(), writer ? rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE
 			     : rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
     EXPECT_EQ(0, r);
     return std::move(fh);
@@ -638,7 +658,7 @@ TEST_F(FSIORados, ReaderBindsPublished)
   ASSERT_EQ(0, put("obj", std::string(9 << 20, 'r')));
   const auto head = head_of("obj");
   auto obj = bucket->get_object(rgw_obj_key("obj"));
-  auto [r, fh] = obj->get_fsio_handle(env->dpp.get(),
+  auto [r, fh] = fsio_open(obj.get(), env->dpp.get(),
 				      rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
   ASSERT_EQ(0, r);
   ASSERT_TRUE(fh);
@@ -1543,8 +1563,7 @@ protected:
     ASSERT_EQ(3u, chunks.size());
     remove_raw(chunks[2]);
     auto obj = bucket->get_object(rgw_obj_key("obj"));
-    auto [r, fh] = obj->get_fsio_handle(
-      env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
     ASSERT_EQ(0, r);
     ASSERT_TRUE(fh);
     EXPECT_EQ(-EAGAIN, write(fh, 0, {"x"}));
@@ -2432,8 +2451,7 @@ protected:
   std::unique_ptr<rgw::sal::Object::FSIOObject> open_as(
     const std::string& key, const rgw_owner& who) {
     auto obj = bucket->get_object(rgw_obj_key(key));
-    auto [r, fh] = obj->get_fsio_handle(
-      env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE, nullptr,
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE, nullptr,
       &who);
     EXPECT_EQ(0, r);
     return std::move(fh);
@@ -2640,8 +2658,9 @@ TEST_F(FSIORadosAttrs, PublishRetriesOnATagWrite)
   EXPECT_EQ('Z', now[4 * MiB]);
 }
 
-/* §3.5:  the per-version attributes do not carry over, as a copy's
- * source's do not */
+/* §3.5:  the replication status does not carry over, as a copy's
+ * source's does not;  the expiry is kept on unreplaced content (§3.5's
+ * table, R10) */
 TEST_F(FSIORadosAttrs, PublishDropsPerVersionAttributes)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -2655,7 +2674,7 @@ TEST_F(FSIORadosAttrs, PublishDropsPerVersionAttributes)
   }
   set_head_attr("obj", RGW_ATTR_OBJ_REPLICATION_STATUS, "COMPLETED");
   publish_as("obj", other);
-  EXPECT_FALSE(head_attr("obj", RGW_ATTR_DELETE_AT));
+  EXPECT_TRUE(head_attr("obj", RGW_ATTR_DELETE_AT)) << "kept (R10)";
   EXPECT_FALSE(head_attr("obj", RGW_ATTR_OBJ_REPLICATION_STATUS));
   EXPECT_TRUE(head_attr("obj", RGW_ATTR_ACL));
 }
@@ -2772,8 +2791,7 @@ protected:
 	     const rgw::sal::Object::FSIOCreateSpec* spec = nullptr,
 	     uint32_t more = 0) {
     auto obj = bucket->get_object(rgw_obj_key(key));
-    auto [r, fh] = obj->get_fsio_handle(
-      env->dpp.get(), FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_CREATE |
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(), FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_CREATE |
       (excl ? FO::OPEN_FLAG_EXCL : 0) | more, spec);
     *out = std::move(fh);
     return r;
@@ -2781,7 +2799,7 @@ protected:
   int open_flags(const std::string& key, uint32_t flags,
 		 std::unique_ptr<FO>* out) {
     auto obj = bucket->get_object(rgw_obj_key(key));
-    auto [r, fh] = obj->get_fsio_handle(env->dpp.get(), flags);
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(), flags);
     *out = std::move(fh);
     return r;
   }
@@ -2948,7 +2966,8 @@ TEST_F(FSIORadosCreate, ScanSizeOfACreateIsTheWrittenEnd)
 }
 
 /* plan 9g:  the attribute clone's role, recorded at construction:  the
- * close's attributes and the publish each read the clone once */
+ * publish reads the clone once;  an attribute set through the handle goes
+ * to the object, not the clone (A.1, §7) */
 TEST_F(FSIORadosCreate, AttrCloneRoleIsRemembered)
 {
   std::unique_ptr<FO> w;
@@ -2956,18 +2975,19 @@ TEST_F(FSIORadosCreate, AttrCloneRoleIsRemembered)
   ASSERT_EQ(0, write(w, 0, {"x"}));
   const auto before = rados_fsio(w)->clone_reads();
   rgw::sal::Attrs attrs;
-  attrs[RGW_ATTR_UNIX1].append("unix-attrs");
+  attrs["user.rgw.x-amz-meta-role"].append("set");
   ASSERT_EQ(0, w->fsetattrs(env->dpp.get(), attrs, 0));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
-  EXPECT_EQ(before + 2, rados_fsio(w)->clone_reads())
+  EXPECT_EQ(before + 1, rados_fsio(w)->clone_reads())
     << "the clone's role was probed";
   const auto head = head_of("role");
   boost::container::flat_map<std::string, ceph::buffer::list> got;
   neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
 		neorados::ReadOp{}.get_xattrs(&got, nullptr), nullptr,
 		ceph::async::use_blocked);
-  ASSERT_TRUE(got.count(RGW_ATTR_UNIX1));
-  EXPECT_EQ("unix-attrs", got[RGW_ATTR_UNIX1].to_str());
+  ASSERT_TRUE(got.count("user.rgw.x-amz-meta-role"));
+  EXPECT_EQ(std::string("set\0", 4),
+	    got["user.rgw.x-amz-meta-role"].to_str()) << "S3's terminator";
 }
 
 /* §3.2, 2026-11-25:  a create's fsio_ready reserves the run its first
@@ -3002,27 +3022,39 @@ TEST_F(FSIORadosCreate, CloseRemovesBothHintsInOneOp)
 			      cls_rgw_fsio_hint_kind::PUBLISH));
 }
 
-TEST_F(FSIORadosCreate, CreateSetsTheSpecAttributes)
+/* A.1, §7:  a create's own attributes arrive with the name, in the op
+ * that creates it:  a lookup before the publish shows them -- an
+ * exclusive create's replay reads its verifier in the explicit mtime --
+ * and the publish keeps them;  no UNIX1 is written */
+TEST_F(FSIORadosCreate, CreateSetsItsAttributesWithTheName)
 {
-  rgw::sal::Attrs attrs;
-  attrs[RGW_ATTR_UNIX1].append("unix-attrs");
+  rgw::sal::FSIOAttrSet set;
+  set.uid = 1000;
+  set.gid = 100;
+  set.mode = 0100640;
+  set.mtime = ceph::real_time(std::chrono::seconds(1234567));
   rgw::sal::Object::FSIOCreateSpec spec;
-  spec.attrs = &attrs;
+  spec.set = &set;
   std::unique_ptr<FO> w;
   ASSERT_EQ(0, create("attrs", false, &w, &spec));
-  /* durable before the publish:  on the attribute clone (§2.4), where an
-   * exclusive create's replay reads its verifier */
-  ceph::buffer::list early;
-  ASSERT_EQ(0, w->fgetattr(env->dpp.get(), RGW_ATTR_UNIX1, early, 0));
-  EXPECT_EQ("unix-attrs", early.to_str());
+  struct stat st{};
+  rgw::sal::Attrs attrs;
+  ASSERT_EQ(0, fsio_stat(bucket->get_object(rgw_obj_key("attrs")).get(),
+			 env->dpp.get(), &st, &attrs, 0));
+  EXPECT_EQ(1000u, st.st_uid);
+  EXPECT_EQ(100u, st.st_gid);
+  EXPECT_EQ(mode_t(0100640), st.st_mode);
+  EXPECT_EQ(1234567, st.st_mtim.tv_sec) << "the verifier, as set";
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
   const auto head = head_of("attrs");
   boost::container::flat_map<std::string, ceph::buffer::list> got;
   neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
 		neorados::ReadOp{}.get_xattrs(&got, nullptr), nullptr,
 		ceph::async::use_blocked);
-  ASSERT_TRUE(got.count(RGW_ATTR_UNIX1));
-  EXPECT_EQ("unix-attrs", got[RGW_ATTR_UNIX1].to_str());
+  EXPECT_FALSE(got.count(RGW_ATTR_UNIX1));
+  ASSERT_TRUE(got.count("user.rgw.x-amz-meta-file-permissions"));
+  EXPECT_EQ("0100640",
+	    got["user.rgw.x-amz-meta-file-permissions"].to_str());
 }
 
 /* O_TRUNC on an existing object:  published at zero bytes */
@@ -3097,8 +3129,7 @@ protected:
 		  ceph::async::use_blocked);
   }
   rgw::sal::Object::FSIOResult open_writer() {
-    return bucket->get_object(rgw_obj_key("obj"))->get_fsio_handle(
-      env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
+    return fsio_open(bucket->get_object(rgw_obj_key("obj")).get(), env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
   }
 };
 
@@ -3192,13 +3223,13 @@ TEST_F(FSIORados, DISABLED_SessionBench)
       const auto t0 = bench_clock::now();
       for (const auto& key : keys) {
 	auto obj = bucket->get_object(rgw_obj_key(key));
-	auto [r, w] = obj->get_fsio_handle(
-	  env->dpp.get(), FO::OPEN_FLAG_WRITE |
+	auto [r, w] = fsio_open(obj.get(), env->dpp.get(), FO::OPEN_FLAG_WRITE |
 	  (create ? FO::OPEN_FLAG_CREATE | FO::OPEN_FLAG_EXCL : 0));
 	ASSERT_EQ(0, r) << key;
 	ASSERT_EQ(0, write(w, 0, {data})) << key;
+	/* a session's attribute write:  to the object (A.1, §7) */
 	rgw::sal::Attrs attrs;
-	attrs[RGW_ATTR_UNIX1].append("unix-attrs");
+	attrs["user.rgw.x-amz-meta-bench"].append("session");
 	ASSERT_EQ(0, w->fsetattrs(env->dpp.get(), attrs, 0)) << key;
 	ASSERT_EQ(0, w->close(env->dpp.get(), 0)) << key;
 	const auto p = *rados_fsio(w)->phases();
@@ -4305,15 +4336,14 @@ protected:
   using FO = rgw::sal::Object::FSIOObject;
   int create(const std::string& key, bool excl, std::unique_ptr<FO>* out) {
     auto obj = bucket->get_object(rgw_obj_key(key));
-    auto [r, fh] = obj->get_fsio_handle(
-      env->dpp.get(),
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(),
       FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_CREATE | (excl ? FO::OPEN_FLAG_EXCL : 0));
     *out = std::move(fh);
     return r;
   }
   int open_flags(const std::string& key, uint32_t flags) {
     auto obj = bucket->get_object(rgw_obj_key(key));
-    auto [r, fh] = obj->get_fsio_handle(env->dpp.get(), flags);
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(), flags);
     if (fh) {
       fh->close(env->dpp.get(), 0);
     }
@@ -4403,7 +4433,7 @@ TEST_F(FSIORadosVersionedCreate, SuspendedCreates)
   EXPECT_EQ("CD", now);
 }
 
-/* §3.1, §7, plan step 9:  stat_fsio_view(), the positional view a lookup
+/* §3.1, §7, plan step 9:  FSIODriver::stat_view(), the positional view a lookup
  * resolves:  the current shadow's hints over the published object;
  * -ENOTSUP for a name only the S3 op path resolves */
 class FSIORadosStatView : public FSIORadosVersionedCreate {
@@ -4411,7 +4441,7 @@ protected:
   int stat(const std::string& key, struct stat* st) {
     auto obj = bucket->get_object(rgw_obj_key(key));
     rgw::sal::Attrs attrs;
-    return obj->stat_fsio_view(env->dpp.get(), st, &attrs, 0);
+    return fsio_stat(obj.get(), env->dpp.get(), st, &attrs, 0);
   }
 };
 
@@ -4449,24 +4479,21 @@ TEST_F(FSIORadosStatView, CurrentShadowBeforeClose)
 TEST_F(FSIORadosStatView, CreatedNameAndNoHead)
 {
   set_versioning(0);
-  rgw::sal::Attrs cattrs;
-  cattrs[RGW_ATTR_UNIX1].append("unix-attrs");
+  rgw::sal::FSIOAttrSet cset;
+  cset.mode = 0100640;
   rgw::sal::Object::FSIOCreateSpec spec;
-  spec.attrs = &cattrs;
+  spec.set = &cset;
   auto obj = bucket->get_object(rgw_obj_key("new"));
-  auto [r, w] = obj->get_fsio_handle(
-    env->dpp.get(), FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_CREATE |
+  auto [r, w] = fsio_open(obj.get(), env->dpp.get(), FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_CREATE |
     FO::OPEN_FLAG_EXCL, &spec);
   ASSERT_EQ(0, r);
   ASSERT_EQ(0, w->ftruncate(env->dpp.get(), 3, 0));
   struct stat st;
   rgw::sal::Attrs attrs;
-  ASSERT_EQ(0, bucket->get_object(rgw_obj_key("new"))->stat_fsio_view(
-		 env->dpp.get(), &st, &attrs, 0));
-  EXPECT_TRUE(S_ISREG(st.st_mode));
+  ASSERT_EQ(0, fsio_stat(bucket->get_object(rgw_obj_key("new")).get(), env->dpp.get(), &st, &attrs, 0));
+  EXPECT_EQ(mode_t(0100640), st.st_mode) << "the create's, from its head";
   EXPECT_EQ(3, st.st_size);
-  ASSERT_TRUE(attrs.count(RGW_ATTR_UNIX1));
-  EXPECT_EQ("unix-attrs", attrs[RGW_ATTR_UNIX1].to_str());
+  EXPECT_FALSE(attrs.count(RGW_ATTR_UNIX1));
   for (const auto& [k, v] : attrs) {
     EXPECT_FALSE(k.starts_with("user.rgw.fsio.")) << k;
   }
@@ -4683,7 +4710,10 @@ protected:
   }
 };
 
-TEST_F(FSIORadosAttrOps, WriterSetsAndThePublishCarries)
+/* A.1, §7:  a writer's attribute goes to the object at once, the value
+ * exact through the calls and stored with S3's terminator;  the publish
+ * keeps it */
+TEST_F(FSIORadosAttrOps, WriterSetsOnTheObjectAtOnce)
 {
   set_versioning(0);
   ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
@@ -4694,11 +4724,13 @@ TEST_F(FSIORadosAttrOps, WriterSetsAndThePublishCarries)
   ceph::buffer::list got;
   ASSERT_EQ(0, w->fgetattr(env->dpp.get(), name, got, 0));
   EXPECT_EQ("blue", got.to_str());
-  EXPECT_FALSE(head_attr("obj", name)) << "set on the head before the publish";
+  auto now = head_attr("obj", name);
+  ASSERT_TRUE(now) << "not on the head before the publish";
+  EXPECT_EQ(std::string("blue\0", 5), now->to_str());
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
   auto after = head_attr("obj", name);
-  ASSERT_TRUE(after) << "the publish did not carry it";
-  EXPECT_EQ("blue", after->to_str());
+  ASSERT_TRUE(after) << "the publish did not keep it";
+  EXPECT_EQ(std::string("blue\0", 5), after->to_str());
 }
 
 TEST_F(FSIORadosAttrOps, WriterRemovesOne)
@@ -4716,7 +4748,9 @@ TEST_F(FSIORadosAttrOps, WriterRemovesOne)
   EXPECT_FALSE(head_attr("obj", name));
 }
 
-TEST_F(FSIORadosAttrOps, ReaderReadsItsContentAndSetsNone)
+/* A.1, §7:  a reader reads the object's attributes, and its changes go
+ * to the object as a writer's do */
+TEST_F(FSIORadosAttrOps, ReaderReadsAndSetsTheObjects)
 {
   set_versioning(0);
   ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
@@ -4740,9 +4774,12 @@ TEST_F(FSIORadosAttrOps, ReaderReadsItsContentAndSetsNone)
   for (const auto& [k, v] : attrs) {
     EXPECT_FALSE(k.starts_with("user.rgw.fsio.")) << k;
   }
-  EXPECT_EQ(-EBADF, r->fsetattr(env->dpp.get(), "user.rgw.x-amz-meta-a",
-				bl_of("b"), 0));
-  EXPECT_EQ(-EBADF, r->fremovexattr(env->dpp.get(), name, 0));
+  ASSERT_EQ(0, r->fsetattr(env->dpp.get(), "user.rgw.x-amz-meta-a",
+			   bl_of("b"), 0));
+  ASSERT_EQ(0, r->fremovexattr(env->dpp.get(), name, 0));
+  EXPECT_EQ(-ENODATA, r->fgetattr(env->dpp.get(), name, one, 0));
+  ASSERT_EQ(0, r->fgetattr(env->dpp.get(), "user.rgw.x-amz-meta-a", one, 0));
+  EXPECT_EQ("b", one.to_str());
   ASSERT_EQ(0, r->close(env->dpp.get(), 0));
 }
 

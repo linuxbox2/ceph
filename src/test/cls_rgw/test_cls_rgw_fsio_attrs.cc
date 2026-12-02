@@ -30,6 +30,16 @@ cls_rgw_fsio_id sid(o::SessionId s)
   return cls_rgw_fsio_id{s, 0};
 }
 
+/* a writer's session as the op layer derives it from the head (§4.1):
+ * its parent lineage tag the head's;  joined if it began */
+void begin_session(attr_state& s, const cls_rgw_fsio_id& cs)
+{
+  auto [i, added] = s.sessions.try_emplace(cs);
+  if (added) {
+    i->second.parent_lineage_tag = s.lineage_tag;
+  }
+}
+
 /* the history applied to the core, compared with the oracle event by
  * event;  returns the core's publishes, in order */
 std::vector<attrs_published> run(const o::Log& log)
@@ -46,10 +56,10 @@ std::vector<attrs_published> run(const o::Log& log)
       /* a writer's join of a name with no object creates it:  the
        * created head's lineage tag (§3.1 step 0) */
       if (j->writer && !s.object && !s.lineage_tag) {
-	attrs_create(s, fresh());
+	s.lineage_tag = fresh();
       }
       if (j->writer) {
-	attrs_join(s, sid(j->session));
+	begin_session(s, sid(j->session));
       }
     } else if (const auto* w = std::get_if<o::DataWrite>(&e)) {
       attrs_data_write(s, sid(w->session), w->privileged, rt(w->now));
@@ -324,8 +334,8 @@ TEST(FSIOAttrCore, CreatedThenPutThenDelete)
   auto p = run(log);
   ASSERT_EQ(1u, p.size());
   EXPECT_TRUE(p[0].replaced);
-  ASSERT_TRUE(p[0].attrs.identity);
-  EXPECT_EQ(04755u, p[0].attrs.identity->mode);
+  ASSERT_FALSE(p[0].attrs.identity.empty());
+  EXPECT_EQ(04755u, p[0].attrs.identity.mode);
 }
 
 /* --- several sessions --- */
@@ -369,59 +379,34 @@ TEST(FSIOAttrCore, FinalizeCarriesTheSession)
   s.object = true;
   s.lineage_tag = "lt0";
   const cls_rgw_fsio_id from{1, 0}, to{2, 0};
-  attrs_join(s, from);
+  begin_session(s, from);
   attrs_data_write(s, from, false, rt(20));
   attrs_finalize(s, from, to);
   EXPECT_FALSE(s.sessions.count(from));
   auto p = attrs_publish(s, to, "nfs", rt(30), "lt1");
   EXPECT_FALSE(p.replaced);
-  EXPECT_EQ(0755u, p.attrs.identity->mode);
+  EXPECT_EQ(0755u, p.attrs.identity.mode);
   EXPECT_EQ(rt(20), *p.attrs.wtime);
 }
 
-/* §4.1:  fsio_construct sets the parent lineage tag from what the shadow
- * is built from:  a deferred shadow keeps the joined content's, so its
- * publish takes the attributes the supersede kept;  one built from the
- * head after the binding moved takes the head's (the model's
- * sample-attrs-ff-3);  a tail-keeping supersede's record is re-keyed */
-TEST(FSIOAttrCore, ConstructSetsTheParentFromWhatItBuilds)
+/* §4.6 Fields:  each identity key on its own;  encoded as the presence
+ * mask and the members present */
+TEST(FSIOAttrCore, IdentityEncodesWhatIsPresent)
 {
-  const cls_rgw_fsio_id p{1, 0}, sh{2, 0}, q{3, 0};
-  {
-    attr_state s;
-    s.head.identity = cls_rgw_fsio_identity{1, 1, 0644};
-    s.object = true;
-    s.lineage_tag = "lt0";
-    attrs_join(s, p);
-    attrs_replace(s, false);			// an S3 PUT supersedes
-    s.head.identity = cls_rgw_fsio_identity{2, 2, 0600};
-    s.lineage_tag = "lt1";
-    attrs_construct(s, p, sh, attrs_built::deferred);
-    EXPECT_EQ(std::optional<std::string>("lt0"),
-	      s.sessions.at(sh).parent_lineage_tag);
-    auto out = attrs_publish(s, sh, "nfs", rt(30), "lt2");
-    EXPECT_TRUE(out.replaced);
-    EXPECT_EQ((cls_rgw_fsio_identity{1, 1, 0644}), *out.attrs.identity);
+  for (uint8_t mask = 0; mask < 8; ++mask) {
+    cls_rgw_fsio_identity id;
+    if (mask & cls_rgw_fsio_identity::UID) id.set_uid(1000);
+    if (mask & cls_rgw_fsio_identity::GID) id.set_gid(100);
+    if (mask & cls_rgw_fsio_identity::MODE) id.set_mode(0100644);
+    ceph::buffer::list bl;
+    encode(id, bl);
+    const unsigned fields = __builtin_popcount(mask);
+    EXPECT_EQ(6u + 1u + 4u * fields, bl.length()) << int(mask);
+    cls_rgw_fsio_identity back;
+    auto it = bl.cbegin();
+    decode(back, it);
+    EXPECT_EQ(id, back) << int(mask);
   }
-  {
-    attr_state s;
-    s.object = true;
-    s.lineage_tag = "lt1";
-    attrs_construct(s, q, sh, attrs_built::head);	// no session at q
-    EXPECT_EQ(std::optional<std::string>("lt1"),
-	      s.sessions.at(sh).parent_lineage_tag);
-    EXPECT_FALSE(attrs_publish(s, sh, "nfs", rt(30), "lt2").replaced);
-  }
-  {
-    attr_state s;
-    s.object = true;
-    s.lineage_tag = "lt0";
-    attrs_join(s, p);
-    attrs_replace(s, false);
-    s.lineage_tag = "lt1";			// the tail kept, a new tag
-    ASSERT_TRUE(s.replaced.count("lt0"));
-    attrs_construct(s, p, sh, attrs_built::head_rekey);
-    EXPECT_TRUE(s.replaced.count("lt1"));
-    EXPECT_FALSE(s.replaced.count("lt0"));
-  }
+  EXPECT_TRUE(cls_rgw_fsio_identity{}.empty());
+  EXPECT_EQ((cls_rgw_fsio_identity{1, 2, 3}).present, 7);
 }

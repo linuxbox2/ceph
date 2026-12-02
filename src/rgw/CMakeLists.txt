@@ -51,6 +51,7 @@ set(librgw_common_srcs
   rgw_acl_s3.cc
   rgw_acl_swift.cc
   rgw_acl_types.cc
+  rgw_unix_fields.cc
   rgw_aio.cc
   rgw_aio_throttle.cc
   rgw_asio_thread.cc
@@ -222,6 +223,8 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_cr_rados.cc
   driver/rados/rgw_cr_tools.cc
   driver/rados/rgw_bilog.cc
+  driver/rados/rgw_bucket_index_neo.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_head_attrs.cc
   driver/rados/rgw_d3n_datacache.cc
   driver/rados/rgw_datalog.cc
   driver/rados/rgw_datalog_notify.cc

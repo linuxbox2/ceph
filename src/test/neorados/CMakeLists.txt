@@ -118,6 +118,7 @@ if(WITH_RADOSGW)
   add_executable(ceph_test_neorados_cls_rgw_fsio
     cls_rgw_fsio.cc
     ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc
+    ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
     )
   target_link_libraries(ceph_test_neorados_cls_rgw_fsio
     libneorados

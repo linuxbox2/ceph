@@ -28,6 +28,9 @@
 
 #define CLS_RGW_ERR_FSIO_BUSY     2310 // also in rgw_common.h, don't change!
 #define CLS_RGW_ERR_FSIO_CONFLICT 2311 // also in rgw_common.h, don't change!
+/* §3.9 step 3:  the op's mtime is not above the head's;  the reply
+ * carries the current one, and the gateway resends at that + 1 ns */
+#define CLS_RGW_ERR_FSIO_MTIME    2312
 
 /* chunk indexes, inclusive (§2.7, Z11) */
 struct cls_rgw_fsio_run {
@@ -98,9 +101,14 @@ struct cls_rgw_fsio_shadow {
   /* §3.8, A29:  the handle whose fsio_construct (a create's fsio_join)
    * drew it:  its death alone justifies an abandon */
   cls_rgw_fsio_handle constructor;
+  /* §2.7, §4.6:  the session's attribute flags:  a writer wrote data (none,
+   * no publish), and an unprivileged one did (the publish's setid mask);
+   * its last data write is mtime_hint */
+  bool data_written = false;
+  bool unpriv_written = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(4, 2, bl);
+    ENCODE_START(5, 2, bl);
     encode(size_hint, bl);
     encode(mtime_hint, bl);
     encode(trunc_epoch, bl);
@@ -110,10 +118,12 @@ struct cls_rgw_fsio_shadow {
     encode(parent, bl);
     encode(parent_lineage_tag, bl);
     encode(constructor, bl);
+    encode(data_written, bl);
+    encode(unpriv_written, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(4, bl);
+    DECODE_START(5, bl);
     decode(size_hint, bl);
     decode(mtime_hint, bl);
     decode(trunc_epoch, bl);
@@ -132,6 +142,10 @@ struct cls_rgw_fsio_shadow {
       decode(parent, bl);
       decode(parent_lineage_tag, bl);
       decode(constructor, bl);
+    }
+    if (struct_v >= 5) {
+      decode(data_written, bl);
+      decode(unpriv_written, bl);
     }
     DECODE_FINISH(bl);
   }

@@ -925,9 +925,19 @@ private:
   std::optional<std::string> ns{std::nullopt};
   std::unique_ptr<nsfs::Directory> dir;
 
+  /* the FSIO subinterface (FSIO_RADOS_DESIGN.md §7), made at first use;
+   * a copy of the bucket makes its own */
+  struct FSIOSlot {
+    std::shared_ptr<FSIODriver> d;
+    FSIOSlot() = default;
+    FSIOSlot(const FSIOSlot&) {}
+    FSIOSlot& operator=(const FSIOSlot&) { d.reset(); return *this; }
+  } fsio_slot;
+
 public:
   /* every nsfs bucket serves the positional view */
   bool have_fsio() const override { return true; }
+  FSIODriver* fsio() override;
 
   NSFSBucket(NSFSDriver *_dr, nsfs::Directory* _p_dir, const rgw_bucket& _b, std::optional<std::string> _ns = std::nullopt)
     : StoreBucket(_b),
@@ -1157,10 +1167,10 @@ public:
   FSIOResult get_fsio_handle(const DoutPrefixProvider* dpp,
 			     uint32_t flags = FSIOObject::OPEN_FLAG_NONE,
 			     const FSIOCreateSpec* spec = nullptr,
-			     const rgw_owner* writer = nullptr) override;
+			     const rgw_owner* writer = nullptr);
 
   int stat_fsio_view(const DoutPrefixProvider* dpp, struct stat* st,
-		     Attrs* attrs, uint32_t flags) override;
+		     Attrs* attrs, uint32_t flags);
 
   /* resolve this object's parent directory, opening the chain from the
    * bucket root;  see the definition for why ent->get_parent() will not
@@ -1637,4 +1647,42 @@ public:
                                                        const std::string& cookie) override;
 };
 
-} } // namespace rgw::sal
+/* FSIO_RADOS_DESIGN.md §7:  nsfs's FSIO subinterface, its object calls
+ * as they were;  setattrs() nsfs's own work (librgw keeps its path) */
+class NSFSFSIODriver : public FSIODriver {
+  NSFSBucket* bucket;
+public:
+  explicit NSFSFSIODriver(NSFSBucket* bucket) : bucket(bucket) {}
+  Object::FSIOResult open(const DoutPrefixProvider* dpp,
+			  const rgw_obj_key& key, uint32_t flags,
+			  const Object::FSIOCreateSpec* spec,
+			  const rgw_owner* writer) override {
+    auto obj = bucket->get_object(key);
+    return static_cast<NSFSObject*>(obj.get())->get_fsio_handle(
+      dpp, flags, spec, writer);
+  }
+  int stat_view(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+		struct stat* st, Attrs* attrs, FSIOView* view,
+		uint32_t flags) override {
+    auto obj = bucket->get_object(key);
+    return static_cast<NSFSObject*>(obj.get())->stat_fsio_view(
+      dpp, st, attrs, flags);
+  }
+  int setattrs(const DoutPrefixProvider*, const rgw_obj_key&,
+	       const FSIOAttrSet&, const std::set<std::string>&,
+	       const struct rgw_call_ctx*, FSIOView&, struct stat*,
+	       uint64_t*, uint32_t) override {
+    return -ENOTSUP;
+  }
+};
+
+inline FSIODriver* NSFSBucket::fsio()
+{
+  if (!fsio_slot.d) {
+    fsio_slot.d = std::make_shared<NSFSFSIODriver>(this);
+  }
+  return fsio_slot.d.get();
+}
+
+}
+} // namespace rgw::sal

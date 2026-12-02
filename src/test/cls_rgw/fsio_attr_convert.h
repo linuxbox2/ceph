@@ -43,10 +43,10 @@ inline std::optional<o::Time> ot(const std::optional<ceph::real_time>& t)
 inline cls_rgw_fsio_attrs to_core(const o::Attrs& a)
 {
   cls_rgw_fsio_attrs c;
-  if (a.identity) {
-    c.identity = cls_rgw_fsio_identity{a.identity->uid, a.identity->gid,
-				       a.identity->mode};
-  }
+  c.identity.present = a.identity.present;
+  c.identity.uid = a.identity.uid;
+  c.identity.gid = a.identity.gid;
+  c.identity.mode = a.identity.mode;
   c.mtime = rt(a.mtime);
   c.mtime_set = rt(a.mtime_set);
   c.mtime_server = a.mtime_server;
@@ -66,10 +66,10 @@ inline cls_rgw_fsio_attrs to_core(const o::Attrs& a)
 inline o::Attrs to_oracle(const cls_rgw_fsio_attrs& c)
 {
   o::Attrs a;
-  if (c.identity) {
-    a.identity = o::Identity{c.identity->uid, c.identity->gid,
-			     c.identity->mode};
-  }
+  a.identity.present = c.identity.present;
+  a.identity.uid = c.identity.uid;
+  a.identity.gid = c.identity.gid;
+  a.identity.mode = c.identity.mode;
   a.mtime = ot(c.mtime);
   a.mtime_set = ot(c.mtime_set);
   a.mtime_server = c.mtime_server;
@@ -105,9 +105,14 @@ inline cls_rgw_fsio_change to_core(const o::RgwFileChange& c)
 inline std::string show(const o::Attrs& a)
 {
   std::string s;
-  if (a.identity) {
-    s += fmt::format("uid={} gid={} mode={:o} ", a.identity->uid,
-		     a.identity->gid, a.identity->mode);
+  if (a.identity.has(o::Identity::UID)) {
+    s += fmt::format("uid={} ", a.identity.uid);
+  }
+  if (a.identity.has(o::Identity::GID)) {
+    s += fmt::format("gid={} ", a.identity.gid);
+  }
+  if (a.identity.has(o::Identity::MODE)) {
+    s += fmt::format("mode={:o} ", a.identity.mode);
   }
   s += fmt::format("acl.owner={} tags={} ctime={} wtime={} delete_at={}",
 		   a.acl.owner, a.tags, a.ctime.value_or(-1),

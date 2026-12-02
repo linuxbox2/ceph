@@ -16,6 +16,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 
@@ -24,26 +25,42 @@
 #include "include/encoding.h"
 #include "cls_rgw_fsio_id.h"
 
-/* an NFS identity:  on RADOS the S3 Files POSIX metadata (§4.6 Fields);
- * mode the permission bits, setid and sticky included */
+/* an NFS identity:  on RADOS the S3 Files POSIX metadata (§4.6 Fields),
+ * each key on its own:  an absent one is the export's default, which the
+ * class cannot know;  mode the permission bits, setid and sticky included */
 struct cls_rgw_fsio_identity {
+  static constexpr uint8_t UID = 1, GID = 2, MODE = 4;
+  uint8_t present = 0;		// which members are set
   uint32_t uid = 0;
   uint32_t gid = 0;
   uint32_t mode = 0;
+
+  cls_rgw_fsio_identity() = default;
+  cls_rgw_fsio_identity(uint32_t u, uint32_t g, uint32_t m)
+    : present(UID | GID | MODE), uid(u), gid(g), mode(m) {}
+  bool has(uint8_t f) const { return present & f; }
+  bool empty() const { return !present; }
+  void set_uid(uint32_t v) { uid = v; present |= UID; }
+  void set_gid(uint32_t v) { gid = v; present |= GID; }
+  void set_mode(uint32_t v) { mode = v; present |= MODE; }
   bool operator==(const cls_rgw_fsio_identity&) const = default;
 
+  /* the presence mask, then the members present */
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
-    encode(uid, bl);
-    encode(gid, bl);
-    encode(mode, bl);
+    encode(present, bl);
+    if (has(UID)) encode(uid, bl);
+    if (has(GID)) encode(gid, bl);
+    if (has(MODE)) encode(mode, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
-    decode(uid, bl);
-    decode(gid, bl);
-    decode(mode, bl);
+    decode(present, bl);
+    uid = gid = mode = 0;
+    if (has(UID)) decode(uid, bl);
+    if (has(GID)) decode(gid, bl);
+    if (has(MODE)) decode(mode, bl);
     DECODE_FINISH(bl);
   }
 };
@@ -76,7 +93,7 @@ cls_rgw_fsio_acl fsio_put_default_acl(const std::string& owner);
 
 /* an object's attributes, by §3.5's classes */
 struct cls_rgw_fsio_attrs {
-  std::optional<cls_rgw_fsio_identity> identity;
+  cls_rgw_fsio_identity identity;
   std::optional<ceph::real_time> mtime;
   std::optional<ceph::real_time> mtime_set;
   bool mtime_server = false;
@@ -199,9 +216,8 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_replaced_attrs)
 
 /* a write session's attribute flags:  its parent lineage tag (none when
  * it joined a head that carries none), `data_written`, `unpriv_written`
- * and its last data write's time.  The
- * design keeps them in the chunk-set entry;  they are kept apart here
- * until the op layer joins the two */
+ * and its last data write's time;  kept in the shadow's chunk-set entry,
+ * from which the op layer builds them (attr_view()) */
 struct cls_rgw_fsio_session_attrs {
   std::optional<std::string> parent_lineage_tag;
   bool data_written = false;
@@ -227,6 +243,45 @@ struct cls_rgw_fsio_session_attrs {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_session_attrs)
 
+/* §3.5:  whether a write session's content counts as replaced:  its parent
+ * lineage tag is not the head's (no tag is the same content as nothing),
+ * or its replaced-content record says so (sticky) */
+inline bool fsio_content_replaced(
+  const std::optional<std::string>& head_lineage_tag,
+  const std::map<std::string, cls_rgw_fsio_replaced_attrs>& replaced,
+  const std::optional<std::string>& parent_lineage_tag)
+{
+  if (!parent_lineage_tag || !head_lineage_tag ||
+      *parent_lineage_tag != *head_lineage_tag) {
+    return true;
+  }
+  const auto r = replaced.find(*parent_lineage_tag);
+  return r != replaced.end() && r->second.replaced;
+}
+
+/* §3.5, C1, A.1:  the S3 tags an unversioned publish keeps:  the head's
+ * when the session's content is unreplaced, else the parent object's as of
+ * the replacement (`parent_attrs`;  after a DELETE the deleted object's),
+ * none without one;  S3 tags never enter `changes`.  The core, the
+ * attribute core and the gateway's replication status all call it */
+inline ceph::buffer::list fsio_publish_tags(
+  const std::optional<std::string>& head_lineage_tag,
+  const ceph::buffer::list& head_tags,
+  const std::map<std::string, cls_rgw_fsio_replaced_attrs>& replaced,
+  const std::optional<std::string>& parent_lineage_tag)
+{
+  if (!fsio_content_replaced(head_lineage_tag, replaced, parent_lineage_tag)) {
+    return head_tags;
+  }
+  if (parent_lineage_tag) {
+    if (auto r = replaced.find(*parent_lineage_tag);
+	r != replaced.end() && r->second.parent_attrs) {
+      return r->second.parent_attrs->tags;
+    }
+  }
+  return {};
+}
+
 namespace cls_rgw_fsio {
 
 /* the attribute state at one head.  `head`, `object` and `lineage_tag`
@@ -243,37 +298,25 @@ struct attr_state {
   /* by parent lineage tag */
   std::map<std::string, cls_rgw_fsio_replaced_attrs> replaced;
   std::map<cls_rgw_fsio_id, cls_rgw_fsio_session_attrs> sessions;
+  /* the lineages writers not yet constructed are bound to (the published
+   * entry's, a retired one's):  their records are needed too, so a
+   * supersede before their first data write keeps the joined content's
+   * attributes (derived from the bindings, op layer draft question 3) */
+  std::set<std::string> bound;
 };
 
-/* §3.1 step 0:  the creating join gives the created head its lineage
- * tag */
-void attrs_create(attr_state& s, const std::string& lineage_tag);
+/* a session's first data write (fsio_construct's, a zero-mtime call):
+ * `data_written`, and an unprivileged one's `unpriv_written` */
+void attrs_first_write(attr_state& s, const cls_rgw_fsio_id& cs,
+		       bool privileged, ceph::real_time now);
 
-/* a write session begins:  its parent lineage tag the head's.  At the
- * join, so a supersede before the first data write keeps the joined
- * content's attributes for a deferred construct (attrs_replace) */
-void attrs_join(attr_state& s, const cls_rgw_fsio_id& cs);
+/* §4.6, A.8:  the conditional setid clear, an fsio_setattrs of its own
+ * against the stored mode:  the session's `unpriv_written`, and S_ISUID,
+ * S_ISGID if S_IXGRP, cleared;  whether the mode changed */
+bool attrs_clear_setid(attr_state& s, const cls_rgw_fsio_id& cs);
 
-/* what a construct builds its shadow from (§4.1) */
-enum class attrs_built {
-  deferred,	// a retired entry's leaf clone:  the joined content
-  head,		// the head:  the current generation
-  head_rekey,	// the head, after a tail-keeping supersede (round 28 RGW 6)
-};
-
-/* §4.1:  fsio_construct moves the session of the chunk set the writer is
- * bound to, `from`, to its shadow `to`, and sets the parent lineage tag
- * from what the shadow is built from:  a deferred shadow keeps the
- * joined content's;  one built from the head takes the head's, a
- * tail-keeping supersede's replaced-content record re-keyed to it.  With
- * no session at `from` (a binding moved since its join) one begins;  a
- * session already at `to` is joined */
-void attrs_construct(attr_state& s, const cls_rgw_fsio_id& from,
-		     const cls_rgw_fsio_id& to, attrs_built built);
-
-/* a data write of the session:  `data_written`;  unprivileged,
- * `unpriv_written` and the conditional setid clear of the head's mode
- * (§4.6) */
+/* a data write of the session as the oracle states it:  the first write's
+ * flags and, unprivileged, the conditional clear */
 void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
 		      bool privileged, ceph::real_time now);
 
@@ -314,5 +357,10 @@ void attrs_finalize(attr_state& s, const cls_rgw_fsio_id& from,
 
 /* a session ended with nothing published */
 void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs);
+
+/* §2.2:  every replaced-content record no live session or bound writer
+ * needs any more removed (a publish, a discard, an abandon, a finalize's
+ * end, a writer's leave) */
+void attrs_prune(attr_state& s);
 
 } // namespace cls_rgw_fsio

@@ -58,6 +58,8 @@ class RGWGetObj_Filter;
 using RGWBucketListNameFilter = std::function<bool (const std::string&)>;
 
 
+struct rgw_call_ctx;		// include/rados/rgw_file.h
+
 namespace rgw {
   class Aio;
   namespace IAM { struct Policy; }
@@ -898,6 +900,8 @@ class User {
  * other buckets, only objects.  Buckets have Access Control Lists (ACLs) that control what users
  * can access the contents of the bucket, and in what ways.
  */
+class FSIODriver;
+
 class Bucket {
   public:
 
@@ -1077,6 +1081,10 @@ class Bucket {
      * serve the positional view on some and not others -- by layout,
      * by placement, or by how far a bucket's own state has come. */
     virtual bool have_fsio() const { return false; }
+    /** FSIO_RADOS_DESIGN.md §7, A.7:  the calls on this bucket's names
+     *  that need no open handle;  null where it serves no positional
+     *  view */
+    virtual FSIODriver* fsio() { return nullptr; }
 
     /** Check if a Bucket pointer is empty */
     static bool empty(const Bucket* b) { return (!b || b->empty()); }
@@ -1184,6 +1192,30 @@ class Bucket {
  * and the old version of the object is still accessible.  If an unversioned object
  * is written to, it is replaced, and the old data is not accessible.
  */
+/** An rgw_file attribute change (FSIO_RADOS_DESIGN.md §3.9, §7), field by
+ *  field:  each optional set when given;  `xattrs` by RGW attribute name,
+ *  each value the client's exact bytes, the driver storing its own form
+ *  (§4.6, R9) */
+struct FSIOAttrSet {
+  std::optional<uint32_t> uid, gid, mode;
+  std::optional<ceph::real_time> mtime;	/* an explicit set */
+  bool mtime_server{false};		/* the set was server time (§4.6) */
+  std::optional<ceph::real_time> atime;
+  Attrs xattrs;
+};
+
+/** The view of an object a caller's last stat, lookup or change gave it:
+ *  the change token (on RADOS the head's ID tag, empty for an object not
+ *  yet published) and the head's mtime, on which a change is guarded and
+ *  its mtime follows;  and the identity fields the object has, the
+ *  caller's defaults applying to the rest */
+struct FSIOView {
+  std::string token;
+  ceph::real_time mtime;
+  bool valid{false};			/* the driver keeps one */
+  bool has_uid{false}, has_gid{false}, has_mode{false};
+};
+
 class Object {
   public:
 
@@ -1192,7 +1224,7 @@ class Object {
    */
     class FSIOObject {
     public:
-      /* get_fsio_handle flags */
+      /* FSIODriver::open() flags */
       static constexpr uint32_t OPEN_FLAG_NONE =      0x0000;
       static constexpr uint32_t OPEN_FLAG_CREATE =    0x0001;
       static constexpr uint32_t OPEN_FLAG_EXCL =      0x0002;
@@ -1214,6 +1246,8 @@ class Object {
        * 4):  its writes are discarded if it was the last writer, and
        * otherwise left to the writers still bound */
       static constexpr uint32_t WRITE_FLAG_DISCARD =  0x0001;
+      /* pwritev:  the writer is not privileged (§4.6's setid rules) */
+      static constexpr uint32_t PWRITE_FLAG_UNPRIVILEGED = 0x80000000;
 
       /* close flags */
       static constexpr uint32_t CLOSE_FLAG_NONE =     0x0000;
@@ -1227,6 +1261,20 @@ class Object {
       virtual int pwritev(const struct iovec* iov, int iovcnt,
 			   uint64_t ofs, uint64_t* bytes_written,
 			   uint32_t flags) = 0;
+      /* §7, A.1:  an rgw_file attribute change through this open file, as
+       * FSIODriver::setattrs():  on the object, not the session */
+      virtual int fsetattrs(const DoutPrefixProvider* dpp,
+			    const FSIOAttrSet& set,
+			    const std::set<std::string>& remove,
+			    const struct rgw_call_ctx* ctx, FSIOView& guard,
+			    struct stat* st_out, uint64_t* change_out,
+			    uint32_t flags) {
+	return -ENOTSUP;
+      }
+      /* §4.6:  the next unprivileged write sends the conditional setid
+       * clear again:  the handle's own setattr set a setid bit, or the
+       * handle was invalidated */
+      virtual void arm_setid_clear() {}
       virtual int commit(const DoutPrefixProvider* dpp, uint32_t flags) = 0;
       /* this handle's first write open on the file:  the driver joins as a
        * writer, and makes the shadow its writes go to, recloning if the
@@ -1473,39 +1521,13 @@ class Object {
       Attrs* attrs{nullptr};                 /* xattrs to set */
       const struct timespec* times{nullptr}; /* [2]: atime, mtime */
       int64_t size{-1};                      /* >= 0 to set */
+      /* §7, A.1:  the creation's attributes as a change, for a driver
+       * that applies them in the call that creates the name */
+      const FSIOAttrSet* set{nullptr};
     };
 
-    /** Get a fsio view on an object or object prototype.  -ENOTSUP from a
-     *  driver with no positional view. */
+    /** What FSIODriver::open() returns:  0 and the handle, or an error */
     using FSIOResult = std::tuple<int, std::unique_ptr<FSIOObject>>;
-    virtual FSIOResult get_fsio_handle(const DoutPrefixProvider* dpp,
-				       uint32_t flags = FSIOObject::OPEN_FLAG_NONE,
-				       const FSIOCreateSpec* spec = nullptr,
-				       const rgw_owner* writer = nullptr) {
-      return FSIOResult{-ENOTSUP, nullptr};
-    }
-
-    /** Resolve the positional (NFS) view of this name: the active
-     *  shadow if one exists, else the published object.  A probe, not
-     *  an open--it constructs no FSIOObject, retains no descriptor, and
-     *  never creates a shadow, so it is cheap enough for a lookup which
-     *  runs per dirent.  st->st_mode carries the type, so one call
-     *  disambiguates a file from a directory.
-     *
-     *  Returns -ENOENT when neither view exists, and -ENOTSUP when the
-     *  driver has no positional view of this name:  a driver with none,
-     *  a bucket that does not serve one, or a name only the S3 op path
-     *  can resolve.  On RADOS that is any name with no head, since its
-     *  directories are prefixes;  a name being created is answered from
-     *  its shadow (FSIO_RADOS_DESIGN.md §3.1).  A caller which gets
-     *  -ENOTSUP falls back to resolving through the S3 op path, which is
-     *  frozen legacy and should not be extended.
-     */
-    virtual int stat_fsio_view(const DoutPrefixProvider* dpp,
-			       struct stat* st, Attrs* attrs,
-			       uint32_t flags) {
-      return -ENOTSUP;
-    }
 
     /** Load the object state for this object. */
     virtual int load_obj_state(const DoutPrefixProvider* dpp, optional_yield y, bool follow_olh = true) = 0;
@@ -1714,6 +1736,56 @@ class Object {
       out << p.get();
       return out;
     }
+};
+
+/** FSIO_RADOS_DESIGN.md §7, A.7:  the FSIO subinterface, a bucket's
+ *  calls that need no open handle */
+class FSIODriver {
+public:
+  virtual ~FSIODriver() = default;
+
+  /** an FSIO view on an object or object prototype */
+  virtual Object::FSIOResult open(
+    const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+    uint32_t flags = Object::FSIOObject::OPEN_FLAG_NONE,
+    const Object::FSIOCreateSpec* spec = nullptr,
+    const rgw_owner* writer = nullptr) = 0;
+
+  /** Resolve the positional (NFS) view of this name: the active
+   *  shadow if one exists, else the published object.  A probe, not
+   *  an open--it constructs no FSIOObject, retains no descriptor, and
+   *  never creates a shadow, so it is cheap enough for a lookup which
+   *  runs per dirent.  st->st_mode carries the type, so one call
+   *  disambiguates a file from a directory;  `view`, when given, the
+   *  view a change is then guarded on.
+   *
+   *  Returns -ENOENT when neither view exists, and -ENOTSUP when the
+   *  driver has no positional view of this name:  a name only the S3 op
+   *  path can resolve.  On RADOS that is any name with no head, since
+   *  its directories are prefixes;  a name being created is answered
+   *  from its head (FSIO_RADOS_DESIGN.md §3.1).  A caller which gets
+   *  -ENOTSUP falls back to resolving through the S3 op path, which is
+   *  frozen legacy and should not be extended.
+   */
+  virtual int stat_view(const DoutPrefixProvider* dpp,
+			const rgw_obj_key& key, struct stat* st,
+			Attrs* attrs, FSIOView* view, uint32_t flags) = 0;
+
+  /* setattrs() flags */
+  static constexpr uint32_t SETATTRS_CREATION = 0x0001;	/* no chown clear */
+  static constexpr uint32_t SETATTRS_XATTR_CREATE = 0x0002;	/* RFC 8276 */
+  static constexpr uint32_t SETATTRS_XATTR_REPLACE = 0x0004;
+
+  /** An rgw_file attribute change in place (§3.9), guarded on `guard`,
+   *  which a success updates;  `st_out` and `change_out` the object
+   *  after it.  -ECANCELED:  the guard is stale;  -ENOTSUP:  the caller
+   *  keeps its own path (a name this driver does not serve so) */
+  virtual int setattrs(const DoutPrefixProvider* dpp,
+		       const rgw_obj_key& key, const FSIOAttrSet& set,
+		       const std::set<std::string>& remove,
+		       const struct rgw_call_ctx* ctx, FSIOView& guard,
+		       struct stat* st_out, uint64_t* change_out,
+		       uint32_t flags) = 0;
 };
 
 /**

@@ -1,0 +1,34 @@
+# attributes of S2.14's publish:  the core's acl.owner=nfs tags= ctime=8 wtime=6 delete_at=-1, the oracle's uid=0 gid=1000 mode=755 acl.owner=nfs tags= ctime=8 wtime=6 delete_at=-1 (replaced 0)
+# Found by cluster-attrs-ff-3, 2026-12-02:  fenced_finalize took `from`
+# before its settle(), which here erased an earlier chunk-set entry, so
+# `to` was built from a moved-from slot:  no parent lineage tag, no
+# flags (the publish counted the content replaced and took nothing), and
+# an empty extent.  `from` is found again after the settle (§3.7).  Kept
+# as a regression, expected clean.
+# replay: walk
+# env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
+gw1 chown 0
+gw1 open-read
+gw2 chmod 4755
+s3 stop
+gw1 resend fsio_join
+gw1 close-read C0
+gw2 open-read
+gw1 open-write
+gw2 open-write
+gw2 resend fsio_join
+gw1 construct C0
+gw1 ready S2.13
+gw2 follow S2.13
+gw2 close-read S2.13
+gw2 crash
+gw1 write S2.13 (unprivileged)
+expirer expire
+expirer grace 2
+expirer expire
+gw1 close-write S2.13
+expirer decide-finalize S2.13
+expirer fenced-finalize S2.13
+gw1 release-kept S2.13
+expirer reclone S2.14
+expirer publish S2.14

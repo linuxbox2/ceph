@@ -203,12 +203,14 @@ if (WITH_RADOSGW)
     rgw/cls_rgw.cc
     rgw/cls_rgw_fsio.cc
     rgw/cls_rgw_fsio_attrs.cc
+    rgw/cls_rgw_fsio_head_attrs.cc
     rgw/cls_rgw_fsio_ops.cc
     rgw/cls_rgw_fsio_types.cc
     rgw/cls_rgw_ops.cc
     rgw/cls_rgw_types.cc
     ${CMAKE_SOURCE_DIR}/src/common/ceph_json.cc
     ${CMAKE_SOURCE_DIR}/src/rgw/rgw_acl_types.cc
+    ${CMAKE_SOURCE_DIR}/src/rgw/rgw_unix_fields.cc
     ${CMAKE_SOURCE_DIR}/src/rgw/rgw_user_types.cc)
   add_library(cls_rgw SHARED ${cls_rgw_srcs})
   target_link_libraries(cls_rgw ${FMT_LIB})

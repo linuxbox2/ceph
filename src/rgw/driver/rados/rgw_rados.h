@@ -351,12 +351,14 @@ class RGWFSIOWatch;
 struct fsio_publish_spec {
   cls_rgw_fsio_handle publisher;
   cls_rgw_fsio_id shadow;
-  ceph::buffer::list tags;
   /* the leaf clone's r, which the publisher's hint named first (§4.2
    * step 1);  drawn here when absent */
   std::optional<cls_rgw_fsio_id> r;
   /* the tags the publisher evaluated policy with (§3.5, C1) */
   std::optional<ceph::buffer::list> expected_tags;
+  /* the published ACL's owner, and the publish's time (§3.5, §4.6) */
+  std::string owner;
+  ceph::real_time now;
 };
 
 /* FSIO_RADOS_DESIGN.md §4.2 step 4:  a versioned publish's instance
@@ -368,6 +370,22 @@ struct fsio_instance_spec {
   std::optional<ceph::buffer::list> ocnt;   // the readers counted on it (Z5, H3)
   ceph::buffer::list tags;                  // the source version's
 };
+
+/* get_obj_state()'s sizes from a head's xattrs and its RADOS size:  the
+ * object's (its manifest's, the manifest decoded into `manifest`) and the
+ * accounted one (uncompressed, or plaintext) */
+int rgw_head_sizes(const DoutPrefixProvider* dpp,
+                   const rgw_placement_rule& placement, const rgw_obj& obj,
+                   const std::map<std::string, bufferlist>& attrs,
+                   uint64_t head_size, uint64_t* size,
+                   uint64_t* accounted_size,
+                   std::optional<RGWObjManifest>* manifest);
+
+/* set_attrs()'s bucket index entry, from a head's attributes as they
+ * stand after the write, its sizes and its mtime */
+void rgw_index_entry_meta(const std::map<std::string, bufferlist>& attrs,
+                          uint64_t size, uint64_t accounted_size,
+                          ceph::real_time mtime, rgw_bucket_dir_entry_meta* meta);
 
 class RGWRados
 {

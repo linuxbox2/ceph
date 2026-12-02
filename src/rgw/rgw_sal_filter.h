@@ -672,6 +672,7 @@ public:
   virtual bool versioned() override { return next->versioned(); }
   virtual bool versioning_enabled() override { return next->versioning_enabled(); }
   virtual bool have_fsio() const override { return next->have_fsio(); }
+  FSIODriver* fsio() override { return next->fsio(); }
 
   virtual std::unique_ptr<Bucket> clone() override {
     return std::make_unique<FilterBucket>(next->clone());
@@ -836,18 +837,6 @@ public:
 			 int max_parts, int marker, int* next_marker,
 			 bool* truncated, list_parts_each_t&& each_func,
 			 optional_yield y) override;
-
-  FSIOResult get_fsio_handle(const DoutPrefixProvider* dpp,
-			     uint32_t flags = FSIOObject::OPEN_FLAG_NONE,
-			     const FSIOCreateSpec* spec = nullptr,
-			     const rgw_owner* writer = nullptr) override {
-    return next->get_fsio_handle(dpp, flags, spec, writer);
-  }
-
-  int stat_fsio_view(const DoutPrefixProvider* dpp, struct stat* st,
-		     Attrs* attrs, uint32_t flags) override {
-    return next->stat_fsio_view(dpp, st, attrs, flags);
-  }
 
   virtual int load_obj_state(const DoutPrefixProvider *dpp, optional_yield y,
                              bool follow_olh = true) override;

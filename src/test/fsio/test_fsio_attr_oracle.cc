@@ -69,9 +69,9 @@ TEST(FSIOAttrOracle, UnreplacedIdentityIsTheHeads)
   log.push_back(chmod(0600, 30));
   auto p = publish_last(log);
   EXPECT_FALSE(p.replaced);
-  ASSERT_TRUE(p.attrs.identity);
-  EXPECT_EQ(0600u, p.attrs.identity->mode);
-  EXPECT_EQ(1000u, p.attrs.identity->uid);
+  ASSERT_FALSE(p.attrs.identity.empty());
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
 }
 
 /* user metadata, NFS xattrs:  the head's, an S3 change during the
@@ -171,9 +171,9 @@ TEST(FSIOAttrOracle, ReplacedTakesTheParentAndChanges)
   log.push_back(chmod(0640, 40));
   auto p = publish_last(log, "alice");
   EXPECT_TRUE(p.replaced);
-  ASSERT_TRUE(p.attrs.identity);
-  EXPECT_EQ(1000u, p.attrs.identity->uid) << "the parent's owner";
-  EXPECT_EQ(0640u, p.attrs.identity->mode) << "the change since";
+  ASSERT_FALSE(p.attrs.identity.empty());
+  EXPECT_EQ(1000u, p.attrs.identity.uid) << "the parent's owner";
+  EXPECT_EQ(0640u, p.attrs.identity.mode) << "the change since";
   EXPECT_EQ("t-before", p.attrs.tags);
   EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
 }
@@ -220,7 +220,7 @@ TEST(FSIOAttrOracle, SetuidMaskedAfterAnUnprivilegedWrite)
   Log log{S3Put{"alice", obj(0, 0, 04755, "t0", "alice"), 10},
 	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
   auto p = publish_last(log);
-  EXPECT_EQ(0755u, p.attrs.identity->mode);
+  EXPECT_EQ(0755u, p.attrs.identity.mode);
 }
 
 /* a deliberate setid set after the last unprivileged write is kept */
@@ -230,7 +230,7 @@ TEST(FSIOAttrOracle, DeliberateSetidAfterTheWriteKept)
 	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
   log.push_back(chmod(04755, 30, true));
   auto p = publish_last(log);
-  EXPECT_EQ(04755u, p.attrs.identity->mode);
+  EXPECT_EQ(04755u, p.attrs.identity.mode);
 }
 
 /* ... and masked again by a later unprivileged write, whose conditional
@@ -242,7 +242,7 @@ TEST(FSIOAttrOracle, LaterUnprivilegedWriteMasksAgain)
   log.push_back(chmod(04755, 30, true));
   log.push_back(DataWrite{1, 1, false, 40});
   auto p = publish_last(log);
-  EXPECT_EQ(0755u, p.attrs.identity->mode);
+  EXPECT_EQ(0755u, p.attrs.identity.mode);
 }
 
 /* the chown clear:  on the mode the request leaves, creations exempt */
@@ -255,9 +255,9 @@ TEST(FSIOAttrOracle, ChownClearsSetid)
   c.now = 20;
   log.push_back(c);
   auto o = object(log, log.size());
-  ASSERT_TRUE(o && o->identity);
-  EXPECT_EQ(0755u, o->identity->mode);
-  EXPECT_EQ(0u, o->identity->uid);
+  ASSERT_TRUE(o && !o->identity.empty());
+  EXPECT_EQ(0755u, o->identity.mode);
+  EXPECT_EQ(0u, o->identity.uid);
 }
 
 TEST(FSIOAttrOracle, CreationKeepsSetid)
@@ -272,7 +272,7 @@ TEST(FSIOAttrOracle, CreationKeepsSetid)
   c.now = 20;
   log.push_back(c);
   auto p = publish_last(log, "root");
-  EXPECT_EQ(04755u, p.attrs.identity->mode);
+  EXPECT_EQ(04755u, p.attrs.identity.mode);
   EXPECT_FALSE(p.replaced);
   EXPECT_EQ(put_default_acl("root"), p.attrs.acl) << "a created head has none";
 }
@@ -287,7 +287,7 @@ TEST(FSIOAttrOracle, PutTakesTheRequestsIdentity)
   log.push_back(S3Put{"dave", obj(2000, 2000, 0640, "t1", "dave"), 30});
   auto o = object(log, log.size());
   ASSERT_TRUE(o);
-  EXPECT_EQ((Identity{2000, 2000, 0640}), *o->identity);
+  EXPECT_EQ((Identity{2000, 2000, 0640}), o->identity);
   EXPECT_FALSE(o->ctime);
   EXPECT_FALSE(o->mtime_set);
 }
@@ -299,7 +299,7 @@ TEST(FSIOAttrOracle, CopyFromAnotherKeyCarriesIdentity)
   src.ctime = 5;
   Log log{S3Copy{false, false, false, "erin", src, {}, 10}};
   auto o = object(log, 1);
-  EXPECT_EQ((Identity{3000, 3000, 04755}), *o->identity)
+  EXPECT_EQ((Identity{3000, 3000, 04755}), o->identity)
     << "RADOS:  no setid clear on a copy";
   EXPECT_FALSE(o->ctime);
   EXPECT_EQ("ts", o->tags);
@@ -314,10 +314,10 @@ TEST(FSIOAttrOracle, ReplaceCarriesIdentityUnlessNamed)
   req.identity = Identity{4000, 4000, 0600};
   req.user_meta = {{"k", "v"}};
   Log a{S3Copy{false, true, false, "erin", src, req, 10}};
-  EXPECT_EQ((Identity{3000, 3000, 0644}), *object(a, 1)->identity);
+  EXPECT_EQ((Identity{3000, 3000, 0644}), object(a, 1)->identity);
   EXPECT_EQ(req.user_meta, object(a, 1)->user_meta);
   Log b{S3Copy{false, true, true, "erin", src, req, 10}};
-  EXPECT_EQ((Identity{4000, 4000, 0600}), *object(b, 1)->identity);
+  EXPECT_EQ((Identity{4000, 4000, 0600}), object(b, 1)->identity);
 }
 
 /* self-copy:  the lineage carried (a session reads unreplaced), ctime
@@ -328,7 +328,7 @@ TEST(FSIOAttrOracle, SelfCopyKeepsTheLineage)
   log.push_back(S3Copy{true, true, false, "alice", {}, {}, 30});
   auto p = publish_last(log);
   EXPECT_FALSE(p.replaced);
-  EXPECT_EQ((Identity{1000, 1000, 0644}), *p.attrs.identity);
+  EXPECT_EQ((Identity{1000, 1000, 0644}), p.attrs.identity);
 }
 
 /* another session's publish replaces the content */

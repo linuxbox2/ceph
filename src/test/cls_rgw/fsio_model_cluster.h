@@ -22,6 +22,7 @@
 
 #include "include/rados/librados.hpp"
 #include "cls/rgw/cls_rgw_fsio.h"
+#include "cls/rgw/cls_rgw_fsio_head_attrs.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 
 namespace fsio_cluster {
@@ -39,6 +40,7 @@ constexpr std::string_view HDR = "user.rgw.fsio.hdr";
 constexpr std::string_view OCNT = "user.rgw.fsio.ocnt";
 constexpr std::string_view GEN = "user.rgw.fsio.gen";
 constexpr std::string_view PM = "user.rgw.fsio.pm";
+constexpr std::string_view REPLACED = "user.rgw.fsio.ra";
 
 using attrs_t = std::map<std::string, ceph::buffer::list>;
 
@@ -47,6 +49,9 @@ struct Obj {
   bool exists = false;
   std::string data;
   attrs_t attrs;
+  /* the head's RADOS mtime, where a method reads it (fsio_setattrs);
+   * else the cluster's own */
+  std::optional<ceph::real_time> mtime;
 };
 
 inline std::string opens_name(uint64_t incarnation)
@@ -70,6 +75,9 @@ inline attrs_t records_of(const cls_rgw_fsio_head& h)
   }
   for (const auto& [inc, o] : h.opens) {
     encode(o, m[opens_name(inc)]);
+  }
+  if (!h.replaced.empty()) {
+    encode(h.replaced, m[std::string(REPLACED)]);	// §2.2
   }
   return m;
 }
@@ -110,6 +118,15 @@ inline Obj head_obj(const cls_rgw_fsio_head& h)
     /* §3.5:  a lineage tag the tail tag does not carry (a create's) */
     if (h.lineage_tag && *h.lineage_tag != h.tail_tag) {
       o.attrs[std::string(LINEAGE_TAG)] = str_bl(*h.lineage_tag);
+    }
+    /* §3.5, §4.6:  the head's attributes as the CLS stores them, its S3
+     * tags the head's own */
+    auto a = h.attrs;
+    a.tags = h.tags;
+    for (auto& [k, v] : cls_rgw_fsio::store_head_attrs({}, a)) {
+      if (v) {
+	o.attrs[k] = std::move(*v);
+      }
     }
     o.attrs.merge(records_of(h));
   }
@@ -187,6 +204,10 @@ class Cluster {
     }
     librados::ObjectWriteOperation w;
     w.create(true);
+    if (o.mtime) {
+      auto ts = ceph::real_clock::to_timespec(*o.mtime);
+      w.mtime2(&ts);
+    }
     if (!o.data.empty()) {
       w.write_full(str_bl(o.data));
     }
@@ -260,7 +281,8 @@ public:
   template <typename Method>
   int call(const std::string& oid, const Obj& pre,
 	   const cls_rgw_fsio_effects& fx, const Method& method,
-	   const ceph::buffer::list& in, ceph::buffer::list& reply) {
+	   const ceph::buffer::list& in, ceph::buffer::list& reply,
+	   std::optional<ceph::real_time> op_mtime = std::nullopt) {
     if (int r = write(oid, pre); r < 0) {
       diverge(fmt::format("cluster:  setting {} returned {}", oid, err(r)));
       return r;
@@ -272,6 +294,10 @@ public:
       keyed.remove(cls_rgw_fsio_clone_name(marker, c.role, c.r, oid));
     }
     librados::ObjectWriteOperation op;
+    if (op_mtime) {
+      auto ts = ceph::real_clock::to_timespec(*op_mtime);
+      op.mtime2(&ts);
+    }
     int rval = 0;
     auto inbl = in;                // librados's exec takes it non-const
     op.exec(method, inbl, &reply, &rval);

@@ -35,6 +35,7 @@ cls_rgw_fsio_head head(const std::string& manifest)
   cls_rgw_fsio_head h;
   h.exists = true;
   h.id_tag = "t0";
+  h.lineage_tag = "l0";			// as load_head() reads RGW's tail tag
   h.manifest.append(manifest);
   return h;
 }
@@ -105,7 +106,7 @@ void leave_writer(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc,
 }
 
 int publish(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc, const cls_rgw_fsio_id& cs,
-	    uint64_t r = 1000, const std::string& tags = {},
+	    uint64_t r = 1000,
 	    std::optional<std::string> expected = std::nullopt)
 {
   fsio::replace_in in;
@@ -113,7 +114,6 @@ int publish(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc, const cls_rgw_
   in.r = cls_rgw_fsio_id{r, 0};
   in.caller = inc;
   in.shadow = cs;
-  in.tags.append(tags);
   if (expected) {
     in.expected_tags.emplace().append(*expected);
   }
@@ -171,9 +171,11 @@ TEST(cls_rgw_fsio, W4_deferred_publish_keeps_one_published_entry)
   EXPECT_EQ(0, fsio::rebind(h, GW1, next_seq(), s1, s2, 1));
 }
 
-/* §3.5, Y18, Z15, C1:  an unversioned publish keeps the S3 object's
- * tags, or onto a tracking-only head the passed ones;  with expected tags
- * that differ from those it returns ECANCELED and changes nothing */
+/* §3.5, C1, A.1:  an unversioned publish keeps the head's tags when the
+ * session's content is unreplaced, else the parent object's as of the
+ * replacement:  after a DELETE the deleted object's, after a racing PUT
+ * not the racer's;  with expected tags that differ from those it returns
+ * ECANCELED and changes nothing */
 TEST(cls_rgw_fsio, C1_publish_keeps_the_tags_it_was_given_to_expect)
 {
   {
@@ -182,38 +184,59 @@ TEST(cls_rgw_fsio, C1_publish_keeps_the_tags_it_was_given_to_expect)
     auto s = construct(h, GW1);
     leave_writer(h, GW1, s);
     const auto before = h;
-    EXPECT_EQ(-ECANCELED, publish(h, GW1, s, 1000, "tagC", "tagB"));
+    EXPECT_EQ(-ECANCELED, publish(h, GW1, s, 1000, "tagB"));
     ceph::buffer::list a, b;
     encode(before, a);
     encode(h, b);
     EXPECT_TRUE(a.contents_equal(b)) << "a canceled publish changed the head";
-    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagC", "tagA"));
+    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagA"));
     EXPECT_EQ("tagA", h.tags.to_str());
   }
   {
     auto h = head("C0");             // no tags:  absent matches empty
     auto s = construct(h, GW1);
     leave_writer(h, GW1, s);
-    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagC", ""));
+    ASSERT_EQ(0, publish(h, GW1, s, 1000, ""));
     EXPECT_EQ(0u, h.tags.length());
   }
   {
-    auto h = head("C0");             // tracking-only:  the passed tags
+    auto h = head("C0");             // deleted:  the deleted object's
     h.tags.append("tagA");
     auto s = construct(h, GW1);
+    fsio::replace_in in;
+    in.mode = fsio::replace_mode::DELETE;
+    in.r = cls_rgw_fsio_id{3000, 0};
+    in.expected_id_tag = h.id_tag;
+    fsio::replace_out out;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, fsio::replace_head(h, in, out, fx));
     h.id_tag.clear();
-    h.tags.clear();
+    EXPECT_EQ(0u, h.tags.length());
     leave_writer(h, GW1, s);
-    EXPECT_EQ(-ECANCELED, publish(h, GW1, s, 1000, "tagC", "tagA"));
-    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagC", "tagC"));
-    EXPECT_EQ("tagC", h.tags.to_str());
+    EXPECT_EQ(-ECANCELED, publish(h, GW1, s, 1000, ""))
+      << "the tracking-only head's none are not the deleted object's";
+    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagA"));
+    EXPECT_EQ("tagA", h.tags.to_str());
+  }
+  {
+    auto h = head("C0");             // a racing PUT:  not the racer's
+    h.tags.append("tagA");
+    auto s = construct(h, GW1);
+    ASSERT_EQ(0, supersede(h));
+    h.id_tag = "t1";
+    h.lineage_tag = "l1";
+    h.tags.append("tagR");
+    leave_writer(h, GW1, s);
+    EXPECT_EQ(-ECANCELED, publish(h, GW1, s, 1000, "tagR"));
+    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagA"));
+    EXPECT_EQ("tagA", h.tags.to_str());
   }
   {
     auto h = head("C0");             // no expected tags:  no check
     h.tags.append("tagA");
     auto s = construct(h, GW1);
     leave_writer(h, GW1, s);
-    ASSERT_EQ(0, publish(h, GW1, s, 1000, "tagC"));
+    ASSERT_EQ(0, publish(h, GW1, s, 1000));
     EXPECT_EQ("tagA", h.tags.to_str());
   }
 }
@@ -2974,4 +2997,225 @@ TEST(cls_rgw_fsio_construct, create_gives_a_lineage_tag)
   EXPECT_TRUE(out.construct);
   ASSERT_TRUE(h.lineage_tag);
   EXPECT_EQ(h.lineage_tag, h.hdr->find(out.bound)->shadow->parent_lineage_tag);
+}
+
+namespace {
+
+fsio::setattrs_in chmod_in(const cls_rgw_fsio_head& h, uint32_t mode)
+{
+  fsio::setattrs_in in;
+  in.expected_id_tag = h.id_tag;
+  in.id_tag = h.id_tag.empty() ? "" : "t9";
+  in.change.mode = mode;
+  in.now = secs(100);
+  in.head_mtime = secs(50);
+  return in;
+}
+
+} // anonymous namespace
+
+/* §3.9 steps 1, 2, 4:  a rename's hold BUSY, the handle's stale tag
+ * ECANCELED, no head ENOENT;  each changes nothing */
+TEST(cls_rgw_fsio, setattrs_refuses_before_any_change)
+{
+  auto h = head("C0");
+  auto in = chmod_in(h, 0600);
+  h.hdr.emplace();
+  h.hdr->rename_hold = GW1;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::setattrs(h, in));
+  h.hdr.reset();
+  in.expected_id_tag = "t-stale";
+  const auto before = h;
+  EXPECT_EQ(-ECANCELED, fsio::setattrs(h, in));
+  ceph::buffer::list a, b;
+  encode(before, a);
+  encode(h, b);
+  EXPECT_TRUE(a.contents_equal(b));
+  cls_rgw_fsio_head none;
+  EXPECT_EQ(-ENOENT, fsio::setattrs(none, chmod_in(none, 0600)));
+}
+
+/* §3.9 steps 5, 6:  a new ID tag, the prepare's;  none on a tracking-only
+ * head, its fields set all the same */
+TEST(cls_rgw_fsio, setattrs_sets_the_id_tag_but_on_a_tracking_only_head)
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0100600)));
+  EXPECT_EQ("t9", h.id_tag);
+  EXPECT_EQ(0100600u, h.attrs.identity.mode);
+  auto t = head("C0");
+  t.id_tag.clear();
+  ASSERT_EQ(0, fsio::setattrs(t, chmod_in(t, 0100600)));
+  EXPECT_TRUE(t.id_tag.empty());
+  EXPECT_EQ(0100600u, t.attrs.identity.mode);
+  auto in = chmod_in(t, 0600);
+  in.id_tag = "t9";			// a prepare for a tracking-only head
+  EXPECT_EQ(-EINVAL, fsio::setattrs(t, in));
+}
+
+/* §4.6, A.4:  the first-setattr wtime, the head's RADOS mtime, only in the
+ * third last-write state;  ctime advanced;  a mode without a type keeps
+ * the stored one */
+TEST(cls_rgw_fsio, setattrs_first_wtime_ctime_and_type)
+{
+  auto h = head("C0");
+  h.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
+  ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0600)));
+  EXPECT_EQ(std::optional(secs(50)), h.attrs.wtime);
+  EXPECT_EQ(std::optional(secs(100)), h.attrs.ctime);
+  EXPECT_EQ(0100600u, h.attrs.identity.mode) << "the stored S_IFREG kept";
+  auto n = head("C0");			// a new file never written
+  n.attrs.mtime_set = secs(10);
+  ASSERT_EQ(0, fsio::setattrs(n, chmod_in(n, 0600)));
+  EXPECT_FALSE(n.attrs.wtime) << "its explicit times keep showing";
+}
+
+/* §4.6:  converting an object that predates the fields:  mtime_set
+ * UNIX1's ctime, at least wtime */
+TEST(cls_rgw_fsio, setattrs_unix1_conversion_keeps_the_displayed_mtime)
+{
+  auto h = head("C0");
+  auto in = chmod_in(h, 0100600);
+  in.unix1_ctime = secs(40);
+  ASSERT_EQ(0, fsio::setattrs(h, in));
+  EXPECT_EQ(std::optional(secs(50)), h.attrs.wtime);
+  EXPECT_EQ(std::optional(secs(50)), h.attrs.mtime_set) << "at least wtime";
+  auto g = head("C0");
+  in = chmod_in(g, 0100600);
+  in.unix1_ctime = secs(70);
+  ASSERT_EQ(0, fsio::setattrs(g, in));
+  EXPECT_EQ(std::optional(secs(70)), g.attrs.mtime_set) << "UNIX1's ctime";
+}
+
+/* §3.5, A.1:  a write session whose content a DELETE replaced gets the
+ * change in its record's `changes`, and its publish applies it to the
+ * deleted object's attributes */
+TEST(cls_rgw_fsio, setattrs_reaches_a_replaced_session)
+{
+  auto h = head("C0");
+  h.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
+  auto s = construct(h, GW1);
+  fsio::replace_in in;
+  in.mode = fsio::replace_mode::DELETE;
+  in.r = cls_rgw_fsio_id{3000, 0};
+  in.expected_id_tag = h.id_tag;
+  fsio::replace_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::replace_head(h, in, out, fx));
+  h.id_tag.clear();			// tracking-only
+  ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0100600)));
+  ASSERT_TRUE(h.replaced.count("l0"));
+  EXPECT_EQ(std::optional<uint32_t>(0100600), h.replaced.at("l0").changes.mode);
+  leave_writer(h, GW1, s);
+  ASSERT_EQ(0, publish(h, GW1, s));
+  EXPECT_EQ(0100600u, h.attrs.identity.mode);
+}
+
+/* §4.6, A.8:  an unprivileged first write's construct sets the session's
+ * flags and reports the setid bit, the mode untouched (a zero-mtime
+ * call);  the conditional clear, a call of its own, clears it against the
+ * stored mode with a new ID tag;  the publish then keeps it clear */
+TEST(cls_rgw_fsio, conditional_setid_clear_is_its_own_call)
+{
+  auto h = head("C0");
+  h.attrs.identity = cls_rgw_fsio_identity{0, 0, 0104755};
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jo, fx));
+  fsio::construct_in ci{GW1, next_seq(), jo.bound, {}};
+  ci.privileged = false;
+  fsio::construct_out co;
+  ASSERT_EQ(0, fsio::construct(h, ci, co, fx));
+  EXPECT_TRUE(co.setid);
+  EXPECT_EQ(0104755u, h.attrs.identity.mode) << "construct clears nothing";
+  ASSERT_TRUE(h.hdr->find(co.bound)->shadow->unpriv_written);
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  fsio::setattrs_in in;
+  in.expected_id_tag = h.id_tag;
+  in.id_tag = "t9";
+  in.now = secs(100);
+  in.head_mtime = secs(50);
+  in.clear_setid = co.bound;
+  ASSERT_EQ(0, fsio::setattrs(h, in));
+  EXPECT_EQ(0100755u, h.attrs.identity.mode);
+  EXPECT_EQ("t9", h.id_tag);
+  in.expected_id_tag = h.id_tag;
+  in.id_tag = "t10";
+  in.clear_setid = cls_rgw_fsio_id{999, 9};
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::setattrs(h, in))
+    << "no such session";
+}
+
+/* §4.1:  fsio_construct sets the session's parent lineage tag from what
+ * its shadow is built from:  a deferred shadow keeps the joined content's,
+ * so its publish takes the attributes the supersede kept;  a tail-keeping
+ * supersede's record is re-keyed to the head's lineage tag */
+TEST(cls_rgw_fsio, construct_sets_the_parent_from_what_it_builds)
+{
+  {
+    auto h = head("C0");
+    h.attrs.identity = cls_rgw_fsio_identity{1, 1, 0100644};
+    fsio::join_out jo;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jo, fx));
+    ASSERT_EQ(0, supersede(h));		// an S3 PUT, before the first write
+    h.id_tag = "t1";
+    h.lineage_tag = "l1";
+    h.attrs.identity = cls_rgw_fsio_identity{2, 2, 0100600};
+    ASSERT_TRUE(h.replaced.count("l0")) << "the bound writer's parent kept";
+    fsio::construct_out co;
+    ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), jo.bound, {}}, co, fx));
+    ASSERT_TRUE(co.clone_from) << "a deferred shadow";
+    EXPECT_EQ(std::optional<std::string>("l0"),
+	      h.hdr->find(co.bound)->shadow->parent_lineage_tag);
+    ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+    leave_writer(h, GW1, co.bound);
+    ASSERT_EQ(0, publish(h, GW1, co.bound));
+    EXPECT_EQ((cls_rgw_fsio_identity{1, 1, 0100644}), h.attrs.identity)
+      << "the replaced content's";
+  }
+  {
+    auto h = head("C0");
+    fsio::join_out jo;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jo, fx));
+    fsio::replace_in in;
+    in.mode = fsio::replace_mode::SUPERSEDE;
+    in.r = cls_rgw_fsio_id{2000, 0};
+    in.keep_tail = true;			// a copy onto itself
+    fsio::replace_out out;
+    ASSERT_EQ(0, fsio::replace_head(h, in, out, fx));
+    h.id_tag = "t1";
+    h.lineage_tag = "l1";			// the tail kept, a new tag
+    ASSERT_TRUE(h.replaced.count("l0"));
+    fsio::construct_out co;
+    ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), jo.bound, {}}, co, fx));
+    EXPECT_TRUE(h.replaced.count("l1")) << "re-keyed to the head's";
+    EXPECT_FALSE(h.replaced.count("l0"));
+  }
+}
+
+/* A.1, §7:  the creating join applies the creation's attributes in the op
+ * that creates the name, a creation (no chown clear, no first-setattr
+ * wtime:  a new file never written shows its explicit time) */
+TEST(cls_rgw_fsio, create_join_carries_the_creation)
+{
+  cls_rgw_fsio_head h;
+  fsio::join_in in{GW1, next_seq(), true, 1, 10, {}};
+  in.create = fsio::create_mode::UNCHECKED;
+  cls_rgw_fsio_change c;
+  c.uid = 1000;
+  c.mode = 0104755;
+  c.mtime = secs(77);
+  c.mtime_set = secs(90);
+  in.creation = c;
+  in.now = secs(90);
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, in, out, fx));
+  EXPECT_EQ(1000u, h.attrs.identity.uid);
+  EXPECT_EQ(0104755u, h.attrs.identity.mode) << "a creation's setid kept";
+  EXPECT_EQ(std::optional(secs(77)), h.attrs.mtime);
+  EXPECT_FALSE(h.attrs.wtime);
+  EXPECT_EQ(std::optional(secs(90)), h.attrs.ctime);
 }

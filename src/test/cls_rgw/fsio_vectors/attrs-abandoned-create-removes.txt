@@ -1,0 +1,16 @@
+# attributes after a write to S2.10:  the core's head acl.owner= tags= ctime=-1 wtime=-1 delete_at=-1 (object 0), the oracle's mode=4755 acl.owner= tags= ctime=2 wtime=1 delete_at=-1 (object 0)
+# Found by cluster-attrs-ww-create, 2026-12-02:  a creation abandoned
+# (its creator dead) removes the created head, and the attributes another
+# gateway set on it go with it (§3.8, Z24);  the oracle kept them.  Its
+# Removed event now states it.  Kept as a regression, expected clean.
+# env: FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=2 FSIO_MODEL_CREATE=1 FSIO_MODEL_ATTRS=1
+gw1 open-write (exclusive)
+gw1 crash
+gw2 chmod 4755
+expirer grace 1
+s3 stop
+expirer abandon S1.10
+gw2 open-write
+expirer drop-hint 1
+gw2 ready S2.10
+gw2 write S2.10

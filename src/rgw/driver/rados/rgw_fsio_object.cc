@@ -15,6 +15,7 @@
 #include <boost/system/error_code.hpp>
 
 #include "cls/rgw/cls_rgw_fsio.h"
+#include "cls/rgw/cls_rgw_fsio_head_attrs.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "cls/rgw/cls_rgw_ops.h"
 #include "common/async/blocked_completion.h"
@@ -26,6 +27,8 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "rgw_acl_s3.h"
 #include "rgw_aio_throttle.h"
+#include "cls/rgw/cls_rgw_fsio_head_attrs.h"
+#include "rgw_bucket_index_neo.h"
 #include "rgw_bucket_sync.h"
 #include "rgw_fsio_hints.h"
 #include "rgw_obj_manifest.h"
@@ -42,6 +45,15 @@
 namespace sys = boost::system;
 
 namespace rgw::sal {
+
+cls_rgw_fsio_change fsio_change_of(const FSIOAttrSet& set,
+				   const std::set<std::string>& remove);
+
+/* §3.9:  the head op of an fsio_setattrs (below) */
+int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
+			  const RGWBucketInfo& info, const std::string& name,
+			  cls_rgw_fsio_setattrs_op in, std::string* id_tag,
+			  ceph::real_time* mtime);
 
 /* §4.5:  one call's chunk operations in flight together, at most a window
  * of them;  it completes when the last does, keeping the error of the
@@ -516,6 +528,10 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       in.identity = identity;	// §3.5 item 6, Y16
       in.create = create;
       in.absent = absent;
+      if (create && creation) {
+	in.creation = creation;
+	in.now = ceph::real_clock::now();
+      }
     }
     op.exec(neorados::cls::rgw_fsio::join(in, ret));
     r = exec(head_oid, head_ioc, std::move(op));
@@ -1360,6 +1376,32 @@ void RadosFSIOObject::chunk_done(uint64_t index, const rgw_raw_obj& raw,
   }
 }
 
+int RadosFSIOObject::clear_setid(const DoutPrefixProvider* dpp)
+{
+  /* against the stored mode:  computed from nothing cached, so its guard
+   * is the ID tag as read now (§4.6, A.8) */
+  ceph::buffer::list tag;
+  uint64_t size = 0;
+  ceph::real_time head_mtime;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{head_oid}, head_ioc,
+    neorados::ReadOp{}.stat(&size, &head_mtime)
+      .get_xattr(RGW_ATTR_ID_TAG, &tag), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec && ec != sys::errc::no_message_available) {
+    return ceph::from_error_code(ec);
+  }
+  std::string id_tag = tag.to_str();
+  cls_rgw_fsio_setattrs_op in;
+  in.clear_setid = wcs;
+  int r = fsio_setattrs_on_head(dpp, store, info, key.name, std::move(in),
+				&id_tag, &head_mtime);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  the conditional setid clear on {}:  {}",
+		head_oid, r);
+  return r;
+}
+
 int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
 			     uint64_t ofs, uint64_t* bytes_written,
 			     uint32_t flags)
@@ -1369,9 +1411,18 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
     return -EBADF;
   }
   const DoutPrefixProvider* dpp = &*ndp;
-  /* §4.1:  the first data write builds the shadow */
-  if (int r = ensure_constructed(dpp); r < 0) {
+  /* §4.1:  the first data write builds the shadow;  §4.6:  an
+   * unprivileged one's setid clear */
+  const bool privileged = !(flags & PWRITE_FLAG_UNPRIVILEGED);
+  if (int r = ensure_constructed(dpp, privileged); r < 0) {
     return r;
+  }
+  /* §4.6:  before the write replies, as POSIX requires */
+  if (!privileged && clear_due.exchange(false)) {
+    if (int r = clear_setid(dpp); r < 0) {
+      clear_due = true;
+      return r;
+    }
   }
   io_begin();
   struct End { RadosFSIOObject* o; ~End() { o->io_end(); } } end_io{this};
@@ -1677,6 +1728,10 @@ void RadosFSIOObject::set_create(uint8_t mode, const Object::FSIOCreateSpec* spe
   if (spec->attrs) {
     create_attrs.insert(spec->attrs->begin(), spec->attrs->end());
   }
+  /* A.1, §7:  the creation's attributes, in the creating join */
+  if (spec->set) {
+    creation = fsio_change_of(*spec->set, {});
+  }
   if (spec->times && spec->times[1].tv_nsec != UTIME_OMIT) {
     wmtime = ceph::real_clock::from_timespec(spec->times[1]);
   }
@@ -1900,7 +1955,8 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
+					bool privileged)
 {
   if (constructed) {
     return 0;
@@ -1944,6 +2000,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp)
     in.seq = seq + 1;		// taken only if the call applies
     in.cs = wcs;
     in.marker = info.bucket.marker;
+    in.privileged = privileged;
     ret = cls_rgw_fsio_construct_ret{};
     op.exec(neorados::cls::rgw_fsio::construct(in, &ret));
     int r = exec(head_oid, head_ioc, std::move(op));
@@ -1979,6 +2036,11 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp)
     }
   }
   wcs = ret.bound;
+  /* §4.6:  an unprivileged first write sends its conditional clear when
+   * the head's mode has a bit for it */
+  if (!privileged && ret.setid) {
+    clear_due = true;
+  }
   if (ret.construct) {
     if (src.manifest.length()) {
       if (int e = make_geometry(dpp, src.manifest, &wgeo); e < 0) {
@@ -2660,16 +2722,21 @@ bool fsio_record(const std::string& name)
 }
 } // anonymous namespace
 
+/* §7, A.1:  the attribute calls act on the object, not the session:
+ * the head (in a versioned bucket the version it counted), every value
+ * exact -- an NFS-set user-metadata value is stored with S3's terminator,
+ * one stripped here (§4.6, R9) */
 int RadosFSIOObject::fgetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
 			       uint32_t flags)
 {
   boost::container::flat_map<std::string, ceph::buffer::list> x;
-  if (writing && constructed) {
+  /* versioned, until stage 3:  a writer's attributes its shadow's */
+  const bool session = info.versioned() && writing && constructed;
+  if (session) {
     if (int r = attr_clone(dpp, nullptr, nullptr, &x); r < 0) {
       return r;
     }
   } else {
-    /* the content it is bound to:  the version it counted, else the head */
     sys::error_code ec;
     store->get_neorados().execute(
       neorados::Object{counted ? inst_oid : head_oid},
@@ -2681,9 +2748,17 @@ int RadosFSIOObject::fgetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
   }
   attrs.clear();
   for (auto& [k, v] : x) {
-    if (!fsio_record(k)) {
-      attrs[k] = std::move(v);
+    if (fsio_record(k)) {
+      continue;
     }
+    if (!info.versioned() && k.starts_with(RGW_ATTR_META_PREFIX) &&
+	v.length() &&
+	v[v.length() - 1] == '\0') {
+      ceph::buffer::list exact;
+      v.splice(0, v.length() - 1, &exact);
+      v = std::move(exact);
+    }
+    attrs[k] = std::move(v);
   }
   return 0;
 }
@@ -2707,20 +2782,46 @@ int RadosFSIOObject::fgetattr(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
+int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp,
+			       const FSIOAttrSet& set,
+			       const std::set<std::string>& remove,
+			       const struct rgw_call_ctx* ctx, FSIOView& guard,
+			       struct stat* st_out, uint64_t* change_out,
 			       uint32_t flags)
 {
   Timed timed{*this, Phase::attrs};	// plan 9g
+  std::unique_ptr<Bucket> bucket;
+  if (int r = store->load_bucket(dpp, info.bucket, &bucket, null_yield);
+      r < 0) {
+    return r;
+  }
+  auto* fd = bucket->fsio();
+  if (!fd) {
+    return -ENOTSUP;
+  }
+  return fd->setattrs(dpp, key, set, remove, ctx, guard, st_out, change_out,
+		      flags);
+}
+
+/* versioned, until stage 3:  a writer's attributes are its shadow's
+ * attribute clone's, which the publish carries;  a reader sets none */
+int RadosFSIOObject::session_change(const DoutPrefixProvider* dpp,
+				    const Attrs& set,
+				    const std::set<std::string>& remove)
+{
   if (!writing) {
     return -EBADF;
   }
-  for (const auto& [k, v] : attrs) {
+  for (const auto& [k, v] : set) {
     if (fsio_record(k)) {
       return -EINVAL;
     }
   }
-  /* until fsio_setattrs (§3.9) changes them in place, a writer's
-   * attributes are its shadow's */
+  for (const auto& k : remove) {
+    if (fsio_record(k)) {
+      return -EINVAL;
+    }
+  }
   if (int r = ensure_constructed(dpp); r < 0) {
     return r;
   }
@@ -2730,41 +2831,73 @@ int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
     return r;
   }
   neorados::WriteOp op;
-  for (const auto& [k, v] : attrs) {
+  for (const auto& [k, v] : set) {
     op.setxattr(k, ceph::buffer::list(v));
   }
+  for (const auto& k : remove) {
+    op.rmxattr(k);
+  }
   return exec(oid, ioc, std::move(op));
+}
+
+/* the name-by-name calls:  user metadata only, guarded on the head as
+ * read now (exact values, computed from nothing cached) */
+int RadosFSIOObject::head_change(const DoutPrefixProvider* dpp,
+				 const FSIOAttrSet& set,
+				 const std::set<std::string>& remove)
+{
+  if (info.versioned()) {
+    return session_change(dpp, set.xattrs, remove);
+  }
+  for (const auto& [k, v] : set.xattrs) {
+    if (!k.starts_with(RGW_ATTR_META_PREFIX) || fsio_record(k)) {
+      return -EINVAL;
+    }
+  }
+  for (const auto& k : remove) {
+    if (!k.starts_with(RGW_ATTR_META_PREFIX) || fsio_record(k)) {
+      return -EINVAL;
+    }
+  }
+  std::unique_ptr<Bucket> bucket;
+  if (int r = store->load_bucket(dpp, info.bucket, &bucket, null_yield);
+      r < 0) {
+    return r;
+  }
+  auto* fd = bucket->fsio();
+  if (!fd) {
+    return -ENOTSUP;
+  }
+  struct stat st{};
+  FSIOView guard;
+  if (int r = fd->stat_view(dpp, key, &st, nullptr, &guard, 0); r < 0) {
+    return r;
+  }
+  return fd->setattrs(dpp, key, set, remove, nullptr, guard, nullptr,
+		      nullptr, 0);
+}
+
+int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
+			       uint32_t flags)
+{
+  FSIOAttrSet set;
+  set.xattrs = attrs;
+  return head_change(dpp, set, {});
 }
 
 int RadosFSIOObject::fsetattr(const DoutPrefixProvider* dpp,
 			      const std::string& name,
 			      const buffer::list& val, uint32_t flags)
 {
-  Attrs attrs;
-  attrs[name] = val;
-  return fsetattrs(dpp, attrs, flags);
+  FSIOAttrSet set;
+  set.xattrs[name] = val;
+  return head_change(dpp, set, {});
 }
 
 int RadosFSIOObject::fremovexattr(const DoutPrefixProvider* dpp,
 				  const std::string& name, uint32_t flags)
 {
-  if (!writing) {
-    return -EBADF;
-  }
-  if (fsio_record(name)) {
-    return -EINVAL;
-  }
-  if (int r = ensure_constructed(dpp); r < 0) {
-    return r;
-  }
-  std::string oid;
-  neorados::IOContext ioc;
-  if (int r = attr_clone(dpp, &oid, &ioc, nullptr); r < 0) {
-    return r;
-  }
-  neorados::WriteOp op;
-  op.rmxattr(name);
-  return exec(oid, ioc, std::move(op));
+  return head_change(dpp, {}, {name});
 }
 
 int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
@@ -2804,6 +2937,9 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     for (const auto& e : hdr.chunk_sets) {
       if (e.id == wcs && e.publishing) {
 	who = e.publishing->identity;
+      }
+      if (e.id == wcs && e.shadow) {
+	p->parent_lineage_tag = e.shadow->parent_lineage_tag;
       }
     }
   }
@@ -2925,9 +3061,13 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
   }
   auto& m = p.m;
   auto& attrs = p.attrs;
+  /* §3.5, §4.6:  the CLS head write writes the head's attributes, the
+   * attribute core's;  RGW's write, after it, must not */
+  std::erase_if(attrs, [](const auto& a) {
+    return cls_rgw_fsio::is_head_attr(a.first);
+  });
   const auto size = p.size;
   auto mtime = p.mtime;
-  const auto& tags = p.clone_tags;
   const auto& policy = p.policy;
   const auto& bowner_id = p.bowner;
   const auto& marker = info.bucket.marker;
@@ -2939,7 +3079,9 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
    * guard;  ECANCELED is an S3 write since RGW read the head, or a tag
    * write since this try read the tags:  read again and publish over it,
    * last writer wins (§3.5) */
-  fsio_publish_spec spec{h, wcs, tags, r};
+  fsio_publish_spec spec{h, wcs, r};
+  spec.owner = to_string(policy.get_owner().id);
+  spec.now = ceph::real_clock::now();
   cls_rgw_fsio_replace_ret ret;
   int w = -ECANCELED;
   for (int t = 0; t < 3 && w == -ECANCELED; ++t) {
@@ -2957,11 +3099,21 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
 	publish_hint(dpp, false, r);
 	return ceph::from_error_code(ec);
       }
-      const auto it = ha.find(RGW_ATTR_ID_TAG);
       const auto ht = ha.find(RGW_ATTR_TAGS);
+      std::map<std::string, cls_rgw_fsio_replaced_attrs> replaced;
+      if (auto ra = ha.find("user.rgw.fsio.ra"); ra != ha.end()) {
+	try {
+	  auto i = ra->second.cbegin();
+	  ceph::decode(replaced, i);
+	} catch (const ceph::buffer::error&) {
+	  publish_hint(dpp, false, r);
+	  return -EIO;
+	}
+      }
       spec.expected_tags = fsio_publish_tags(
-	it != ha.end() && it->second.length(),
-	ht != ha.end() ? ht->second : ceph::buffer::list{}, tags);
+	fsio_lineage_tag(ha),
+	ht != ha.end() ? ht->second : ceph::buffer::list{}, replaced,
+	p.parent_lineage_tag);
     }
     if (int e = replication_status(dpp, p, *spec.expected_tags, &attrs);
 	e < 0) {
@@ -3987,8 +4139,223 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+/* §3.9, §7:  an rgw_file attribute change in the attribute core's terms:
+ * an explicit mtime's set time the gateway's (§4.6);  an NFS-set value
+ * stored with S3's terminator (§4.6, R9) */
+cls_rgw_fsio_change fsio_change_of(const FSIOAttrSet& set,
+				   const std::set<std::string>& remove)
+{
+  cls_rgw_fsio_change c;
+  c.uid = set.uid;
+  c.gid = set.gid;
+  c.mode = set.mode;
+  if (set.mtime) {
+    c.mtime = set.mtime;
+    c.mtime_set = ceph::real_clock::now();
+    c.mtime_server = set.mtime_server;
+  }
+  c.atime = set.atime;
+  for (const auto& [name, v] : set.xattrs) {
+    auto stored = v.to_str();
+    stored.push_back('\0');
+    c.user_meta[name] = std::move(stored);
+  }
+  for (const auto& name : remove) {
+    c.user_meta[name] = std::nullopt;
+  }
+  return c;
+}
+
+FSIODriver* RadosBucket::fsio()
+{
+  if (!have_fsio()) {
+    return nullptr;
+  }
+  if (!fsio_slot.d) {
+    fsio_slot.d = std::make_shared<RadosFSIODriver>(store, this);
+  }
+  return fsio_slot.d.get();
+}
+
+Object::FSIOResult RadosFSIODriver::open(const DoutPrefixProvider* dpp,
+					 const rgw_obj_key& key, uint32_t flags,
+					 const Object::FSIOCreateSpec* spec,
+					 const rgw_owner* writer)
+{
+  auto obj = bucket->get_object(key);
+  return static_cast<RadosObject*>(obj.get())->get_fsio_handle(
+    dpp, flags, spec, writer);
+}
+
+int RadosFSIODriver::stat_view(const DoutPrefixProvider* dpp,
+			       const rgw_obj_key& key, struct stat* st,
+			       Attrs* attrs, FSIOView* view, uint32_t flags)
+{
+  auto obj = bucket->get_object(key);
+  return static_cast<RadosObject*>(obj.get())->stat_fsio_view(
+    dpp, st, attrs, view, flags);
+}
+
+int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
+			      const rgw_obj_key& key, const FSIOAttrSet& set,
+			      const std::set<std::string>& remove,
+			      const struct rgw_call_ctx* ctx, FSIOView& guard,
+			      struct stat* st_out, uint64_t* change_out,
+			      uint32_t flags)
+{
+  const auto& info = bucket->get_info();
+  if (info.versioned() || key.name.ends_with('/')) {
+    return -ENOTSUP;			// versioned:  stage 3;  directories legacy
+  }
+  /* C4:  an empty change sends nothing */
+  if (!set.uid && !set.gid && !set.mode && !set.mtime && !set.atime &&
+      set.xattrs.empty() && remove.empty()) {
+    return 0;
+  }
+  cls_rgw_fsio_setattrs_op in;
+  in.change = fsio_change_of(set, remove);
+  in.creation = flags & SETATTRS_CREATION;
+  in.xattr_flags = (flags & SETATTRS_XATTR_CREATE ?
+		    cls_rgw_fsio_setattrs_op::XATTR_CREATE : 0) |
+    (flags & SETATTRS_XATTR_REPLACE ? cls_rgw_fsio_setattrs_op::XATTR_REPLACE :
+     0);
+  int r = fsio_setattrs_on_head(dpp, store, info, key.name, std::move(in),
+				&guard.token, &guard.mtime);
+  if (r < 0) {
+    return r;
+  }
+  /* the object after it, as a lookup shows it */
+  if (st_out || change_out) {
+    struct stat st{};
+    FSIOView after;
+    if (int e = stat_view(dpp, key, &st, nullptr, &after, 0); e == 0) {
+      guard = after;
+      if (st_out) {
+	*st_out = st;
+      }
+      if (change_out) {
+	/* §4.6:  the head mtime in ns, doubled */
+	*change_out = 2 * uint64_t(std::chrono::duration_cast<
+	  std::chrono::nanoseconds>(after.mtime.time_since_epoch()).count());
+      }
+    }
+  }
+  return 0;
+}
+
+int RadosObject::fsio_setattrs_head(const DoutPrefixProvider* dpp,
+				    const cls_rgw_fsio_change& change,
+				    bool creation, std::string* id_tag,
+				    ceph::real_time* mtime)
+{
+  cls_rgw_fsio_setattrs_op in;
+  in.change = change;
+  in.creation = creation;
+  return fsio_setattrs_on_head(dpp, store, bucket->get_info(), get_key().name,
+			       std::move(in), id_tag, mtime);
+}
+
+/* §3.9:  the head op between the index prepare and complete, `in`'s
+ * change or conditional clear guarded on `*id_tag` and sent at `*mtime`
+ * + 1 ns (now for a head with none), resent on CLS_RGW_ERR_FSIO_MTIME */
+int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
+			  const RGWBucketInfo& info, const std::string& name,
+			  cls_rgw_fsio_setattrs_op in, std::string* id_tag,
+			  ceph::real_time* mtime)
+{
+  auto* rados = store->getRados();
+  const rgw_obj obj(info.bucket, rgw_obj_key(name));
+  rgw_raw_obj raw;
+  rados->obj_to_raw(info.placement_rule, obj, &raw);
+  neorados::IOContext ioc;
+  try {
+    ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
+			      ceph::async::use_blocked);
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  const neorados::Object oid{raw.oid};
+  /* step 5:  a tracking-only head takes no index ops and keeps no ID tag */
+  const bool tracking_only = id_tag->empty();
+  rgwrados::index::Update index(store, info, obj);
+  in.expected_id_tag = *id_tag;
+  if (!tracking_only) {
+    if (int r = index.prepare(dpp, CLS_RGW_OP_ADD); r < 0) {
+      return r;
+    }
+    in.id_tag = index.tag();
+    in.id_tag.push_back('\0');		// as RGW writes RGW_ATTR_ID_TAG
+  }
+  /* a new head has no RADOS mtime until its first write sets one */
+  in.mtime = ceph::real_clock::is_zero(*mtime) ? ceph::real_clock::now() :
+    *mtime + std::chrono::nanoseconds(1);
+  /* step 3:  resent at the head's mtime + 1 ns, the guard re-checked by
+   * every send, no re-read */
+  const auto until = ceph::mono_clock::now() +
+    dpp->get_cct()->_conf.get_val<std::chrono::seconds>("rgw_fsio_join_wait");
+  uint64_t ver = 0;
+  int r;
+  for (;;) {
+    cls_rgw_fsio_setattrs_ret ret;
+    sys::error_code ec, cec;
+    neorados::WriteOp op;
+    op.set_mtime(in.mtime);
+    op.exec(neorados::cls::rgw_fsio::setattrs(in, &ret, &cec));
+    store->get_neorados().execute(oid, ioc, std::move(op),
+				  ceph::async::use_blocked[ec], &ver);
+    r = ceph::from_error_code(ec);
+    if (r == -CLS_RGW_ERR_FSIO_MTIME && ceph::mono_clock::now() < until) {
+      in.mtime = ret.mtime + std::chrono::nanoseconds(1);
+      continue;
+    }
+    break;
+  }
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 10, "FSIO:  fsio_setattrs on {}:  {}", raw.oid,
+		  cpp_strerror(-r));
+    if (!tracking_only) {
+      index.cancel(dpp, true);
+    }
+    /* still racing after the wait:  the caller's retryable delay */
+    return r == -CLS_RGW_ERR_FSIO_MTIME ? -CLS_RGW_ERR_FSIO_BUSY : r;
+  }
+  *id_tag = in.id_tag;
+  *mtime = in.mtime;
+  if (tracking_only) {
+    return 0;
+  }
+  /* the index entry from a read after the call:  a later write's own
+   * complete has the higher epoch and wins (§3.9) */
+  std::map<std::string, ceph::buffer::list> attrs;
+  boost::container::flat_map<std::string, ceph::buffer::list> fattrs;
+  uint64_t head_size = 0;
+  ceph::real_time head_mtime;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    oid, ioc, neorados::ReadOp{}.stat(&head_size, &head_mtime)
+	.get_xattrs(&fattrs), nullptr, ceph::async::use_blocked[ec]);
+  if (ec) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the index entry of {}:  read after "
+		  "fsio_setattrs:  {};  left to dir-suggest", raw.oid,
+		  ec.message());
+    return 0;
+  }
+  attrs.insert(fattrs.begin(), fattrs.end());
+  uint64_t size = 0, accounted = 0;
+  std::optional<RGWObjManifest> manifest;
+  if (int e = rgw_head_sizes(dpp, info.placement_rule, obj, attrs, head_size,
+			     &size, &accounted, &manifest); e < 0) {
+    return 0;				// logged;  left to dir-suggest
+  }
+  rgw_bucket_dir_entry_meta meta;
+  rgw_index_entry_meta(attrs, size, accounted, head_mtime, &meta);
+  index.complete(dpp, ioc.get_pool(), ver, meta, true);
+  return 0;
+}
+
 int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
-				struct stat* st, Attrs* attrs, uint32_t flags)
+				struct stat* st, Attrs* attrs,
+				FSIOView* view, uint32_t flags)
 {
   if (!bucket->have_fsio()) {
     return -ENOTSUP;
@@ -4028,37 +4395,53 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
    * its current shadow's hints, and the attributes on its attribute
    * clone (§2.4), role 'a' beside the head */
   if (hdr && hdr->created) {
+    /* §3.9 step 5:  its attributes are the head's fields, which
+     * fsio_setattrs writes there, and it has no ID tag */
+    boost::container::flat_map<std::string, ceph::buffer::list> x;
+    uint64_t head_size = 0;
+    ceph::real_time head_mtime;
+    sys::error_code aec;
+    store->get_neorados().execute(
+      neorados::Object{raw.oid}, ioc,
+      neorados::ReadOp{}.stat(&head_size, &head_mtime).get_xattrs(&x),
+      nullptr, ceph::async::use_blocked[aec]);
+    if (aec) {
+      return ceph::from_error_code(aec);
+    }
+    cls_rgw_fsio::xattrs_t xa;
+    for (auto& [k, v] : x) {
+      if (!k.starts_with("user.rgw.fsio.")) {
+	xa[k] = std::move(v);
+      }
+    }
     memset(st, 0, sizeof(*st));
     st->st_mode = S_IFREG;
     st->st_nlink = 1;
-    const cls_rgw_fsio_chunk_set* sh = nullptr;
+    uint8_t present = 0;
+    cls_rgw_fsio::nfs_stat(cls_rgw_fsio::load_head_attrs(xa),
+			   xa.count(std::string(rgw::unix_fields::ATTR_TYPE)),
+			   head_mtime, st, &present);
     for (const auto& e : hdr->chunk_sets) {
       if (hdr->cur_shadow && e.id == *hdr->cur_shadow && e.shadow) {
-	sh = &e;
-      }
-    }
-    if (sh) {
-      st->st_size = sh->shadow->size_hint;
-      if (!ceph::real_clock::is_zero(sh->shadow->mtime_hint)) {
-	st->st_mtim = ceph::real_clock::to_timespec(sh->shadow->mtime_hint);
-      }
-    }
-    if (attrs && sh) {
-      boost::container::flat_map<std::string, ceph::buffer::list> x;
-      auto aioc = ioc;
-      aioc.set_key(raw.oid);
-      sys::error_code aec;
-      store->get_neorados().execute(
-	neorados::Object{cls_rgw_fsio_clone_name(info.bucket.marker, 'a',
-						 sh->id, raw.oid)},
-	aioc, neorados::ReadOp{}.get_xattrs(&x), nullptr,
-	ceph::async::use_blocked[aec]);
-      attrs->clear();
-      for (auto& [k, v] : x) {
-	if (!k.starts_with("user.rgw.fsio.")) {
-	  (*attrs)[k] = std::move(v);
+	st->st_size = e.shadow->size_hint;
+	/* the writer's last write, once there is one:  a new file never
+	 * written shows its explicit times (§4.6, A.4) */
+	if (e.shadow->data_written &&
+	    !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
+	  st->st_mtim = ceph::real_clock::to_timespec(e.shadow->mtime_hint);
 	}
       }
+    }
+    if (view) {
+      view->token.clear();
+      view->mtime = head_mtime;
+      view->valid = true;
+      view->has_uid = present & cls_rgw_fsio_identity::UID;
+      view->has_gid = present & cls_rgw_fsio_identity::GID;
+      view->has_mode = present & cls_rgw_fsio_identity::MODE;
+    }
+    if (attrs) {
+      *attrs = std::move(xa);
     }
     return 0;
   }
@@ -4073,7 +4456,24 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
   st->st_mode = S_IFREG;
   st->st_nlink = 1;
   st->st_size = get_size();
-  st->st_mtim = ceph::real_clock::to_timespec(get_mtime());
+  /* §4.6:  the identity and times NFS shows, by the fields */
+  {
+    const auto& xa = get_attrs();
+    uint8_t present = 0;
+    cls_rgw_fsio::nfs_stat(
+      cls_rgw_fsio::load_head_attrs(xa),
+      xa.count(std::string(rgw::unix_fields::ATTR_TYPE)), get_mtime(), st,
+      &present);
+    if (view) {
+      auto i = xa.find(RGW_ATTR_ID_TAG);
+      view->token = i == xa.end() ? std::string{} : i->second.to_str();
+      view->mtime = get_mtime();
+      view->valid = true;
+      view->has_uid = present & cls_rgw_fsio_identity::UID;
+      view->has_gid = present & cls_rgw_fsio_identity::GID;
+      view->has_mode = present & cls_rgw_fsio_identity::MODE;
+    }
+  }
   /* §3.3:  a current shadow, ready or publishing:  its hints */
   if (hdr && hdr->cur_shadow) {
     for (const auto& e : hdr->chunk_sets) {
@@ -4083,7 +4483,8 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 	continue;
       }
       st->st_size = e.shadow->size_hint;
-      if (!ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
+      if (e.shadow->data_written &&
+	  !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
 	st->st_mtim = ceph::real_clock::to_timespec(e.shadow->mtime_hint);
       }
     }

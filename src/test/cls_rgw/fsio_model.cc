@@ -48,7 +48,9 @@
  * last writer, its acknowledged writes the administrator's to lose.
  * FSIO_MODEL_TAGS=1 gives the head object tags, which an S3 PUT sets and
  * tag writes change, and checks a publish keeps the tags it evaluated
- * (§3.5, C1);  unversioned.
+ * (§3.5, C1), which are the head's while its content is the one the
+ * shadow was built from, else that content's as of its replacement (A.1);
+ * unversioned.
  * FSIO_MODEL_ATTRS=1 runs the attribute core (cls_rgw_fsio_attrs.h)
  * beside the head protocol, with the attribute oracle's State as ghost
  * state (src/test/fsio/fsio_attr_oracle.h):  writer joins, data writes
@@ -563,6 +565,8 @@ int m_join(cls_rgw_fsio_head& h, const fsio::join_in& in, fsio::join_out& out,
   op.marker = cl.marker;
   op.create = static_cast<uint8_t>(in.create);
   op.absent = in.absent;
+  op.creation = in.creation;
+  op.now = in.now;
   /* as rgw_fsio_join() stats the head:  the cluster tier's head object
    * holds data when it has an ID tag (rgw_part()), and its clone is then
    * in role 'd' (§2.7) */
@@ -587,6 +591,32 @@ int m_join(cls_rgw_fsio_head& h, const fsio::join_in& in, fsio::join_out& out,
 	out.bound.to_str(), out.construct, out.already_applied));
     }
   }
+  return r;
+}
+
+/* §3.9:  fsio_setattrs, its op's mtime the head's + 1 ns, the head's
+ * RADOS mtime set to the core's input so the CLS reads the same */
+int m_setattrs(cls_rgw_fsio_head& h, const fsio::setattrs_in& in)
+{
+  cls_rgw_fsio_setattrs_op op;
+  op.expected_id_tag = in.expected_id_tag;
+  op.id_tag = in.id_tag;
+  op.change = in.change;
+  op.creation = in.creation;
+  op.mtime = in.now;
+  op.clear_setid = in.clear_setid;
+  if (!cl.on) {
+    return fsio::setattrs(h, in);
+  }
+  auto pre = fc::head_obj(h);
+  pre.mtime = in.head_mtime;
+  cls_rgw_fsio_effects fx;
+  const int r = fsio::setattrs(h, in);
+  ceph::buffer::list reply;
+  const auto oid = cl.head_oid();
+  const int rc = cl.call(oid, pre, fx, cls::rgw::method::fsio_setattrs,
+			 enc(op), reply, op.mtime);
+  cl.check("fsio_setattrs", oid, r, rc, pre, head_after(h, fx), fx);
   return r;
 }
 
@@ -755,18 +785,19 @@ int m_forget(cls_rgw_fsio_head& h, const fid_t& cs, cls_rgw_fsio_effects& fx,
 /* §3.3:  a writer's size report, and ftruncate()'s call */
 int m_hint_size(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		const fid_t& cs, uint64_t epoch, uint64_t size,
-		fsio::hint_out& out)
+		fsio::hint_out& out, ceph::real_time mtime = {})
 {
   cls_rgw_fsio_hint_size_op op;
   op.caller = caller;
   op.cs = cs;
   op.trunc_epoch = epoch;
   op.size = size;
+  op.mtime = mtime;
   cls_rgw_fsio_effects fx;
   return twice("fsio_hint", fx, [&] {
     ceph::buffer::list reply;
     const int r = on_cluster_head("fsio_hint", cls::rgw::method::fsio_hint, h, fx, op, [&] {
-	return fsio::hint(h, caller, cs, epoch, size, {}, out);
+	return fsio::hint(h, caller, cs, epoch, size, mtime, out);
       }, &reply);
     if (cl.on && r == 0 && reply.length()) {
       if (auto ret = dec<cls_rgw_fsio_hint_size_ret>("fsio_hint", reply);
@@ -904,7 +935,8 @@ int m_replace_head(cls_rgw_fsio_head& h, const fsio::replace_in& in,
   op.complete = in.complete;
   op.expired = in.expired;
   op.keep_tail = in.keep_tail;
-  op.tags = in.tags;
+  op.owner = in.owner;
+  op.now = in.now;
   op.expected_tags = in.expected_tags;
   op.keep_attr_prefixes = {std::string(fc::OLH_PREFIX)};
   op.marker = cl.marker;
@@ -923,6 +955,18 @@ int m_replace_head(cls_rgw_fsio_head& h, const fsio::replace_in& in,
     }
     if (in.mode == fsio::replace_mode::PUBLISH && h.tags.length()) {
       want.attrs[std::string(fc::TAGS)] = h.tags;
+    }
+    /* §3.5, §4.6:  the unversioned publish's attributes, onto the head
+     * the CLS recreates, over the old head's stored ACL policy;  RGW's
+     * head write follows */
+    if (in.mode == fsio::replace_mode::PUBLISH) {
+      cls_rgw_fsio::head_attrs none;
+      none.policy = cls_rgw_fsio::load_head_attrs(pre.attrs).policy;
+      for (auto& [k, v] : cls_rgw_fsio::store_head_attrs(none, h.attrs)) {
+	if (v) {
+	  want.attrs[k] = std::move(*v);
+	}
+      }
     }
     if (!fx.remove_head) {
       want.attrs.merge(fc::records_of(h));
@@ -1238,8 +1282,13 @@ struct World {
   }
   std::map<std::string, std::string> recloned;   // to -> from
   std::map<std::string, int> published;          // shadow -> times published
-  /* §3.5, Z15:  shadow -> the head's tags its attribute clone copied */
-  std::map<std::string, std::string> ctags;
+  /* §3.5, A.1, FSIO_MODEL_TAGS ghosts:  content token -> the tags it
+   * last had as the head's content, so its tags as of its replacement;
+   * shadow -> the content it was built from;  record -> the head's content
+   * it retired */
+  std::map<std::string, std::string> content_tags;
+  std::map<std::string, std::string> parent_content;
+  std::map<std::string, std::string> rcontent;
   std::string ex_tags;                           // EX_FF_TAGS:  the tags it evaluated
   uint64_t next_c = 1, next_r = 1000, next_tag = 1, next_nonce = 1;
   /* versioned */
@@ -1256,7 +1305,6 @@ struct World {
    * ghost state;  a session is a shadow to the core, a number to the
    * oracle, a fenced finalize's `to` taking its `from`'s;  a logical
    * clock */
-  fsio::attr_state attrs;
   oa::State oattrs;
   std::map<fid_t, oa::SessionId> osession;
   oa::SessionId next_osession = 1;
@@ -1306,7 +1354,8 @@ struct World {
     encode(same_data, bl);
     encode(trunc_size, bl); encode(ep_writes, bl);
     encode(published, bl);
-    encode(ctags, bl); encode(ex_tags, bl);
+    encode(content_tags, bl); encode(parent_content, bl);
+    encode(rcontent, bl); encode(ex_tags, bl);
     encode(next_c, bl); encode(next_r, bl); encode(next_tag, bl);
     encode(next_nonce, bl);
     encode((uint32_t)versions.size(), bl);
@@ -1321,9 +1370,6 @@ struct World {
     encode(graced, bl); encode(suspended, bl); encode(creates, bl);
     encode(next_epoch, bl);
     if (cfg.attrs) {
-      encode(attrs.head, bl); encode(attrs.object, bl);
-      encode(attrs.lineage_tag, bl); encode(attrs.replaced, bl);
-      encode(attrs.sessions, bl);
       encode(fsio_attr::to_core(oattrs.head), bl); encode(oattrs.exists, bl);
       encode(oattrs.lineage, bl); encode(oattrs.next_lineage, bl);
       encode((uint32_t)oattrs.sessions.size(), bl);
@@ -1453,11 +1499,11 @@ void apply_clones(World& w, const cls_rgw_fsio_effects& fx,
       /* the record as the core wrote it:  the head's manifest, or none
        * for a tail-keeping write (§3.6, Y2) */
       w.records[rn] = c.record.manifest.length() ? head_tok : "";
+      if (cfg.tags) {
+	w.rcontent[rn] = head_tok;
+      }
     } else if (c.role == 'a' || c.role == 'd') {
       w.pms[sname(c.r)] = tok(c.pm);
-      if (w.head.tags.length()) {
-	w.ctags[sname(c.r)] = tok(w.head.tags);
-      }
     }
   }
 }
@@ -1468,19 +1514,43 @@ ceph::buffer::list tags_bl(const std::string& t)
   return t.empty() ? ceph::buffer::list{} : tok_bl(t);
 }
 
-/* §3.5, Z15:  the tags a shadow's attribute clone copied */
-std::string ctag(const World& w, const std::string& s)
-{
-  auto i = w.ctags.find(s);
-  return i == w.ctags.end() ? std::string{} : i->second;
-}
-
-/* §3.5, Y18, Z15:  the tags a publish keeps, as the design states it:  an
- * S3 object's own, else the content's;  stated apart from the core's
- * fsio_publish_tags(), which the publish's check compares against */
+/* §3.5, A.1:  the tags a publish keeps, as the design states it:  the
+ * head's when its content is still the one the shadow was built from,
+ * else that content's as of its replacement;  stated apart from the
+ * core's fsio_publish_tags(), on the ghosts, not the core's lineage tags */
 std::string design_tags(const World& w, const std::string& s)
 {
-  return !w.head.id_tag.empty() ? tok(w.head.tags) : ctag(w, s);
+  const auto p = w.parent_content.find(s);
+  if (p == w.parent_content.end()) {
+    return {};
+  }
+  if (w.head_tok() == p->second) {
+    return tok(w.head.tags);
+  }
+  const auto t = w.content_tags.find(p->second);
+  return t == w.content_tags.end() ? std::string{} : t->second;
+}
+
+/* after each action:  the head's content's tags, as they now are */
+void note_tags(World& w)
+{
+  if (cfg.tags && w.head_real()) {
+    w.content_tags[w.head_tok()] = tok(w.head.tags);
+  }
+}
+
+/* §3.5, C1:  the tags the publish will keep, as the gateway reads them:
+ * fsio_publish_tags() on the head and the shadow's parent lineage tag */
+std::string read_publish_tags(const World& w, const fid_t& cs)
+{
+  std::optional<std::string> parent;
+  if (w.head.hdr) {
+    if (const auto* e = w.head.hdr->find(cs); e && e->shadow) {
+      parent = e->shadow->parent_lineage_tag;
+    }
+  }
+  return tok(fsio_publish_tags(w.head.lineage_tag, w.head.tags,
+			       w.head.replaced, parent));
 }
 
 /* FSIO_MODEL_ATTRS:  the oracle's session for a shadow */
@@ -1499,14 +1569,20 @@ oa::Time tick(World& w)
   return w.clock;
 }
 
-/* the head's attributes, the core's and the oracle's, agree */
+/* the head's attributes as the core keeps them on the head (its S3 tags
+ * the head's own), and the oracle's, agree;  an S3 object is a head with
+ * an ID tag */
 std::optional<std::string> attr_check(const World& w, const std::string& after)
 {
-  const auto got = fsio_attr::to_oracle(w.attrs.head);
-  if (got != w.oattrs.head || w.attrs.object != w.oattrs.exists) {
+  auto a = w.head.attrs;
+  a.tags.clear();
+  a.tags.append(tok(w.head.tags));	// the oracle's form of the head's
+  const auto got = fsio_attr::to_oracle(a);
+  const bool object = w.head_real();
+  if (got != w.oattrs.head || object != w.oattrs.exists) {
     return fmt::format("attributes after {}:  the core's head {} (object "
 		       "{:d}), the oracle's {} (object {:d})", after,
-		       fsio_attr::show(got), w.attrs.object,
+		       fsio_attr::show(got), object,
 		       fsio_attr::show(w.oattrs.head), w.oattrs.exists);
   }
   return std::nullopt;
@@ -1520,10 +1596,6 @@ void attr_join(World& w, const Gw& g, const fid_t& cs)
   if (!cfg.attrs) {
     return;
   }
-  if (w.head.hdr && w.head.hdr->created && !w.attrs.lineage_tag) {
-    fsio::attrs_create(w.attrs, fmt::format("l{}", w.next_tag++));
-  }
-  fsio::attrs_join(w.attrs, cs);
   oa::apply(w.oattrs, oa::Join{osid(w, cs), (oa::HandleId)g.inc, true});
 }
 
@@ -1534,36 +1606,60 @@ std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
     return std::nullopt;
   }
   const auto now = tick(w);
-  fsio::attrs_data_write(w.attrs, cs, privileged, fsio_attr::rt(now));
+  /* the write's report carries its time as the shadow's mtime hint, the
+   * session's last write, as fsio_hint (§3.3);  a writer no longer bound,
+   * its report refused */
+  bool reported = false;
+  if (auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
+      e && e->shadow) {
+    fsio::hint_out hout;
+    reported = m_hint_size(w.head, hd(g), cs, e->shadow->trunc_epoch,
+			   e->shadow->size_hint, hout,
+			   fsio_attr::rt(now)) == 0 && !hout.stale;
+  }
+  /* §4.6, A.8:  an unprivileged one's conditional clear, a call of its
+   * own, sent whatever the gateway's cache shows */
+  if (!privileged) {
+    fsio::setattrs_in in;
+    in.expected_id_tag = w.head.id_tag;
+    in.id_tag = w.head.id_tag.empty() ? "" :
+      fmt::format("t{}", w.next_tag++);
+    in.now = fsio_attr::rt(now);
+    in.head_mtime = fsio_attr::rt(now - 1);	// the op's must exceed it
+    in.clear_setid = cs;
+    if (int r = m_setattrs(w.head, in); r < 0) {
+      return fmt::format("the conditional setid clear for {}:  {}", sname(cs),
+			 r);
+    }
+  }
   oa::apply(w.oattrs, oa::DataWrite{osid(w, cs), (oa::HandleId)g.inc,
-				    privileged, now});
+				    privileged, now, now - 1, reported});
   return attr_check(w, fmt::format("a write to {}", sname(cs)));
 }
 
 /* a publish of the session of `cs`:  what the core publishes must be
  * what the oracle does (§3.5's "At the publish") */
-std::optional<std::string> attr_publish(World& w, const fid_t& cs)
+std::optional<std::string> attr_publish(World& w, const fid_t& cs,
+					oa::Time now)
 {
   if (!cfg.attrs) {
     return std::nullopt;
   }
   const auto s = sname(cs);
   const auto sid = osid(w, cs);
-  if (!w.attrs.sessions.count(cs) || !w.oattrs.sessions.count(sid)) {
+  if (!w.oattrs.sessions.count(sid)) {
     return fmt::format("{} published, no writer's join began its attribute "
 		       "session", s);
   }
-  const auto now = tick(w);
-  const auto got = fsio::attrs_publish(w.attrs, cs, "nfs",
-				       fsio_attr::rt(now),
-				       fmt::format("l{}", w.next_tag++));
   oa::Published want;
   oa::apply(w.oattrs, oa::Publish{sid, "nfs", now}, &want);
-  const auto g = fsio_attr::to_oracle(got.attrs);
-  if (got.replaced != want.replaced || g != want.attrs) {
-    return fmt::format("attributes of {}'s publish:  the core's {} (replaced "
-		       "{:d}), the oracle's {} (replaced {:d})", s,
-		       fsio_attr::show(g), got.replaced,
+  auto a = w.head.attrs;
+  a.tags.clear();
+  a.tags.append(tok(w.head.tags));	// the oracle's form of the head's
+  const auto g = fsio_attr::to_oracle(a);
+  if (g != want.attrs) {
+    return fmt::format("attributes of {}'s publish:  the core's {}, the "
+		       "oracle's {} (replaced {:d})", s, fsio_attr::show(g),
 		       fsio_attr::show(want.attrs), want.replaced);
   }
   return attr_check(w, fmt::format("the publish of {}", s));
@@ -1578,13 +1674,6 @@ void attr_construct(World& w, const cls_rgw_fsio_head& before,
   if (!cfg.attrs) {
     return;
   }
-  const auto* e = before.hdr ? before.hdr->find(from) : nullptr;
-  auto built = fsio::attrs_built::head;
-  if (e && e->state == state::RETIRED) {
-    built = e->shares_tail ? fsio::attrs_built::head_rekey
-			   : fsio::attrs_built::deferred;
-  }
-  fsio::attrs_construct(w.attrs, from, to, built);
   if (!w.osession.count(to)) {
     const auto sid = osid(w, from);
     w.osession[to] = sid;		// else it joined the session there
@@ -1597,7 +1686,6 @@ void attr_finalize(World& w, const fid_t& from, const fid_t& to)
   if (!cfg.attrs) {
     return;
   }
-  fsio::attrs_finalize(w.attrs, from, to);
   const auto sid = osid(w, from);
   w.osession[to] = sid;
 }
@@ -1632,33 +1720,23 @@ void attr_abandon(World& w, const cls_rgw_fsio_head& before, const fid_t& s)
       }
     }
   }
-  if (back && !w.attrs.sessions.count(*back)) {
+  if (back && !w.osession.count(*back)) {
     attr_finalize(w, s, *back);
-  } else {
-    fsio::attrs_discard(w.attrs, s);
   }
 }
 
-/* another writer's write:  the core's supersede or removal first (§3.6),
- * then the head as the oracle's "What the other writers do" leaves it,
- * read by the op layer as the core's head */
+/* another writer's write:  the core's supersede or removal ran in the
+ * action's head write (§3.6);  RGW's write then leaves the head's
+ * attributes as the oracle's "What the other writers do" says */
 std::optional<std::string> attr_other(World& w, const oa::Event& e,
-				      bool supersede, bool new_content,
 				      bool removal, const char* what)
 {
   if (!cfg.attrs) {
     return std::nullopt;
   }
-  if (supersede || removal) {
-    fsio::attrs_replace(w.attrs, removal);
-  }
   oa::apply(w.oattrs, e);
   if (!removal) {
-    w.attrs.head = fsio_attr::to_core(w.oattrs.head);
-    w.attrs.object = w.oattrs.exists;
-    if (new_content) {
-      w.attrs.lineage_tag = fmt::format("l{}", w.next_tag++);
-    }
+    w.head.attrs = fsio_attr::to_core(w.oattrs.head);	// RGW's write
   }
   return attr_check(w, what);
 }
@@ -1668,7 +1746,7 @@ oa::Attrs s3_request(const World& w, uint32_t uid, uint32_t mode)
 {
   oa::Attrs a;
   a.identity = oa::Identity{uid, uid, mode};
-  a.user_meta = {{"from", "s3"}};
+  a.user_meta = {{"user.rgw.x-amz-meta-from", "s3"}};	// an RGW name
   a.tags = tok(w.head.tags);
   return a;
 }
@@ -1677,6 +1755,9 @@ void apply_remove_head(World& w, const cls_rgw_fsio_effects& fx)
 {
   if (fx.remove_head) {
     w.head = cls_rgw_fsio_head{};
+    if (cfg.attrs) {
+      oa::apply(w.oattrs, oa::Removed{});	// its attributes with it
+    }
   }
 }
 
@@ -1832,6 +1913,14 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	}
 	o.cs = out.bound;
 	o.storage = s;
+	if (out.construct && cfg.tags) {
+	  std::string parent = old;
+	  if (out.clone_from) {
+	    auto rc = w.rcontent.find(rname(*out.clone_from));
+	    parent = rc == w.rcontent.end() ? std::string{} : rc->second;
+	  }
+	  w.parent_content[s] = parent;
+	}
 	if (out.construct) {
 	  std::string base = old;
 	  if (out.clone_from) {
@@ -2063,9 +2152,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       acts.push_back({fmt::format("gw{} publish-read", glabel(g)),
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
-	    g.step_tags = tok(fsio_publish_tags(
-	      !w.head.id_tag.empty(), w.head.tags,
-	      tags_bl(ctag(w, sname(g.step_cs)))));
+	    g.step_tags = read_publish_tags(w, g.step_cs);
 	    g.step = PUBLISH_WRITE;
 	    return std::nullopt;
 	  }});
@@ -2093,10 +2180,12 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    in.r = g.step_r;
 	    in.caller = hd(g);
 	    in.shadow = g.step_cs;
-	    in.tags = tags_bl(ctag(w, sname(g.step_cs)));
 	    if (cfg.tags) {
 	      in.expected_tags = tags_bl(g.step_tags);
 	    }
+	    const oa::Time pnow = cfg.attrs ? tick(w) : 0;
+	    in.owner = "nfs";
+	    in.now = fsio_attr::rt(pnow);
 	    const auto want_tags = design_tags(w, sname(g.step_cs));
 	    fsio::replace_out out;
 	    cls_rgw_fsio_effects fx;
@@ -2116,6 +2205,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    w.head.exists = true;
 	    w.head.manifest = tok_bl(s);
 	    w.head.id_tag = fmt::format("t{}", w.next_tag++);
+	    w.head.lineage_tag = fmt::format("l{}", w.next_tag++);
 	    if (cfg.versioned) {
 	      set_null_version(w, s);        // suspended:  the null version (§2.5a)
 	    }
@@ -2131,7 +2221,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return fmt::format("{} published with tags '{}', not '{}'", s,
 				 tok(w.head.tags), want_tags);
 	    }
-	    if (auto v = attr_publish(w, g.step_cs)) {
+	    if (auto v = attr_publish(w, g.step_cs, pnow)) {
 	      return v;
 	    }
 	    g.step = PUBLISH_GC;
@@ -2649,8 +2739,17 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  } else {
 	    c.mode = 04755;
 	  }
-	  fsio::attrs_setattrs(w.attrs, fsio_attr::to_core(c), false,
-			       fsio_attr::rt(c.now));
+	  c.head_time = c.now - 1;		// the op's mtime must exceed it
+	  fsio::setattrs_in in;
+	  in.expected_id_tag = w.head.id_tag;
+	  in.id_tag = w.head.id_tag.empty() ? "" :
+	    fmt::format("t{}", w.next_tag++);
+	  in.change = fsio_attr::to_core(c);
+	  in.now = fsio_attr::rt(c.now);
+	  in.head_mtime = fsio_attr::rt(c.now - 1);
+	  if (int r = m_setattrs(w.head, in); r < 0) {
+	    return fmt::format("an rgw_file change:  {}", r);
+	  }
 	  oa::apply(w.oattrs, c);
 	  return attr_check(w, "an rgw_file change");
 	}});
@@ -3854,12 +3953,13 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  w.head.exists = true;
 	  w.head.manifest = tok_bl(c);
 	  w.head.id_tag = fmt::format("t{}", w.next_tag++);
+	  w.head.lineage_tag = fmt::format("l{}", w.next_tag++);
 	  if (cfg.tags) {
 	    /* a PUT replaces the tags, with tagging headers or without */
 	    w.head.tags = tok_bl(fmt::format("g{}", w.next_tag++));
 	  }
 	  return attr_other(w, oa::S3Put{"s3", s3_request(w, 2000, 0644),
-					 tick(w)}, true, true, false, "an S3 PUT");
+					 tick(w)}, false, "an S3 PUT");
 	}});
     /* §3.5, C1:  tag writes change only the head's tags attribute */
     if (cfg.tags && w0.head_real()) {
@@ -3867,15 +3967,15 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  [](World& w) -> std::optional<std::string> {
 	    --w.s3_budget;
 	    w.head.tags = tok_bl(fmt::format("g{}", w.next_tag++));
-	    return attr_other(w, oa::S3Tagging{tok(w.head.tags)}, false, false,
-			      false, "S3 tagging");
+	    return attr_other(w, oa::S3Tagging{tok(w.head.tags)}, false,
+			      "S3 tagging");
 	  }});
       if (w0.head.tags.length()) {
 	acts.push_back({"s3 delete-tagging",
 	    [](World& w) -> std::optional<std::string> {
 	      --w.s3_budget;
 	      w.head.tags.clear();
-	      return attr_other(w, oa::S3Tagging{}, false, false, false,
+	      return attr_other(w, oa::S3Tagging{}, false,
 				"an S3 tagging delete");
 	    }});
       }
@@ -3888,6 +3988,7 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	    --w.s3_budget;
 	    auto old = w.head_tok();
 	    const auto tags = w.head.tags;   // a copy keeps its source's
+	    const auto lineage = w.head.lineage_tag;	// and the tail tag
 	    fsio::replace_in in;
 	    in.mode = fsio::replace_mode::SUPERSEDE;
 	    in.r = fid_t{w.next_r++, 0};
@@ -3900,8 +4001,9 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	    w.head.manifest = tok_bl(old);
 	    w.head.id_tag = fmt::format("t{}", w.next_tag++);
 	    w.head.tags = tags;
+	    w.head.lineage_tag = lineage;
 	    return attr_other(w, oa::S3Copy{true, false, false, "s3", {}, {},
-					    tick(w)}, true, false, false,
+					    tick(w)}, false,
 			      "an S3 copy onto itself");
 	  }});
     }
@@ -3945,8 +4047,7 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  } else {
 	    w.head = cls_rgw_fsio_head{};
 	  }
-	  return attr_other(w, oa::S3Delete{tick(w)}, false, false, true,
-			    "an S3 DELETE");
+	  return attr_other(w, oa::S3Delete{tick(w)}, true, "an S3 DELETE");
 	}});
   }
 }
@@ -4069,8 +4170,8 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	  w.acked[ts] = w.acked[fs];
 	  w.base[ts] = w.base[fs];
 	  w.pms[ts] = w.pms[fs];
-	  if (auto t = ctag(w, fs); !t.empty()) {
-	    w.ctags[ts] = t;
+	  if (auto p = w.parent_content.find(fs); p != w.parent_content.end()) {
+	    w.parent_content[ts] = p->second;	// the session continues
 	  }
 	  w.recloned[ts] = fs;
 	  attr_finalize(w, from, w.ex_to);
@@ -4083,8 +4184,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
     /* §3.5, C1:  the tags the publish will keep, read for its policy */
     acts.push_back({fmt::format("expirer publish-read {}", sname(w0.ex_to)),
 	[](World& w) -> std::optional<std::string> {
-	  w.ex_tags = tok(fsio_publish_tags(!w.head.id_tag.empty(), w.head.tags,
-					    tags_bl(ctag(w, sname(w.ex_to)))));
+	  w.ex_tags = read_publish_tags(w, w.ex_to);
 	  w.ex = EX_FF_PUBLISH;
 	  return std::nullopt;
 	}});
@@ -4098,10 +4198,12 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	  in.r = fid_t{w.next_r++, 0};
 	  in.caller = xh(w.ex_inc);
 	  in.shadow = w.ex_to;
-	  in.tags = tags_bl(ctag(w, sname(w.ex_to)));
 	  if (cfg.tags) {
 	    in.expected_tags = tags_bl(w.ex_tags);
 	  }
+	  const oa::Time pnow = cfg.attrs ? tick(w) : 0;
+	  in.owner = "nfs";
+	  in.now = fsio_attr::rt(pnow);
 	  const auto want_tags = design_tags(w, sname(w.ex_to));
 	  fsio::replace_out out;
 	  cls_rgw_fsio_effects fx;
@@ -4124,6 +4226,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	  w.head.exists = true;
 	  w.head.manifest = tok_bl(s);
 	  w.head.id_tag = fmt::format("t{}", w.next_tag++);
+	  w.head.lineage_tag = fmt::format("l{}", w.next_tag++);
 	  if (cfg.versioned) {
 	    set_null_version(w, s);          // suspended:  the null version (§2.5a)
 	  }
@@ -4151,7 +4254,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    return fmt::format("{} published with tags '{}', not '{}'", s,
 			       tok(w.head.tags), want_tags);
 	  }
-	  return attr_publish(w, w.ex_to);
+	  return attr_publish(w, w.ex_to, pnow);
 	}});
     return;
   }
@@ -4421,6 +4524,7 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  w.head.exists = true;
 	  w.head.manifest = tok_bl(c);
 	  w.head.id_tag = fmt::format("t{}", w.next_tag++);
+	  w.head.lineage_tag = fmt::format("l{}", w.next_tag++);
 	  set_null_version(w, c);
 	  return std::nullopt;
 	}});
@@ -5813,6 +5917,10 @@ struct Explorer {
       }
       path.push_back(acts[a].name);
       auto v = acts[a].run(w);
+      note_tags(w);
+      if (dump) {
+	dump_state(w, acts[a].name);	// FSIO_MODEL_DUMP in a walk too
+      }
       if (!v && cl.on) v = cl.take();
       if (!v) v = check_state(w);
       if (v) {
@@ -5884,6 +5992,11 @@ struct Explorer {
     if (w.head.hdr) {
       for (const auto& e : w.head.hdr->chunk_sets) {
 	s += fmt::format(" {}={}", sname(e.id), (int)e.state);
+	if (cfg.attrs && e.shadow) {
+	  s += fmt::format("[p {} d{:d} u{:d}]",
+			   e.shadow->parent_lineage_tag.value_or("-"),
+			   e.shadow->data_written, e.shadow->unpriv_written);
+	}
 	if (e.drained) {
 	  s += "d";
 	}
@@ -5931,6 +6044,15 @@ struct Explorer {
     s += "\n  counted:";
     for (const auto& g : w.gws) {
       s += fmt::format(" gw{}{{{}}}", g.inc, fmt::join(g.counted, ","));
+    }
+    if (cfg.attrs) {
+      auto a = w.head.attrs;
+      a.tags.clear();
+      a.tags.append(tok(w.head.tags));
+      s += fmt::format("\n  attrs:  core {}  lineage {}  oracle {}",
+		       fsio_attr::show(fsio_attr::to_oracle(a)),
+		       w.head.lineage_tag.value_or("-"),
+		       fsio_attr::show(w.oattrs.head));
     }
     std::cerr << s << "\n";
   }
@@ -6035,6 +6157,7 @@ struct Explorer {
       World n = w;
       path.push_back(a.name);
       auto v = a.run(n);
+      note_tags(n);
       if (dump && path.size() <= prefix.size()) {
 	dump_state(n, a.name);
       }
@@ -6105,14 +6228,13 @@ World initial(const std::string& roles, int s3_ops)
   } else {
     w.head.exists = true;
     w.head.id_tag = "t0";
+    w.head.lineage_tag = "l0";
     w.head.manifest = tok_bl("C0");
     if (cfg.attrs) {
       /* C0 an S3 PUT's, setuid, so an unprivileged write has a bit to
        * clear */
       oa::apply(w.oattrs, oa::S3Put{"s3", s3_request(w, 1000, 04755), 0});
-      w.attrs.head = fsio_attr::to_core(w.oattrs.head);
-      w.attrs.object = true;
-      w.attrs.lineage_tag = "l0";
+      w.head.attrs = fsio_attr::to_core(w.oattrs.head);
     }
   }
   /* a role letter per handle;  "+" joins the next one to the previous

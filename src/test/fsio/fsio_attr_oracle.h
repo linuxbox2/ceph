@@ -43,9 +43,21 @@ using Time = int64_t;
  * (design §4.6 Fields);  mode is the permission bits, S_ISUID, S_ISGID
  * and S_ISVTX included, the file type not modelled */
 struct Identity {
+  /* each key on its own:  absent is the export's default (§4.6 Fields) */
+  static constexpr uint8_t UID = 1, GID = 2, MODE = 4;
+  uint8_t present = 0;
   uint32_t uid = 0;
   uint32_t gid = 0;
   uint32_t mode = 0;
+
+  Identity() = default;
+  Identity(uint32_t u, uint32_t g, uint32_t m)
+    : present(UID | GID | MODE), uid(u), gid(g), mode(m) {}
+  bool has(uint8_t f) const { return present & f; }
+  bool empty() const { return !present; }
+  void set_uid(uint32_t v) { uid = v; present |= UID; }
+  void set_gid(uint32_t v) { gid = v; present |= GID; }
+  void set_mode(uint32_t v) { mode = v; present |= MODE; }
   bool operator==(const Identity&) const = default;
 };
 
@@ -62,7 +74,7 @@ Acl put_default_acl(const std::string& owner);
 
 /* one object's attributes, by the tables' classes */
 struct Attrs {
-  std::optional<Identity> identity;
+  Identity identity;
   /* the unix time fields */
   std::optional<Time> mtime;
   std::optional<Time> mtime_set;
@@ -94,6 +106,13 @@ struct Join { SessionId session;  HandleId handle;  bool writer; };
 /* a data write in a session:  `privileged` as FSAL_RGW reports it */
 struct DataWrite {
   SessionId session;  HandleId handle;  bool privileged;  Time now = 0;
+  /* the head's own time, when stated:  the first change's wtime (§4.6,
+   * A.4), here for an unprivileged write's clear when it clears a bit */
+  std::optional<Time> head_time;
+  /* its time reached the head:  the report of a writer a fenced finalize
+   * removed is refused, and the session's last write stays as it was --
+   * the hint may lag the last acknowledged write (§3.7 step 3, C7) */
+  bool reported = true;
 };
 
 /* an rgw_file attribute change, through any gateway:  the fields it sets
@@ -108,6 +127,9 @@ struct RgwFileChange {
   std::optional<Time> atime;
   std::map<std::string, std::optional<std::string>> user_meta;
   Time now = 0;
+  /* the head's own time, when stated:  the first change on a head with
+   * neither wtime nor mtime_set writes it as wtime (§4.6, A.4) */
+  std::optional<Time> head_time;
 };
 
 /* an S3 PUT, multipart completion or append:  new content */
@@ -138,6 +160,11 @@ struct SwiftPost {
 /* an S3 DELETE:  the object removed (unversioned) */
 struct S3Delete { Time now = 0; };
 
+/* the head removed with nothing published:  an abandoned creation's
+ * (§3.8, Z24), or a tracking-only head's last state gone;  its attributes
+ * go with it, as an S3 DELETE's do */
+struct Removed {};
+
 /* a system rewriter:  lifecycle transition, rewrite, multisite refetch,
  * cloud restore;  the content and lineage kept, the attributes kept, a
  * temporary restore setting `delete_at` */
@@ -151,7 +178,7 @@ struct Discard { SessionId session; };
 
 using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
 			   S3Tagging, S3PutAcl, SwiftPost, S3Delete, Rewrite,
-			   Publish, Discard>;
+			   Publish, Discard, Removed>;
 using Log = std::vector<Event>;
 
 /* --- the fold --- */

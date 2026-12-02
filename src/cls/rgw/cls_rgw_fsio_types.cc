@@ -53,6 +53,8 @@ void cls_rgw_fsio_shadow::dump(ceph::Formatter *f) const
   encode_json("parent", parent, f);
   encode_json("parent_lineage_tag", parent_lineage_tag, f);
   encode_json("constructor", constructor, f);
+  encode_json("data_written", data_written, f);
+  encode_json("unpriv_written", unpriv_written, f);
 }
 
 std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
@@ -68,6 +70,8 @@ std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
   i.parent = cls_rgw_fsio_id{8, 7};
   i.parent_lineage_tag = "lt9";
   i.constructor = cls_rgw_fsio_handle{10, 1};
+  i.data_written = true;
+  i.unpriv_written = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -415,6 +419,7 @@ void cls_rgw_fsio_construct_op::dump(ceph::Formatter *f) const
   encode_json("cs", cs, f);
   encode_json("expired", expired, f);
   encode_json("marker", marker, f);
+  encode_json("privileged", privileged, f);
 }
 
 std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_instances()
@@ -426,6 +431,7 @@ std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_in
   i.cs = cls_rgw_fsio_id{3, 7};
   i.expired.insert(4);
   i.marker = "v5";
+  i.privileged = false;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -438,6 +444,7 @@ void cls_rgw_fsio_construct_ret::dump(ceph::Formatter *f) const
   encode_json("already_applied", already_applied, f);
   encode_json("clone_from", clone_from, f);
   encode_json("drained", drained, f);
+  encode_json("setid", setid, f);
   encode_json("state", static_cast<int>(state), f);
   encode_json("others", others, f);
   encode_json("trunc_epoch", trunc_epoch, f);
@@ -461,6 +468,54 @@ std::list<cls_rgw_fsio_construct_ret> cls_rgw_fsio_construct_ret::generate_test_
   i.size_hint = 5;
   i.mtime_hint = ceph::real_time(std::chrono::seconds(6));
   i.last_run = cls_rgw_fsio_run{7, 9};
+  i.setid = true;
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_setattrs_op::dump(ceph::Formatter *f) const
+{
+  encode_json("expected_id_tag", expected_id_tag, f);
+  encode_json("id_tag", id_tag, f);
+  if (change.mode) {
+    encode_json("mode", *change.mode, f);
+  }
+  if (change.uid) {
+    encode_json("uid", *change.uid, f);
+  }
+  if (change.gid) {
+    encode_json("gid", *change.gid, f);
+  }
+  encode_json("creation", creation, f);
+  encode_json("mtime", mtime, f);
+}
+
+std::list<cls_rgw_fsio_setattrs_op> cls_rgw_fsio_setattrs_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_setattrs_op> o;
+  cls_rgw_fsio_setattrs_op i;
+  i.expected_id_tag = "t0";
+  i.id_tag = "t1";
+  i.change.mode = 0600;
+  i.change.uid = 1000;
+  i.creation = true;
+  i.mtime = ceph::real_time(std::chrono::seconds(6));
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_setattrs_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("mtime", mtime, f);
+}
+
+std::list<cls_rgw_fsio_setattrs_ret> cls_rgw_fsio_setattrs_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_setattrs_ret> o;
+  cls_rgw_fsio_setattrs_ret i;
+  i.mtime = ceph::real_time(std::chrono::seconds(6));
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -978,6 +1033,8 @@ void cls_rgw_fsio_replace_op::dump(ceph::Formatter *f) const
   if (expected_tags) {
     encode_json("expected_tags", *expected_tags, f);
   }
+  encode_json("owner", owner, f);
+  encode_json("now", now, f);
 }
 
 std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instances()
@@ -997,6 +1054,7 @@ std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instan
   i.keep_tail = true;
   i.tags.append("C12");
   i.expected_tags.emplace().append("v13");
+  i.owner = "alice";
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

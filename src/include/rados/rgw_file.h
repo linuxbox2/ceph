@@ -273,6 +273,10 @@ int rgw_unlink(struct rgw_fs *rgw_fs,
 struct rgw_call_ctx
 {
   uint64_t client_tag;
+  /* nonzero:  the caller is privileged (CAP_FSETID);  a write by one that
+     is not clears the setuid and setgid bits as a local write would
+     (FSIO_RADOS_DESIGN.md §4.6).  A NULL rgw_call_ctx is privileged */
+  uint32_t privileged;
 };
 
 /* rgw_unlink, with the remover's rgw_call_ctx (NULL:  unknown) */

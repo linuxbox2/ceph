@@ -55,6 +55,27 @@
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_rgw
 
+/* FSIO_RADOS_DESIGN.md §7:  the bucket's FSIO subinterface, for an object */
+[[maybe_unused]] rgw::sal::Object::FSIOResult fsio_open(
+  rgw::sal::Object* obj, const DoutPrefixProvider* dpp, uint32_t flags = 0,
+  const rgw::sal::Object::FSIOCreateSpec* spec = nullptr,
+  const rgw_owner* writer = nullptr)
+{
+  auto* fd = obj->get_bucket()->fsio();
+  if (!fd) {
+    return {-ENOTSUP, nullptr};
+  }
+  return fd->open(dpp, obj->get_key(), flags, spec, writer);
+}
+[[maybe_unused]] int fsio_stat(rgw::sal::Object* obj,
+			       const DoutPrefixProvider* dpp, struct stat* st,
+			       rgw::sal::Attrs* attrs, uint32_t flags)
+{
+  auto* fd = obj->get_bucket()->fsio();
+  return fd ? fd->stat_view(dpp, obj->get_key(), st, attrs, nullptr, flags)
+	    : -ENOTSUP;
+}
+
 using namespace std;
 
 namespace {
@@ -1223,7 +1244,7 @@ TEST(OPEN2, SHADOW_LINK_FAILURE_LEAVES_NOTHING)
 /* Why build-then-link matters, stated as a test rather than a comment.
  *
  * A shadow left at .shadow/<leaf> refuses every later exclusive create on
- * that name -- get_fsio_handle() returns -EEXIST before it reaches the
+ * that name -- FSIODriver::open() returns -EEXIST before it reaches the
  * rendezvous branch -- and nothing reaps it:  close() unlinks an unpublished
  * shadow only under OPEN_FLAG_EPHEMERAL, the idle timer is armed on the
  * rgw_open() path rather than this one, and publish() needs a writer which no
@@ -2819,7 +2840,7 @@ TEST(OPEN2, SHADOW_NOT_CREATED_BY_READER)
 
 TEST(OPEN2, RESUME_EXISTING_SHADOW)
 {
-  /* the rendezvous arm of get_fsio_handle:  a shadow which exists with
+  /* the rendezvous arm of FSIODriver::open():  a shadow which exists with
    * no handle attached is joined, not cloned over.  reachable in
    * production only across instances or after a crash, which is also
    * where the exclusive-fork EEXIST path lands */
@@ -2933,7 +2954,7 @@ TEST(OPEN2, CLOSE_PUBLISHES_A_HELD_WRITE)
   std::unique_ptr<rgw::sal::Bucket> bucket;
   auto obj = driver_object(&dp, name, &bucket);
   ASSERT_TRUE(obj);
-  auto [r, w] = obj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_WRITE);
+  auto [r, w] = fsio_open(obj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
   ASSERT_EQ(r, 0);
   ASSERT_EQ(fsio_write(w.get(), "QQ", 0), 0);
   EXPECT_EQ(s3_contents(name), "PPPP");
@@ -2961,10 +2982,10 @@ TEST(OPEN2, READER_OPENED_DURING_A_WRITE_BINDS_PUBLISHED)
   auto wobj = driver_object(&dp, name, &wb);
   auto robj = driver_object(&dp, name, &rb);
   ASSERT_TRUE(wobj && robj);
-  auto [wr, w] = wobj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_WRITE);
+  auto [wr, w] = fsio_open(wobj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
   ASSERT_EQ(wr, 0);
   ASSERT_EQ(fsio_write(w.get(), "QQ", 0), 0);
-  auto [rr, rd] = robj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_NONE);
+  auto [rr, rd] = fsio_open(robj.get(), &dp, FSIO::OPEN_FLAG_NONE);
   ASSERT_EQ(rr, 0);
   EXPECT_FALSE(rd->resumed()) << "the reader joined the writer's shadow";
   {
@@ -2996,7 +3017,7 @@ TEST(OPEN2, DESTROYED_WHILE_OPEN_PUBLISHES)
   auto obj = driver_object(&dp, name, &bucket);
   ASSERT_TRUE(obj);
   {
-    auto [r, w] = obj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_WRITE);
+    auto [r, w] = fsio_open(obj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
     ASSERT_EQ(r, 0);
     ASSERT_EQ(fsio_write(w.get(), "QQ", 0), 0);
   }
@@ -3047,7 +3068,7 @@ TEST(OPEN2, REFUSED_CLOSE_DISCARDS_THE_SHADOW)
   std::unique_ptr<rgw::sal::Bucket> bucket;
   auto obj = driver_object(&dp, name, &bucket);
   ASSERT_TRUE(obj);
-  auto [r, w] = obj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_WRITE);
+  auto [r, w] = fsio_open(obj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
   ASSERT_EQ(r, 0);
   ASSERT_EQ(fsio_write(w.get(), "QQ", 0), 0);
   ASSERT_TRUE(shadow_exists(name));
@@ -3055,7 +3076,7 @@ TEST(OPEN2, REFUSED_CLOSE_DISCARDS_THE_SHADOW)
   EXPECT_EQ(s3_contents(name), "PPPP");
   EXPECT_FALSE(shadow_exists(name));
 
-  auto [r2, w2] = obj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_WRITE);
+  auto [r2, w2] = fsio_open(obj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
   ASSERT_EQ(r2, 0);
   ASSERT_EQ(fsio_write(w2.get(), "RR", 2), 0);
   ASSERT_EQ(w2->close(&dp, FSIO::CLOSE_FLAG_NONE), 0);
@@ -3078,7 +3099,7 @@ TEST(OPEN2, REFUSED_END_WRITE_RECLONES_AT_THE_NEXT_WRITE)
   std::unique_ptr<rgw::sal::Bucket> bucket;
   auto obj = driver_object(&dp, name, &bucket);
   ASSERT_TRUE(obj);
-  auto [r, w] = obj->get_fsio_handle(&dp, FSIO::OPEN_FLAG_WRITE);
+  auto [r, w] = fsio_open(obj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
   ASSERT_EQ(r, 0);
   ASSERT_EQ(fsio_write(w.get(), "QQ", 0), 0);
   ASSERT_EQ(w->end_write(&dp, FSIO::WRITE_FLAG_DISCARD), 0);
@@ -3715,7 +3736,7 @@ TEST(OPEN2, SAL_RESOLVES_UNPUBLISHED_SHADOW)
    *
    * Ask the SAL directly instead.  A sal::Object obtained from the
    * bucket carries no RGWFileHandle state, so a hit here can only come
-   * from stat_fsio_view() resolving .shadow/ -- which is what decides
+   * from FSIODriver::stat_view() resolving .shadow/ -- which is what decides
    * whether the unpublished-shadow gap is actually closed. */
   if (! fsio_inspectable()) {
     GTEST_SKIP() << "no fsio-inspect driver hint";
@@ -3750,7 +3771,7 @@ TEST(OPEN2, SAL_RESOLVES_UNPUBLISHED_SHADOW)
   rgw::sal::Attrs attrs;
   memset(&st, 0, sizeof(st));
 
-  int rc = sal_object->stat_fsio_view(&dp, &st, &attrs, 0);
+  int rc = fsio_stat(sal_object.get(), &dp, &st, &attrs, 0);
   if (rc == -ENOTSUP) {
     GTEST_SKIP() << "driver has no positional view";
   }
@@ -4706,7 +4727,15 @@ TEST(OPEN2, UNIX_ATTRS_PERSIST)
    * only overwrites it when the attrs are actually present. */
   rgw::sal::Attrs ua;
   ASSERT_EQ(s3_attrs("uxattr1", &ua), 0);
-  ASSERT_TRUE(ua.count(RGW_ATTR_UNIX1))
+  /* in the backend's representation:  UNIX1, or on an FSIO-served RADOS
+   * bucket the S3 Files POSIX metadata (FSIO_RADOS_DESIGN.md §4.6) */
+  const auto key = [&ua](const char* k) {
+    auto i = ua.find(std::string(RGW_ATTR_META_PREFIX) + k);
+    return i == ua.end() ? std::string{} : i->second.to_str();
+  };
+  ASSERT_TRUE(ua.count(RGW_ATTR_UNIX1) ||
+	      (key("file-owner") == "4242" && key("file-group") == "4243" &&
+	       key("file-permissions") == "0100640"))
       << "unix attrs were not written to the object";
 
   /* and come back on a handle which never saw them set */
@@ -4806,7 +4835,7 @@ TEST(OPEN2, DIR_ATTRS_PERSIST)
   rgw::sal::Attrs attrs;
   memset(&st2, 0, sizeof(st2));
 
-  int rc = sal_object->stat_fsio_view(&dp, &st2, &attrs, 0);
+  int rc = fsio_stat(sal_object.get(), &dp, &st2, &attrs, 0);
   if (rc == -ENOTSUP) {
     GTEST_SKIP() << "driver has no positional view";
   }
@@ -4918,7 +4947,7 @@ TEST(OPEN2, PUBLISHED_ETAG_IS_BARE)
   struct stat st;
   rgw::sal::Attrs attrs;
   memset(&st, 0, sizeof(st));
-  int rc = sal_object->stat_fsio_view(&dp, &st, &attrs, 0);
+  int rc = fsio_stat(sal_object.get(), &dp, &st, &attrs, 0);
   if (rc == -ENOTSUP) {
     GTEST_SKIP() << "driver has no positional view";
   }
@@ -4980,7 +5009,7 @@ TEST(OPEN2, PUBLISHED_ETAG_MATCHES_LISTING)
   struct stat st;
   rgw::sal::Attrs attrs;
   memset(&st, 0, sizeof(st));
-  int rc = sal_object->stat_fsio_view(&dp, &st, &attrs, 0);
+  int rc = fsio_stat(sal_object.get(), &dp, &st, &attrs, 0);
   if (rc == -ENOTSUP) {
     GTEST_SKIP() << "driver has no positional view";
   }
@@ -6441,7 +6470,7 @@ static void ver_unlink_case(const char* key, uint64_t tag_a, uint64_t tag_b,
 		       RGW_LOOKUP_FLAG_NONE), 0);
   rgw_open_fd fd{nullptr};
   ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_V3), 0);
-  const struct rgw_call_ctx a{tag_a}, b{tag_b}, r{remover};
+  const struct rgw_call_ctx a{tag_a, 1}, b{tag_b, 1}, r{remover, 1};
   ASSERT_EQ(v3_write(fd, "NEW1", 0, &a), 0);
   ASSERT_EQ(v3_write(fd, "NEW2", 4, &b), 0);
   ASSERT_EQ(rgw_unlink2(fs, ver_bucket_fh, key, &r, RGW_UNLINK_FLAG_NONE), 0);

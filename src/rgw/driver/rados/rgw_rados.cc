@@ -27,6 +27,7 @@
 #include "common/async/blocked_completion.h"
 
 #include "rgw_asio_thread.h"
+#include "rgw_bucket_index_neo.h"
 #include "rgw_cksum.h"
 #include "rgw_sal.h"
 #include "rgw_zone.h"
@@ -1242,6 +1243,10 @@ void RGWRados::finalize()
   }
 
   delete index_completion_manager;
+  {
+    const DoutPrefix dp(cct, dout_subsys, "rgw finalize: ");
+    rgwrados::index::drain_completions(&dp);
+  }
 }
 
 /** 
@@ -7707,8 +7712,9 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
       call.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::PUBLISH);
       call.caller = fsio_publish->publisher;
       call.shadow = fsio_publish->shadow;
-      call.tags = fsio_publish->tags;
       call.expected_tags = fsio_publish->expected_tags;
+      call.owner = fsio_publish->owner;
+      call.now = fsio_publish->now;
       call.r = fsio_publish->r.value_or(r);
       call.keep_attr_prefixes = {RGW_ATTR_OLH_PREFIX};
       call.marker = bucket_info.bucket.marker;
@@ -8238,6 +8244,73 @@ int RGWRados::get_olh_target_state(const DoutPrefixProvider *dpp, RGWObjectCtx&
   return get_obj_state(dpp, &obj_ctx, bucket_info, target, psm, false, y);
 }
 
+int rgw_head_sizes(const DoutPrefixProvider* dpp,
+                   const rgw_placement_rule& placement, const rgw_obj& obj,
+                   const std::map<std::string, bufferlist>& attrs,
+                   uint64_t head_size, uint64_t* size,
+                   uint64_t* accounted_size,
+                   std::optional<RGWObjManifest>* manifest)
+{
+  *size = head_size;
+  *accounted_size = head_size;
+  auto iter = attrs.find(RGW_ATTR_COMPRESSION);
+  const bool compressed = (iter != attrs.end());
+  if (compressed) {
+    // use uncompressed size for accounted_size
+    try {
+      RGWCompressionInfo info;
+      auto p = iter->second.cbegin();
+      decode(info, p);
+      *accounted_size = info.orig_size;
+    } catch (buffer::error&) {
+      ldpp_dout(dpp, 0) << "ERROR: could not decode compression info for object: " << obj << dendl;
+      return -EIO;
+    }
+  }
+
+  if (iter = attrs.find(RGW_ATTR_MANIFEST); iter != attrs.end()) {
+    auto miter = iter->second.cbegin();
+    try {
+      manifest->emplace();
+      decode(**manifest, miter);
+      /* a published FSIO object's head holds attributes only:  its head
+       * segment is chunk 0, f(head, id), and its head size stays as the
+       * manifest records it (plan §6.4) */
+      (*manifest)->set_head(placement, obj,
+                            (*manifest)->fsio_head_separate() ?
+                              (*manifest)->get_head_size() : head_size); /* patch manifest to reflect the head we just read, some manifests might be
+                                             broken due to old bugs */
+      *size = (*manifest)->get_obj_size();
+      if (!compressed)
+        *accounted_size = *size;
+    } catch (buffer::error& err) {
+      ldpp_dout(dpp, 0) << "ERROR: couldn't decode manifest" << dendl;
+      return -EIO;
+    }
+  }
+
+  /**
+   * For AEAD encryption: adjust accounted_size to original plaintext size.
+   * This ensures Content-Length headers and range requests use plaintext size.
+   * Helpers return false for non-AEAD modes (including CBC), so this is a no-op
+   * outside of AEAD.
+   * Must be after manifest handling since manifest->get_obj_size() returns
+   * encrypted size and re-sets accounted_size.
+   */
+  if (!compressed && *accounted_size == *size) {
+    uint64_t original_size = 0;
+    if (rgw_get_aead_original_size(dpp, attrs, &original_size)) {
+      *accounted_size = original_size;
+    } else {
+      uint64_t decrypted_size = 0;
+      if (rgw_get_aead_decrypted_size(dpp, attrs, *size, &decrypted_size)) {
+        *accounted_size = decrypted_size;
+      }
+    }
+  }
+  return 0;
+}
+
 int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *octx,
                                  RGWBucketInfo& bucket_info, const rgw_obj& obj,
                                  RGWObjStateManifest** psm, bool follow_olh,
@@ -8301,6 +8374,7 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
     s->exists = false;
     return 0;
   }
+  const uint64_t head_size = s->size;
 
   auto iter = s->attrset.find(RGW_ATTR_ETAG);
   if (iter != s->attrset.end()) {
@@ -8310,21 +8384,6 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
       bufferlist newbl;
       bletag.splice(0, bletag.length() - 1, &newbl);
       bletag = std::move(newbl);
-    }
-  }
-
-  iter = s->attrset.find(RGW_ATTR_COMPRESSION);
-  const bool compressed = (iter != s->attrset.end());
-  if (compressed) {
-    // use uncompressed size for accounted_size
-    try {
-      RGWCompressionInfo info;
-      auto p = iter->second.cbegin();
-      decode(info, p);
-      s->accounted_size = info.orig_size; 
-    } catch (buffer::error&) {
-      ldpp_dout(dpp, 0) << "ERROR: could not decode compression info for object: " << obj << dendl;
-      return -EIO;
     }
   }
 
@@ -8341,26 +8400,14 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
     s->tail_tag = iter->second;
   }
 
+  /* the sizes, the manifest's and the accounted one */
+  if (r = rgw_head_sizes(dpp, bucket_info.placement_rule, obj, s->attrset,
+                         head_size, &s->size, &s->accounted_size,
+                         &sm->manifest); r < 0) {
+    return r;
+  }
   if (iter = s->attrset.find(RGW_ATTR_MANIFEST); iter != s->attrset.end()) {
     bufferlist manifest_bl = iter->second;
-    auto miter = manifest_bl.cbegin();
-    try {
-      sm->manifest.emplace();
-      decode(*sm->manifest, miter);
-      /* a published FSIO object's head holds attributes only:  its head
-       * segment is chunk 0, f(head, id), and its head size stays as the
-       * manifest records it (plan §6.4) */
-      sm->manifest->set_head(bucket_info.placement_rule, obj,
-                             sm->manifest->fsio_head_separate() ?
-                               sm->manifest->get_head_size() : s->size); /* patch manifest to reflect the head we just read, some manifests might be
-                                             broken due to old bugs */
-      s->size = sm->manifest->get_obj_size();
-      if (!compressed)
-        s->accounted_size = s->size;
-    } catch (buffer::error& err) {
-      ldpp_dout(dpp, 0) << "ERROR: couldn't decode manifest" << dendl;
-      return -EIO;
-    }
     ldpp_dout(dpp, 10) << "manifest: total_size = " << sm->manifest->get_obj_size() << dendl;
     if (cct->_conf->subsys.should_gather<ceph_subsys_rgw, 20>() && \
 	sm->manifest->has_explicit_objs()) {
@@ -8380,25 +8427,6 @@ int RGWRados::get_obj_state_impl(const DoutPrefixProvider *dpp, RGWObjectCtx *oc
     }
   }
 
-  /**
-   * For AEAD encryption: adjust accounted_size to original plaintext size.
-   * This ensures Content-Length headers and range requests use plaintext size.
-   * Helpers return false for non-AEAD modes (including CBC), so this is a no-op
-   * outside of AEAD.
-   * Must be after manifest handling since manifest->get_obj_size() returns
-   * encrypted size and re-sets accounted_size.
-   */
-  if (!compressed && s->accounted_size == s->size) {
-    uint64_t original_size = 0;
-    if (rgw_get_aead_original_size(dpp, s->attrset, &original_size)) {
-      s->accounted_size = original_size;
-    } else {
-      uint64_t decrypted_size = 0;
-      if (rgw_get_aead_decrypted_size(dpp, s->attrset, s->size, &decrypted_size)) {
-        s->accounted_size = decrypted_size;
-      }
-    }
-  }
   if (iter = s->attrset.find(RGW_ATTR_PG_VER); iter != s->attrset.end()) {
     const bufferlist& pg_ver_bl = iter->second;
     if (pg_ver_bl.length()) {
@@ -8796,6 +8824,63 @@ int RGWRados::set_attr(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBuc
   map<string, bufferlist> attrs;
   attrs[name] = bl;
   return set_attrs(dpp, octx, bucket_info, obj, attrs, NULL, y, true);
+}
+
+void rgw_index_entry_meta(const std::map<std::string, bufferlist>& attrs,
+                          uint64_t size, uint64_t accounted_size,
+                          ceph::real_time mtime, rgw_bucket_dir_entry_meta* meta)
+{
+  meta->size = size;
+  meta->accounted_size = accounted_size;
+  meta->mtime = mtime;
+  if (auto i = attrs.find(RGW_ATTR_ACL); i != attrs.end()) {
+    try {
+      RGWAccessControlPolicy policy;
+      auto it = i->second.cbegin();
+      policy.decode_owner(it);
+      meta->owner = to_string(policy.get_owner().id);
+      meta->owner_display_name = policy.get_owner().display_name;
+    } catch (const buffer::error&) {
+    }
+  }
+  if (auto i = attrs.find(RGW_ATTR_ETAG); i != attrs.end()) {
+    meta->etag = rgw_bl_str(i->second);
+  }
+  if (auto i = attrs.find(RGW_ATTR_CONTENT_TYPE); i != attrs.end()) {
+    meta->content_type = rgw_bl_str(i->second);
+  }
+  if (auto i = attrs.find(RGW_ATTR_STORAGE_CLASS); i != attrs.end()) {
+    meta->storage_class = rgw_bl_str(i->second);
+  }
+  /* set_attrs():  CloudTiered while a restore is in progress or failed, or
+   * for a temporarily restored copy, whose storage class is the cloud
+   * tier's */
+  meta->category = RGWObjCategory::Main;
+  if (auto i = attrs.find(RGW_ATTR_RESTORE_STATUS); i != attrs.end()) {
+    try {
+      using ceph::decode;
+      rgw::sal::RGWRestoreStatus st = rgw::sal::RGWRestoreStatus::None;
+      auto it = i->second.cbegin();
+      decode(st, it);
+      if (st != rgw::sal::RGWRestoreStatus::CloudRestored) {
+        meta->category = RGWObjCategory::CloudTiered;
+      } else if (auto t = attrs.find(RGW_ATTR_RESTORE_TYPE); t != attrs.end()) {
+        rgw::sal::RGWRestoreType rt;
+        auto tt = t->second.cbegin();
+        decode(rt, tt);
+        if (rt == rgw::sal::RGWRestoreType::Temporary) {
+          meta->category = RGWObjCategory::CloudTiered;
+          if (auto c = attrs.find(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
+              c != attrs.end() && c->second.length()) {
+            meta->storage_class = rgw_bl_str(c->second);
+          }
+        }
+      }
+    } catch (const buffer::error&) {
+    }
+  }
+  decode_restore_index_fields(attrs, nullptr, meta->restore_status,
+                              meta->restore_expiry_date);
 }
 
 int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBucketInfo& bucket_info, const rgw_obj& src_obj,

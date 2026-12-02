@@ -42,17 +42,14 @@ Time later_than(const std::optional<Time>& prev, Time now)
  * session" column, §4.6's chown clear */
 void apply_change(Attrs& a, const RgwFileChange& c)
 {
-  if (c.uid || c.gid || c.mode) {
-    Identity id = a.identity.value_or(Identity{});
-    if (c.uid) id.uid = *c.uid;
-    if (c.gid) id.gid = *c.gid;
-    if (c.mode) id.mode = *c.mode;
-    /* the chown clear:  on the mode the request leaves, every caller,
-     * creations exempt */
-    if ((c.uid || c.gid) && !c.creation) {
-      id.mode = clear_setid(id.mode);
-    }
-    a.identity = id;
+  Identity& id = a.identity;
+  if (c.uid) id.set_uid(*c.uid);
+  if (c.gid) id.set_gid(*c.gid);
+  if (c.mode) id.set_mode(*c.mode);
+  /* the chown clear:  on the mode the request leaves, every caller,
+   * creations exempt */
+  if ((c.uid || c.gid) && !c.creation && id.has(Identity::MODE)) {
+    id.mode = clear_setid(id.mode);
   }
   if (c.mtime_set) {
     a.mtime = *c.mtime_set;
@@ -97,6 +94,15 @@ void replace_content(State& s)
   s.lineage = s.next_lineage++;
 }
 
+/* §4.6, A.4:  the first change on a head in the third last-write state
+ * (neither wtime nor mtime_set) writes the head's own time as wtime */
+void first_change(Attrs& head, const std::optional<Time>& head_time)
+{
+  if (head_time && !head.wtime && !head.mtime_set) {
+    head.wtime = *head_time;
+  }
+}
+
 } // anonymous namespace
 
 void apply(State& s, const Event& e, Published* published)
@@ -107,20 +113,26 @@ void apply(State& s, const Event& e, Published* published)
     }
   } else if (const auto* w = std::get_if<DataWrite>(&e)) {
     auto& se = s.sessions[w->session];
-    se.last_write = w->now;
+    if (w->reported) {
+      se.last_write = w->now;
+    }
     if (!w->privileged) {
       se.unpriv_written = true;
-      /* §4.6:  an unprivileged data write's conditional clear */
-      if (s.head.identity) {
-	s.head.identity->mode = clear_setid(s.head.identity->mode);
+      /* §4.6:  an unprivileged data write's conditional clear, a change
+       * only when it clears a bit */
+      if (s.head.identity.has(Identity::MODE) &&
+	  clear_setid(s.head.identity.mode) != s.head.identity.mode) {
+	first_change(s.head, w->head_time);
+	s.head.identity.mode = clear_setid(s.head.identity.mode);
       }
     }
   } else if (const auto* c = std::get_if<RgwFileChange>(&e)) {
+    first_change(s.head, c->head_time);
     apply_change(s.head, *c);
     /* a mode set leaving a setid bit:  the publish's mask no longer
      * applies (§3.5 unpriv_written) */
-    const bool setid = c->mode && s.head.identity &&
-      has_setid(s.head.identity->mode);
+    const bool setid = c->mode && s.head.identity.has(Identity::MODE) &&
+      has_setid(s.head.identity.mode);
     for (auto& [id, se] : s.sessions) {
       if (se.replaced) {
 	apply_change(se.view, *c);
@@ -173,7 +185,7 @@ void apply(State& s, const Event& e, Published* published)
       s.head.delete_at = sp->delete_at;
       s.head.delete_at_temporary = false;
     }
-  } else if (std::get_if<S3Delete>(&e)) {
+  } else if (std::get_if<S3Delete>(&e) || std::get_if<Removed>(&e)) {
     /* the object removed;  a tracking-only head may remain, with no
      * attributes until an rgw_file change writes some */
     replace_content(s);
@@ -227,8 +239,8 @@ void apply(State& s, const Event& e, Published* published)
     a.publish_time = p->now;
     a.ctime = later_than(s.head.ctime, p->now);
     /* the setuid mask on the published mode whenever unpriv_written */
-    if (a.identity && se.unpriv_written) {
-      a.identity->mode = clear_setid(a.identity->mode);
+    if (a.identity.has(Identity::MODE) && se.unpriv_written) {
+      a.identity.mode = clear_setid(a.identity.mode);
     }
     out.attrs = a;
     /* new content for every other open session */

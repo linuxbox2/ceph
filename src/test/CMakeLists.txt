@@ -322,6 +322,7 @@ install(TARGETS ceph_test_librgw_file DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_executable(ceph_test_librgw_file_fsio_put
   librgw_file_fsio_put.cc
   ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
   )
 target_link_libraries(ceph_test_librgw_file_fsio_put
   rgw

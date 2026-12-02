@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <sys/stat.h>
 #include <utility>
 
 #include <fmt/format.h>
@@ -93,6 +94,84 @@ namespace cls_rgw_fsio {
 cls_rgw_fsio_check skipped_check = cls_rgw_fsio_check::NONE;
 cls_rgw_fsio_check also_skipped_check = cls_rgw_fsio_check::NONE;
 #endif
+
+attr_state attr_view(const cls_rgw_fsio_head& h)
+{
+  attr_state s;
+  s.head = h.attrs;
+  s.head.tags = h.tags;			// the head's S3 tags, C1's
+  s.object = h.exists && !h.tracking_only();
+  s.lineage_tag = h.lineage_tag;
+  s.replaced = h.replaced;
+  if (!h.hdr) {
+    return s;
+  }
+  /* §3.7:  a fenced finalize's `to` continues the session of `from`:
+   * while the record links them they are one session, `to`'s, so a
+   * zombie's unprivileged write to `from`, which the reclone publishes,
+   * still masks the publish's mode */
+  std::map<cls_rgw_fsio_id, cls_rgw_fsio_id> continued;	// from -> to
+  for (const auto& ff : h.hdr->fenced_finalizes) {
+    if (const auto* t = h.hdr->find(ff.to); t && t->is_shadow()) {
+      continued[ff.from] = ff.to;
+    }
+  }
+  for (const auto& e : h.hdr->chunk_sets) {
+    if (e.is_shadow()) {
+      const auto c = continued.find(e.id);
+      auto& sa = s.sessions[c == continued.end() ? e.id : c->second];
+      if (c == continued.end()) {
+	sa.parent_lineage_tag = e.shadow->parent_lineage_tag;
+      }
+      /* combined, `from` and `to` in either order */
+      sa.data_written |= e.shadow->data_written;
+      sa.unpriv_written |= e.shadow->unpriv_written;
+      if (e.shadow->data_written &&
+	  !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
+	sa.last_write = std::max(sa.last_write.value_or(ceph::real_time{}),
+				 e.shadow->mtime_hint);	// once reported
+      }
+    } else if (h.bound(e.id).writers) {
+      /* a retired entry's content is its lineage_tag's;  the published
+       * one's the head's */
+      const auto& tag = e.state == cls_rgw_fsio_cs_state::RETIRED ?
+	e.lineage_tag : h.lineage_tag;
+      if (tag) {
+	s.bound.insert(*tag);
+      }
+    }
+  }
+  return s;
+}
+
+void attr_apply(cls_rgw_fsio_head& h, const attr_state& s)
+{
+  h.attrs = s.head;
+  h.lineage_tag = s.lineage_tag;
+  h.replaced = s.replaced;
+  if (!h.hdr) {
+    return;
+  }
+  auto put = [](cls_rgw_fsio_chunk_set* e,
+		const cls_rgw_fsio_session_attrs& sa) {
+    if (e && e->shadow) {
+      e->shadow->parent_lineage_tag = sa.parent_lineage_tag;
+      e->shadow->data_written = sa.data_written;
+      e->shadow->unpriv_written = sa.unpriv_written;
+    }
+  };
+  for (const auto& [id, sa] : s.sessions) {
+    put(h.hdr->find(id), sa);
+    /* §3.7:  the session continued from a fenced finalize's `from` is
+     * one session:  both shadows hold it, so attr_view() combines them
+     * back to what was applied */
+    for (const auto& ff : h.hdr->fenced_finalizes) {
+      if (ff.to == id) {
+	put(h.hdr->find(ff.from), sa);
+      }
+    }
+  }
+}
 
 namespace {
 
@@ -242,6 +321,12 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
     if (!h.holds_opens() && h.hdr->empty()) {
       h.hdr.reset();
     }
+  }
+  /* §2.2:  the replaced-content records nothing needs any more */
+  if (!h.replaced.empty()) {
+    auto v = attr_view(h);
+    attrs_prune(v);
+    h.replaced = std::move(v.replaced);
   }
   if (!h.hdr && !h.holds_opens() && h.tracking_only()) {
     fx.remove_head = true;
@@ -816,6 +901,13 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     }
     hdr.find(bind)->shadow->parent_lineage_tag = h.lineage_tag;
     out.construct = true;
+    /* A.1, §7:  the creation's attributes with the name, so no view of it
+     * is without them (versioned:  stage 3) */
+    if (in.creation && !versioned) {
+      auto v = attr_view(h);
+      attrs_setattrs(v, *in.creation, true, in.now);
+      attr_apply(h, v);
+    }
   } else {
     /* §4.1 step 1:  bound as a reader is;  its first data write
      * constructs (fsio_construct) */
@@ -874,6 +966,11 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
   if (!e) {
     return -EINVAL;
   }
+  /* round 28 RGW 6:  a tail-keeping supersede's retired entry is built
+   * from the head, its replaced-content record re-keyed to the head's
+   * lineage tag */
+  const bool rekey = e->state == state::RETIRED && e->shares_tail;
+  const auto from_tag = e->lineage_tag;
   const bool versioned = !is_null(hdr.cur_instance);
   cls_rgw_fsio_id to;
   if (e->is_shadow()) {
@@ -937,6 +1034,26 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     move_writers(h, from, to, in.caller);
   } else {
     return -EINVAL;
+  }
+  /* §3.5, §4.6:  the writer's first data write:  data_written, and an
+   * unprivileged one's unpriv_written;  its setid clear is a call of its
+   * own (A.8), sent when the reply's setid has a bit (versioned:
+   * stage 3) */
+  if (!versioned) {
+    auto v = attr_view(h);
+    if (rekey && from_tag && h.lineage_tag && *from_tag != *h.lineage_tag) {
+      if (auto r = v.replaced.find(*from_tag);
+	  r != v.replaced.end() && !v.replaced.count(*h.lineage_tag)) {
+	v.replaced[*h.lineage_tag] = r->second;
+	v.replaced.erase(r);
+      }
+    }
+    attrs_first_write(v, to, in.privileged, ceph::real_time{});
+    attr_apply(h, v);
+    {
+      auto w = attr_view(h);
+      out.setid = attrs_clear_setid(w, to);	// a trial on a copy
+    }
   }
   if (auto* c = h.find(in.caller)) {
     drop_moved(*c);			// it now reads its shadow
@@ -1132,6 +1249,11 @@ int hint(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	FSIO_SKIP_CHECK(HINT_STALE_MERGES_NOTHING)) {
       sh.size_hint = std::max(sh.size_hint, size);
       sh.mtime_hint = std::max(sh.mtime_hint, mtime);
+      /* §3.5:  a report of a write's time is a data write, whether or not
+       * a construct built the shadow (a create's did not) */
+      if (!ceph::real_clock::is_zero(mtime)) {
+	sh.data_written = true;
+      }
     } else {
       out.stale = true;
     }
@@ -1162,6 +1284,7 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   auto& sh = *e->shadow;
   sh.size_hint = size;
   sh.mtime_hint = mtime;
+  sh.data_written = true;		// §4.1:  a size change is a data write
   ++sh.trunc_epoch;
   sh.trunc_low = sh.trunc_low ? std::min(*sh.trunc_low, size) : size;
   out.trunc_epoch = sh.trunc_epoch;
@@ -1258,6 +1381,9 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  FSIO_SKIP_CHECK(HINT_STALE_MERGES_NOTHING)) {
 	sh.size_hint = std::max(sh.size_hint, report->size);
 	sh.mtime_hint = std::max(sh.mtime_hint, report->mtime);
+	if (!ceph::real_clock::is_zero(report->mtime)) {
+	  sh.data_written = true;	// as fsio_hint's report
+	}
       } else {
 	out.stale = true;
 	return 0;
@@ -1560,12 +1686,21 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     const auto sh_id = sh->id;
     /* §3.5, C1:  the tags kept must be the tags the publisher evaluated;
      * a tag write since its read fails the publish, which reads again */
-    auto keep = fsio_publish_tags(!h.id_tag.empty(), h.tags, in.tags);
+    auto keep = fsio_publish_tags(h.lineage_tag, h.tags, h.replaced,
+				  sh->shadow ? sh->shadow->parent_lineage_tag :
+				  std::nullopt);
     if (in.expected_tags && !FSIO_SKIP_CHECK(C1_PUBLISH_COMPARES_TAGS) &&
 	!in.expected_tags->contents_equal(keep)) {
       return -ECANCELED;
     }
     h.tags = std::move(keep);
+    /* §3.5, §4.6:  the published attributes, from the head's or the
+     * replaced content's;  its tags C1's, as kept above */
+    {
+      auto v = attr_view(h);
+      h.attrs = attrs_publish(v, sh_id, in.owner, in.now, "").attrs;
+      h.replaced = std::move(v.replaced);
+    }
     hdr.created = false;               // the name is an S3 object (Z24)
     /* the previous published chunk set:  the head's content, which the
      * publish replaces (§3.5;  the null version when suspended, §2.5a) */
@@ -1665,6 +1800,17 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
    * lineage tag too, the content's (§3.5;  a retired entry records it
    * below, before the head is recreated);  an S3 PUT makes a created
    * name an S3 object (Z24) */
+  /* §3.6, §3.5:  before the content goes, the records of the write
+   * sessions whose parent it is keep its attributes (parent_attrs);  a
+   * removal also clears the head's (versioned:  stage 3) */
+  if (!h.olh) {
+    auto v = attr_view(h);
+    attrs_replace(v, in.mode == replace_mode::DELETE);
+    h.replaced = std::move(v.replaced);
+    if (in.mode == replace_mode::DELETE) {
+      h.attrs = std::move(v.head);
+    }
+  }
   const auto lineage = std::exchange(h.lineage_tag, std::nullopt);
   h.tags.clear();
   if (h.hdr && in.mode == replace_mode::SUPERSEDE) {
@@ -1923,6 +2069,8 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     cls_rgw_fsio_effects none;
     settle(h, drained, none, finalizer);
   }
+  /* the settle may have removed entries before `from`:  find it again */
+  f = hdr.find(from);
   const auto f_extent = f->shadow ? f->shadow->extent :
     std::vector<cls_rgw_fsio_run>{};
   cls_rgw_fsio_chunk_set t;
@@ -1931,6 +2079,15 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   t.manifest_at = at::SHADOW;
   t.shadow.emplace();
   t.shadow->extent = f_extent;
+  /* §3.7:  `to` continues the session of `from`:  its parent lineage
+   * tag, flags and last write (mtime_hint, C7);  while the record links
+   * them, attr_view() combines what `from` gains after */
+  if (f->shadow) {
+    t.shadow->mtime_hint = f->shadow->mtime_hint;
+    t.shadow->parent_lineage_tag = f->shadow->parent_lineage_tag;
+    t.shadow->data_written = f->shadow->data_written;
+    t.shadow->unpriv_written = f->shadow->unpriv_written;
+  }
   if (FSIO_SKIP_CHECK(W3_FINALIZE_CREATES_TO_PUBLISHING)) {
     t.state = state::CONSTRUCTING;
   } else {
@@ -1952,6 +2109,98 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   f->publishing.emplace();
   f->publishing->publisher = finalizer;
   f->publishing->identity = identity;
+  return 0;
+}
+
+int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
+{
+  /* step 1:  a rename holds the name (§6.3) */
+  if (h.hdr && h.hdr->rename_hold) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  /* step 4:  no head */
+  if (!h.exists) {
+    return -ENOENT;
+  }
+  /* versioned (step 5a, the instance form):  stage 3 */
+  if (h.olh) {
+    return -EOPNOTSUPP;
+  }
+  /* step 2:  the guard;  the handle saw a tracking-only head exactly when
+   * its tag is none, so no index op was prepared for one */
+  if (in.expected_id_tag != h.id_tag) {
+    return -ECANCELED;
+  }
+  if (h.id_tag.empty() != in.id_tag.empty()) {
+    return -EINVAL;
+  }
+  auto v = attr_view(h);
+  auto& a = v.head;
+  /* §4.6, A.4:  the first-setattr wtime, in the third of the last-write
+   * states only (neither wtime nor mtime_set):  the head's RADOS mtime;
+   * and converting an object that predates the fields:  mtime_set
+   * UNIX1's ctime, at least wtime, so its displayed mtime stays */
+  auto first_fields = [&] {
+    if (!a.wtime && !a.mtime_set) {
+      a.wtime = in.head_mtime;
+    }
+    if (in.unix1_ctime) {
+      a.mtime_set = std::max(*in.unix1_ctime,
+			     a.wtime.value_or(ceph::real_time{}));
+    }
+  };
+  /* §4.6, A.8:  the conditional clear:  against the stored mode, nothing
+   * else changed;  the session's flag set either way, the fields only
+   * when it clears a bit */
+  if (in.clear_setid) {
+    if (!h.hdr || !h.hdr->find(*in.clear_setid) ||
+	!h.hdr->find(*in.clear_setid)->is_shadow()) {
+      return -CLS_RGW_ERR_FSIO_CONFLICT;
+    }
+    /* §3.7:  a session a fenced finalize continued is `to`'s */
+    auto cs = *in.clear_setid;
+    for (const auto& ff : h.hdr->fenced_finalizes) {
+      if (ff.from == cs && v.sessions.count(ff.to)) {
+	cs = ff.to;
+      }
+    }
+    if (attrs_clear_setid(v, cs)) {
+      first_fields();
+    }
+    attr_apply(h, v);
+    if (!h.id_tag.empty()) {
+      h.id_tag = in.id_tag;
+    }
+    return 0;
+  }
+  /* §7:  every name or none:  RFC 8276's flags, and a removal of a name
+   * the object lacks returns ENODATA */
+  for (const auto& [name, v] : in.change.user_meta) {
+    const bool has = a.user_meta.count(name);
+    if (!v && !has) {
+      return -ENODATA;
+    }
+    if (v && has && (in.xattr_flags & setattrs_in::XATTR_CREATE)) {
+      return -EEXIST;
+    }
+    if (v && !has && (in.xattr_flags & setattrs_in::XATTR_REPLACE)) {
+      return -ENODATA;
+    }
+  }
+  first_fields();
+  /* §4.6:  a mode without a type keeps the stored one */
+  auto c = in.change;
+  if (c.mode && !(*c.mode & S_IFMT) &&
+      a.identity.has(cls_rgw_fsio_identity::MODE)) {
+    *c.mode |= a.identity.mode & S_IFMT;
+  }
+  attrs_setattrs(v, c, in.creation, in.now);
+  attr_apply(h, v);
+  /* step 6:  a new ID tag, the index prepare's;  step 5:  none on a
+   * tracking-only head */
+  if (!h.id_tag.empty()) {
+    h.id_tag = in.id_tag;
+  }
   return 0;
 }
 

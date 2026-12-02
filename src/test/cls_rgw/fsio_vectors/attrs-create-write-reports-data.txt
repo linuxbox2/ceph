@@ -1,0 +1,14 @@
+# attributes of S1.10's publish:  the core's mode=4755 acl.owner=nfs tags= ctime=6 wtime=-1 delete_at=-1, the oracle's mode=4755 acl.owner=nfs tags= ctime=6 wtime=4 delete_at=-1 (replaced 0)
+# Found by quick-attrs-w-create, 2026-12-02:  a create's shadow is built
+# at the create, so its first data write sends no fsio_construct and
+# nothing set data_written;  its publish lost wtime.  A call that reports
+# a write's time (fsio_hint, the leave's report, fsio_truncate) now sets
+# data_written (§3.5).  Kept as a regression, expected clean.
+# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=2 FSIO_MODEL_CREATE=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_RESENDS=0
+gw1 open-write
+gw1 ready S1.10
+gw1 chmod 4755
+gw1 write S1.10
+gw1 close-write S1.10
+gw1 publish-hint
+gw1 publish S1.10

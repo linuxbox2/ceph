@@ -17,6 +17,7 @@
 #include "include/buffer.h"
 #include "include/encoding.h"
 #include "cls/rgw/cls_rgw_types.h"
+#include "cls/rgw/cls_rgw_fsio_attrs.h"
 
 /* FSIO on RADOS:  the head's FSIO state and the transitions of the
  * fsio_* methods, as pure functions over decoded state.  The cls_rgw
@@ -127,6 +128,11 @@ struct cls_rgw_fsio_head {
    * tag);  none on a tracking-only head, except a created one's, which
    * its creating join gives it (§3.1 step 0) */
   std::optional<std::string> lineage_tag;
+  /* §3.5, §4.6:  the head's attributes, as the attribute core reads them
+   * (cls_rgw_fsio_head_attrs.h);  and §2.2's user.rgw.fsio.ra, the write
+   * sessions' replaced-content records by parent lineage tag */
+  cls_rgw_fsio_attrs attrs;
+  std::map<std::string, cls_rgw_fsio_replaced_attrs> replaced;
 
   /* §2.2:  no ID tag and no OLH info */
   bool tracking_only() const { return exists && id_tag.empty() && !olh; }
@@ -141,7 +147,7 @@ struct cls_rgw_fsio_head {
 			      const cls_rgw_fsio_id& cs);
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     encode(exists, bl);
     encode(id_tag, bl);
     encode(manifest, bl);
@@ -150,10 +156,12 @@ struct cls_rgw_fsio_head {
     encode(olh, bl);
     encode(tags, bl);
     encode(lineage_tag, bl);
+    encode(attrs, bl);
+    encode(replaced, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(3, bl);
     decode(exists, bl);
     decode(id_tag, bl);
     decode(manifest, bl);
@@ -164,20 +172,28 @@ struct cls_rgw_fsio_head {
     if (struct_v >= 2) {
       decode(lineage_tag, bl);
     }
+    if (struct_v >= 3) {
+      decode(attrs, bl);
+      decode(replaced, bl);
+    }
     DECODE_FINISH(bl);
   }
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_head)
 
-/* §3.5, Y18, Z15:  the tags an unversioned publish keeps:  the committed
- * head's when it is an S3 object (it has an ID tag), else the tags the
- * content had, which the publisher passes.  The gateway evaluates policy
- * with the same rule (C1) */
-inline ceph::buffer::list fsio_publish_tags(bool head_is_object,
-					    const ceph::buffer::list& head_tags,
-					    const ceph::buffer::list& passed)
+/* §3.5:  a head's lineage tag:  user.rgw.lineage_tag if present, else its
+ * tail tag;  none without either */
+template <typename Xattrs>
+std::optional<std::string> fsio_lineage_tag(const Xattrs& x)
 {
-  return head_is_object ? head_tags : passed;
+  if (auto i = x.find("user.rgw.lineage_tag"); i != x.end()) {
+    return i->second.to_str();
+  }
+  if (auto i = x.find("user.rgw.tail_tag");	// RGW_ATTR_TAIL_TAG
+      i != x.end() && i->second.length()) {
+    return i->second.to_str();
+  }
+  return std::nullopt;
 }
 
 /* what the instance-head methods see and change */
@@ -228,6 +244,14 @@ namespace cls_rgw_fsio {
 
 using expired_t = std::set<uint64_t>;
 
+/* §3.5, §4.6:  the attribute core's view of a head:  its attributes,
+ * lineage tag and replaced-content records, a write session per shadow
+ * (its parent lineage tag and flags, its last write the shadow's
+ * mtime_hint), and the lineages of the chunk sets writers not yet
+ * constructed are bound to;  and its results written back */
+attr_state attr_view(const cls_rgw_fsio_head& h);
+void attr_apply(cls_rgw_fsio_head& h, const attr_state& s);
+
 /* the sequenced calls (fsio_join, fsio_leave, fsio_rebind,
  * fsio_truncate) carry the handle's sequence number;  one not newer
  * than the handle's last_seq changes nothing and returns
@@ -250,6 +274,10 @@ struct join_in {
   /* with create, versioned:  the caller read a delete marker as the
    * name's current version, so the name has none (§3.1 step 0, 8i) */
   bool absent = false;
+  /* A.1, §7:  a create's own attributes, applied in the op that creates
+   * the name (unversioned), a creation;  `now` the gateway's */
+  std::optional<cls_rgw_fsio_change> creation;
+  ceph::real_time now;
 };
 struct join_out {
   cls_rgw_fsio_id bound;
@@ -279,6 +307,9 @@ struct construct_in {
   cls_rgw_fsio_id cs;               // the chunk set its writer open is bound to
   expired_t expired;
   bool head_data = false;           // as join_in's
+  /* §4.6:  the data write's caller (rgw_call_ctx):  an unprivileged one
+   * sets unpriv_written and clears the head mode's setid bits */
+  bool privileged = true;
 };
 struct construct_out {
   cls_rgw_fsio_id bound;            // the shadow its writer open is now bound to
@@ -296,6 +327,9 @@ struct construct_out {
   /* a chunk set the move left with nothing bound:  a tail-keeping
    * supersede's retired one (§3.6) */
   std::optional<cls_rgw_fsio_id> drained;
+  /* §4.6:  the head's mode has a bit the conditional clear clears, so
+   * an unprivileged writer sends it only then */
+  bool setid = false;
 };
 int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
 	      cls_rgw_fsio_effects& fx);
@@ -415,10 +449,13 @@ struct replace_in {
   bool complete = false;            // versioned PUBLISH:  for a dead publisher
   expired_t expired;                // with complete
   bool keep_tail = false;           // SUPERSEDE:  the new object reuses the tail (Y2)
-  ceph::buffer::list tags;          // PUBLISH onto a tracking-only head (Z15)
   /* unversioned PUBLISH:  the tags the publisher evaluated policy with;
    * the publish fails with ECANCELED if it would keep others (C1) */
   std::optional<ceph::buffer::list> expected_tags;
+  /* unversioned PUBLISH:  the published ACL's owner, by the bucket's
+   * ownership setting, and the time it publishes at (§3.5, §4.6) */
+  std::string owner;
+  ceph::real_time now;
 };
 struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain
@@ -430,6 +467,30 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 
 int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs);
+
+/* §3.9:  fsio_setattrs on an unversioned head, an rgw_file attribute
+ * change;  the op layer checks the strict mtime (step 3) */
+struct setattrs_in {
+  std::string expected_id_tag;      // the guard:  the handle's (A.2, A.3)
+  std::string id_tag;               // the index prepare's;  none when tracking-only
+  cls_rgw_fsio_change change;
+  bool creation = false;            // the chown clear exempt
+  ceph::real_time now;              // ctime's clock
+  /* the head's RADOS mtime:  the first-setattr wtime (§4.6, A.4) */
+  ceph::real_time head_mtime;
+  /* an object that predates the fields:  UNIX1's ctime, its converted
+   * mtime_set (§4.6) */
+  std::optional<ceph::real_time> unix1_ctime;
+  /* §4.6, A.8:  the conditional setid clear for the session of this
+   * shadow, in place of `change` */
+  std::optional<cls_rgw_fsio_id> clear_setid;
+  /* §7, RFC 8276:  cls_rgw_fsio_setattrs_op's XATTR_CREATE (a name it
+   * sets must be absent) and XATTR_REPLACE (present);  a name it removes
+   * must be present */
+  static constexpr uint8_t XATTR_CREATE = 1, XATTR_REPLACE = 2;
+  uint8_t xattr_flags = 0;
+};
+int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 
 /* after an incarnation's grace:  the last_seq its expired handles kept
  * goes (§4.3, Z22) */

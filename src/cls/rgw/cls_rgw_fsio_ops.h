@@ -19,6 +19,7 @@
 #include "include/encoding.h"
 #include "include/rados/cls_traits.hpp"
 #include "cls/rgw/cls_rgw_ops.h"
+#include "cls/rgw/cls_rgw_fsio_attrs.h"
 
 /* the claim a versioned publish or finalize carries (§4.2) */
 struct cls_rgw_fsio_intent {
@@ -58,9 +59,13 @@ struct cls_rgw_fsio_join_op {
   std::string identity;          // a writer:  its NFS open's (§3.5, Y16)
   uint8_t create = 0;            // a writer:  cls_rgw_fsio::create_mode (§3.1 step 0)
   bool absent = false;           // with create:  a delete marker is current (§3.1, 8i)
+  /* with create:  its own attributes, applied as the name is created,
+   * and the gateway's time (A.1, §7) */
+  std::optional<cls_rgw_fsio_change> creation;
+  ceph::real_time now;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(caller, bl);
     encode(seq, bl);
     encode(writer, bl);
@@ -72,10 +77,12 @@ struct cls_rgw_fsio_join_op {
     encode(identity, bl);
     encode(create, bl);
     encode(absent, bl);
+    encode(creation, bl);
+    encode(now, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(caller, bl);
     decode(seq, bl);
     decode(writer, bl);
@@ -87,6 +94,10 @@ struct cls_rgw_fsio_join_op {
     decode(identity, bl);
     decode(create, bl);
     decode(absent, bl);
+    if (struct_v >= 2) {
+      decode(creation, bl);
+      decode(now, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -169,23 +180,29 @@ struct cls_rgw_fsio_construct_op {
   cls_rgw_fsio_id cs;            // the chunk set its writer open is bound to
   std::set<uint64_t> expired;
   std::string marker;            // the bucket's, to name a head clone (§2.7)
+  /* §4.6:  the data write's caller;  an older caller's is privileged */
+  bool privileged = true;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(caller, bl);
     encode(seq, bl);
     encode(cs, bl);
     encode(expired, bl);
     encode(marker, bl);
+    encode(privileged, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(caller, bl);
     decode(seq, bl);
     decode(cs, bl);
     decode(expired, bl);
     decode(marker, bl);
+    if (struct_v >= 2) {
+      decode(privileged, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -207,9 +224,10 @@ struct cls_rgw_fsio_construct_ret {
   ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;
   std::optional<cls_rgw_fsio_id> drained;   // for the caller to send (§3.4)
+  bool setid = false;            // the conditional clear has a bit (§4.6)
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(bound, bl);
     encode(construct, bl);
     encode(already_applied, bl);
@@ -221,10 +239,11 @@ struct cls_rgw_fsio_construct_ret {
     encode(mtime_hint, bl);
     encode(last_run, bl);
     encode(drained, bl);
+    encode(setid, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(bound, bl);
     decode(construct, bl);
     decode(already_applied, bl);
@@ -236,12 +255,79 @@ struct cls_rgw_fsio_construct_ret {
     decode(mtime_hint, bl);
     decode(last_run, bl);
     decode(drained, bl);
+    if (struct_v >= 2) {
+      decode(setid, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
   static std::list<cls_rgw_fsio_construct_ret> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_construct_ret)
+
+/* fsio_setattrs (§3.9):  an rgw_file attribute change on an unversioned
+ * head, in the head op the gateway's index prepare and complete surround;
+ * the op's client mtime is `mtime` too (the OSD applies the op's) */
+struct cls_rgw_fsio_setattrs_op {
+  std::string expected_id_tag;   // the guard:  the handle's (A.2, A.3)
+  std::string id_tag;            // the index prepare's, RGW_ATTR_ID_TAG's
+                                 // bytes;  empty on a tracking-only head
+  cls_rgw_fsio_change change;
+  bool creation = false;         // a create's own setattr:  no chown clear
+  ceph::real_time mtime;         // must exceed the head's (step 3)
+  /* §4.6, A.8:  the conditional setid clear for the session of this
+   * shadow, in place of `change` */
+  std::optional<cls_rgw_fsio_id> clear_setid;
+  /* RFC 8276, for every user-metadata name the change sets (§7) */
+  static constexpr uint8_t XATTR_CREATE = 1, XATTR_REPLACE = 2;
+  uint8_t xattr_flags = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(expected_id_tag, bl);
+    encode(id_tag, bl);
+    encode(change, bl);
+    encode(creation, bl);
+    encode(mtime, bl);
+    encode(clear_setid, bl);
+    encode(xattr_flags, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(expected_id_tag, bl);
+    decode(id_tag, bl);
+    decode(change, bl);
+    decode(creation, bl);
+    decode(mtime, bl);
+    decode(clear_setid, bl);
+    decode(xattr_flags, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_setattrs_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_setattrs_op)
+
+/* fixed size:  with CLS_RGW_ERR_FSIO_MTIME, the head's current mtime
+ * (a failed write returns its output, PrimaryLogPG.cc:4486-4488) */
+struct cls_rgw_fsio_setattrs_ret {
+  ceph::real_time mtime;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(mtime, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(mtime, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_setattrs_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_setattrs_ret)
 
 /* fsio_ready's reply:  a deferred generation's parent, drained once its
  * shadow is ready, for the constructor to send (§4.1, F5) */
@@ -886,14 +972,18 @@ struct cls_rgw_fsio_replace_op {
   std::list<std::string> keep_attr_prefixes;  // as cls_rgw_remove_obj's
   std::string marker;            // the bucket's, to name the leaf clone (§2.7)
   bool keep_tail = false;        // supersede:  the new object reuses the tail (Y2)
-  ceph::buffer::list tags;       // publish onto a tracking-only head:  the
-                                 // tags the content had (§3.5, Z15)
+  ceph::buffer::list tags;       // unread since v2:  a publish keeps the
+                                 // parent object's tags (§3.5, A.1)
   /* unversioned publish:  the tags the publisher evaluated policy with;
    * ECANCELED if the publish would keep others (§3.5, C1) */
   std::optional<ceph::buffer::list> expected_tags;
+  /* unversioned publish:  the published ACL's owner, and its time, the
+   * gateway's (§3.5, §4.6, A.4) */
+  std::string owner;
+  ceph::real_time now;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(mode, bl);
     encode(r, bl);
     encode(expected_id_tag, bl);
@@ -907,10 +997,12 @@ struct cls_rgw_fsio_replace_op {
     encode(keep_tail, bl);
     encode(tags, bl);
     encode(expected_tags, bl);
+    encode(owner, bl);
+    encode(now, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(mode, bl);
     decode(r, bl);
     decode(expected_id_tag, bl);
@@ -924,6 +1016,10 @@ struct cls_rgw_fsio_replace_op {
     decode(keep_tail, bl);
     decode(tags, bl);
     decode(expected_tags, bl);
+    if (struct_v >= 2) {
+      decode(owner, bl);
+      decode(now, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1040,6 +1136,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_list_ret)
 namespace cls::rgw::method {
 constexpr auto fsio_join = ClsMethod<RdWrTag, ClassId>("fsio_join");
 constexpr auto fsio_construct = ClsMethod<RdWrTag, ClassId>("fsio_construct");
+constexpr auto fsio_setattrs = ClsMethod<RdWrTag, ClassId>("fsio_setattrs");
 constexpr auto fsio_ready = ClsMethod<RdWrTag, ClassId>("fsio_ready");
 constexpr auto fsio_extend = ClsMethod<RdWrTag, ClassId>("fsio_extend");
 constexpr auto fsio_hint = ClsMethod<RdWrTag, ClassId>("fsio_hint");

@@ -45,6 +45,7 @@
 #include "rgw_compression.h"
 #include "rgw_perf_counters.h"
 #include "rgw_cksum.h"
+#include "rgw_unix_fields.h"
 
 
 /* XXX
@@ -325,6 +326,9 @@ namespace rgw {
       /* design §7:  whether this file's opens take the FSIO path, from its
        * first open's RGWOpenRequest;  read only while it has an open */
       bool fsio_path{false};
+      /* §3.9:  the view its last stat, lookup or change gave it, which an
+       * attribute change is guarded on;  under the handle's mtx */
+      rgw::sal::FSIOView fsio_view;
       RGWWriteRequest* write_req;
 
       file() : write_req(nullptr) {}
@@ -445,53 +449,47 @@ namespace rgw {
       }
     }
 
+    /* UNIX1:  its format is rgw::unix_fields::unix1's (FSIO design §4.6) */
     void encode(buffer::list& bl) const {
-      ENCODE_START(3, 1, bl);
-      encode(uint32_t(fh.fh_type), bl);
-      encode(state.dev, bl);
-      encode(state.size, bl);
-      encode(state.nlink, bl);
-      encode(state.owner_uid, bl);
-      encode(state.owner_gid, bl);
-      encode(state.unix_mode, bl);
-      for (const auto& t : { state.ctime, state.mtime, state.atime }) {
-	encode(real_clock::from_timespec(t), bl);
-      }
-      encode((uint32_t)2, bl);
-      encode(file_ondisk_version.load(), bl);
-      ENCODE_FINISH(bl);
+      rgw::unix_fields::unix1 u;
+      u.fh_type = fh.fh_type;
+      u.dev = state.dev;
+      u.size = state.size;
+      u.nlink = state.nlink;
+      u.uid = state.owner_uid;
+      u.gid = state.owner_gid;
+      u.mode = state.unix_mode;
+      u.ctime = rgw::unix_fields::utime::from_timespec(state.ctime);
+      u.mtime = rgw::unix_fields::utime::from_timespec(state.mtime);
+      u.atime = rgw::unix_fields::utime::from_timespec(state.atime);
+      u.ondisk_version = file_ondisk_version.load();
+      u.encode(bl);
     }
 
     //XXX: RGWFileHandle::decode method can only be called from
     //	   RGWFileHandle::decode_attrs, otherwise the file_ondisk_version
     //	   fied would be contaminated
     void decode(bufferlist::const_iterator& bl) {
-      DECODE_START(3, bl);
-      uint32_t fh_type;
-      decode(fh_type, bl);
-      if ((fh.fh_type != fh_type) &&
-	 (fh_type == RGW_FS_TYPE_SYMBOLIC_LINK))
+      rgw::unix_fields::unix1 u;
+      u.decode(bl);
+      if ((fh.fh_type != u.fh_type) &&
+	 (u.fh_type == RGW_FS_TYPE_SYMBOLIC_LINK))
         fh.fh_type = RGW_FS_TYPE_SYMBOLIC_LINK;
-      decode(state.dev, bl);
-      decode(state.size, bl);
-      decode(state.nlink, bl);
-      decode(state.owner_uid, bl);
-      decode(state.owner_gid, bl);
-      decode(state.unix_mode, bl);
-      ceph::real_time enc_time;
-      for (auto t : { &(state.ctime), &(state.mtime), &(state.atime) }) {
-	decode(enc_time, bl);
-	*t = real_clock::to_timespec(enc_time);
+      state.dev = u.dev;
+      state.size = u.size;
+      state.nlink = u.nlink;
+      state.owner_uid = u.uid;
+      state.owner_gid = u.gid;
+      state.unix_mode = u.mode;
+      state.ctime = u.ctime.to_timespec();
+      state.mtime = u.mtime.to_timespec();
+      state.atime = u.atime.to_timespec();
+      if (u.version) {
+	state.version = *u.version;
       }
-      if (struct_v >= 2) {
-        decode(state.version, bl);
+      if (u.ondisk_version) {
+	file_ondisk_version = *u.ondisk_version;
       }
-      if (struct_v >= 3) {
-	int64_t fov;
-	decode(fov, bl);
-	file_ondisk_version = fov;
-      }
-      DECODE_FINISH(bl);
     }
 
     friend void encode(const RGWFileHandle& c, ::ceph::buffer::list &bl, uint64_t features);
@@ -891,6 +889,7 @@ namespace rgw {
     void discard_shadow();
     /* mtx must be held */
     void write_unix_attrs();
+    bool fsio_in_place(const DoutPrefixProvider* dpp);
     int readv(file::Open* open_hdl, const struct iovec* iov, int iov_cnt,
               uint64_t offset, uint64_t* bytes_read, uint32_t flags);
 
@@ -943,6 +942,29 @@ namespace rgw {
 
     void set_times(real_time t) {
       set_times(real_clock::to_timespec(t));
+    }
+
+    /* §4.6:  what the driver shows of an FSIO-served file:  its size,
+     * times, and the identity fields the object has;  the view kept for
+     * its changes.  Under mtx */
+    void set_fsio_stat(const struct stat& st,
+		       const rgw::sal::FSIOView& view) {
+      state.size = st.st_size;
+      state.mtime = st.st_mtim;
+      state.ctime = st.st_ctim;
+      state.atime = st.st_atim;
+      if (view.has_uid) {
+	state.owner_uid = st.st_uid;
+      }
+      if (view.has_gid) {
+	state.owner_gid = st.st_gid;
+      }
+      if (view.has_mode) {
+	state.unix_mode = st.st_mode;
+      }
+      if (auto* f = std::get_if<file>(&variant_type)) {
+	f->fsio_view = view;
+      }
     }
 
     void set_ctime(const struct timespec &ts) {
@@ -1582,6 +1604,16 @@ namespace rgw {
 
     int getattr(RGWFileHandle* rgw_fh, struct stat* st);
 
+    /* §3.9, §7:  an rgw_file attribute change, guarded on the handle's
+     * view:  through the open file's FSIO handle when it has one, else the
+     * bucket's FSIO subinterface;  a stale view is refreshed, ganesha
+     * up-called after `guard` (on the handle's mtx) is released, and
+     * -EAGAIN returned, so the client resends and ganesha's check runs
+     * again;  -ENOTSUP:  the caller's own path */
+    int fsio_change(RGWFileHandle* rgw_fh,
+		    const rgw::sal::FSIOAttrSet& set,
+		    const std::set<std::string>& remove, uint32_t flags,
+		    std::unique_lock<std::mutex>& guard);
     int setattr(RGWFileHandle* rgw_fh, struct stat* st, uint32_t mask,
 		uint32_t flags);
 
