@@ -2190,7 +2190,7 @@ TEST(OPEN2, ETAG_AFTER_PUBLISH)
   ASSERT_EQ(std::get<0>(nbw), 0);
 
   /* etag should not exist before publish */
-  auto gr0 = o2h->getxattr("user.rgw.etag" /* RGW_ATTR_ETAG */);
+  auto gr0 = o2h->getxattr("rgw.etag" /* RGW_ATTR_ETAG */);
 
   o2h->close(open1);
   /* published — etag should now be written */
@@ -2200,7 +2200,7 @@ TEST(OPEN2, ETAG_AFTER_PUBLISH)
   auto open2 = std::get<1>(ofr2);
   ASSERT_NE(open2, nullptr);
 
-  auto gr1 = o2h->getxattr("user.rgw.etag" /* RGW_ATTR_ETAG */);
+  auto gr1 = o2h->getxattr("rgw.etag" /* RGW_ATTR_ETAG */);
   ASSERT_EQ(std::get<0>(gr1), 0);
 
   auto etag = std::get<1>(gr1);
@@ -2250,7 +2250,7 @@ TEST(OPEN2, RENDEZVOUS1)
   /* returning one of two write opens does not publish */
   ASSERT_EQ(o2h->close(w0), 0);
   /* the etag is written at publish, so it must not have moved yet */
-  auto etag_mid = get<1>(o2h->getxattr("user.rgw.etag" /* RGW_ATTR_ETAG */));
+  auto etag_mid = get<1>(o2h->getxattr("rgw.etag" /* RGW_ATTR_ETAG */));
 
   /* last writer close publishes */
   ASSERT_EQ(o2h->close(w1), 0);
@@ -2259,7 +2259,7 @@ TEST(OPEN2, RENDEZVOUS1)
   ASSERT_EQ(get<0>(ofr), 0);
   auto r1 = get<1>(ofr);
 
-  auto gr1 = o2h->getxattr("user.rgw.etag");
+  auto gr1 = o2h->getxattr("rgw.etag");
   ASSERT_EQ(get<0>(gr1), 0);
   ASSERT_FALSE(get<1>(gr1).empty());
   ASSERT_NE(get<1>(gr1), etag_mid);
@@ -2640,7 +2640,7 @@ TEST(OPEN2, SETATTR_SIZE)
   auto ofr0 = o2h->open(O_RDONLY, RGW_OPEN_FLAG_NONE);
   ASSERT_EQ(get<0>(ofr0), 0);
   auto r0 = get<1>(ofr0);
-  auto etag0 = get<1>(o2h->getxattr("user.rgw.etag"));
+  auto etag0 = get<1>(o2h->getxattr("rgw.etag"));
   ASSERT_FALSE(etag0.empty());
   ASSERT_EQ(o2h->close(r0), 0);
 
@@ -2663,7 +2663,7 @@ TEST(OPEN2, SETATTR_SIZE)
 
   /* the etag tracks the new content, and was not clobbered with the
    * handle's cached (pre-truncate) value */
-  auto etag1 = get<1>(o2h->getxattr("user.rgw.etag"));
+  auto etag1 = get<1>(o2h->getxattr("rgw.etag"));
   ASSERT_FALSE(etag1.empty());
   ASSERT_NE(etag1, etag0);
   ASSERT_EQ(o2h->close(r1), 0);
@@ -2738,7 +2738,7 @@ TEST(OPEN2, COMMIT1)
   ASSERT_EQ(get<1>(rdr), a4);
 
   /* the etag is written at publish, so it must not have moved yet */
-  auto etag_mid = get<1>(o2h->getxattr("user.rgw.etag" /* RGW_ATTR_ETAG */));
+  auto etag_mid = get<1>(o2h->getxattr("rgw.etag" /* RGW_ATTR_ETAG */));
 
   /* repeated COMMITs succeed */
   ASSERT_EQ(get<0>(o2h->write(w0, b4, a4.length(), b4.length())), 0);
@@ -2758,7 +2758,7 @@ TEST(OPEN2, COMMIT1)
   ASSERT_EQ(get<0>(ofr), 0);
   auto r1 = get<1>(ofr);
 
-  auto gr1 = o2h->getxattr("user.rgw.etag");
+  auto gr1 = o2h->getxattr("rgw.etag");
   ASSERT_EQ(get<0>(gr1), 0);
   ASSERT_FALSE(get<1>(gr1).empty());
   ASSERT_NE(get<1>(gr1), etag_mid);
@@ -3561,7 +3561,7 @@ TEST(OPEN2, TRUNCATE_API)
 
   auto ofr0 = o2h->open(O_RDONLY, RGW_OPEN_FLAG_NONE);
   ASSERT_EQ(get<0>(ofr0), 0);
-  auto etag_stale = get<1>(o2h->getxattr("user.rgw.etag"));
+  auto etag_stale = get<1>(o2h->getxattr("rgw.etag"));
   ASSERT_FALSE(etag_stale.empty());
   ASSERT_EQ(o2h->close(get<1>(ofr0)), 0);
 
@@ -3584,7 +3584,7 @@ TEST(OPEN2, TRUNCATE_API)
 
   /* the object's etag is the truncated content's, not the one cached
    * before it */
-  auto etag_now = get<1>(o2h->getxattr("user.rgw.etag"));
+  auto etag_now = get<1>(o2h->getxattr("rgw.etag"));
   ASSERT_FALSE(etag_now.empty());
   ASSERT_NE(etag_now, etag_stale);
 
