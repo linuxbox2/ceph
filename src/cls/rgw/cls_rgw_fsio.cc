@@ -2112,10 +2112,24 @@ int ocnt_expire(cls_rgw_fsio_instance_head& ih, const expired_t& expired,
 
 /* after the drain's GC entries are sent;  a removed version's head, left
  * with no FSIO xattr and no ID tag, goes whole (§2.2) */
-int ocnt_forget(cls_rgw_fsio_instance_head& ih, cls_rgw_fsio_effects& fx)
+int ocnt_forget(cls_rgw_fsio_instance_head& ih,
+		const std::vector<cls_rgw_fsio_id>& sent,
+		cls_rgw_fsio_effects& fx)
 {
-  if (!ih.ocnt || !ih.ocnt->holders.empty()) {
+  if (!ih.ocnt) {
     return -EINVAL;
+  }
+  if (FSIO_SKIP_CHECK(OCNT_FORGET_NAMES_SENT)) {
+    if (!ih.ocnt->holders.empty()) {
+      return -EINVAL;
+    }
+    ih.ocnt->deferred.clear();
+  }
+  std::erase_if(ih.ocnt->deferred, [&](const cls_rgw_fsio_replaced& d) {
+    return std::find(sent.begin(), sent.end(), d.clone) != sent.end();
+  });
+  if (!ih.ocnt->holders.empty() || !ih.ocnt->deferred.empty()) {
+    return 0;			// a reader joined, or more was deferred, since
   }
   ih.ocnt.reset();
   if (ih.exists && ih.id_tag.empty()) {

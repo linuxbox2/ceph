@@ -809,17 +809,22 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_drop_seqs_op)
 struct cls_rgw_fsio_ocnt_op {
   cls_rgw_fsio_handle holder;    // add, remove
   std::set<uint64_t> expired;    // expire
+  std::vector<cls_rgw_fsio_id> sent;	// forget:  the deferred entries sent
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(holder, bl);
     encode(expired, bl);
+    encode(sent, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(holder, bl);
     decode(expired, bl);
+    if (struct_v >= 2) {
+      decode(sent, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

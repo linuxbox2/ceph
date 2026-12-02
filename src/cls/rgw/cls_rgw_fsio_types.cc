@@ -914,6 +914,7 @@ void cls_rgw_fsio_ocnt_op::dump(ceph::Formatter *f) const
 {
   encode_json("holder", holder, f);
   encode_json("expired", expired, f);
+  encode_json("sent", sent, f);
 }
 
 std::list<cls_rgw_fsio_ocnt_op> cls_rgw_fsio_ocnt_op::generate_test_instances()
@@ -922,6 +923,7 @@ std::list<cls_rgw_fsio_ocnt_op> cls_rgw_fsio_ocnt_op::generate_test_instances()
   cls_rgw_fsio_ocnt_op i;
   i.holder = cls_rgw_fsio_handle{1, 1};
   i.expired.insert(2);
+  i.sent.push_back(cls_rgw_fsio_id{3, 7});
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

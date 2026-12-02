@@ -1397,7 +1397,7 @@ TEST(cls_rgw_fsio_versioned, remove_version_keeps_a_drained_count)
   EXPECT_TRUE(ih.ocnt->removed);
   ASSERT_EQ(1u, ih.ocnt->deferred.size());        // still there to send
   fx = {};
-  ASSERT_EQ(0, fsio::ocnt_forget(ih, fx));
+  ASSERT_EQ(0, fsio::ocnt_forget(ih, {cls_rgw_fsio_id{3000, 0}}, fx));
   EXPECT_TRUE(fx.remove_head);
 }
 
@@ -1421,7 +1421,7 @@ TEST(cls_rgw_fsio_versioned, remove_version_with_open_count_defers)
   EXPECT_EQ(1u, d.deferred.size());
   ASSERT_TRUE(ih.ocnt);                            // kept until sent
   cls_rgw_fsio_effects ffx;
-  ASSERT_EQ(0, fsio::ocnt_forget(ih, ffx));
+  ASSERT_EQ(0, fsio::ocnt_forget(ih, {cls_rgw_fsio_id{3000, 0}}, ffx));
   EXPECT_TRUE(ffx.remove_head);                    // goes whole
 }
 
@@ -1460,8 +1460,48 @@ void a13_rewrite_version_defers()
   EXPECT_FALSE(d.removed);
   EXPECT_EQ(1u, d.deferred.size());
   cls_rgw_fsio_effects ffx;
-  ASSERT_EQ(0, fsio::ocnt_forget(ih, ffx));
+  ASSERT_EQ(0, fsio::ocnt_forget(ih, {cls_rgw_fsio_id{3100, 0}}, ffx));
   EXPECT_FALSE(ffx.remove_head);                   // the version lives
+}
+
+/* §2.5:  a reader joins a drained count before its drainer's send, and a
+ * rewrite defers more:  the forget removes only what was sent, keeping
+ * the count, its holder and the later entry for the next drain, which
+ * sends that entry alone */
+void ocnt_forget_names_what_it_sent()
+{
+  auto ih = instance_head("C1");
+  ASSERT_EQ(0, fsio::ocnt_add(ih, GW1));
+  fsio::remove_out ro;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::rewrite_version(ih, cls_rgw_fsio_id{3100, 0}, false,
+				     ro, fx));
+  fsio::ocnt_drain d;
+  ASSERT_EQ(0, fsio::ocnt_remove(ih, GW1, d));
+  ASSERT_TRUE(d.drained);
+  ASSERT_EQ(1u, d.deferred.size());
+  ASSERT_EQ(0, fsio::ocnt_add(ih, GW2));		// before the send
+  fx = {};
+  ASSERT_EQ(0, fsio::rewrite_version(ih, cls_rgw_fsio_id{3200, 0}, false,
+				     ro, fx));
+  cls_rgw_fsio_effects ffx;
+  ASSERT_EQ(0, fsio::ocnt_forget(ih, {d.deferred[0].clone}, ffx));
+  ASSERT_TRUE(ih.ocnt);
+  EXPECT_TRUE(ih.ocnt->holders.count(GW2));
+  ASSERT_EQ(1u, ih.ocnt->deferred.size());
+  EXPECT_EQ((cls_rgw_fsio_id{3200, 0}), ih.ocnt->deferred[0].clone);
+  fsio::ocnt_drain d2;
+  ASSERT_EQ(0, fsio::ocnt_remove(ih, GW2, d2));
+  ASSERT_TRUE(d2.drained);
+  ASSERT_EQ(1u, d2.deferred.size()) << "a sent entry sent again";
+  ffx = {};
+  ASSERT_EQ(0, fsio::ocnt_forget(ih, {d2.deferred[0].clone}, ffx));
+  EXPECT_FALSE(ih.ocnt);
+}
+
+TEST(cls_rgw_fsio_versioned, ocnt_forget_names_what_it_sent)
+{
+  ocnt_forget_names_what_it_sent();
 }
 
 TEST(cls_rgw_fsio_versioned, A13_rewrite_version_defers)
@@ -2535,6 +2575,8 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON, w15_constructor_abandons},
     {cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED,
      moved_writer_reads_what_it_joined},
+    {cls_rgw_fsio_check::OCNT_FORGET_NAMES_SENT,
+     ocnt_forget_names_what_it_sent},
     {cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER,
      closing_writer_stays_bound_until_the_publish},
     {cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS,

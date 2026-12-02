@@ -1018,12 +1018,14 @@ int m_ocnt_expire(const std::string& inst, cls_rgw_fsio_instance_head& ih,
 }
 
 int m_ocnt_forget(const std::string& inst, cls_rgw_fsio_instance_head& ih,
+		  const std::vector<cls_rgw_fsio_id>& sent,
 		  cls_rgw_fsio_effects& fx)
 {
   cls_rgw_fsio_ocnt_op op;
+  op.sent = sent;
   return twice("fsio_ocnt_forget", fx, [&] {
     return on_cluster_instance("fsio_ocnt_forget", cls::rgw::method::fsio_ocnt_forget, inst, ih, fx, op,
-			       [&] { return fsio::ocnt_forget(ih, fx); });
+			       [&] { return fsio::ocnt_forget(ih, sent, fx); });
   });
 }
 
@@ -2972,15 +2974,17 @@ void ocnt_send(World& w, const std::string& inst)
     return;
   }
   std::vector<std::string> objs;
+  std::vector<cls_rgw_fsio_id> sent;
   for (const auto& d : v->second.ih.ocnt->deferred) {
     objs.push_back(tok(d.manifest));
     objs.push_back(fmt::format("B{}", d.clone.counter));
+    sent.push_back(d.clone);
   }
   if (!objs.empty()) {
     w.gcq.push_back(objs);
   }
   cls_rgw_fsio_effects fx;
-  m_ocnt_forget(v->first, v->second.ih, fx);
+  m_ocnt_forget(v->first, v->second.ih, sent, fx);
   if (fx.remove_head) {
     w.versions.erase(v);
   }
@@ -6251,6 +6255,7 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON},
       {"MOVED_WRITER_READS_JOINED",
        cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED},
+      {"OCNT_FORGET_NAMES_SENT", cls_rgw_fsio_check::OCNT_FORGET_NAMES_SENT},
       {"LEAVE_KEEPS_CLOSING_WRITER",
        cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER},
       {"PUBLISH_DROPS_KEPT_READERS",

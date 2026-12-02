@@ -2281,10 +2281,13 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
       cls_rgw_fsio_clone_name(info.bucket.marker, 'G', d.clone, inst_oid),
       inst_obj, d.manifest, d.gc_tag, null_yield);
   }
-  /* §3.4:  any failure counts as done */
+  /* §3.4:  any failure counts as done;  only what it sent is forgotten */
   neorados::WriteOp fop;
   cls_rgw_fsio_ocnt_op in;
   in.holder = h;
+  for (const auto& d : oc.deferred) {
+    in.sent.push_back(d.clone);
+  }
   fop.exec(neorados::cls::rgw_fsio::ocnt_forget(in));
   (void)exec(inst_oid, inst_ioc, std::move(fop));
   return 0;

@@ -70,6 +70,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   W10_RELEASE_ABORTS_CLAIM_FIRST,      // the gateway's versioned release (model)
   W15_CONSTRUCTOR_MAY_ABANDON,         // fsio_leave, a constructing shadow
   MOVED_WRITER_READS_JOINED,           // fsio_construct, S1 (a)'s moved writers
+  OCNT_FORGET_NAMES_SENT,              // fsio_ocnt_forget, §2.5
   LEAVE_KEEPS_CLOSING_WRITER,          // fsio_leave, C8 (b)
   PUBLISH_DROPS_KEPT_READERS,          // fsio_replace_head and the rest, C8 (b)
   W20_RELEASE_CHECKS_PUBLISHER,        // fsio_publish_release
@@ -477,7 +478,12 @@ int ocnt_remove(cls_rgw_fsio_instance_head& ih, const cls_rgw_fsio_handle& holde
 		ocnt_drain& out);
 int ocnt_expire(cls_rgw_fsio_instance_head& ih, const expired_t& expired,
 		ocnt_drain& out);
-int ocnt_forget(cls_rgw_fsio_instance_head& ih, cls_rgw_fsio_effects& fx);
+/* after the GC send:  the deferred entries sent, named by their clone ids,
+ * removed;  the count with them once no holder and no entry is left (a
+ * reader may have joined, or a rewrite deferred more, since the drain) */
+int ocnt_forget(cls_rgw_fsio_instance_head& ih,
+		const std::vector<cls_rgw_fsio_id>& sent,
+		cls_rgw_fsio_effects& fx);
 
 struct remove_out {
   bool keep_tail = false;           // else the caller collects the chain

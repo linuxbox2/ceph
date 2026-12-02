@@ -864,7 +864,7 @@ int rgw_fsio_ocnt_forget(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   return on_instance(hctx, {}, [&](auto& ih, auto& fx) {
-    return fsio::ocnt_forget(ih, fx);
+    return fsio::ocnt_forget(ih, op.sent, fx);
   });
 }
 
