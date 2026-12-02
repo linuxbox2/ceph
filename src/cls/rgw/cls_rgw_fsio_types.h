@@ -365,20 +365,28 @@ struct cls_rgw_fsio_handle_opens {
    * first write, the chunk set it joined, on which it holds one reader
    * count until its next sequenced call:  its gateway still reads there */
   std::optional<cls_rgw_fsio_id> moved_from;
+  /* §4.1, C8 (b):  a writer that closed while its session continued, the
+   * shadow it holds one reader count on until that shadow is published or
+   * discarded, which removes it */
+  std::optional<cls_rgw_fsio_id> kept_reader;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     encode(last_seq, bl);
     encode(chunk_sets, bl);
     encode(moved_from, bl);
+    encode(kept_reader, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(3, bl);
     decode(last_seq, bl);
     decode(chunk_sets, bl);
     if (struct_v >= 2) {
       decode(moved_from, bl);
+    }
+    if (struct_v >= 3) {
+      decode(kept_reader, bl);
     }
     DECODE_FINISH(bl);
   }

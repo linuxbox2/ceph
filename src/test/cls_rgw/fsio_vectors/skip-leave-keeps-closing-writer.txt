@@ -1,0 +1,12 @@
+# LEAVE_KEEPS_CLOSING_WRITER:  the shortest trace with the check skipped
+# (2026-12-02, C8 (b)):  gw1 closes its write while gw2, moved into the
+# shadow, still writes;  without the kept reader count its gateway holds
+# nothing there, and would answer its close from the unpublished head.
+# skip: LEAVE_KEEPS_CLOSING_WRITER
+# env: FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=0
+gw1 open-write
+gw2 open-write
+gw1 construct C0
+gw1 ready S1.13
+gw1 close-write S1.13
+# => gw1 closed its write to S1.13 while the session continued, and holds no binding there:  its own writes unseen at its close

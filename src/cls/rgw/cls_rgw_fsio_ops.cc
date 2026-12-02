@@ -626,7 +626,7 @@ int rgw_fsio_leave(cls_method_context_t hctx, ceph::buffer::list* in,
     }
     int r = fsio::leave(h, op.caller, op.seq, op.cs, op.writer, op.expired,
 			lout, fx, intent ? &*intent : nullptr, op.handoff,
-			op.discard, report ? &*report : nullptr);
+			op.discard, report ? &*report : nullptr, op.kept);
     ret.already_applied = lout.already_applied;
     ret.stale = lout.stale;
     ret.publishing = lout.publishing;
@@ -635,6 +635,7 @@ int rgw_fsio_leave(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.instance = lout.instance;
     ret.drained = lout.drained;
     ret.left = lout.left;
+    ret.kept = lout.kept;
     return r;
   });
   if (r < 0) {

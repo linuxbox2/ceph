@@ -1,0 +1,15 @@
+# PUBLISH_DROPS_KEPT_READERS:  the shortest trace with the check skipped
+# (2026-12-02, C8 (b)):  gw1's closed writer keeps a reader count on
+# S1.13;  gw2, moved there and never written, closes as its last writer
+# and publishes it, and the count would outlive the publish.
+# skip: PUBLISH_DROPS_KEPT_READERS
+# env: FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=0
+gw1 open-write
+gw2 open-write
+gw1 construct C0
+gw1 ready S1.13
+gw1 close-write S1.13
+gw2 close-write C0
+gw2 publish-hint
+gw2 publish S1.13
+# => 1.1's kept reader count holds S1.13, no longer an unpublished shadow

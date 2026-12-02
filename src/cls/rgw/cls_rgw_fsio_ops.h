@@ -331,9 +331,11 @@ struct cls_rgw_fsio_leave_op {
   bool discard = false;          // a writer's:  its publish refused (§3.4, 8h)
   /* a writer's:  its size report, applied first (§3.4, 2026-11-25) */
   std::optional<cls_rgw_fsio_size_report> report;
+  /* §4.1, C8 (b):  a reader's:  the count its closed writer kept */
+  bool kept = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     encode(caller, bl);
     encode(seq, bl);
     encode(cs, bl);
@@ -343,10 +345,11 @@ struct cls_rgw_fsio_leave_op {
     encode(handoff, bl);
     encode(discard, bl);
     encode(report, bl);
+    encode(kept, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(3, bl);
     decode(caller, bl);
     decode(seq, bl);
     decode(cs, bl);
@@ -357,6 +360,9 @@ struct cls_rgw_fsio_leave_op {
     decode(discard, bl);
     if (struct_v >= 2) {
       decode(report, bl);
+    }
+    if (struct_v >= 3) {
+      decode(kept, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -378,9 +384,12 @@ struct cls_rgw_fsio_leave_ret {
   /* the chunk set it applied to:  a writer's moved since it named it
    * (§3.4, S1 (a)) */
   cls_rgw_fsio_id left;
+  /* §4.1, C8 (b):  a writer that was not the last stays bound to the
+   * shadow as a reader until its publish */
+  bool kept = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
+    ENCODE_START(4, 1, bl);
     encode(already_applied, bl);
     encode(publishing, bl);
     encode(abandoned, bl);
@@ -389,10 +398,11 @@ struct cls_rgw_fsio_leave_ret {
     encode(drained, bl);
     encode(stale, bl);
     encode(left, bl);
+    encode(kept, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(4, bl);
     decode(already_applied, bl);
     decode(publishing, bl);
     decode(abandoned, bl);
@@ -404,6 +414,9 @@ struct cls_rgw_fsio_leave_ret {
     }
     if (struct_v >= 3) {
       decode(left, bl);
+    }
+    if (struct_v >= 4) {
+      decode(kept, bl);
     }
     DECODE_FINISH(bl);
   }

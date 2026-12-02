@@ -2431,6 +2431,77 @@ TEST(cls_rgw_fsio_construct, moved_writer_reads_what_it_joined)
   moved_writer_reads_what_it_joined();
 }
 
+/* §4.1, C8 (b):  a writer that closes while its session continues stays
+ * bound to the shadow as a reader, which no read leave of its own can give
+ * up;  the publish removes that count, or a discard does */
+void closing_writer_stays_bound_until_the_publish()
+{
+  for (const bool discard : {false, true}) {
+    auto h = head("C0");
+    const auto s = construct(h, GW1);
+    fsio::join_out jo;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo,
+				    fx));
+    ASSERT_EQ(s, jo.bound);
+    fsio::leave_out l1;
+    ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, true, {}, l1, fx));
+    EXPECT_FALSE(l1.publishing);
+    EXPECT_TRUE(l1.kept);
+    EXPECT_EQ(1u, h.bound(s).readers);
+    EXPECT_EQ(1u, h.bound(s).writers);
+    fsio::leave_out lr;
+    EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, false, {}, lr, fx))
+      << "a read leave took the kept count";
+    fsio::leave_out l2;
+    ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), s, true, {}, l2, fx, nullptr,
+			     false, discard));
+    EXPECT_FALSE(l2.kept) << "the last writer is not kept";
+    if (!discard) {
+      ASSERT_TRUE(l2.publishing);
+      ASSERT_EQ(0, publish(h, GW2, s));
+    }
+    EXPECT_EQ(0u, h.bound(s).readers) << "discard " << discard;
+  }
+}
+
+TEST(cls_rgw_fsio_construct, closing_writer_stays_bound_until_the_publish)
+{
+  closing_writer_stays_bound_until_the_publish();
+}
+
+/* §4.1, C8 (b):  the gateway's kept leave:  after the publish emptied its
+ * record into its last sequence number, the kept leave ends that number;
+ * with nothing of the handle's left, it returns EINVAL;  a writer's
+ * kept leave fails */
+TEST(cls_rgw_fsio_construct, kept_leave_ends_what_the_publish_left)
+{
+  auto h = head("C0");
+  const auto s = construct(h, GW1);
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo,
+				  fx));
+  fsio::leave_out l1;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, true, {}, l1, fx));
+  ASSERT_TRUE(l1.kept);
+  fsio::leave_out lw;
+  EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, true, {}, lw, fx,
+				 nullptr, false, false, nullptr, true));
+  leave_writer(h, GW2, s);
+  ASSERT_EQ(0, publish(h, GW2, s));
+  ASSERT_TRUE(h.opens.count(I1));
+  EXPECT_TRUE(h.opens.at(I1).seqs.count(GW1.handle))
+    << "the publish kept no sequence number";
+  fsio::leave_out lk;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, false, {}, lk, fx, nullptr,
+			   false, false, nullptr, true));
+  EXPECT_FALSE(h.opens.count(I1) && h.opens.at(I1).seqs.count(GW1.handle));
+  fsio::leave_out lk2;
+  EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, false, {}, lk2, fx,
+				 nullptr, false, false, nullptr, true));
+}
+
 TEST(cls_rgw_fsio, each_check_is_detected)
 {
   const std::pair<cls_rgw_fsio_check, void (*)()> table[] = {
@@ -2464,6 +2535,10 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON, w15_constructor_abandons},
     {cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED,
      moved_writer_reads_what_it_joined},
+    {cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER,
+     closing_writer_stays_bound_until_the_publish},
+    {cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS,
+     closing_writer_stays_bound_until_the_publish},
     {cls_rgw_fsio_check::W20_RELEASE_CHECKS_PUBLISHER,
      w20_release_requires_the_publisher},
     {cls_rgw_fsio_check::RESUME_REPLACES_CLAIM, resume_replaces_the_claim},

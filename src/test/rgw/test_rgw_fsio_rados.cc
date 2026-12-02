@@ -1928,6 +1928,57 @@ TEST_F(FSIORados, BeginWriteMovesTheReaderToTheShadow)
 /* §3.4:  a writer that is not the last gives up its writer open;  the
  * last one's leave freezes the shadow and publishes it (§4.2;  until
  * step 8c this released the freeze and returned -ENOTSUP) */
+/* §4.1, C8 (b):  a writer that closes while another writes keeps a reader
+ * count on the shadow, so its handle serves its own writes;  the publish
+ * removes the count, and the handle's next use finds that, ends the
+ * binding and holds nothing;  released first, the handle ends it then */
+TEST_F(FSIORados, ClosedWriterKeepsItsWritesUntilThePublish)
+{
+  for (const bool release_first : {false, true}) {
+    ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+    const auto head = head_of("obj");
+    auto w1 = open("obj", true), w2 = open("obj", true);
+    ASSERT_TRUE(w1 && w2);
+    const auto h1 = rados_fsio(w1)->handle();
+    ASSERT_EQ(0, write(w1, 10 * MiB, {"one"}));
+    construct(w2);
+    const auto id = rados_fsio(w1)->writing_to();
+    ASSERT_EQ(id, rados_fsio(w2)->writing_to());
+    ASSERT_EQ(0, w1->end_write(env->dpp.get(), 0));
+    auto rec = records_of(head, h1.incarnation);
+    ASSERT_TRUE(rec.opens);
+    const auto& mine = rec.opens->handles.at(h1.handle);
+    EXPECT_EQ(std::optional(id), mine.kept_reader);
+    EXPECT_EQ(1u, mine.chunk_sets.at(id).readers);
+    EXPECT_EQ(1, presence_hints(head, h1)) << "the kept count's hint";
+    /* close-to-open:  its own writes, from the shadow */
+    EXPECT_EQ(int64_t(10 * MiB + 3), size_of(w1));
+    EXPECT_EQ("one", read(w1, 10 * MiB, 3));
+    if (release_first) {
+      ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
+    } else {
+      ASSERT_EQ(0, w2->end_write(env->dpp.get(), 0));	// the publish
+      std::string now;
+      ASSERT_EQ(0, get("obj", &now));
+      EXPECT_EQ("one", now.substr(10 * MiB, 3));
+      rec = records_of(head, h1.incarnation);
+      EXPECT_FALSE(rec.opens && rec.opens->handles.count(h1.handle) &&
+		   rec.opens->handles.at(h1.handle).kept_reader)
+	<< "the publish left the kept count";
+      EXPECT_EQ(-1, size_of(w1)) << "served past the publish";
+    }
+    rec = records_of(head, h1.incarnation);
+    EXPECT_FALSE(rec.opens && (rec.opens->handles.count(h1.handle) ||
+			       rec.opens->seqs.count(h1.handle)))
+      << "the handle left state on the head";
+    EXPECT_EQ(0, presence_hints(head, h1));
+    if (!release_first) {
+      ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
+    }
+    ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
+  }
+}
+
 TEST_F(FSIORados, SecondWriterLeavesTheFirstWriting)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -1946,7 +1997,15 @@ TEST_F(FSIORados, SecondWriterLeavesTheFirstWriting)
   EXPECT_FALSE(rec.opens->handles.count(h2.handle) &&
 	       rec.opens->handles.at(h2.handle).chunk_sets.count(id) &&
 	       rec.opens->handles.at(h2.handle).chunk_sets.at(id).writers);
+  /* §4.1, C8 (b):  w2 closed while w1 still writes:  kept as a reader */
+  EXPECT_EQ(std::optional(id), rec.opens->handles.at(h2.handle).kept_reader);
   EXPECT_EQ(0, w1->end_write(env->dpp.get(), 0));
+  rec = records_of(head_of("obj"), h1.incarnation);
+  EXPECT_FALSE(rec.opens && rec.opens->handles.count(h2.handle) &&
+	       rec.opens->handles.at(h2.handle).kept_reader)
+    << "the publish left w2's kept count";
+  /* w2's next use finds the publish and ends its binding */
+  EXPECT_EQ(-1, size_of(w2));
   rec = records_of(head_of("obj"), h1.incarnation);
   EXPECT_FALSE(rec.any_fsio) << "the published head kept FSIO records";
   std::string now;

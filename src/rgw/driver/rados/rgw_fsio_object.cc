@@ -823,14 +823,28 @@ rgw_raw_obj RadosFSIOObject::shadow_chunk(uint64_t ofs) const
 
 int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
 {
+  bool via_kept = false;
   if (!reading && !writing) {
-    return -EBADF;
+    /* §4.1, C8 (b):  a closed writer's own writes, until the publish */
+    if (!kept) {
+      return -EBADF;
+    }
+    if (int r = check_kept(&*ndp, &via_kept); r < 0) {
+      return r;
+    }
+    if (!via_kept) {
+      return -EBADF;
+    }
   }
   *st = {};
   st->st_mode = S_IFREG;
   st->st_nlink = 1;
   ceph::real_time mtime;
-  if (writing && constructed) {
+  if (via_kept) {
+    std::lock_guard l{state_lock};
+    st->st_size = std::max(wsize, hwm);
+    mtime = std::max(wmtime_hint, wmtime);
+  } else if (writing && constructed) {
     /* §3.3:  never a remembered length across a lost reply */
     bool lost;
     {
@@ -1060,13 +1074,24 @@ int RadosFSIOObject::preadv(const struct iovec* iov, int iovcnt, uint64_t ofs,
 			    uint64_t* bytes_read, uint32_t flags)
 {
   *bytes_read = 0;
-  if (!reading && !writing) {
-    return -EBADF;
-  }
   const DoutPrefixProvider* dpp = &*ndp;
+  bool via_kept = false;
+  if (!reading && !writing) {
+    /* §4.1, C8 (b):  a closed writer's own writes, until the publish */
+    if (!kept) {
+      return -EBADF;
+    }
+    if (int r = check_kept(dpp, &via_kept); r < 0) {
+      return r;
+    }
+    if (!via_kept) {
+      return -EBADF;
+    }
+  }
   io_begin();
   struct End { RadosFSIOObject* o; ~End() { o->io_end(); } } end_io{this};
-  const bool shadow = (writing && constructed) || reader_on_shadow;
+  const bool shadow = (writing && constructed) || reader_on_shadow ||
+    via_kept;
   const FSIOGeometry& g = shadow ? wgeo : rgeo;
   uint64_t end;
   {
@@ -2066,7 +2091,8 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_id& id, bool writer,
 			   cls_rgw_fsio_leave_ret* ret,
 			   const cls_rgw_fsio_intent* intent, bool handoff,
-			   bool discard, const cls_rgw_fsio_size_report* report)
+			   bool discard, const cls_rgw_fsio_size_report* report,
+			   bool kept)
 {
   Timed timed{*this, Phase::leave};	// plan 9g
   int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
@@ -2077,6 +2103,7 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
     in.writer = writer;
     in.handoff = handoff;
     in.discard = discard;
+    in.kept = kept;
     if (intent) {
       in.intent = *intent;	// §4.2 step 2:  the claim, the epoch returned
     }
@@ -2266,6 +2293,11 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
 RadosFSIOObject::~RadosFSIOObject()
 {
   if (!reading && !writing) {
+    if (kept) {
+      /* §4.1, C8 (b):  the handle released:  its kept binding with it */
+      const DoutPrefix dp(store->ctx(), dout_subsys, "rgw fsio: ");
+      end_kept(&dp);
+    }
     return;
   }
   const DoutPrefix dp(store->ctx(), dout_subsys, "rgw fsio: ");
@@ -2295,6 +2327,12 @@ int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
     }
   }
   if (!reading) {
+    /* §4.1, C8 (b):  the handle released:  its kept binding with it */
+    if (kept && !writing) {
+      if (int k = end_kept(dpp); k < 0) {
+	return k;
+      }
+    }
     return uncompleted;
   }
   cls_rgw_fsio_leave_ret ret;
@@ -2342,11 +2380,83 @@ int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
   if (keep || writing) {
     return uncompleted;
   }
+  if (kept) {
+    return end_kept(dpp) < 0 ? -EIO : uncompleted;	// the hint with it
+  }
   hinted = false;
   if (int p = presence_hint(dpp, false, false); p < 0) {
     return p;
   }
   return uncompleted;
+}
+
+int RadosFSIOObject::check_kept(const DoutPrefixProvider* dpp, bool* live)
+{
+  *live = false;
+  if (!kept) {
+    return 0;
+  }
+  /* while its shadow publishes, the use waits, as a join does, then reads
+   * the head the publish wrote:  a versioned publish's linked content is
+   * the new version's, which its kept count does not hold (C8 (b), 1) */
+  const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_join_wait");
+  const auto until = ceph::mono_clock::now() + wait;
+  auto backoff = std::chrono::milliseconds(50);
+  for (;;) {
+    cls_rgw_fsio_hdr hdr;
+    if (int r = read_header(dpp, &hdr);
+	r < 0 && r != -ENOENT && r != -ENODATA) {
+      return r;
+    }
+    bool publishing = false;
+    for (const auto& c : hdr.chunk_sets) {
+      if (c.id == *kept && c.shadow) {
+	if (c.state == cls_rgw_fsio_cs_state::READY) {
+	  *live = true;
+	  return 0;
+	}
+	publishing = c.state == cls_rgw_fsio_cs_state::PUBLISHING;
+      }
+    }
+    if (!publishing) {
+      return end_kept(dpp);
+    }
+    const auto now = ceph::mono_clock::now();
+    if (now >= until) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  the kept binding's shadow {} on {} "
+		    "publishing past {}s:  EAGAIN", kept->to_str(), head_oid,
+		    wait.count());
+      return -EAGAIN;
+    }
+    std::this_thread::sleep_for(std::min<ceph::timespan>(backoff, until - now));
+    backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
+  }
+}
+
+int RadosFSIOObject::end_kept(const DoutPrefixProvider* dpp)
+{
+  const auto k = std::exchange(kept, std::nullopt);
+  if (!k) {
+    return 0;
+  }
+  cls_rgw_fsio_leave_ret ret;
+  int r = leave(dpp, *k, false, &ret, nullptr, false, false, nullptr, true);
+  if (r < 0 && r != -EINVAL) {
+    return r;
+  }
+  if (r == 0 && ret.drained) {
+    if (int d = drain(dpp, *ret.drained); d < 0) {
+      return d;
+    }
+  }
+  /* EINVAL:  the head holds nothing of the handle's, since the kept leave
+   * ends a sequence number a publish left */
+  if (reading || writing) {
+    return 0;			// it holds more
+  }
+  hinted = false;
+  return presence_hint(dpp, false, false);
 }
 
 int RadosFSIOObject::publish_hint(const DoutPrefixProvider* dpp, bool add,
@@ -3039,7 +3149,11 @@ int RadosFSIOObject::shadow_readers(const DoutPrefixProvider* dpp,
     const auto inc = std::stoull(k.substr(opens.size()), nullptr, 16);
     for (const auto& [hdl, ho] : o.handles) {
       auto c = ho.chunk_sets.find(id);
-      if (c != ho.chunk_sets.end() && c->second.readers) {
+      /* §4.1, C8 (b):  a closed writer's kept count is no reader:  the
+       * publish removes it */
+      const uint32_t own = c == ho.chunk_sets.end() ? 0 :
+	c->second.readers - (ho.kept_reader == id ? 1 : 0);
+      if (own) {
 	readers->insert(cls_rgw_fsio_handle{inc, hdl});	// readers only (W7)
       }
     }
@@ -3458,13 +3572,16 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
 	return d;
       }
     }
-    if (!reading) {
+    if (!reading && !kept) {
       uncount(dpp);
       hinted = false;
       const int r = pending ? unhint_both(dpp, *pending)
 			    : presence_hint(dpp, false, false);
       log_phases(dpp);
       return r;
+    }
+    if (!reading) {
+      uncount(dpp);		// §4.3:  the kept count keeps the presence hint
     }
     if (pending) {
       publish_hint(dpp, false, *pending);
@@ -3494,6 +3611,9 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       return r;
     }
     if (!ret.publishing) {
+      if (ret.kept) {
+	kept = ret.left;		// §4.1, C8 (b)
+      }
       return finished(ret.drained);
     }
     if (int a = adopt_shadow(dpp, ret.left); a < 0) {
@@ -3618,7 +3738,64 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       return p;
     }
   }
+  if (ret.kept) {
+    kept = ret.left;			// §4.1, C8 (b)
+  } else if (ret.already_applied) {
+    /* its reply lost:  a kept count, or the last sequence number a
+     * publish left when it removed one, from its record;  ended by the
+     * kept leave at the binding's next use (§4.1, C8 (b)) */
+    kept_from_record(dpp);
+  }
   return finished(ret.drained);
+}
+
+void RadosFSIOObject::kept_from_record(const DoutPrefixProvider* dpp)
+{
+  ceph::buffer::list bl;
+  neorados::ReadOp op;
+  op.get_xattr(fmt::format("user.rgw.fsio.m.{:016x}", h.incarnation), &bl,
+	       nullptr);
+  sys::error_code ec;
+  store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				std::move(op), nullptr,
+				ceph::async::use_blocked[ec]);
+  if (ec) {
+    return;
+  }
+  cls_rgw_fsio_opens rec;
+  try {
+    auto it = bl.cbegin();
+    decode(rec, it);
+  } catch (const ceph::buffer::error&) {
+    return;
+  }
+  if (auto o = rec.handles.find(h.handle); o != rec.handles.end()) {
+    if (o->second.kept_reader) {
+      kept = o->second.kept_reader;
+    }
+    return;
+  }
+  if (!rec.seqs.count(h.handle)) {
+    return;
+  }
+  /* emptied into its last sequence number by the publish that removed a
+   * kept count:  not a fenced finalize's taking of its open, whose hint
+   * stays for the expirer (H1) */
+  cls_rgw_fsio_hdr hdr;
+  if (read_header(dpp, &hdr) < 0) {
+    return;
+  }
+  for (const auto& c : hdr.chunk_sets) {
+    if (c.id == wcs && c.state != cls_rgw_fsio_cs_state::PUBLISHED) {
+      return;
+    }
+  }
+  for (const auto& ff : hdr.fenced_finalizes) {
+    if (ff.from == wcs || ff.to == wcs) {
+      return;
+    }
+  }
+  kept = wcs;
 }
 
 Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,

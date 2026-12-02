@@ -228,6 +228,9 @@ void cls_rgw_fsio_handle_opens::dump(ceph::Formatter *f) const
   if (moved_from) {
     encode_json("moved_from", *moved_from, f);
   }
+  if (kept_reader) {
+    encode_json("kept_reader", *kept_reader, f);
+  }
 }
 
 std::list<cls_rgw_fsio_handle_opens> cls_rgw_fsio_handle_opens::generate_test_instances()
@@ -237,6 +240,7 @@ std::list<cls_rgw_fsio_handle_opens> cls_rgw_fsio_handle_opens::generate_test_in
   i.last_seq = 1;
   i.chunk_sets[cls_rgw_fsio_id{2, 7}] = cls_rgw_fsio_counts::generate_test_instances().front();
   i.moved_from = cls_rgw_fsio_id{2, 6};
+  i.kept_reader = cls_rgw_fsio_id{2, 7};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -561,6 +565,7 @@ void cls_rgw_fsio_leave_op::dump(ceph::Formatter *f) const
   encode_json("handoff", handoff, f);
   encode_json("discard", discard, f);
   encode_json("report", report, f);
+  encode_json("kept", kept, f);
 }
 
 void cls_rgw_fsio_size_report::dump(ceph::Formatter *f) const
@@ -583,6 +588,7 @@ std::list<cls_rgw_fsio_leave_op> cls_rgw_fsio_leave_op::generate_test_instances(
   i.handoff = true;
   i.discard = true;
   i.report = cls_rgw_fsio_size_report{8, 9, {}};
+  i.kept = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -598,6 +604,7 @@ void cls_rgw_fsio_leave_ret::dump(ceph::Formatter *f) const
   encode_json("drained", drained, f);
   encode_json("stale", stale, f);
   encode_json("left", left, f);
+  encode_json("kept", kept, f);
 }
 
 std::list<cls_rgw_fsio_leave_ret> cls_rgw_fsio_leave_ret::generate_test_instances()
@@ -612,6 +619,7 @@ std::list<cls_rgw_fsio_leave_ret> cls_rgw_fsio_leave_ret::generate_test_instance
   i.drained = cls_rgw_fsio_id{6, 7};
   i.stale = true;
   i.left = cls_rgw_fsio_id{8, 7};
+  i.kept = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

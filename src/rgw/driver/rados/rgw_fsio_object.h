@@ -328,7 +328,17 @@ private:
 	    bool writer, cls_rgw_fsio_leave_ret* ret,
 	    const cls_rgw_fsio_intent* intent = nullptr, bool handoff = false,
 	    bool discard = false,
-	    const cls_rgw_fsio_size_report* report = nullptr);
+	    const cls_rgw_fsio_size_report* report = nullptr,
+	    bool kept = false);
+  /* §4.1, C8 (b):  the kept binding checked against the head:  `live`
+   * while its shadow is unpublished;  else ended (end_kept()) */
+  int check_kept(const DoutPrefixProvider* dpp, bool* live);
+  /* its kept-leave:  the count given up, or the sequence number its
+   * publish left;  the presence hint then goes if the handle holds
+   * nothing else */
+  int end_kept(const DoutPrefixProvider* dpp);
+  /* after a writer leave's lost reply:  the kept binding from the record */
+  void kept_from_record(const DoutPrefixProvider* dpp);
   /* §4.2, 8j:  a close whose publish could not complete hands it off:
    * the uncompleted-publish hint, then the hand-off leave;  the handle
    * then holds nothing of the write */
@@ -489,6 +499,9 @@ private:
   bool reading = false;
   bool writing = false;
   bool reader_on_shadow = false;	// its reader followed its shadow (rebind)
+  /* §4.1, C8 (b):  a write closed while the session continued:  the
+   * shadow its reader count is kept on, which it serves until the publish */
+  std::optional<cls_rgw_fsio_id> kept;
   /* §4.1:  its writer is bound to a shadow;  until then to the generation
    * it joined, read as its content */
   std::atomic<bool> constructed{false};

@@ -282,6 +282,7 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired)
       } else {
 	ho.moved_from.reset();
       }
+      ho.kept_reader.reset();		// its reader count, zeroed above
     }
   }
 }
@@ -330,11 +331,24 @@ bool already_applied(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c,
 }
 
 /* stored in the same op as the call's effect;  an fsio_leave that
- * removed the handle's record leaves nothing to store it in */
+ * removed the handle's record leaves nothing to store it in.  A last
+ * sequence number another's call kept for the handle (§3, Z22) is
+ * superseded by this newer call:  ended, so it is not left on the head
+ * once the handle holds nothing (C8 (b):  a publish removing its kept
+ * count, then the handle's own calls) */
 void applied(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c, uint64_t seq)
 {
   if (auto* o = h.find(c)) {
     o->last_seq = std::max(o->last_seq, seq);
+  }
+  if (auto i = h.opens.find(c.incarnation); i != h.opens.end()) {
+    if (auto s = i->second.seqs.find(c.handle);
+	s != i->second.seqs.end() && s->second < seq) {
+      i->second.seqs.erase(s);
+      if (i->second.handles.empty() && i->second.seqs.empty()) {
+	h.opens.erase(i);
+      }
+    }
   }
 }
 
@@ -344,7 +358,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	       const cls_rgw_fsio_id& cs, bool writer, const expired_t& expired,
 	       leave_out& out, cls_rgw_fsio_effects& fx,
 	       const publish_intent* intent, bool handoff, bool discard,
-	       const size_report* report);
+	       const size_report* report, bool kept);
 int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		const cls_rgw_fsio_id& from, const cls_rgw_fsio_id& to,
 		uint32_t readers, rebind_out& out);
@@ -388,14 +402,14 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
 	  const expired_t& expired, leave_out& out, cls_rgw_fsio_effects& fx,
 	  const publish_intent* intent, bool handoff, bool discard,
-	  const size_report* report)
+	  const size_report* report, bool kept)
 {
   if (already_applied(h, caller, seq)) {
     out.already_applied = true;
     return 0;
   }
   int r = leave_once(h, caller, cs, writer, expired, out, fx, intent, handoff,
-		     discard, report);
+		     discard, report, kept);
   /* a stale report applied nothing, so the call takes no sequence number */
   if (r == 0 && !out.stale) {
     applied(h, caller, seq);
@@ -495,12 +509,40 @@ cls_rgw_fsio_id new_shadow(cls_rgw_fsio_head& h,
   return cs.id;
 }
 
-/* §4.1, S1 (a):  of a handle's reader count on `cs`, its move's, which
- * no read open of its own can give up */
-uint32_t moved_count(const cls_rgw_fsio_handle_opens& ho,
-		     const cls_rgw_fsio_id& cs)
+/* §4.1:  of a handle's reader count on `cs`, the ones no read open of its
+ * own can give up:  its move's (S1 (a)) and its closed writer's (C8 (b)) */
+uint32_t held_count(const cls_rgw_fsio_handle_opens& ho,
+		    const cls_rgw_fsio_id& cs)
 {
-  return ho.moved_from == cs ? 1 : 0;
+  return (ho.moved_from == cs ? 1 : 0) + (ho.kept_reader == cs ? 1 : 0);
+}
+
+/* §4.1, C8 (b):  the reader count a closed writer kept on a shadow,
+ * given up when that shadow is published or discarded */
+void drop_kept(cls_rgw_fsio_handle_opens& ho)
+{
+  if (!ho.kept_reader) {
+    return;
+  }
+  if (auto i = ho.chunk_sets.find(*ho.kept_reader);
+      i != ho.chunk_sets.end() && i->second.readers > 0) {
+    --i->second.readers;
+  }
+  ho.kept_reader.reset();
+}
+
+void drop_kept(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id)
+{
+  if (FSIO_SKIP_CHECK(PUBLISH_DROPS_KEPT_READERS)) {
+    return;
+  }
+  for (auto& [inc, o] : h.opens) {
+    for (auto& [hd, ho] : o.handles) {
+      if (ho.kept_reader == id) {
+	drop_kept(ho);
+      }
+    }
+  }
 }
 
 /* §4.1, S1 (a):  the reader count a moved writer holds on the chunk set
@@ -1133,7 +1175,8 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	       const cls_rgw_fsio_id& named, bool writer,
 	       const expired_t& expired, leave_out& out,
 	       cls_rgw_fsio_effects& fx, const publish_intent* intent,
-	       bool handoff, bool discard, const size_report* report)
+	       bool handoff, bool discard, const size_report* report,
+	       bool kept)
 {
   /* §3.8:  a writer whose open an abandon removed, its generation gone
    * (`released`):  its close ends its last sequence number, which none of
@@ -1161,6 +1204,44 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     out.left = named;
     return true;
   };
+  /* §4.1, C8 (b):  a closed writer's kept binding ended by its gateway,
+   * at its next use after the publish or at the handle's release:  the
+   * count given up if the publish has not already removed it;  the
+   * handle's last sequence number ended if that publish emptied its
+   * record, as a released writer's close ends it (§3.8) */
+  if (kept) {
+    if (writer) {
+      return -EINVAL;
+    }
+    lazy_expire(h, expired);
+    auto* o = h.find(caller);
+    if (!o) {
+      auto i = h.opens.find(caller.incarnation);
+      if (i == h.opens.end() || !i->second.seqs.erase(caller.handle)) {
+	return -EINVAL;			// nothing of it here (§3)
+      }
+      if (i->second.handles.empty() && i->second.seqs.empty()) {
+	h.opens.erase(i);
+      }
+      out.left = named;
+      std::vector<cls_rgw_fsio_id> drained;
+      settle(h, drained, fx, caller);
+      if (!drained.empty()) {
+	out.drained = drained.front();
+      }
+      return 0;
+    }
+    out.left = named;
+    if (o->kept_reader == named) {
+      drop_kept(*o);
+      std::vector<cls_rgw_fsio_id> drained;
+      settle(h, drained, fx, caller);
+      if (!drained.empty()) {
+	out.drained = drained.front();
+      }
+    }
+    return 0;
+  }
   if (!h.hdr) {
     return -EINVAL;
   }
@@ -1281,6 +1362,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	if (h.hdr->cur_shadow && *h.hdr->cur_shadow == cs) {
 	  h.hdr->cur_shadow.reset();
 	}
+	drop_kept(h, cs);		// C8 (b)
 	--c.writers;
 	std::vector<cls_rgw_fsio_id> drained;
 	settle(h, drained, fx, caller);
@@ -1313,9 +1395,19 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       return 0;
     }
     --c.writers;
+    /* §4.1, C8 (b):  the session continues:  bound as a reader until the
+     * publish, so its gateway serves its own writes after the close */
+    if (e->is_shadow() && e->state == state::READY && !discard &&
+	!handoff && o->kept_reader != cs &&
+	!FSIO_SKIP_CHECK(LEAVE_KEEPS_CLOSING_WRITER)) {
+      drop_kept(*o);
+      ++o->chunk_sets[cs].readers;
+      o->kept_reader = cs;
+      out.kept = true;
+    }
   } else {
-    if (c.readers <= moved_count(*o, cs)) {
-      return -EINVAL;			// §4.1:  not its move's count
+    if (c.readers <= held_count(*o, cs)) {
+      return -EINVAL;			// §4.1:  not a count it holds otherwise
     }
     --c.readers;
   }
@@ -1357,7 +1449,7 @@ int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   auto* o = h.find(caller);
   if (!o || !o->chunk_sets.count(from) ||
-      o->chunk_sets[from].readers < readers + moved_count(*o, from)) {
+      o->chunk_sets[from].readers < readers + held_count(*o, from)) {
     return -EINVAL;
   }
   o->chunk_sets[from].readers -= readers;
@@ -1402,6 +1494,7 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
   sh->manifest_at = at::INSTANCE;
   sh->instance = sh->publishing->instance;
   sh->publishing.reset();
+  drop_kept(h, sh_id);			// C8 (b)
   sh->uncompleted_publish.reset();
   if (in.complete && !FSIO_SKIP_CHECK(V2_COMPLETE_REMOVES_DEAD_WRITERS)) {
     /* the writer opens of the dead:  the publisher's, whoever now holds
@@ -1508,6 +1601,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     sh->manifest_at = at::HEAD;
     sh->publishing.reset();
     sh->uncompleted_publish.reset();
+    drop_kept(h, sh_id);		// C8 (b)
     if (auto* o = h.find(in.caller)) {
       auto c = o->chunk_sets.find(sh_id);
       if (c != o->chunk_sets.end() && c->second.writers) {
@@ -1815,6 +1909,10 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 	  drop_moved(ho);		// §4.1:  with its writer open
 	}
 	c->second.writers = 0;
+      }
+      if (ho.kept_reader == from &&
+	  !FSIO_SKIP_CHECK(PUBLISH_DROPS_KEPT_READERS)) {
+	drop_kept(ho);			// C8 (b):  its session ends here
       }
     }
   }

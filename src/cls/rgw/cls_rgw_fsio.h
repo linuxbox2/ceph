@@ -70,6 +70,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   W10_RELEASE_ABORTS_CLAIM_FIRST,      // the gateway's versioned release (model)
   W15_CONSTRUCTOR_MAY_ABANDON,         // fsio_leave, a constructing shadow
   MOVED_WRITER_READS_JOINED,           // fsio_construct, S1 (a)'s moved writers
+  LEAVE_KEEPS_CLOSING_WRITER,          // fsio_leave, C8 (b)
+  PUBLISH_DROPS_KEPT_READERS,          // fsio_replace_head and the rest, C8 (b)
   W20_RELEASE_CHECKS_PUBLISHER,        // fsio_publish_release
   RESUME_RESOLVES_CLAIM,               // the expirer's resumed versioned finalize (model)
   RESUME_REPLACES_CLAIM,               // fsio_fenced_finalize, a takeover with an intent
@@ -374,12 +376,16 @@ struct leave_out {
   /* the chunk set the leave applied to:  the one named, or a writer's
    * moved since (§3.4, S1 (a)) */
   cls_rgw_fsio_id left;
+  /* §4.1, C8 (b):  not the last writer:  bound as a reader until the
+   * publish */
+  bool kept = false;
 };
 int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
 	  const expired_t& expired, leave_out& out, cls_rgw_fsio_effects& fx,
 	  const publish_intent* intent = nullptr, bool handoff = false,
-	  bool discard = false, const size_report* report = nullptr);
+	  bool discard = false, const size_report* report = nullptr,
+	  bool kept = false);
 
 /* §3.8, 8j:  the expirer takes an uncompleted publish:  a ready shadow
  * with uncompleted_publish and no writer bound becomes publishing, the

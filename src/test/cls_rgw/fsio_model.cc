@@ -285,11 +285,12 @@ struct Resend {
   fid_t cs, to;                  // leave, truncate:  cs;  rebind:  cs to `to`
   uint64_t size = 0;             // truncate
   std::optional<fsio::publish_intent> intent;   // leave
+  bool kept = false;             // leave:  a closed writer's kept count
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode((uint8_t)kind, bl); encode(writer, bl);   // seq:  the handle's
     encode(nonce, bl); encode(expired, bl); encode(instance, bl);
-    encode(cs, bl); encode(to, bl); encode(size, bl);
+    encode(cs, bl); encode(to, bl); encode(size, bl); encode(kept, bl);
     encode(intent.has_value(), bl);
     if (intent) {
       encode(intent->instance, bl); encode(intent->token, bl);
@@ -328,6 +329,9 @@ struct Gw {
   uint64_t lost_seq = 0;
   uint8_t lost_writer = 0, did_lose = 0;
   uint8_t lost_check = 0;        // after the work handed back:  the hint (Z22)
+  /* §4.1, C8 (b):  the shadow it closed a write on while the session
+   * continued, and the reader binding its leave kept there (its reply) */
+  std::optional<fid_t> closed_on, kept;
   uint64_t lost_nonce = 0;       // a lost fsio_join's nonce
   uint8_t did_lose_join = 0;
   fid_t lost_to;                 // a lost fsio_rebind's target
@@ -361,6 +365,7 @@ struct Gw {
     encode(did_trunc, bl);
     encode(lost_seq, bl); encode(lost_writer, bl); encode(did_lose, bl);
     encode(lost_check, bl); encode(lost_nonce, bl); encode(did_lose_join, bl);
+    encode(closed_on, bl); encode(kept, bl);
     encode(lost_to, bl); encode(did_lose_rebind, bl); encode(did_lose_trunc, bl);
     encode((uint8_t)step, bl); encode(step_cs, bl); encode(step_r, bl);
     encode(step_born, bl); encode(step_drained, bl); encode(step_tags, bl);
@@ -619,7 +624,7 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	    const fsio::expired_t& expired, fsio::leave_out& out,
 	    cls_rgw_fsio_effects& fx, const fsio::publish_intent* intent,
 	    bool handoff = false, bool discard = false,
-	    const fsio::size_report* report = nullptr)
+	    const fsio::size_report* report = nullptr, bool kept = false)
 {
   cls_rgw_fsio_leave_op op;
   op.caller = caller;
@@ -630,6 +635,7 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   op.intent = op_intent(intent);
   op.handoff = handoff;
   op.discard = discard;
+  op.kept = kept;
   if (report) {
     op.report = cls_rgw_fsio_size_report{report->trunc_epoch, report->size,
 					 report->mtime};
@@ -637,7 +643,7 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   ceph::buffer::list reply;
   const int r = on_cluster_head("fsio_leave", cls::rgw::method::fsio_leave, h, fx, op, [&] {
       return fsio::leave(h, caller, seq, cs, writer, expired, out, fx, intent,
-			 handoff, discard, report);
+			 handoff, discard, report, kept);
     }, &reply);
   if (cl.on && r == 0 && reply.length()) {
     if (auto ret = dec<cls_rgw_fsio_leave_ret>("fsio_leave", reply);
@@ -1120,11 +1126,11 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
 		  cls_rgw_fsio_effects& fx,
 		  const fsio::publish_intent* intent = nullptr,
 		  bool handoff = false, bool discard = false,
-		  const fsio::size_report* report = nullptr)
+		  const fsio::size_report* report = nullptr, bool kept = false)
 {
   const auto seq = g.seq + 1;
   int r = m_leave(h, hd(g), seq, cs, writer, expired, out, fx, intent,
-		  handoff, discard, report);
+		  handoff, discard, report, kept);
   g.resend.reset();
   /* §3.4:  a stale report applied nothing, and took no sequence number */
   if (r == 0 && out.stale) {
@@ -1133,9 +1139,20 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
   if (r == 0) {
     g.seq = seq;
   }
+  /* §4.1, C8 (b):  a write closed while the session continues */
+  if (r == 0 && writer && !out.publishing && !handoff && !discard) {
+    const auto* e = h.hdr ? h.hdr->find(out.left) : nullptr;
+    if (e && e->is_shadow() && e->state == state::READY) {
+      g.closed_on = out.left;
+    }
+  }
+  if (r == 0 && out.kept) {
+    g.kept = out.left;
+  }
   if (r == 0 && g.resent < cfg.resends && !handoff) {
     Resend rs{Counted::LEAVE, seq, writer, 0, expired};
     rs.cs = cs;
+    rs.kept = kept;
     if (intent) {
       rs.intent = *intent;
     }
@@ -1352,6 +1369,8 @@ struct Action {
   bool pass = false;             // the expirer's pass on the head (§4.3)
 };
 
+bool kept_count_published(const cls_rgw_fsio_head& h, const fid_t& cs);
+
 /* §4.3:  what a gateway holds on the head, which its presence hint
  * covers:  opens, and a step under way (a publish, a drain) until the
  * call that releases it */
@@ -1360,7 +1379,8 @@ bool holds_head(const Gw& g)
   if (FSIO_SKIP_CHECK(PRESENCE_HINT_HELD_UNTIL_RELEASED)) {
     return !g.opens.empty();
   }
-  return !g.opens.empty() || g.step != NONE;
+  /* §4.1, C8 (b):  and a closed writer's kept reader count */
+  return !g.opens.empty() || g.step != NONE || g.kept;
 }
 
 /* the dead incarnations whose hints lead the expirer to the head:  any on
@@ -2241,8 +2261,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		  for (const auto& o : g.opens) {
 		    local += o.cs == id && o.writer == (bool)g.lost_writer;
 		  }
-		  /* §4.1:  a move's reader count is no open of its own */
-		  const uint32_t moved = h->second.moved_from == id;
+		  /* §4.1:  a move's or a closed writer's reader count is no
+		   * open of its own */
+		  const uint32_t moved = (h->second.moved_from == id) +
+		    (h->second.kept_reader == id);
 		  const uint32_t n = g.lost_writer ? c.writers : c.readers - moved;
 		  if (n > local) {
 		    bound = id;
@@ -2392,6 +2414,25 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      w.head = save;           // EINVAL:  its record went, so done (§3)
 	    } else {
 	      apply_remove_head(w, fx);
+	    }
+	    /* §4.1, C8 (b):  a reader binding the lost leave kept, from its
+	     * handle's record */
+	    if (g.lost_writer) {
+	      if (auto i = w.head.opens.find(g.inc); i != w.head.opens.end()) {
+		if (auto k = i->second.handles.find(g.handle);
+		    k != i->second.handles.end() && k->second.kept_reader == cs) {
+		  g.kept = cs;
+		  g.closed_on = cs;
+		} else if (k == i->second.handles.end() &&
+			   i->second.seqs.count(g.handle) &&
+			   kept_count_published(w.head, cs)) {
+		  /* its record emptied into its last sequence number by the
+		   * publish that removed a count it kept:  its kept leave ends
+		   * that number.  Not a fenced finalize's taking of its open,
+		   * whose hint stays for the expirer (H1) */
+		  g.kept = cs;
+		}
+	      }
 	    }
 	    /* §3, Z22:  the handle does any work the re-read hands back;
 	     * once it is done, presence_hints() decides the hint */
@@ -2849,6 +2890,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	     * what it sent */
 	    g.did_lose = 1;
 	    g.resend.reset();
+	    g.kept.reset();		// its reply's;  the resend rebuilds it
+	    g.closed_on.reset();
 	    g.step = LOST_LEAVE;
 	    g.step_cs = at;
 	    g.lost_seq = g.seq;
@@ -3179,8 +3222,13 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    for (const auto& [i, o] : w.head.opens) {
 	      for (const auto& [hdl, ho] : o.handles) {   // per handle (Z4)
 		auto c = ho.chunk_sets.find(g.step_cs);
+		/* §4.1, C8 (b):  a closed writer's kept count is no reader:
+		 * the publish removes it */
+		const uint32_t own = c == ho.chunk_sets.end() ? 0 :
+		  c->second.readers -
+		  (ho.kept_reader == g.step_cs ? 1 : 0);
 		if (c != ho.chunk_sets.end() &&
-		    (c->second.readers ||
+		    (own ||
 		     (FSIO_SKIP_CHECK(W7_PUBLISH_COUNTS_READERS_ONLY) &&
 		      c->second.writers))) {
 		  g.pub_incs.insert({i, hdl});  // readers only (§4.2 step 3, W7)
@@ -4938,6 +4986,72 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 /* §3, Z22:  a handle resends its latest sequenced call, with the same
  * sequence number, once the original has applied;  the reply is the one
  * the handle never saw, so it changes nothing on the handle's side */
+/* §4.1, C8 (b):  the shadow a lost leave named was published, not taken
+ * by a fenced finalize:  no publishing entry for it, and no finalize
+ * from or to it */
+bool kept_count_published(const cls_rgw_fsio_head& h, const fid_t& cs)
+{
+  if (!h.hdr) {
+    return true;
+  }
+  const auto* e = h.hdr->find(cs);
+  if (e && e->state != state::PUBLISHED) {
+    return false;
+  }
+  for (const auto& ff : h.hdr->fenced_finalizes) {
+    if (ff.from == cs || ff.to == cs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* §4.1, C8 (b):  a closed writer's kept binding, which the gateway checks
+ * against the head at its next use:  ended by a kept leave once its
+ * shadow is published or discarded (the CLS removed the count with it),
+ * or when the handle is released while the shadow is still unpublished */
+void kept_actions(const World& w0, size_t gi, std::vector<Action>& acts)
+{
+  const auto& g = w0.gws[gi];
+  if (!g.alive || (g.zombie && w0.graced.count(g.inc)) || !g.kept ||
+      g.step != NONE) {
+    return;
+  }
+  const auto k = *g.kept;
+  const auto* e = w0.head.hdr ? w0.head.hdr->find(k) : nullptr;
+  const bool live = e && e->is_shadow() &&
+    (e->state == state::READY || e->state == state::PUBLISHING);
+  if (live && !g.opens.empty()) {
+    return;			// the handle is released with its last open
+  }
+  acts.push_back({fmt::format("gw{} release-kept {}", glabel(g), sname(k)),
+      [gi, k](World& w) -> std::optional<std::string> {
+	auto& g = w.gws[gi];
+	fsio::leave_out out;
+	cls_rgw_fsio_effects fx;
+	auto save = w.head;
+	/* EINVAL:  the head holds nothing of the handle's, since the kept
+	 * leave ends a sequence number a publish left;  either way the
+	 * head decides the hint (§3, Z22), over any earlier failure the
+	 * kept leave ended */
+	if (counted_leave(w.head, g, k, false, w.dead_for(g), out, fx,
+			  nullptr, false, false, nullptr, true) < 0) {
+	  w.head = save;
+	} else {
+	  apply_remove_head(w, fx);
+	}
+	g.release_failed = 0;
+	g.lost_check = 1;
+	g.kept.reset();
+	g.closed_on.reset();
+	if (out.drained) {
+	  g.step = DRAIN_SEND;
+	  g.step_cs = *out.drained;
+	}
+	return std::nullopt;
+      }});
+}
+
 void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g = w0.gws[gi];
@@ -4972,7 +5086,8 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	case Counted::LEAVE: {
 	  fsio::leave_out out;
 	  ret = m_leave(w.head, hd(g), r.seq, r.cs, r.writer, r.expired,
-			    out, fx, r.intent ? &*r.intent : nullptr);
+			    out, fx, r.intent ? &*r.intent : nullptr, false,
+			    false, nullptr, r.kept);
 	  if (ret == 0) {
 	    apply_remove_head(w, fx);
 	  }
@@ -5044,11 +5159,14 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
 		  (o.writer ? wr : r) += 1;
 		}
 	      }
-	      /* §4.1:  a move's reader count is no open of its own */
+	      /* §4.1:  a move's or a closed writer's reader count is no
+	       * open of its own */
 	      const uint32_t readers = c.readers -
-		(h->second.moved_from == id ? 1 : 0);
+		(h->second.moved_from == id ? 1 : 0) -
+		(h->second.kept_reader == id ? 1 : 0);
 	      beyond |= readers > r || c.writers > wr;
-	      counted |= readers > 0 || c.writers > 0;
+	      /* a kept count is state it holds:  the record is not emptied */
+	      counted |= c.readers > 0 || c.writers > 0;
 	    }
 	    /* an emptied record:  its last sequence number, none of its
 	     * opens counted */
@@ -5184,6 +5302,43 @@ std::optional<std::string> check_state(const World& w)
 	return fmt::format("gw{}'s open reads {}, collected", glabel(g),
 			   o.storage);
       }
+    }
+  }
+  /* §4.1, C8 (b):  a kept reader count holds only an unpublished
+   * shadow:  the publish or a discard removes it, so it never keeps
+   * published or replaced content from collection */
+  for (const auto& [inc, rec] : w.head.opens) {
+    for (const auto& [hdl, ho] : rec.handles) {
+      if (!ho.kept_reader) continue;
+      const auto* e = w.head.hdr ? w.head.hdr->find(*ho.kept_reader) : nullptr;
+      if (e && (!e->is_shadow() ||
+		(e->state != state::READY && e->state != state::PUBLISHING))) {
+	return fmt::format("{}.{}'s kept reader count holds {}, no longer an "
+			   "unpublished shadow", inc, hdl,
+			   sname(*ho.kept_reader));
+      }
+    }
+  }
+  /* §4.1, C8 (b):  a gateway that closed a write while its session
+   * continued serves that shadow, and its own writes, until the publish;
+   * its next use after the publish finds it published and drops it */
+  for (const auto& g : w.gws) {
+    if (!g.alive || g.zombie || !g.closed_on) continue;
+    const auto* e = w.head.hdr ? w.head.hdr->find(*g.closed_on) : nullptr;
+    if (!e || !e->is_shadow() ||
+	(e->state != state::READY && e->state != state::PUBLISHING)) {
+      continue;
+    }
+    if (g.kept != g.closed_on) {
+      return fmt::format("gw{} closed its write to {} while the session "
+			 "continued, and holds no binding there:  its own "
+			 "writes unseen at its close", glabel(g),
+			 sname(*g.closed_on));
+    }
+    /* publishing:  its use waits for the publish, then reads the head */
+    if (e->state == state::READY && !w.storage.count(sname(*g.kept))) {
+      return fmt::format("gw{}'s kept binding reads {}, collected",
+			 glabel(g), sname(*g.kept));
     }
   }
   if (w.head_real() && !w.storage.count(w.head_tok())) {
@@ -5523,6 +5678,7 @@ struct Explorer {
       } else {
 	gw_actions(w, gi, acts);
       }
+      kept_actions(w, gi, acts);
       presence_hints(w, gi, acts, first);
       resend_actions(w, gi, acts);
     }
@@ -6095,6 +6251,10 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON},
       {"MOVED_WRITER_READS_JOINED",
        cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED},
+      {"LEAVE_KEEPS_CLOSING_WRITER",
+       cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER},
+      {"PUBLISH_DROPS_KEPT_READERS",
+       cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},
       {"RESUME_REPLACES_CLAIM", cls_rgw_fsio_check::RESUME_REPLACES_CLAIM},
       {"Z22_COUNTED_CALL_CHECKS_SEQ",

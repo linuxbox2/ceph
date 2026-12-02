@@ -392,6 +392,9 @@ fn skip_table() -> Vec<Check> {
         ("W10_RELEASE_ONLY_WITH_LIVE_CLAIM", ver, none, true),
         ("W10_RELEASE_ABORTS_CLAIM_FIRST", ver, none, true),
         ("W15_CONSTRUCTOR_MAY_ABANDON", unv, none, true),
+        /* C8 (b):  a writer closing while its session continues */
+        ("LEAVE_KEEPS_CLOSING_WRITER", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
+        ("PUBLISH_DROPS_KEPT_READERS", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
         /* S1 (a):  a moved writer, not told, reads what it joined */
         ("MOVED_WRITER_READS_JOINED", unv,
          &[("FSIO_MODEL_ROLES", "w+w"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_SIZES", "1")],
