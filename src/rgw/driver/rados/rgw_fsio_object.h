@@ -45,9 +45,9 @@ public:
   ~RadosFSIOObject() override;
 
   /* §3.1, §4.1, §4.3:  the presence hints, the instance's open count in a
-   * versioned bucket, then fsio_join as a reader or a writer;  a writer
-   * that must construct clones the content's chunks and readies the
-   * shadow */
+   * versioned bucket, then fsio_join as a reader or a writer;  a writer is
+   * bound to the generation it joined, its shadow built at its first data
+   * write (ensure_constructed()), a create's at once */
   int open(const DoutPrefixProvider* dpp, bool writer,
 	   const rgw_owner* identity = nullptr);
   /* §3.1 step 0, Z24:  before open(), a create-open's mode
@@ -110,6 +110,11 @@ public:
   const cls_rgw_fsio_handle& handle() const { return h; }
   const cls_rgw_fsio_id& bound() const { return cs; }
   const cls_rgw_fsio_id& writing_to() const { return wcs; }
+  /* §4.1:  the first data write's:  fsio_construct, retried while the
+   * current shadow is being built, then the clones the reply names and
+   * fsio_ready;  the handle's reader then follows its shadow.  Public for
+   * the harness, which builds a shadow without a write */
+  int ensure_constructed(const DoutPrefixProvider* dpp);
   /* the version it counts itself on;  empty when unversioned, or the null
    * version */
   const std::string& instance() const { return inst; }
@@ -231,6 +236,19 @@ private:
    * but the head's cloned to f(anchor, id), then fsio_ready */
   int construct(const DoutPrefixProvider* dpp, const Source& src,
 		const cls_rgw_fsio_id& id);
+  /* §4.1, F5:  a deferred generation's shadow:  the leaf clone f(head, r)
+   * cloned into its attribute clone, its record's manifest the
+   * pseudo-manifest, then its chunks and fsio_ready */
+  int construct_deferred(const DoutPrefixProvider* dpp,
+			 const cls_rgw_fsio_id& r, const cls_rgw_fsio_id& id,
+			 Source* src);
+  /* §3.4, fsio_rebind:  its reader follows its own shadow, so the head
+   * knows which chunk set each open reads */
+  int follow_own_shadow(const DoutPrefixProvider* dpp);
+  /* §3.4, S1 (a):  a writer that never wrote, moved since into a shadow
+   * another writer of its generation built:  that shadow adopted as its
+   * own, its layout from the attribute clone */
+  int adopt_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id);
   /* every chunk of g's source but skip_oid, its head's, cloned to
    * f(anchor, id);  n, the source's chunk count */
   int clone_chunks(const DoutPrefixProvider* dpp, const FSIOGeometry& g,
@@ -424,7 +442,8 @@ private:
   cls_rgw_fsio_handle h;
   uint64_t seq = 0;		// its last sequenced call's
   cls_rgw_fsio_id cs;		// the chunk set its reader is bound to
-  cls_rgw_fsio_id wcs;		// the shadow its writer is bound to
+  cls_rgw_fsio_id wcs;		// the chunk set its writer is bound to:  its
+				// shadow once constructed (§4.1)
   std::string inst;		// the instance it counts itself on
   ceph::buffer::list counted_tail_tag;	// the content it counted itself for:
   std::string counted_gc_tag;	// its tail tag, and its tail tag else its ID tag
@@ -470,6 +489,10 @@ private:
   bool reading = false;
   bool writing = false;
   bool reader_on_shadow = false;	// its reader followed its shadow (rebind)
+  /* §4.1:  its writer is bound to a shadow;  until then to the generation
+   * it joined, read as its content */
+  std::atomic<bool> constructed{false};
+  ceph::mutex construct_lock = ceph::make_mutex("RadosFSIOObject::construct");
   /* §4.5:  what concurrent reads and writes share (the runs held, hwm,
    * wsize, wmtime, trunc_epoch, others, dirty, unsure, last_report,
    * n_extends, seg_moved, iocs), never held across a RADOS operation */

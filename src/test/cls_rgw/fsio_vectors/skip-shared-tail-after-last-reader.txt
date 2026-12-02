@@ -9,15 +9,10 @@
 # skip: SHARED_TAIL_AFTER_LAST_READER
 # replay: search
 # env: FSIO_MODEL_ROLES=f FSIO_MODEL_S3_OPS=2 FSIO_MODEL_KEEP_TAIL=1
+# (2026-12-01, the join/construct split:  re-recorded from
+# skips-search;  a write now constructs at its first data write.)
 gw1 open-read
-gw1 open-write
-gw1 ready S1.11
-gw1 follow S1.11
-gw1 write S1.11
-gw1 close-write S1.11
-gw1 publish-hint
-gw1 publish S1.11
-gw1 publish-gc
 s3 copy-onto-itself
 s3 put
-# => gw1's open reads S1.11, collected
+gc C0
+# => gw1's open reads C0, collected

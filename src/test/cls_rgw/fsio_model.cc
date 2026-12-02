@@ -260,6 +260,9 @@ enum Step : uint8_t { NONE, CONSTRUCT, PUBLISH_WRITE, PUBLISH_GC, DRAIN_SEND,
   V_PUB_HINT, V_PLACE, V_LEAVE, V_UNPLACE, V_PUB_UNHINT, V_PUB_CLEANUP,
   /* a publisher that cannot proceed (§4.2, W10) */
   V_REL_RELEASE,
+  /* §3.4, S1 (a):  a writer that never constructed, the last of the
+   * shadow its leave found:  released, then its publish with a claim */
+  V_ADOPT_RELEASE,
   /* a sequenced call's reply lost (§3, Z22):  the resend, then the reply
    * rebuilt from the head */
   LOST_LEAVE, LOST_JOIN, LOST_REBIND, LOST_TRUNC,
@@ -271,7 +274,7 @@ enum Step : uint8_t { NONE, CONSTRUCT, PUBLISH_WRITE, PUBLISH_GC, DRAIN_SEND,
 /* a handle's latest sequenced call, as sent (§3, Z22):  resent with the
  * same sequence number, it models a reply lost past the PG log's dup
  * window and the op run again */
-enum class Counted : uint8_t { JOIN, LEAVE, REBIND, TRUNCATE };
+enum class Counted : uint8_t { JOIN, LEAVE, REBIND, TRUNCATE, CONSTRUCT };
 struct Resend {
   Counted kind = Counted::JOIN;
   uint64_t seq = 0;
@@ -582,6 +585,35 @@ int m_join(cls_rgw_fsio_head& h, const fsio::join_in& in, fsio::join_out& out,
   return r;
 }
 
+int m_construct(cls_rgw_fsio_head& h, const fsio::construct_in& in,
+		fsio::construct_out& out, cls_rgw_fsio_effects& fx)
+{
+  cls_rgw_fsio_construct_op op;
+  op.caller = in.caller;
+  op.seq = in.seq;
+  op.cs = in.cs;
+  op.expired = in.expired;
+  op.marker = cl.marker;
+  /* as rgw_fsio_construct() stats the head (m_join) */
+  auto cin = in;
+  cin.head_data = h.exists && !h.id_tag.empty();
+  ceph::buffer::list reply;
+  const int r = on_cluster_head("fsio_construct", cls::rgw::method::fsio_construct,
+				h, fx, op,
+				[&] { return fsio::construct(h, cin, out, fx); },
+				&reply);
+  if (cl.on && r == 0 && reply.length()) {
+    if (auto ret = dec<cls_rgw_fsio_construct_ret>("fsio_construct", reply);
+	ret && (ret->bound != out.bound || ret->construct != out.construct ||
+		ret->already_applied != out.already_applied ||
+		ret->clone_from != out.clone_from ||
+		ret->drained != out.drained)) {
+      cl.reply_mismatch("fsio_construct", "differs from the core's construct_out");
+    }
+  }
+  return r;
+}
+
 int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	    uint64_t seq, const fid_t& cs, bool writer,
 	    const fsio::expired_t& expired, fsio::leave_out& out,
@@ -616,7 +648,7 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		(out.olh_epoch ? !cl.in_call(ret->olh_epoch) :
 		 ret->olh_epoch != 0) ||
 		ret->instance != out.instance || ret->drained != out.drained ||
-		ret->stale != out.stale)) {
+		ret->stale != out.stale || ret->left != out.left)) {
       cl.reply_mismatch("fsio_leave", "differs from the core's leave_out");
     }
   }
@@ -653,17 +685,27 @@ int m_rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 }
 
 int m_ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
-	    const fid_t& cs, const std::vector<cls_rgw_fsio_run>& runs)
+	    const fid_t& cs, const std::vector<cls_rgw_fsio_run>& runs,
+	    std::optional<fid_t>* drained = nullptr)
 {
   cls_rgw_fsio_runs_op op;
   op.caller = caller;
   op.cs = cs;
   op.runs = runs;
   cls_rgw_fsio_effects fx;
-  return twice("fsio_ready", fx, [&] {
+  std::optional<fid_t> d;
+  const int r = twice("fsio_ready", fx, [&] {
+    d.reset();
     return on_cluster_head("fsio_ready", cls::rgw::method::fsio_ready, h, fx, op,
-			   [&] { return fsio::ready(h, caller, cs, runs); });
+			   [&] {
+			     return fsio::ready(h, caller, cs, runs, 0, {},
+						fsio::extent_max_runs, &d);
+			   });
   });
+  if (drained) {
+    *drained = d;
+  }
+  return r;
 }
 
 int m_publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
@@ -1119,6 +1161,25 @@ int counted_rebind(cls_rgw_fsio_head& h, Gw& g, const fid_t& from,
   return r;
 }
 
+/* §4.1:  sequenced, as fsio_rebind */
+int counted_construct(cls_rgw_fsio_head& h, Gw& g, fsio::construct_in& in,
+		      fsio::construct_out& out, cls_rgw_fsio_effects& fx)
+{
+  in.seq = g.seq + 1;
+  int r = m_construct(h, in, out, fx);
+  g.resend.reset();
+  if (r == 0) {
+    g.seq = in.seq;
+  }
+  if (r == 0 && g.resent < cfg.resends) {
+    Resend rs{Counted::CONSTRUCT, in.seq};
+    rs.cs = in.cs;
+    rs.expired = in.expired;
+    g.resend = rs;
+  }
+  return r;
+}
+
 enum ExPhase : uint8_t { EX_IDLE, EX_FF_PUBLISH, EX_FF_RECLONE, EX_FF_DECIDED,
   /* the fenced finalize's publish reads its tags first (§3.5, C1);
    * before VF_DECIDED, which begins the versioned phases */
@@ -1486,6 +1547,28 @@ std::optional<std::string> attr_publish(World& w, const fid_t& cs)
   return attr_check(w, fmt::format("the publish of {}", s));
 }
 
+/* §4.1:  the session moves to the shadow, its parent lineage tag from
+ * what the shadow is built from:  a retired entry's leaf clone, or the
+ * head (after a tail-keeping supersede, its record re-keyed) */
+void attr_construct(World& w, const cls_rgw_fsio_head& before,
+		    const fid_t& from, const fid_t& to)
+{
+  if (!cfg.attrs) {
+    return;
+  }
+  const auto* e = before.hdr ? before.hdr->find(from) : nullptr;
+  auto built = fsio::attrs_built::head;
+  if (e && e->state == state::RETIRED) {
+    built = e->shares_tail ? fsio::attrs_built::head_rekey
+			   : fsio::attrs_built::deferred;
+  }
+  fsio::attrs_construct(w.attrs, from, to, built);
+  if (!w.osession.count(to)) {
+    const auto sid = osid(w, from);
+    w.osession[to] = sid;		// else it joined the session there
+  }
+}
+
 /* §3.7:  a fenced finalize's `to` continues the session of `from` */
 void attr_finalize(World& w, const fid_t& from, const fid_t& to)
 {
@@ -1495,6 +1578,43 @@ void attr_finalize(World& w, const fid_t& from, const fid_t& to)
   fsio::attrs_finalize(w.attrs, from, to);
   const auto sid = osid(w, from);
   w.osession[to] = sid;
+}
+
+/* §3.8 (b):  an abandon sends the writers moved into `s` back to their
+ * generation's chunk set, and their attribute session with them, unless a
+ * later join began one there;  with none sent back it is discarded */
+void attr_abandon(World& w, const cls_rgw_fsio_head& before, const fid_t& s)
+{
+  if (!cfg.attrs) {
+    return;
+  }
+  std::optional<fid_t> back;
+  for (const auto& [inc, rec] : before.opens) {
+    for (const auto& [hdl, o] : rec.handles) {
+      auto c = o.chunk_sets.find(s);
+      if (c == o.chunk_sets.end() || !c->second.writers) {
+	continue;
+      }
+      auto ai = w.head.opens.find(inc);
+      if (ai == w.head.opens.end()) {
+	continue;
+      }
+      auto ah = ai->second.handles.find(hdl);
+      if (ah == ai->second.handles.end()) {
+	continue;
+      }
+      for (const auto& [id, b] : ah->second.chunk_sets) {
+	if (b.writers && id != s) {
+	  back = id;
+	}
+      }
+    }
+  }
+  if (back && !w.attrs.sessions.count(*back)) {
+    attr_finalize(w, s, *back);
+  } else {
+    fsio::attrs_discard(w.attrs, s);
+  }
 }
 
 /* another writer's write:  the core's supersede or removal first (§3.6),
@@ -1555,6 +1675,28 @@ std::vector<std::string> drain_objects(const World& w,
   return {};
 }
 
+/* §3.4:  a drained chunk set's GC entry and fsio_forget, sent by the
+ * caller whose call drained it, and any it lets drain in turn */
+void send_drains(World& w, std::vector<fid_t> ids)
+{
+  cls_rgw_fsio_effects fx;
+  for (size_t k = 0; k < ids.size(); ++k) {
+    const auto* e = w.head.hdr ? w.head.hdr->find(ids[k]) : nullptr;
+    if (!e) {
+      continue;
+    }
+    w.gcq.push_back(drain_objects(w, *e));
+    cls_rgw_fsio_effects f2;
+    std::optional<fid_t> next;
+    m_forget(w.head, ids[k], f2, &next);
+    fx.remove_head |= f2.remove_head;
+    if (next) {
+      ids.push_back(*next);
+    }
+  }
+  apply_remove_head(w, fx);
+}
+
 /* §2.5a:  a suspended bucket's write replaces the null version on the head
  * and makes it current */
 void set_null_version(World& w, const std::string& tail)
@@ -1568,6 +1710,138 @@ void set_null_version(World& w, const std::string& tail)
   w.versions["null"] = v;
   w.olh_cur = "null";
   w.olh_epoch = v.epoch;
+}
+
+/* §3.4, S1 (a):  the chunk set holding a handle's writer open:  the one
+ * its open names, or where another writer's construction, or an abandon
+ * sending it back (§3.8), moved it;  as the gateway finds it from its
+ * record on the head */
+fid_t writer_at(const World& w, const Gw& g, const fid_t& named)
+{
+  auto i = w.head.opens.find(g.inc);
+  if (i == w.head.opens.end()) {
+    return named;
+  }
+  auto k = i->second.handles.find(g.handle);
+  if (k == i->second.handles.end()) {
+    return named;
+  }
+  const auto& m = k->second.chunk_sets;
+  if (auto c = m.find(named); c != m.end() && c->second.writers) {
+    return named;
+  }
+  for (const auto& [id, c] : m) {
+    if (c.writers) {
+      return id;
+    }
+  }
+  return named;
+}
+
+bool on_shadow(const World& w, const fid_t& cs)
+{
+  const auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
+  return e && e->is_shadow();
+}
+
+/* a shadow a writer may write:  built.  One still constructing is its
+ * constructor's to build;  a writer moved into it waits (fsio_construct
+ * returns ERR_FSIO_BUSY) */
+bool writable(const World& w, const fid_t& cs)
+{
+  const auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
+  return e && e->is_shadow() && e->state != state::CONSTRUCTING;
+}
+
+/* an open writing its shadow:  built, and the open bound to it as its
+ * gateway knows it;  until then its first write's fsio_construct binds it */
+bool writes_shadow(const World& w, const LOpen& o)
+{
+  return writable(w, o.cs) && o.storage == sname(o.cs);
+}
+
+/* §2.5a:  the null version is the head's own content */
+bool is_null_inst(const std::string& i)
+{
+  return i.empty() || i == "null";
+}
+
+/* §4.1:  a writer's first data write:  fsio_construct, then the build it
+ * names, or the ready shadow it is rebound to;  ERR_FSIO_BUSY tried
+ * again later;  a binding gone (an abandon after a supersede, §3.8) fails
+ * the write, ESTALE, and the open with it */
+void construct_action(const World& w0, size_t gi, size_t oi,
+		      std::vector<Action>& acts)
+{
+  const auto& g = w0.gws[gi];
+  const auto& o = g.opens[oi];
+  if (!o.writer || g.did_io || writes_shadow(w0, o)) {
+    return;
+  }
+  acts.push_back({fmt::format("gw{} construct {}", glabel(g), o.storage),
+      [gi, oi](World& w) -> std::optional<std::string> {
+	auto& g = w.gws[gi];
+	auto& o = g.opens[oi];
+	fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
+	fsio::construct_out out;
+	cls_rgw_fsio_effects fx;
+	auto save = w.head;
+	const auto old = w.head_tok();
+	/* the binding the core resolves, which a move or abandon the gateway
+	 * was not told of can have changed:  its attribute session's key */
+	const auto from = writer_at(w, g, o.cs);
+	const int r = counted_construct(w.head, g, in, out, fx);
+	if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	  w.head = save;
+	  return std::nullopt;
+	}
+	if (r < 0) {
+	  w.head = save;
+	  g.did_io = 1;			// the write fails:  ESTALE;  the open stays
+	  return std::nullopt;
+	}
+	apply_clones(w, fx, old);	// the head's clone, in the op
+	if (out.drained) {
+	  send_drains(w, {*out.drained});	// §3.4:  the caller's to send
+	}
+	const auto s = sname(out.bound);
+	if (from != out.bound) {
+	  attr_construct(w, save, from, out.bound);	// the session moves with it
+	}
+	o.cs = out.bound;
+	o.storage = s;
+	if (out.construct) {
+	  std::string base = old;
+	  if (out.clone_from) {
+	    /* F5:  the gateway clones the leaf clone, its record's manifest
+	     * the pseudo-manifest */
+	    auto rn = w.records.find(rname(*out.clone_from));
+	    base = rn == w.records.end() ? std::string{} : rn->second;
+	    w.pms[s] = base;
+	  } else if (!o.instance.empty() && !is_null_inst(o.instance)) {
+	    /* versioned:  the gateway clones the instance head it joined, or
+	     * its deferred content;  a version removed and its count drained
+	     * since (its holder presumed dead) has neither, and the build
+	     * fails:  the gateway gives up, its GC entry then its leave (§3.4,
+	     * W15) */
+	    auto vi = w.versions.find(o.instance);
+	    if (vi == w.versions.end()) {
+	      w.storage.insert(s);
+	      w.gcq.push_back({s});
+	      g.step = CONSTRUCT_LEAVE;
+	      g.step_cs = out.bound;
+	      return std::nullopt;
+	    }
+	    base = vi->second.tail;
+	    w.pms[s] = base;
+	  }
+	  w.storage.insert(s);
+	  w.base[s] = base;
+	  g.step = CONSTRUCT;
+	  g.step_cs = out.bound;
+	}
+	return std::nullopt;
+      }});
 }
 
 /* a gateway's death or partition, at any point, a protocol step pending
@@ -1594,7 +1868,7 @@ void construct_abandon_actions(const Gw& g, size_t gi, uint64_t inc,
     return;
   }
   acts.push_back({fmt::format("gw{} construct-leave {}", glabel(g), sname(g.step_cs)),
-      [gi, inc](World& w) -> std::optional<std::string> {
+      [gi](World& w) -> std::optional<std::string> {
 	auto& g = w.gws[gi];
 	fsio::leave_out out;
 	cls_rgw_fsio_effects fx;
@@ -1605,8 +1879,14 @@ void construct_abandon_actions(const Gw& g, size_t gi, uint64_t inc,
 	  g.step = NONE;
 	  return std::nullopt;
 	}
+	attr_abandon(w, save, g.step_cs);
 	apply_remove_head(w, fx);
 	g.step = NONE;                   // the open failed:  EAGAIN
+	if (out.drained) {
+	  /* a deferred shadow's parent, nothing else holding it */
+	  g.step = DRAIN_SEND;
+	  g.step_cs = *out.drained;
+	}
 	return std::nullopt;
       }});
 }
@@ -1618,7 +1898,6 @@ void fail_actions(const Gw& g, size_t gi, std::vector<Action>& acts)
   if (g.handle != 1) {
     return;
   }
-  const auto inc = g.inc;
   bool may_partition = true;
   /* a zombie may also die for real, leaving what it did as a zombie */
   if ((!g.did_crash || g.zombie) && cfg.crashes) {
@@ -1726,10 +2005,14 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     switch (g.step) {
     case CONSTRUCT:
       acts.push_back({fmt::format("gw{} ready {}", glabel(g), sname(g.step_cs)),
-	  [gi, inc](World& w) -> std::optional<std::string> {
+	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
-	    m_ready(w.head, hd(g), g.step_cs, {{0, 0}});
+	    std::optional<fid_t> drained;
+	    m_ready(w.head, hd(g), g.step_cs, {{0, 0}}, &drained);
 	    g.step = NONE;
+	    if (drained) {
+	      send_drains(w, {*drained});	// §4.1, F5:  a parent no longer held
+	    }
 	    /* Z24:  the create-open returns once its shadow is ready:  an
 	     * acknowledged create, which must end published, as a write */
 	    if (w.creates.count(sname(g.step_cs))) {
@@ -1832,7 +2115,12 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.step = PUBLISH_GC;
 	    g.step_r = in.r;
 	    g.step_born = out.born_drained;
-	    g.step_drained = out.drained;
+	    if (out.drained) {
+	      if (g.step_drained && *g.step_drained != *out.drained) {
+		send_drains(w, {*g.step_drained});	// its leave's, first
+	      }
+	      g.step_drained = out.drained;	// else its leave's, kept
+	    }
 	    return std::nullopt;
 	  }});
       /* §4.2, 8j:  the publish fails, its wait spent:  released, then
@@ -1920,7 +2208,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       break;
     case LOST_JOIN:
       acts.push_back({fmt::format("gw{} resend fsio_join (reply lost)", glabel(g)),
-	  [gi, inc](World& w) -> std::optional<std::string> {
+	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    g.step = NONE;
 	    fsio::join_in in{hd(g), g.lost_seq, (bool)g.lost_writer,
@@ -1953,7 +2241,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		  for (const auto& o : g.opens) {
 		    local += o.cs == id && o.writer == (bool)g.lost_writer;
 		  }
-		  const uint32_t n = g.lost_writer ? c.writers : c.readers;
+		  /* §4.1:  a move's reader count is no open of its own */
+		  const uint32_t moved = h->second.moved_from == id;
+		  const uint32_t n = g.lost_writer ? c.writers : c.readers - moved;
 		  if (n > local) {
 		    bound = id;
 		  }
@@ -1974,14 +2264,27 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    auto sn = sname(*bound);
-	    g.opens.push_back(LOpen{true, *bound, sn});
+	    /* §4.1:  it reads a shadow once built;  until then, moved into
+	     * another's construction, or bound to no shadow, the content of
+	     * the generation it joined */
+	    std::string reads = writable(w, *bound) ? sn : entry_tail(w, *e);
+	    if (e->state == state::CONSTRUCTING &&
+		!(w.head.hdr->created && e->shadow &&
+		  e->shadow->constructor == hd(g))) {
+	      const auto* p = e->shadow && e->shadow->parent ?
+		w.head.hdr->find(*e->shadow->parent) : nullptr;
+	      reads = p ? entry_tail(w, *p) : w.head_tok();
+	    }
+	    g.opens.push_back(LOpen{true, *bound, reads});
 	    if (cfg.sizes && e->shadow) {
 	      g.hwm = e->shadow->size_hint;
 	      g.hwm_epoch = e->shadow->trunc_epoch;
 	    }
-	    if (e->state == state::CONSTRUCTING) {
-	      /* the shadow built on what the join cloned:  its
-	       * pseudo-manifest, the head as the join saw it */
+	    if (e->state == state::CONSTRUCTING && w.head.hdr->created &&
+		e->shadow && e->shadow->constructor == hd(g)) {
+	      /* a create's join constructs (§3.1 step 0):  the shadow built
+	       * on what the join cloned, its pseudo-manifest;  a writer moved
+	       * into another's construction is not its constructor (§4.1) */
 	      w.storage.insert(sn);
 	      w.base[sn] = w.pms.count(sn) ? w.pms.at(sn) : w.head_tok();
 	      g.step = CONSTRUCT;
@@ -2263,7 +2566,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    w.pms[s] = "";
 	    w.creates.insert(s);
 	  }
-	  g.opens.push_back(LOpen{true, out.bound, s});
+	  /* §4.1:  bound to the generation it joined, read as its content,
+	   * until its first write constructs;  a create's shadow at once */
+	  const bool shadow = on_shadow(w, out.bound);
+	  g.opens.push_back(LOpen{true, out.bound, shadow ? s : w.head_tok()});
 	  if (cfg.sizes) {
 	    g.hwm = out.size_hint;
 	    g.hwm_epoch = out.trunc_epoch;
@@ -2273,7 +2579,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    w.base[s] = w.head_tok();
 	    g.step = CONSTRUCT;
 	    g.step_cs = out.bound;
-	  } else if (w.base[s] != w.head_tok()) {
+	  } else if (shadow && w.base[s] != w.head_tok()) {
 	    /* a new open sees the current content (plan §6.5) */
 	    return fmt::format("gw{}'s new write open joins {}, built on {}, "
 			       "but the head is {}", inc, s, w.base[s],
@@ -2308,8 +2614,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   for (size_t oi = 0; oi < g.opens.size(); ++oi) {
     const auto& o = g.opens[oi];
+    construct_action(w0, gi, oi, acts);
     /* FSIO_MODEL_ATTRS:  the write by a caller without privilege, too */
-    for (int up = 0; o.writer && !g.did_io && up < (cfg.attrs ? 2 : 1); ++up) {
+    for (int up = 0; o.writer && !g.did_io && writes_shadow(w0, o) &&
+	   up < (cfg.attrs ? 2 : 1); ++up) {
       acts.push_back({fmt::format("gw{} write {}{}", glabel(g), o.storage,
 				  up ? " (unprivileged)" : ""),
 	  [gi, oi, up](World& w) -> std::optional<std::string> {
@@ -2349,8 +2657,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return report_size(w, g, g.opens[oi].cs);
 	  }});
     }
-    for (int lost = 0; lost < 2 && cfg.sizes && o.writer && !g.did_trunc;
-	 ++lost) {
+    for (int lost = 0; lost < 2 && cfg.sizes && o.writer && !g.did_trunc &&
+	   writes_shadow(w0, o); ++lost) {
       if (lost && !(cfg.lost_reply && !g.did_lose_trunc)) {
 	continue;
       }
@@ -2415,7 +2723,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    acts.push_back({fmt::format("gw{} follow {}{}", glabel(g), sname(to),
 					lost ? " (reply lost)" : ""),
-		[gi, oi, inc, to, lost](World& w) -> std::optional<std::string> {
+		[gi, oi, to, lost](World& w) -> std::optional<std::string> {
 		  auto& g = w.gws[gi];
 		  g.did_follow = 1;
 		  auto& o = g.opens[oi];
@@ -2454,7 +2762,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 				o.writer ? "write" : "read", o.storage,
 				refused ? " (refused)" :
 				lost ? " (reply lost)" : ""),
-	[gi, oi, inc, lost, refused](World& w) -> std::optional<std::string> {
+	[gi, oi, lost, refused](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  auto o = g.opens[oi];
 	  /* only while it is still a writer of the shadow:  a fenced finalize
@@ -2483,6 +2791,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    was_publishing = e && e->state == state::PUBLISHING;
 	  }
 	  g.opens.erase(g.opens.begin() + oi);
+	  /* §3.4, S1 (a):  a writer moved since its open, as the gateway
+	   * reads it from its record before the leave */
+	  const auto at = o.writer ? writer_at(w, g, o.cs) : o.cs;
 	  fsio::leave_out out;
 	  cls_rgw_fsio_effects fx;
 	  auto save = w.head;
@@ -2531,7 +2842,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }
 	  apply_remove_head(w, fx);
 	  if (refused) {
-	    discarded(w, o.cs);
+	    discarded(w, at);
 	  }
 	  if (lost == 1) {
 	    /* §3, Z22:  applied, its reply lost:  the gateway knows only
@@ -2539,14 +2850,15 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.did_lose = 1;
 	    g.resend.reset();
 	    g.step = LOST_LEAVE;
-	    g.step_cs = o.cs;
+	    g.step_cs = at;
 	    g.lost_seq = g.seq;
 	    g.lost_writer = o.writer;
 	    return std::nullopt;
 	  }
 	  if (out.publishing) {
 	    g.step = PUBLISH_HINT;
-	    g.step_cs = o.cs;
+	    g.step_cs = out.left;
+	    g.step_drained = out.drained;	// sent after the publish
 	  } else if (out.drained) {
 	    g.step = DRAIN_SEND;
 	    g.step_cs = *out.drained;
@@ -2674,7 +2986,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
     switch (g.step) {
     case V_COUNT:
       acts.push_back({fmt::format("gw{} count {}", glabel(g), g.pending),
-	  [gi, inc](World& w) -> std::optional<std::string> {
+	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    /* §4.3:  the presence hint on the instance head comes first,
 	     * before every ocnt_add, kept if it fails:  whether a publisher
@@ -2804,7 +3116,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    auto sn = sname(out.bound);
-	    g.opens.push_back(LOpen{true, out.bound, sn, g.pending});
+	    /* §4.1:  bound to the version it joined until its first write */
+	    const bool shadow = on_shadow(w, out.bound);
+	    g.opens.push_back(LOpen{true, out.bound, shadow ? sn : cur,
+				    g.pending});
 	    apply_clones(w, fx, w.head_tok());   // the null version's (§2.5a)
 	    if (out.construct) {
 	      /* §4.1:  the gateway clones the instance head, its manifest the
@@ -2814,7 +3129,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      w.pms[sn] = cur;
 	      g.step = CONSTRUCT;
 	      g.step_cs = out.bound;
-	    } else if (w.data(w.base[sn]) != w.data(cur)) {
+	    } else if (shadow && w.data(w.base[sn]) != w.data(cur)) {
 	      return fmt::format("gw{}'s new write open joins {}, built on {}, "
 				 "but the OLH names {}", inc, sn, w.base[sn],
 				 cur);
@@ -2824,10 +3139,14 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       break;
     case CONSTRUCT:
       acts.push_back({fmt::format("gw{} ready {}", glabel(g), sname(g.step_cs)),
-	  [gi, inc](World& w) -> std::optional<std::string> {
+	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
-	    m_ready(w.head, hd(g), g.step_cs, {{0, 0}});
+	    std::optional<fid_t> drained;
+	    m_ready(w.head, hd(g), g.step_cs, {{0, 0}}, &drained);
 	    g.step = NONE;
+	    if (drained) {
+	      send_drains(w, {*drained});	// §4.1, F5:  a parent no longer held
+	    }
 	    /* Z24, 8i:  the create-open returns once its shadow is ready */
 	    if (w.creates.count(sname(g.step_cs))) {
 	      ++w.acked[sname(g.step_cs)];
@@ -2950,7 +3269,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       break;
     case V_PUB_PUBLISH:
       acts.push_back({fmt::format("gw{} publish {}", glabel(g), sname(g.step_cs)),
-	  [gi, inc](World& w) -> std::optional<std::string> {
+	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    fsio::replace_in in;
 	    in.mode = fsio::replace_mode::PUBLISH;
@@ -2968,7 +3287,12 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    apply_remove_head(w, fx);
-	    g.step_drained = out.drained;
+	    if (out.drained) {
+	      if (g.step_drained && *g.step_drained != *out.drained) {
+		send_drains(w, {*g.step_drained});	// its leave's, first
+	      }
+	      g.step_drained = out.drained;	// else its leave's, kept
+	    }
 	    g.step = V_PUB_UNHINT;
 	    return std::nullopt;
 	  }});
@@ -3002,7 +3326,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       /* §4.2 step 2:  fsio_leave records the instance, token and epoch */
       acts.push_back({fmt::format("gw{} close-leave {}", glabel(g),
 				  sname(g.step_cs)),
-	  [gi, inc](World& w) -> std::optional<std::string> {
+	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    fsio::leave_out out;
 	    cls_rgw_fsio_effects fx;
@@ -3036,6 +3360,28 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }});
       break;
+    case V_ADOPT_RELEASE:
+      /* §3.4, S1 (a):  its leave carried no claim:  the shadow ready
+       * again, its writer open restored, then the publish as its own */
+      acts.push_back({fmt::format("gw{} adopt-release {}", glabel(g),
+				  sname(g.step_cs)),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    if (m_publish_release(w.head, hd(g), g.step_cs) < 0) {
+	      g.release_failed = 1;          // finalized meanwhile (H1)
+	      if (g.step_drained) {
+		g.step = DRAIN_SEND;
+		g.step_cs = *g.step_drained;
+		g.step_drained.reset();
+	      } else {
+		g.step = NONE;
+	      }
+	      return std::nullopt;
+	    }
+	    g.step = V_PUB_HINT;
+	    return std::nullopt;
+	  }});
+      break;
     case V_UNPLACE:
       acts.push_back({fmt::format("gw{} unplace {}", glabel(g), g.pub_instance),
 	  [gi](World& w) -> std::optional<std::string> {
@@ -3046,6 +3392,12 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      w.versions.erase(vi);            // guarded:  claim == token
 	    }
 	    w.hints.erase(publish_ih(g.pub_instance, hd(g)));
+	    if (g.step_drained) {
+	      g.step = DRAIN_SEND;             // an adopter's first leave's
+	      g.step_cs = *g.step_drained;
+	      g.step_drained.reset();
+	      return std::nullopt;
+	    }
 	    g.step = NONE;
 	    return std::nullopt;
 	  }});
@@ -3216,7 +3568,8 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   for (size_t oi = 0; oi < g.opens.size(); ++oi) {
     const auto& o = g.opens[oi];
-    if (o.writer && !g.did_io) {
+    construct_action(w0, gi, oi, acts);
+    if (o.writer && !g.did_io && writes_shadow(w0, o)) {
       acts.push_back({fmt::format("gw{} write {}", glabel(g), o.storage),
 	  [gi, oi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
@@ -3246,7 +3599,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	/* as written:  a rebind takes no count (W7(a));  into a ready or a
 	 * publishing shadow, as fsio_rebind allows (§3) */
 	acts.push_back({fmt::format("gw{} follow {}", glabel(g), sname(to)),
-	    [gi, oi, inc, to](World& w) -> std::optional<std::string> {
+	    [gi, oi, to](World& w) -> std::optional<std::string> {
 	      auto& g = w.gws[gi];
 	      auto& o = g.opens[oi];
 	      if (counted_rebind(w.head, g, o.cs, to, 1) == 0) {
@@ -3290,10 +3643,40 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
     }
     acts.push_back({fmt::format("gw{} close-{} {}", glabel(g),
 				o.writer ? "write" : "read", o.storage),
-	[gi, oi, inc](World& w) -> std::optional<std::string> {
+	[gi, oi](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  auto o = g.opens[oi];
 	  g.opens.erase(g.opens.begin() + oi);
+	  /* §4.1:  a writer that never constructed wrote nothing:  its
+	   * leave;  moved since its open (S1 (a)), it may be the last writer
+	   * of a shadow another built, which the leave's left names:  that
+	   * shadow released, then published with a claim, as its own */
+	  if (o.writer && o.storage != sname(o.cs)) {
+	    fsio::leave_out out;
+	    cls_rgw_fsio_effects fx;
+	    auto save = w.head;
+	    if (counted_leave(w.head, g, o.cs, true, w.dead_for(g), out, fx) < 0) {
+	      w.head = save;
+	      g.release_failed = 1;         // keeps its hint (H1)
+	      return std::nullopt;
+	    }
+	    apply_remove_head(w, fx);
+	    if (out.publishing && !(w.suspended &&
+				    !FSIO_SKIP_CHECK(PUBLISH_FOLLOWS_STATE))) {
+	      g.step = V_ADOPT_RELEASE;
+	      g.pub_began_suspended = w.suspended;
+	      g.step_cs = out.left;
+	      g.step_drained = out.drained;
+	    } else if (out.publishing) {
+	      g.step = PUBLISH_HINT;
+	      g.step_cs = out.left;
+	      g.step_drained = out.drained;	// sent after the publish
+	    } else if (out.drained) {
+	      g.step = DRAIN_SEND;
+	      g.step_cs = *out.drained;
+	    }
+	    return std::nullopt;
+	  }
 	  if (o.writer && !(w.suspended &&
 			    !FSIO_SKIP_CHECK(PUBLISH_FOLLOWS_STATE))) {
 	    /* §4.2 step 1:  the claim comes before fsio_leave;  a publish
@@ -3317,7 +3700,11 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    apply_remove_head(w, fx);
 	    if (out.publishing) {
 	      g.step = PUBLISH_HINT;
-	      g.step_cs = o.cs;
+	      g.step_cs = out.left;
+	      g.step_drained = out.drained;	// sent after the publish
+	    } else if (out.drained) {
+	      g.step = DRAIN_SEND;
+	      g.step_cs = *out.drained;
 	    }
 	    return std::nullopt;
 	  }
@@ -3365,7 +3752,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       }
     }
     acts.push_back({fmt::format("gw{} uncount {}", glabel(g), inst),
-	[gi, inc, inst](World& w) -> std::optional<std::string> {
+	[gi, inst](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  g.counted.erase(inst);
 	  auto v = w.versions.find(inst);
@@ -3696,6 +4083,9 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    }
 	    w.gcq.push_back(v);
 	  }
+	  if (out.drained) {
+	    send_drains(w, {*out.drained});	// its `from`, §3.4
+	  }
 	  w.ex = EX_IDLE;
 	  if (++w.published[s] > 1) {
 	    return fmt::format("{} published twice", s);
@@ -3736,6 +4126,8 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
     if (i != w0.head.opens.end()) {
       for (auto& [cs, c] : inc_chunk_sets(i->second)) {
 	if (c.readers) has_dead_opens = true;
+	/* §3.8:  and its writers that never constructed */
+	if (c.writers && !on_shadow(w0, cs)) has_dead_opens = true;
       }
     }
   }
@@ -3824,29 +4216,46 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
   }
   for (const auto& e : w0.head.hdr->chunk_sets) {
     auto b = w0.head.bound(e.id);
-    bool live_writer = false, in_grace = false;
+    bool live_writer = false;
     for (auto& [inc, o] : w0.head.opens) {
       auto ocs = inc_chunk_sets(o);
       auto c = ocs.find(e.id);
       if (c != ocs.end() && c->second.writers && !dead.count(inc)) {
 	live_writer = true;
       }
-      if (c != ocs.end() && c->second.writers && dead.count(inc) &&
-	  !w0.graced.count(inc)) {
-	in_grace = true;
-      }
     }
-    /* abandoned construction (§3.8):  once the constructor's grace has
-     * elapsed, so no resent join of its can recreate the shadow (Z22) */
-    if (e.state == state::CONSTRUCTING && !live_writer &&
-	(!in_grace || FSIO_SKIP_CHECK(Z22_ABANDON_WAITS_FOR_GRACE))) {
+    /* abandoned construction (§3.8):  its constructor presumed dead and
+     * its grace elapsed, so no resent call of its can recreate the shadow
+     * (Z22);  writers moved into it do not keep it (A29) */
+    const auto ctor = e.shadow ? e.shadow->constructor.incarnation : 0;
+    if (e.state == state::CONSTRUCTING && dead.count(ctor) &&
+	(w0.graced.count(ctor) ||
+	 FSIO_SKIP_CHECK(Z22_ABANDON_WAITS_FOR_GRACE))) {
       auto id = e.id;
       acts.push_back({fmt::format("expirer abandon {}", sname(id)),
 	  [id, dead](World& w) -> std::optional<std::string> {
 	    w.gcq.push_back({sname(id)});
 	    fsio::expire_out out;
 	    cls_rgw_fsio_effects fx;
+	    const auto before = w.head;
 	    m_expire(w.head, xh(w.ex_inc), dead, id, out, fx);
+	    attr_abandon(w, before, id);
+	    /* a deferred shadow's parent, nothing else holding it */
+	    for (size_t k = 0; k < out.drained.size(); ++k) {
+	      const auto* e = w.head.hdr ? w.head.hdr->find(out.drained[k])
+					 : nullptr;
+	      if (!e) {
+		continue;
+	      }
+	      w.gcq.push_back(drain_objects(w, *e));
+	      cls_rgw_fsio_effects f2;
+	      std::optional<fid_t> next;
+	      m_forget(w.head, out.drained[k], f2, &next);
+	      fx.remove_head |= f2.remove_head;
+	      if (next) {
+		out.drained.push_back(*next);
+	      }
+	    }
 	    apply_remove_head(w, fx);
 	    return std::nullopt;
 	  }});
@@ -4220,6 +4629,9 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 				 sname(w.ex_to), r);
 	    }
 	    apply_remove_head(w, fx);
+	    if (out.drained) {
+	      send_drains(w, {*out.drained});	// its `from`, §3.4
+	    }
 	    w.hints.erase(publish_ih(w.ex_inst, xh(w.ex_inc)));   // its own (V3)
 	    w.ex = EX_IDLE;
 	    return std::nullopt;
@@ -4534,7 +4946,7 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     return;
   }
   static const char* names[] = {"fsio_join", "fsio_leave", "fsio_rebind",
-				"fsio_truncate"};
+				"fsio_truncate", "fsio_construct"};
   acts.push_back({fmt::format("gw{} resend {}", glabel(g),
 			      names[(int)g.resend->kind]),
       [gi](World& w) -> std::optional<std::string> {
@@ -4572,6 +4984,16 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	case Counted::TRUNCATE: {
 	  fsio::truncate_out out;
 	  ret = m_truncate(w.head, hd(g), r.seq, r.cs, r.size, out);
+	  break;
+	}
+	case Counted::CONSTRUCT: {
+	  fsio::construct_in in{hd(g), r.seq, r.cs, r.expired};
+	  fsio::construct_out out;
+	  const auto tok = w.head_tok();
+	  ret = m_construct(w.head, in, out, fx);
+	  if (ret == 0) {
+	    apply_clones(w, fx, tok);
+	  }
 	  break;
 	}
 	}
@@ -4622,8 +5044,11 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
 		  (o.writer ? wr : r) += 1;
 		}
 	      }
-	      beyond |= c.readers > r || c.writers > wr;
-	      counted |= c.readers > 0 || c.writers > 0;
+	      /* §4.1:  a move's reader count is no open of its own */
+	      const uint32_t readers = c.readers -
+		(h->second.moved_from == id ? 1 : 0);
+	      beyond |= readers > r || c.writers > wr;
+	      counted |= readers > 0 || c.writers > 0;
 	    }
 	    /* an emptied record:  its last sequence number, none of its
 	     * opens counted */
@@ -5299,6 +5724,12 @@ struct Explorer {
     if (w.head.hdr) {
       for (const auto& e : w.head.hdr->chunk_sets) {
 	s += fmt::format(" {}={}", sname(e.id), (int)e.state);
+	if (e.drained) {
+	  s += "d";
+	}
+	for (const auto& a : e.after) {
+	  s += fmt::format("<{}", sname(a));
+	}
       }
       if (w.head.hdr->cur_shadow) {
 	s += fmt::format("  cur_shadow {}", sname(*w.head.hdr->cur_shadow));
@@ -5662,6 +6093,8 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::W10_RELEASE_ABORTS_CLAIM_FIRST},
       {"W15_CONSTRUCTOR_MAY_ABANDON",
        cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON},
+      {"MOVED_WRITER_READS_JOINED",
+       cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},
       {"RESUME_REPLACES_CLAIM", cls_rgw_fsio_check::RESUME_REPLACES_CLAIM},
       {"Z22_COUNTED_CALL_CHECKS_SEQ",

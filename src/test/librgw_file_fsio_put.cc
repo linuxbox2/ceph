@@ -804,8 +804,9 @@ void null_under_a_version(const std::string& name, std::string& head,
   }
 }
 
-/* an FSIO writer joins the current instance, from a second gateway:
- * its shadow becomes the header's cur_shadow */
+/* an FSIO writer joins the current instance, from a second gateway, and
+ * its first data write constructs (§4.1):  its shadow becomes the
+ * header's cur_shadow */
 cls_rgw_fsio_id join_writer(const std::string& head, const std::string& marker,
 			    const std::string& instance)
 {
@@ -826,7 +827,20 @@ cls_rgw_fsio_id join_writer(const std::string& head, const std::string& marker,
   cls_rgw_fsio_join_ret ret;
   auto it = out.cbegin();
   decode(ret, it);
-  return ret.bound;
+  cls_rgw_fsio_construct_op cop;
+  cop.caller = GW2;
+  cop.seq = 2;
+  cop.cs = ret.bound;
+  cop.marker = marker;
+  buffer::list cin, cout;
+  encode(cop, cin);
+  ObjectWriteOperation c;
+  c.exec(cls::rgw::method::fsio_construct, cin, &cout, &rval);
+  EXPECT_EQ(0, data2.operate(head, &c, OPERATION_RETURNVEC));
+  cls_rgw_fsio_construct_ret cret;
+  auto cit = cout.cbegin();
+  decode(cret, cit);
+  return cret.bound;
 }
 
 std::optional<cls_rgw_fsio_id> cur_shadow_of(const std::string& head)

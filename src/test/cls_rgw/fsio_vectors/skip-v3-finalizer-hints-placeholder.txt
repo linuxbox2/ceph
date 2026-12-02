@@ -3,19 +3,23 @@
 # reproduces the violation at once.
 # skip: V3_FINALIZER_HINTS_PLACEHOLDER
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1
+# skips-search;  a write now constructs at its first data write.)
+# (2026-12-01, the join/construct split:  re-recorded from
+# skips-search;  a write now constructs at its first data write.)
 gw1 read-olh-write
 gw1 count I1
 gw1 open-write I1
-gw1 ready S1.10
+gw1 construct C0
+gw1 ready S1.12
 gw1 uncount I1
 gw1 partition
-expirer decide-finalize S1.10
+expirer decide-finalize S1.12
 s3 suspend-versioning
-gw1 close-write S1.10
+gw1 close-write S1.12
 gw1 publish-hint
-gw1 publish S1.10
+gw1 publish S1.12
 gw1 publish-gc
-expirer publish-hint for S1.10
+expirer publish-hint for S1.12
 expirer placeholder I2
 expirer crash
 expirer grace 1

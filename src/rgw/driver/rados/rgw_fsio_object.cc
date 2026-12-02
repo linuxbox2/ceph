@@ -728,7 +728,8 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   in.size = size;
   in.mtime = src.mtime;
   neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::ready(in));
+  cls_rgw_fsio_ready_ret rret;
+  op.exec(neorados::cls::rgw_fsio::ready(in, &rret));
   int r;
   {
     Timed timed{*this, Phase::ready};	// plan 9g
@@ -737,6 +738,9 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   if (r == 0) {
     wsize = size;		// the join saw the shadow before fsio_ready set it
     know({0, n - 1});
+    if (rret.drained) {
+      drain(dpp, *rret.drained);	// §4.1, F5:  a parent no longer held
+    }
   }
   if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ready of {} on {}:  {}",
@@ -826,7 +830,7 @@ int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
   st->st_mode = S_IFREG;
   st->st_nlink = 1;
   ceph::real_time mtime;
-  if (writing) {
+  if (writing && constructed) {
     /* §3.3:  never a remembered length across a lost reply */
     bool lost;
     {
@@ -857,6 +861,10 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   drain_io();			// §4.5
   if (!writing) {
     return -EBADF;
+  }
+  /* §4.1:  a size change is a data write */
+  if (int r = ensure_constructed(dpp); r < 0) {
+    return r;
   }
   rgw_cls_obj_check_attrs_prefix fence;
   fence.check_prefix = "user.rgw.fsio.fence";
@@ -1058,7 +1066,7 @@ int RadosFSIOObject::preadv(const struct iovec* iov, int iovcnt, uint64_t ofs,
   const DoutPrefixProvider* dpp = &*ndp;
   io_begin();
   struct End { RadosFSIOObject* o; ~End() { o->io_end(); } } end_io{this};
-  const bool shadow = writing || reader_on_shadow;
+  const bool shadow = (writing && constructed) || reader_on_shadow;
   const FSIOGeometry& g = shadow ? wgeo : rgeo;
   uint64_t end;
   {
@@ -1336,6 +1344,10 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
     return -EBADF;
   }
   const DoutPrefixProvider* dpp = &*ndp;
+  /* §4.1:  the first data write builds the shadow */
+  if (int r = ensure_constructed(dpp); r < 0) {
+    return r;
+  }
   io_begin();
   struct End { RadosFSIOObject* o; ~End() { o->io_end(); } } end_io{this};
   Timed timed{*this, Phase::write};	// plan 9g
@@ -1579,6 +1591,24 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   }
   wcs = ret.bound;
   attr_role = 0;			// plan 9g:  a new shadow's clone
+  /* §4.1:  bound to the generation it joined;  its first data write
+   * builds the shadow.  Until then it reads that content, as a reader */
+  const auto st = static_cast<cls_rgw_fsio_cs_state>(ret.state);
+  constructed = st == cls_rgw_fsio_cs_state::CONSTRUCTING ||
+    st == cls_rgw_fsio_cs_state::READY ||
+    st == cls_rgw_fsio_cs_state::PUBLISHING;
+  if (!constructed) {
+    if (!reading) {
+      rgeo = g;
+      rmtime = src.mtime;
+      seg_oid = src.oid;
+      seg_tag = src.tail_tag;
+      seg_moved.reset();
+    }
+    writing = true;
+    binding = Binding::PUBLISHED;
+    return 0;
+  }
   wgeo = g;
   wsize = ret.size_hint;
   known.clear();
@@ -1748,6 +1778,11 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_leave of the constructing {} "
 		  "did not abandon it", wcs.to_str());
   }
+  /* a deferred generation's shadow:  its parent, nothing else holding it,
+   * drains */
+  if (r == 0 && ret.drained) {
+    drain(dpp, *ret.drained);
+  }
   ldpp_dout_fmt(dpp, 1, "FSIO:  construction of {} on {} failed;  abandoned",
 		wcs.to_str(), head_oid);
   if (!reading) {
@@ -1756,6 +1791,249 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
     hinted = false;
   }
   return -EAGAIN;
+}
+
+int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
+					const cls_rgw_fsio_id& r,
+					const cls_rgw_fsio_id& id, Source* src)
+{
+  Timed timed{*this, Phase::construct};	// plan 9g
+  const auto& marker = info.bucket.marker;
+  auto lioc = head_ioc;
+  lioc.set_key(head_oid);
+  const auto leaf = cls_rgw_fsio_clone_name(marker, 'G', r, head_oid);
+  /* the leaf clone's record, the content's manifest, and its own size:
+   * the head segment it holds */
+  ceph::buffer::list gen_bl;
+  uint64_t leaf_size = 0;
+  {
+    neorados::ReadOp op;
+    op.get_xattr("user.rgw.fsio.gen", &gen_bl, nullptr);
+    op.stat(&leaf_size, &src->mtime);
+    sys::error_code ec;
+    store->get_neorados().execute(neorados::Object{leaf}, lioc, std::move(op),
+				  nullptr, ceph::async::use_blocked[ec]);
+    if (ec) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  reading the leaf clone {} for {}:  {}",
+		    leaf, id.to_str(), ec.message());
+      return ceph::from_error_code(ec);
+    }
+  }
+  cls_rgw_fsio_gen gen;
+  try {
+    auto it = gen_bl.cbegin();
+    decode(gen, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  src->oid = leaf;
+  src->manifest = gen.manifest;
+  src->head_size = leaf_size;
+  attr_role = leaf_size ? 'd' : 'a';
+  if (int e = make_geometry(dpp, gen.manifest, &wgeo); e < 0) {
+    return e;
+  }
+  src->size = wgeo.size();
+  neorados::WriteOp op;
+  op.clone_to(cls_rgw_fsio_clone_name(marker, leaf_size ? 'd' : 'a', id,
+				      head_oid),
+	      CLONE_DROPS, {{"user.rgw.fsio.pm", gen.manifest}});
+  if (int e = exec(leaf, lioc, std::move(op)); e < 0 && e != -EEXIST) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  cloning the leaf clone {} for {}:  {}",
+		  leaf, id.to_str(), cpp_strerror(-e));
+    return e;
+  }
+  /* its chunks, the head's excepted:  that is the leaf clone, cloned above */
+  uint64_t n = 1;
+  if (int e = clone_chunks(dpp, wgeo, head_oid, id, &n); e < 0) {
+    return e;
+  }
+  cls_rgw_fsio_runs_op in;
+  in.caller = h;
+  in.cs = id;
+  in.runs = {cls_rgw_fsio_run{0, n - 1}};
+  in.size = src->size;
+  in.mtime = src->mtime;
+  neorados::WriteOp rop;
+  cls_rgw_fsio_ready_ret rret;
+  rop.exec(neorados::cls::rgw_fsio::ready(in, &rret));
+  int rr;
+  {
+    Timed timed{*this, Phase::ready};	// plan 9g
+    rr = exec(head_oid, head_ioc, std::move(rop));
+  }
+  if (rr < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ready of {} on {}:  {}",
+		  id.to_str(), head_oid, cpp_strerror(-rr));
+    return rr;
+  }
+  wsize = src->size;
+  know({0, n - 1});
+  if (rret.drained) {
+    drain(dpp, *rret.drained);		// §4.1, F5:  its parent, no longer held
+  }
+  return 0;
+}
+
+int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp)
+{
+  if (constructed) {
+    return 0;
+  }
+  std::lock_guard cl{construct_lock};
+  if (constructed) {
+    return 0;			// another write of this handle's built it
+  }
+  /* §4.1, W13:  a construction under way is waited for, as a join waits */
+  const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_join_wait");
+  const auto until = ceph::mono_clock::now() + wait;
+  auto backoff = std::chrono::milliseconds(50);
+  static constexpr int tries = 10;	// of S3 writes landing in between
+  cls_rgw_fsio_construct_ret ret;
+  Source src;
+  for (int t = 0; ; ) {
+    if (t == tries) {
+      return -EAGAIN;
+    }
+    /* the content it may build from, read under the guard as the join's:
+     * a write landing in between fails the op, and the next try reads
+     * again.  Versioned, the instance head's own clone is guarded
+     * (construct()) */
+    src = Source{};
+    neorados::WriteOp op;
+    if (!counted) {
+      if (int s = read_source(dpp, head_oid, head_ioc, &src); s < 0) {
+	return s;
+      }
+      if (src.tail_tag.length()) {
+	op.cmpxattr(RGW_ATTR_TAIL_TAG, neorados::cmp_op::eq, src.tail_tag);
+      } else if (src.id_tag.length()) {
+	op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, src.id_tag);
+      }
+    } else if (int s = read_source(dpp, inst_oid, inst_ioc, &src); s < 0) {
+      return s;
+    }
+    cls_rgw_fsio_construct_op in;
+    in.caller = h;
+    in.seq = seq + 1;		// taken only if the call applies
+    in.cs = wcs;
+    in.marker = info.bucket.marker;
+    ret = cls_rgw_fsio_construct_ret{};
+    op.exec(neorados::cls::rgw_fsio::construct(in, &ret));
+    int r = exec(head_oid, head_ioc, std::move(op));
+    if (r == -ECANCELED) {
+      ++t;
+      continue;
+    }
+    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+      const auto now = ceph::mono_clock::now();
+      if (now >= until) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_construct on {} waited {}s:  EAGAIN",
+		      head_oid, wait.count());
+	return -EAGAIN;
+      }
+      phase_busy(std::min<ceph::timespan>(backoff, until - now));
+      std::this_thread::sleep_for(std::min<ceph::timespan>(backoff, until - now));
+      backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
+      continue;
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_construct of {} on {} by {}.{}:  {}",
+		    wcs.to_str(), head_oid, h.incarnation, h.handle,
+		    cpp_strerror(-r));
+      return r;
+    }
+    seq = in.seq;
+    break;
+  }
+  if (ret.drained) {
+    /* §3.4:  a chunk set the move left with nothing bound */
+    if (int d = drain(dpp, *ret.drained); d < 0) {
+      return d;
+    }
+  }
+  wcs = ret.bound;
+  if (ret.construct) {
+    if (src.manifest.length()) {
+      if (int e = make_geometry(dpp, src.manifest, &wgeo); e < 0) {
+	return abandon(dpp, src);
+      }
+    }
+    int r = ret.clone_from ? construct_deferred(dpp, *ret.clone_from, wcs, &src)
+			   : construct(dpp, src, wcs);
+    if (r < 0) {
+      return abandon(dpp, src);
+    }
+  } else {
+    /* a shadow another writer of the generation built:  its layout is its
+     * attribute clone's */
+    ceph::buffer::list pm;
+    if (int r = shadow_pm(dpp, wcs, &pm); r < 0) {
+      return r;
+    }
+    if (int r = make_geometry(dpp, pm, &wgeo); r < 0) {
+      return r;
+    }
+    std::lock_guard l{state_lock};
+    wsize = ret.size_hint;
+    wmtime_hint = ret.mtime_hint;
+    if (ret.last_run) {
+      know(*ret.last_run);
+    }
+  }
+  {
+    std::lock_guard l{state_lock};
+    trunc_epoch = ret.trunc_epoch;
+    others = ret.others;
+  }
+  constructed = true;
+  binding = Binding::SHADOW;
+  return follow_own_shadow(dpp);
+}
+
+int RadosFSIOObject::adopt_shadow(const DoutPrefixProvider* dpp,
+				  const cls_rgw_fsio_id& id)
+{
+  ceph::buffer::list pm;
+  if (int r = shadow_pm(dpp, id, &pm); r < 0) {
+    return r;
+  }
+  if (int r = make_geometry(dpp, pm, &wgeo); r < 0) {
+    return r;
+  }
+  wcs = id;
+  constructed = true;
+  binding = Binding::SHADOW;
+  return 0;
+}
+
+int RadosFSIOObject::follow_own_shadow(const DoutPrefixProvider* dpp)
+{
+  if (!reading || cs == wcs || !constructed) {
+    return 0;
+  }
+  cls_rgw_fsio_rebind_ret ret;
+  int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+    cls_rgw_fsio_rebind_op in;
+    in.caller = h;
+    in.seq = seq + 1;
+    in.from = cs;
+    in.to = wcs;
+    in.readers = 1;
+    op.exec(neorados::cls::rgw_fsio::rebind(in, &ret));
+  });
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_rebind of {} to {}:  {}",
+		  cs.to_str(), wcs.to_str(), cpp_strerror(-r));
+    return 0;			// the reader stays where it was
+  }
+  cs = wcs;
+  reader_on_shadow = true;
+  if (ret.drained) {
+    return drain(dpp, *ret.drained);
+  }
+  return 0;
 }
 
 int RadosFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
@@ -1781,32 +2059,7 @@ int RadosFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
   if (int r = open(dpp, true, writer); r < 0) {
     return r;
   }
-  if (!reading || cs == wcs) {
-    return 0;
-  }
-  /* §3.4, fsio_rebind:  its reader follows its own shadow, so the head
-   * knows which chunk set each open reads */
-  cls_rgw_fsio_rebind_ret ret;
-  int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
-    cls_rgw_fsio_rebind_op in;
-    in.caller = h;
-    in.seq = seq + 1;
-    in.from = cs;
-    in.to = wcs;
-    in.readers = 1;
-    op.exec(neorados::cls::rgw_fsio::rebind(in, &ret));
-  });
-  if (r < 0) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_rebind of {} to {}:  {}",
-		  cs.to_str(), wcs.to_str(), cpp_strerror(-r));
-    return 0;			// the reader stays where it was
-  }
-  cs = wcs;
-  reader_on_shadow = true;
-  if (ret.drained) {
-    return drain(dpp, *ret.drained);
-  }
-  return 0;
+  return follow_own_shadow(dpp);
 }
 
 int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
@@ -1928,7 +2181,6 @@ int RadosFSIOObject::collect_shadow(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::drain(const DoutPrefixProvider* dpp, cls_rgw_fsio_id id)
 {
   Timed timed{*this, Phase::cleanup};	// plan 9g
-  const auto& marker = info.bucket.marker;
   for (;;) {
     cls_rgw_fsio_hdr hdr;
     if (int r = read_header(dpp, &hdr); r < 0) {
@@ -2299,7 +2551,7 @@ int RadosFSIOObject::fgetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
 			       uint32_t flags)
 {
   boost::container::flat_map<std::string, ceph::buffer::list> x;
-  if (writing) {
+  if (writing && constructed) {
     if (int r = attr_clone(dpp, nullptr, nullptr, &x); r < 0) {
       return r;
     }
@@ -2354,6 +2606,11 @@ int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
       return -EINVAL;
     }
   }
+  /* until fsio_setattrs (§3.9) changes them in place, a writer's
+   * attributes are its shadow's */
+  if (int r = ensure_constructed(dpp); r < 0) {
+    return r;
+  }
   std::string oid;
   neorados::IOContext ioc;
   if (int r = attr_clone(dpp, &oid, &ioc, nullptr); r < 0) {
@@ -2384,6 +2641,9 @@ int RadosFSIOObject::fremovexattr(const DoutPrefixProvider* dpp,
   if (fsio_record(name)) {
     return -EINVAL;
   }
+  if (int r = ensure_constructed(dpp); r < 0) {
+    return r;
+  }
   std::string oid;
   neorados::IOContext ioc;
   if (int r = attr_clone(dpp, &oid, &ioc, nullptr); r < 0) {
@@ -2398,7 +2658,6 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
 				     Prepared* p)
 {
   Timed timed{*this, Phase::prepare};	// plan 9g
-  const auto& marker = info.bucket.marker;
   /* 2:  the size from the chunks, final while the shadow is publishing;
    * the attributes and the pseudo-manifest from its attribute clone, the
    * source instance's in a versioned bucket (§4.1) */
@@ -3224,6 +3483,52 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       return p;
     }
     return finished(std::nullopt);
+  }
+  if (!constructed) {
+    /* §4.1:  never constructed, so nothing written:  its leave, and
+     * nothing to publish or discard.  Moved since its open (S1 (a)), it
+     * may be the last writer of a shadow another built:  the leave's
+     * left names it, and it publishes that shadow */
+    cls_rgw_fsio_leave_ret ret;
+    if (int r = leave(dpp, wcs, true, &ret); r < 0 && r != -EINVAL) {
+      return r;
+    }
+    if (!ret.publishing) {
+      return finished(ret.drained);
+    }
+    if (int a = adopt_shadow(dpp, ret.left); a < 0) {
+      return a;
+    }
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (int r = store->load_bucket(dpp, info.bucket, &b, null_yield); r < 0) {
+      return r;
+    }
+    if (!b->get_info().versioning_enabled()) {
+      if (int p = publish(dpp); p < 0) {
+	neorados::WriteOp op;
+	op.exec(neorados::cls::rgw_fsio::publish_release(
+		  cls_rgw_fsio_cs_op{h, wcs}));
+	(void)exec(head_oid, head_ioc, std::move(op));
+	return p;
+      }
+      return finished(ret.drained);
+    }
+    /* §4.2:  a versioned publish needs the claim its leave did not carry:
+     * the shadow released, its writer open restored, then the close as
+     * its own below */
+    if (ret.drained) {
+      if (int d = drain(dpp, *ret.drained); d < 0) {
+	return d;
+      }
+    }
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::publish_release(
+	      cls_rgw_fsio_cs_op{h, wcs}));
+    if (int r = exec(head_oid, head_ioc, std::move(op)); r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish_release of {}:  {}",
+		    wcs.to_str(), cpp_strerror(-r));
+      return r;
+    }
   }
   if (flags & WRITE_FLAG_DISCARD) {
     /* §3.4, §3.5 item 4, 8h:  its publish refused before its leave:  the

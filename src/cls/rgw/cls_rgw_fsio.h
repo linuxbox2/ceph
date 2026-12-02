@@ -69,6 +69,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   W10_RELEASE_ONLY_WITH_LIVE_CLAIM,    // the gateway's versioned release (model)
   W10_RELEASE_ABORTS_CLAIM_FIRST,      // the gateway's versioned release (model)
   W15_CONSTRUCTOR_MAY_ABANDON,         // fsio_leave, a constructing shadow
+  MOVED_WRITER_READS_JOINED,           // fsio_construct, S1 (a)'s moved writers
   W20_RELEASE_CHECKS_PUBLISHER,        // fsio_publish_release
   RESUME_RESOLVES_CLAIM,               // the expirer's resumed versioned finalize (model)
   RESUME_REPLACES_CLAIM,               // fsio_fenced_finalize, a takeover with an intent
@@ -119,6 +120,10 @@ struct cls_rgw_fsio_head {
   std::map<uint64_t, cls_rgw_fsio_opens> opens;  // by incarnation
   bool olh = false;                    // carries RGW_ATTR_OLH_INFO (versioned)
   ceph::buffer::list tags;             // RGW_ATTR_TAGS, opaque;  empty when absent
+  /* the head's lineage tag (§3.5:  user.rgw.lineage_tag, else the tail
+   * tag);  none on a tracking-only head, except a created one's, which
+   * its creating join gives it (§3.1 step 0) */
+  std::optional<std::string> lineage_tag;
 
   /* §2.2:  no ID tag and no OLH info */
   bool tracking_only() const { return exists && id_tag.empty() && !olh; }
@@ -133,7 +138,7 @@ struct cls_rgw_fsio_head {
 			      const cls_rgw_fsio_id& cs);
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(exists, bl);
     encode(id_tag, bl);
     encode(manifest, bl);
@@ -141,10 +146,11 @@ struct cls_rgw_fsio_head {
     encode(opens, bl);
     encode(olh, bl);
     encode(tags, bl);
+    encode(lineage_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(exists, bl);
     decode(id_tag, bl);
     decode(manifest, bl);
@@ -152,6 +158,9 @@ struct cls_rgw_fsio_head {
     decode(opens, bl);
     decode(olh, bl);
     decode(tags, bl);
+    if (struct_v >= 2) {
+      decode(lineage_tag, bl);
+    }
     DECODE_FINISH(bl);
   }
 };
@@ -254,6 +263,40 @@ struct join_out {
 int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	 cls_rgw_fsio_effects& fx);
 
+/* §4.1:  a writer's first data write builds its shadow from the
+ * generation it joined, the chunk set its writer open is bound to:  the
+ * published one (the head cloned, or versioned the instance head by the
+ * gateway), a retired one (a deferred generation's shadow, the gateway
+ * cloning the leaf clone), or a ready current shadow, rebound to.  Lazy
+ * expiry first;  every live writer bound to that chunk set moves with
+ * the caller (S1 (a)).  Sequenced (Z22) */
+struct construct_in {
+  cls_rgw_fsio_handle caller;
+  uint64_t seq = 0;
+  cls_rgw_fsio_id cs;               // the chunk set its writer open is bound to
+  expired_t expired;
+  bool head_data = false;           // as join_in's
+};
+struct construct_out {
+  cls_rgw_fsio_id bound;            // the shadow its writer open is now bound to
+  bool construct = false;           // the caller builds it, then fsio_ready
+  bool already_applied = false;
+  /* a deferred generation's shadow:  the leaf clone f(head, r) the
+   * gateway clones into its attribute clone (F5) */
+  std::optional<cls_rgw_fsio_id> clone_from;
+  cls_rgw_fsio_cs_state state{};
+  bool others = false;
+  uint64_t trunc_epoch = 0;
+  uint64_t size_hint = 0;
+  ceph::real_time mtime_hint;
+  std::optional<cls_rgw_fsio_run> last_run;
+  /* a chunk set the move left with nothing bound:  a tail-keeping
+   * supersede's retired one (§3.6) */
+  std::optional<cls_rgw_fsio_id> drained;
+};
+int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
+	      cls_rgw_fsio_effects& fx);
+
 /* rgw_fsio_extent_max_runs's default (§7) */
 constexpr size_t extent_max_runs = 64;
 
@@ -274,7 +317,8 @@ int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  const cls_rgw_fsio_id& cs,
 	  const std::vector<cls_rgw_fsio_run>& runs,
 	  uint64_t size = 0, ceph::real_time mtime = {},
-	  size_t max_runs = extent_max_runs);
+	  size_t max_runs = extent_max_runs,
+	  std::optional<cls_rgw_fsio_id>* drained = nullptr);
 
 /* a writer reserves a run before creating a chunk in it */
 int extend(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
@@ -327,6 +371,9 @@ struct leave_out {
   uint64_t olh_epoch = 0;           // versioned:  recorded at the transition
   std::string instance;             // versioned:  the version the open read (§2.5)
   std::optional<cls_rgw_fsio_id> drained;
+  /* the chunk set the leave applied to:  the one named, or a writer's
+   * moved since (§3.4, S1 (a)) */
+  cls_rgw_fsio_id left;
 };
 int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,

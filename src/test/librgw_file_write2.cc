@@ -3230,6 +3230,10 @@ TEST(OPEN2, UNLINKED_WRITER_PUBLISHES_AT_CLOSE)
   auto ofw1 = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
   ASSERT_EQ(get<0>(ofw1), 0);
   auto w1 = get<1>(ofw1);
+  /* its first data write builds the shadow (FSIO design §4.1):  the same
+   * bytes, so the content the test follows is unchanged */
+  ASSERT_FALSE(shadow_exists("unlink2"));
+  ASSERT_EQ(get<0>(o2h->write(w1, a4, 0, a4.length())), 0);
   ASSERT_TRUE(shadow_exists("unlink2"));
 
   ASSERT_EQ(rgw_unlink(fs, bucket_fh, "unlink2", RGW_UNLINK_FLAG_NONE), 0);
@@ -3248,6 +3252,46 @@ TEST(OPEN2, UNLINKED_WRITER_PUBLISHES_AT_CLOSE)
   ASSERT_TRUE(s3_exists("unlink2"));
   ASSERT_EQ(s3_contents("unlink2"), a4);
   ASSERT_FALSE(shadow_exists("unlink2"));
+}
+
+TEST(OPEN2, UNLINKED_UNWRITTEN_WRITER_PUBLISHES_NOTHING)
+{
+  /* a write open that never wrote has no shadow (FSIO design §4.1):  after
+   * an unlink it still reads what it opened, and its close publishes
+   * nothing, so the name stays gone */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("unlink3");
+  auto lfr = o2h->lookup("unlink3");
+  ASSERT_EQ(get<0>(lfr), 0);
+
+  std::string a4{"AAAA"};
+
+  auto ofw = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+  ASSERT_EQ(get<0>(ofw), 0);
+  auto w0 = get<1>(ofw);
+  ASSERT_EQ(get<0>(o2h->write(w0, a4, 0, a4.length())), 0);
+  ASSERT_EQ(o2h->close(w0), 0);
+
+  auto ofw1 = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(ofw1), 0);
+  auto w1 = get<1>(ofw1);
+  ASSERT_FALSE(shadow_exists("unlink3"));
+
+  ASSERT_EQ(rgw_unlink(fs, bucket_fh, "unlink3", RGW_UNLINK_FLAG_NONE), 0);
+  ASSERT_FALSE(s3_exists("unlink3"));
+
+  auto rdr = o2h->read(w1, 0, a4.length());
+  ASSERT_EQ(get<0>(rdr), 0);
+  ASSERT_EQ(get<1>(rdr), a4);
+
+  ASSERT_EQ(o2h->close(w1), 0);
+  ASSERT_FALSE(s3_exists("unlink3"));
+  ASSERT_FALSE(shadow_exists("unlink3"));
 }
 
 TEST(OPEN2, UNLINK_WITH_READER_ONLY)
@@ -4511,11 +4555,13 @@ TEST(OPEN2, REOPEN2)
   auto nbw = o2h->write(r1, b4, 0, b4.length());
   ASSERT_EQ(get<0>(nbw), -EBADF);
 
-  /* upgrade in place:  same open, now a writer, and the shadow exists */
+  /* upgrade in place:  same open, now a writer;  its first data write
+   * builds the shadow (FSIO design §4.1) */
   ASSERT_EQ(rgw_reopen2(r1, O_RDWR, RGW_OPEN_FLAG_NONE), 0);
-  ASSERT_TRUE(shadow_exists("reopen1"));
+  ASSERT_FALSE(shadow_exists("reopen1"));
 
   ASSERT_EQ(get<0>(o2h->write(r1, b4, 0, b4.length())), 0);
+  ASSERT_TRUE(shadow_exists("reopen1"));
   auto rdr = o2h->read(r1, 0, b4.length());
   ASSERT_EQ(get<0>(rdr), 0);
   ASSERT_EQ(get<1>(rdr), b4);

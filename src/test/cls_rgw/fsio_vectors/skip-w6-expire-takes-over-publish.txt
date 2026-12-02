@@ -1,0 +1,22 @@
+# W6_EXPIRE_TAKES_OVER_PUBLISH:  the shortest trace the search finds with
+# the check skipped (3,982,084 states over 14 passes, 2026-12-01, after the
+# join/construct split);  its search outgrew the skips tier's time cap,
+# so it is kept as a vector.  A publisher partitioned after its publish
+# hint, its publish landing after the expirer took its hint:  the old
+# content and its leaf clone are never collected.
+# skip: W6_EXPIRE_TAKES_OVER_PUBLISH
+# env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 partition
+gw2 crash
+s3 stop
+expirer grace 2
+expirer hint R1000
+gw1 publish S1.12
+expirer grace 1
+expirer drop-hint 1
+# => leaked:  C0,R1000

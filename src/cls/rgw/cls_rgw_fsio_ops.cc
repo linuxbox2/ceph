@@ -20,6 +20,7 @@ namespace {
 
 static constexpr std::string_view ID_TAG = "user.rgw.idtag";          // RGW_ATTR_ID_TAG
 static constexpr std::string_view TAIL_TAG = "user.rgw.tail_tag";     // RGW_ATTR_TAIL_TAG
+static constexpr std::string_view LINEAGE_TAG = "user.rgw.lineage_tag"; // §3.5
 static constexpr std::string_view MANIFEST = "user.rgw.manifest";     // RGW_ATTR_MANIFEST
 static constexpr std::string_view OLH_INFO = "user.rgw.olh.info";     // RGW_ATTR_OLH_INFO
 static constexpr std::string_view TAGS = "user.rgw.x-amz-tagging";   // RGW_ATTR_TAGS
@@ -95,6 +96,13 @@ int load_head(cls_method_context_t hctx, cls_rgw_fsio_head& h, loaded& l)
     CLS_ERR("ERROR: %s: decoding the FSIO records: %s", __func__, e.what());
     return -EIO;
   }
+  /* §3.5:  the lineage tag is user.rgw.lineage_tag if present, else the
+   * tail tag;  a tracking-only head has none, but a created one */
+  if (auto i = attrs.find(std::string(LINEAGE_TAG)); i != attrs.end()) {
+    h.lineage_tag = i->second.to_str();
+  } else if (!h.tail_tag.empty()) {
+    h.lineage_tag = h.tail_tag;
+  }
   return 0;
 }
 
@@ -115,6 +123,18 @@ int store_head(cls_method_context_t hctx, const loaded& before,
 	       const cls_rgw_fsio_head& h)
 {
   int r = 0;
+  /* a lineage tag a transition gave the head (a create's, §3.1 step 0),
+   * where the tail tag does not already carry it */
+  if (h.lineage_tag && *h.lineage_tag != h.tail_tag) {
+    auto i = before.all.find(std::string(LINEAGE_TAG));
+    if (i == before.all.end() || i->second.to_str() != *h.lineage_tag) {
+      ceph::buffer::list bl;
+      bl.append(*h.lineage_tag);
+      if ((r = cls_cxx_setxattr(hctx, LINEAGE_TAG.data(), &bl)) < 0) {
+	return r;
+      }
+    }
+  }
   if (h.hdr) {
     ceph::buffer::list bl;
     encode(*h.hdr, bl);
@@ -433,6 +453,45 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
+		       ceph::buffer::list* out)
+{
+  cls_rgw_fsio_construct_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_construct_ret ret;
+  int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
+    fsio::construct_in cin{op.caller, op.seq, op.cs, op.expired};
+    uint64_t size = 0;
+    if (h.exists && cls_cxx_stat(hctx, &size, nullptr) == 0) {
+      cin.head_data = size > 0;
+    }
+    fsio::construct_out cout;
+    int r = fsio::construct(h, cin, cout, fx);
+    ret.bound = cout.bound;
+    ret.construct = cout.construct;
+    ret.already_applied = cout.already_applied;
+    ret.clone_from = cout.clone_from;
+    ret.state = static_cast<uint8_t>(cout.state);
+    ret.others = cout.others;
+    ret.trunc_epoch = cout.trunc_epoch;
+    ret.size_hint = cout.size_hint;
+    ret.mtime_hint = cout.mtime_hint;
+    ret.last_run = cout.last_run;
+    ret.drained = cout.drained;
+    return r;
+  });
+  if (r < 0) {
+    return r;
+  }
+  encode(ret, *out);
+  return 0;
+}
+
 int rgw_fsio_ready(cls_method_context_t hctx, ceph::buffer::list* in,
 	       ceph::buffer::list* out)
 {
@@ -443,9 +502,16 @@ int rgw_fsio_ready(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
-  return on_head(hctx, {}, [&](auto& h, auto&) {
-    return fsio::ready(h, op.caller, op.cs, op.runs, op.size, op.mtime);
+  cls_rgw_fsio_ready_ret ret;
+  int r = on_head(hctx, {}, [&](auto& h, auto&) {
+    return fsio::ready(h, op.caller, op.cs, op.runs, op.size, op.mtime,
+		       fsio::extent_max_runs, &ret.drained);
   });
+  if (r < 0) {
+    return r;
+  }
+  encode(ret, *out);
+  return 0;
 }
 
 int rgw_fsio_hint(cls_method_context_t hctx, ceph::buffer::list* in,
@@ -568,6 +634,7 @@ int rgw_fsio_leave(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.olh_epoch = lout.olh_epoch;
     ret.instance = lout.instance;
     ret.drained = lout.drained;
+    ret.left = lout.left;
     return r;
   });
   if (r < 0) {
@@ -1115,7 +1182,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[22];
+  static cls_method_handle_t h[23];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1140,4 +1207,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_truncate, rgw_fsio_truncate, &h[20]);
   cls.register_cxx_method(fsio_writer_identity, rgw_fsio_writer_identity,
 			  &h[21]);
+  cls.register_cxx_method(fsio_construct, rgw_fsio_construct, &h[22]);
 }

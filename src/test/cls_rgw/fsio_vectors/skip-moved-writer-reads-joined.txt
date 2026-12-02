@@ -1,0 +1,18 @@
+# MOVED_WRITER_READS_JOINED:  the sample tier's walk (sample-w+w-sizes,
+# walk 219 of seed 9, 2026-12-01) that found the defect:  gw1, moved into
+# gw1.2's shadow before its first write and not told, still reads C0;  an
+# S3 DELETE then collects C0 under it.  With the move's reader count the
+# trace stops at "gc C0".
+# skip: MOVED_WRITER_READS_JOINED
+# env: FSIO_MODEL_ROLES=w+w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_SIZES=1
+gw1 open-write
+gw1.2 open-write
+gw1.2 construct C0
+s3 delete-read
+s3 delete
+gw1.2 resend fsio_construct
+gw1 construct C0
+gw1.2 ready S1.13
+gw1.2 truncate S1.13
+gc C0
+# => gw1's open reads C0, collected

@@ -126,6 +126,43 @@ void attrs_join(attr_state& s, const cls_rgw_fsio_id& cs)
   }
 }
 
+void attrs_construct(attr_state& s, const cls_rgw_fsio_id& from,
+		     const cls_rgw_fsio_id& to, attrs_built built)
+{
+  if (from == to) {
+    return;
+  }
+  auto i = s.sessions.find(from);
+  const bool had = i != s.sessions.end();
+  cls_rgw_fsio_session_attrs sa;
+  if (had) {
+    sa = i->second;
+    s.sessions.erase(i);
+  }
+  const auto old = sa.parent_lineage_tag;
+  if (s.sessions.count(to)) {
+    /* joined:  the session there is its */
+    if (old && !needed(s, *old)) {
+      s.replaced.erase(*old);
+    }
+    return;
+  }
+  if (built != attrs_built::deferred || !had) {
+    sa.parent_lineage_tag = s.lineage_tag;
+  }
+  const auto& now = sa.parent_lineage_tag;
+  if (built == attrs_built::head_rekey && old && now && *old != *now) {
+    if (auto r = s.replaced.find(*old);
+	r != s.replaced.end() && !s.replaced.count(*now)) {
+      s.replaced[*now] = r->second;
+    }
+  }
+  s.sessions[to] = sa;
+  if (old && old != now && !needed(s, *old)) {
+    s.replaced.erase(*old);
+  }
+}
+
 void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
 		      bool privileged, ceph::real_time now)
 {

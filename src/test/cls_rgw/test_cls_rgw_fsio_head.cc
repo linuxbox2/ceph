@@ -111,6 +111,37 @@ protected:
     cls_rgw_fsio_join_ret ret;
     EXPECT_EQ(0, call(head, cls::rgw::method::fsio_join, op, &ret,
 		      caller == GW2 ? &ioctx2 : nullptr));
+    /* §4.1:  a writer bound to no shadow constructs at its first data
+     * write, sequence number seq + 1;  the reply as the join's was */
+    const auto st = static_cast<cls_rgw_fsio_cs_state>(ret.state);
+    if (writer && st != cls_rgw_fsio_cs_state::CONSTRUCTING &&
+	st != cls_rgw_fsio_cs_state::READY &&
+	st != cls_rgw_fsio_cs_state::PUBLISHING) {
+      const auto c = construct(head, seq + 1, ret.bound, caller);
+      ret.bound = c.bound;
+      ret.construct = c.construct;
+      ret.state = c.state;
+      ret.others = c.others;
+      ret.trunc_epoch = c.trunc_epoch;
+      ret.size_hint = c.size_hint;
+      ret.mtime_hint = c.mtime_hint;
+      ret.last_run = c.last_run;
+    }
+    return ret;
+  }
+
+  /* §4.1:  fsio_construct on the chunk set a writer is bound to */
+  cls_rgw_fsio_construct_ret construct(const std::string& head, uint64_t seq,
+				       const cls_rgw_fsio_id& cs,
+				       cls_rgw_fsio_handle caller = GW1) {
+    cls_rgw_fsio_construct_op op;
+    op.caller = caller;
+    op.seq = seq;
+    op.cs = cs;
+    op.marker = MARKER;
+    cls_rgw_fsio_construct_ret ret;
+    EXPECT_EQ(0, call(head, cls::rgw::method::fsio_construct, op, &ret,
+		      caller == GW2 ? &ioctx2 : nullptr));
     return ret;
   }
 
@@ -147,7 +178,7 @@ protected:
   /* GW1's write open on head, its shadow readied and its last leave
    * made:  the shadow publishing */
   cls_rgw_fsio_id write_and_close(const std::string& head) {
-    const auto j = join(head, 11, true);
+    const auto j = join(head, 11, true);	// constructs as 12
     EXPECT_TRUE(j.construct);
     cls_rgw_fsio_runs_op rop;
     rop.caller = GW1;
@@ -157,7 +188,7 @@ protected:
 		      (cls_rgw_fsio_flags_ret*)nullptr));
     cls_rgw_fsio_leave_op lop;
     lop.caller = GW1;
-    lop.seq = 12;
+    lop.seq = 13;
     lop.cs = j.bound;
     lop.writer = true;
     cls_rgw_fsio_leave_ret lret;
@@ -530,7 +561,7 @@ TEST_F(FsioHead, VersionedPublish)
   }
   /* GW1 joins on the OLH head as writer, the OLH naming i1;  its shadow
    * readied, it gives up its write open with the intent for i2 */
-  const auto j = join(head, 11, true, GW1, "i1");
+  const auto j = join(head, 11, true, GW1, "i1");	// constructs as 12
   ASSERT_TRUE(j.construct);
   cls_rgw_fsio_runs_op rop;
   rop.caller = GW1;
@@ -540,7 +571,7 @@ TEST_F(FsioHead, VersionedPublish)
 		    (cls_rgw_fsio_flags_ret*)nullptr));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
-  lop.seq = 12;
+  lop.seq = 13;
   lop.cs = j.bound;
   lop.writer = true;
   lop.intent = cls_rgw_fsio_intent{"i2", "tok", 5};
@@ -855,7 +886,7 @@ TEST_F(FsioHead, HandoffAndTakeUncompleted)
 		    cls_rgw_fsio_cs_op{GW1, s}, (cls_rgw_fsio_flags_ret*)nullptr));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
-  lop.seq = 13;
+  lop.seq = 14;
   lop.cs = s;
   lop.writer = true;
   lop.handoff = true;
@@ -904,7 +935,7 @@ TEST_F(FsioHead, ReleasedThenDiscarded)
 		    cls_rgw_fsio_cs_op{GW1, s}, (cls_rgw_fsio_flags_ret*)nullptr));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
-  lop.seq = 13;
+  lop.seq = 14;
   lop.cs = s;
   lop.writer = true;
   lop.discard = true;
@@ -963,7 +994,9 @@ TEST_F(FsioHead, PublishingRecordNamesTheIdentity)
   op.identity = "alice";
   cls_rgw_fsio_join_ret j;
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_join, op, &j));
-  ASSERT_TRUE(j.construct);
+  const auto c = construct(head, 22, j.bound);	// §4.1
+  ASSERT_TRUE(c.construct);
+  j.bound = c.bound;
   cls_rgw_fsio_runs_op rop;
   rop.caller = GW1;
   rop.cs = j.bound;
@@ -978,7 +1011,7 @@ TEST_F(FsioHead, PublishingRecordNamesTheIdentity)
 		    (cls_rgw_fsio_flags_ret*)nullptr));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
-  lop.seq = 22;
+  lop.seq = 23;
   lop.cs = j.bound;
   lop.writer = true;
   cls_rgw_fsio_leave_ret lret;
@@ -1060,10 +1093,10 @@ TEST_F(FsioHead, LeaveCarriesTheSizeReport)
   {
     std::string key;
     const auto head = make_head(key);
-    const auto w = join(head, 41, true);
+    const auto w = join(head, 41, true);	// constructs as 42
     ready(head, w.bound);
     cls_rgw_fsio_leave_ret ret;
-    ASSERT_EQ(0, leave(head, w.bound, 42,
+    ASSERT_EQ(0, leave(head, w.bound, 43,
 		       cls_rgw_fsio_size_report{0, 77,
 			 ceph::real_time(std::chrono::seconds(11))}, &ret));
     EXPECT_FALSE(ret.stale);
@@ -1076,24 +1109,24 @@ TEST_F(FsioHead, LeaveCarriesTheSizeReport)
   {
     std::string key;
     const auto head = make_head(key);
-    const auto w = join(head, 51, true);
+    const auto w = join(head, 51, true);	// constructs as 52
     ready(head, w.bound);
     cls_rgw_fsio_truncate_op top;
     top.caller = GW1;
-    top.seq = 52;
+    top.seq = 53;
     top.cs = w.bound;
     top.size = 5;
     cls_rgw_fsio_truncate_ret tret;
     ASSERT_EQ(0, call(head, cls::rgw::method::fsio_truncate, top, &tret));
     const auto before = hdr_of(head).second;
     cls_rgw_fsio_leave_ret ret;
-    ASSERT_EQ(0, leave(head, w.bound, 53,
+    ASSERT_EQ(0, leave(head, w.bound, 54,
 		       cls_rgw_fsio_size_report{0, 77, {}}, &ret));
     EXPECT_TRUE(ret.stale);
     EXPECT_FALSE(ret.publishing);
     EXPECT_EQ(before, hdr_of(head).second) << "a stale leave changed the header";
     cls_rgw_fsio_leave_ret again;
-    ASSERT_EQ(0, leave(head, w.bound, 53, std::nullopt, &again));
+    ASSERT_EQ(0, leave(head, w.bound, 54, std::nullopt, &again));
     EXPECT_FALSE(again.already_applied) << "the stale leave took its number";
     EXPECT_TRUE(again.publishing);
   }

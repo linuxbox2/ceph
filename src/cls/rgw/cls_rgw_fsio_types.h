@@ -29,7 +29,6 @@
 #define CLS_RGW_ERR_FSIO_BUSY     2310 // also in rgw_common.h, don't change!
 #define CLS_RGW_ERR_FSIO_CONFLICT 2311 // also in rgw_common.h, don't change!
 
-
 /* chunk indexes, inclusive (§2.7, Z11) */
 struct cls_rgw_fsio_run {
   uint64_t first = 0;
@@ -52,51 +51,6 @@ struct cls_rgw_fsio_run {
   static std::list<cls_rgw_fsio_run> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_run)
-
-struct cls_rgw_fsio_shadow {
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
-  uint64_t trunc_epoch = 0;
-  std::optional<uint64_t> trunc_low;
-  /* reserved runs:  sorted, disjoint, merged when they touch, at most
-   * rgw_fsio_extent_max_runs (§3.7, Z11) */
-  std::vector<cls_rgw_fsio_run> extent;
-  /* versioned:  the version it was built from, beside which its clones
-   * are placed, for any handle that drains it (§2.2, 8h) */
-  std::string base;
-
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 2, bl);
-    encode(size_hint, bl);
-    encode(mtime_hint, bl);
-    encode(trunc_epoch, bl);
-    encode(trunc_low, bl);
-    encode(extent, bl);
-    encode(base, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
-    decode(size_hint, bl);
-    decode(mtime_hint, bl);
-    decode(trunc_epoch, bl);
-    decode(trunc_low, bl);
-    if (struct_v >= 2) {
-      decode(extent, bl);
-    } else {
-      uint64_t highest;                 // version 1:  one highest index
-      decode(highest, bl);
-      extent = {{0, highest}};
-    }
-    if (struct_v >= 3) {
-      decode(base, bl);
-    }
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const;
-  static std::list<cls_rgw_fsio_shadow> generate_test_instances();
-};
-WRITE_CLASS_ENCODER(cls_rgw_fsio_shadow)
 
 /* who holds FSIO state:  one SAL FSIOObject;  liveness is its
  * incarnation's (design §2.7, Z4) */
@@ -122,6 +76,69 @@ struct cls_rgw_fsio_handle {
   static std::list<cls_rgw_fsio_handle> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_handle)
+
+struct cls_rgw_fsio_shadow {
+  uint64_t size_hint = 0;
+  ceph::real_time mtime_hint;
+  uint64_t trunc_epoch = 0;
+  std::optional<uint64_t> trunc_low;
+  /* reserved runs:  sorted, disjoint, merged when they touch, at most
+   * rgw_fsio_extent_max_runs (§3.7, Z11) */
+  std::vector<cls_rgw_fsio_run> extent;
+  /* versioned:  the version it was built from, beside which its clones
+   * are placed, for any handle that drains it (§2.2, 8h) */
+  std::string base;
+  /* §4.1:  a deferred generation's shadow:  the retired chunk set with
+   * the parent object's content */
+  std::optional<cls_rgw_fsio_id> parent;
+  /* §4.1, mechanism E:  the parent object's lineage tag, set by
+   * fsio_construct:  the head's, or the retired chunk-set entry's;  for a
+   * new file the created head's */
+  std::optional<std::string> parent_lineage_tag;
+  /* §3.8, A29:  the handle whose fsio_construct (a create's fsio_join)
+   * drew it:  its death alone justifies an abandon */
+  cls_rgw_fsio_handle constructor;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(4, 2, bl);
+    encode(size_hint, bl);
+    encode(mtime_hint, bl);
+    encode(trunc_epoch, bl);
+    encode(trunc_low, bl);
+    encode(extent, bl);
+    encode(base, bl);
+    encode(parent, bl);
+    encode(parent_lineage_tag, bl);
+    encode(constructor, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(4, bl);
+    decode(size_hint, bl);
+    decode(mtime_hint, bl);
+    decode(trunc_epoch, bl);
+    decode(trunc_low, bl);
+    if (struct_v >= 2) {
+      decode(extent, bl);
+    } else {
+      uint64_t highest;                 // version 1:  one highest index
+      decode(highest, bl);
+      extent = {{0, highest}};
+    }
+    if (struct_v >= 3) {
+      decode(base, bl);
+    }
+    if (struct_v >= 4) {
+      decode(parent, bl);
+      decode(parent_lineage_tag, bl);
+      decode(constructor, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_shadow> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_shadow)
 
 struct cls_rgw_fsio_publishing {
   cls_rgw_fsio_handle publisher;  // a writer, or a fenced finalize's finalizer
@@ -182,6 +199,9 @@ struct cls_rgw_fsio_chunk_set {
   /* §2.2, §4.2:  a hand-off left the last writer's publish uncompleted,
    * nobody holding it:  that writer's identity (8j) */
   std::optional<std::string> uncompleted_publish;
+  /* §4.1:  retired, the lineage tag the head carried, a deferred
+   * generation's shadow's parent lineage tag */
+  std::optional<std::string> lineage_tag;
 
   bool is_shadow() const {
     return state == cls_rgw_fsio_cs_state::CONSTRUCTING ||
@@ -190,7 +210,7 @@ struct cls_rgw_fsio_chunk_set {
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(id, bl);
     encode(static_cast<uint8_t>(state), bl);
     encode(static_cast<uint8_t>(manifest_at), bl);
@@ -202,10 +222,11 @@ struct cls_rgw_fsio_chunk_set {
     encode(shares_tail, bl);
     encode(after, bl);
     encode(uncompleted_publish, bl);
+    encode(lineage_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(id, bl);
     uint8_t v;
     decode(v, bl);
@@ -220,6 +241,9 @@ struct cls_rgw_fsio_chunk_set {
     decode(shares_tail, bl);
     decode(after, bl);
     decode(uncompleted_publish, bl);
+    if (struct_v >= 2) {
+      decode(lineage_tag, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -259,6 +283,9 @@ struct cls_rgw_fsio_hdr {
   /* §3.1 step 0, Z24:  a writer's create made the head, which no publish
    * or S3 PUT has yet made an S3 object */
   bool created = false;
+  /* §3.8:  the writers an abandon removed, their generation gone:  each
+   * one's close ends its last sequence number */
+  std::set<cls_rgw_fsio_handle> released;
 
   cls_rgw_fsio_id draw() { return cls_rgw_fsio_id{next_counter++, nonce}; }
   cls_rgw_fsio_chunk_set* find(const cls_rgw_fsio_id& id);
@@ -266,11 +293,12 @@ struct cls_rgw_fsio_hdr {
   /* the fenced finalize whose from or to is cs */
   cls_rgw_fsio_fenced_finalize* find_finalize(const cls_rgw_fsio_id& cs);
   bool empty() const {
-    return chunk_sets.empty() && fenced_finalizes.empty() && !rename_hold;
+    return chunk_sets.empty() && fenced_finalizes.empty() && !rename_hold &&
+      released.empty();
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(nonce, bl);
     encode(next_counter, bl);
     encode(cur_shadow, bl);
@@ -279,10 +307,11 @@ struct cls_rgw_fsio_hdr {
     encode(fenced_finalizes, bl);
     encode(rename_hold, bl);
     encode(created, bl);
+    encode(released, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(nonce, bl);
     decode(next_counter, bl);
     decode(cur_shadow, bl);
@@ -291,6 +320,9 @@ struct cls_rgw_fsio_hdr {
     decode(fenced_finalizes, bl);
     decode(rename_hold, bl);
     decode(created, bl);
+    if (struct_v >= 2) {
+      decode(released, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -329,17 +361,25 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_counts)
 struct cls_rgw_fsio_handle_opens {
   uint64_t last_seq = 0;       // the newest sequenced call applied (Z22)
   std::map<cls_rgw_fsio_id, cls_rgw_fsio_counts> chunk_sets;
+  /* §4.1, S1 (a):  moved by another writer's construction before its own
+   * first write, the chunk set it joined, on which it holds one reader
+   * count until its next sequenced call:  its gateway still reads there */
+  std::optional<cls_rgw_fsio_id> moved_from;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(last_seq, bl);
     encode(chunk_sets, bl);
+    encode(moved_from, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(last_seq, bl);
     decode(chunk_sets, bl);
+    if (struct_v >= 2) {
+      decode(moved_from, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

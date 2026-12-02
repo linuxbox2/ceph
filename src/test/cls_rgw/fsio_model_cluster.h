@@ -29,6 +29,7 @@ namespace fsio_cluster {
 /* the RGW and FSIO attribute names, as RGW and §2.7 give them */
 constexpr std::string_view ID_TAG = "user.rgw.idtag";
 constexpr std::string_view TAIL_TAG = "user.rgw.tail_tag";
+constexpr std::string_view LINEAGE_TAG = "user.rgw.lineage_tag";
 constexpr std::string_view MANIFEST = "user.rgw.manifest";
 constexpr std::string_view OLH_INFO = "user.rgw.olh.info";
 constexpr std::string_view OLH_PREFIX = "user.rgw.olh.";
@@ -105,6 +106,10 @@ inline Obj head_obj(const cls_rgw_fsio_head& h)
   if (o.exists) {
     if (h.tags.length()) {
       o.attrs[std::string(TAGS)] = h.tags;
+    }
+    /* §3.5:  a lineage tag the tail tag does not carry (a create's) */
+    if (h.lineage_tag && *h.lineage_tag != h.tail_tag) {
+      o.attrs[std::string(LINEAGE_TAG)] = str_bl(*h.lineage_tag);
     }
     o.attrs.merge(records_of(h));
   }

@@ -69,6 +69,18 @@ cls_rgw_fsio_join_op join_op(uint64_t seq, bool writer,
   return op;
 }
 
+/* §4.1:  a writer's first data write, on the chunk set its join bound */
+cls_rgw_fsio_construct_op construct_op(uint64_t seq, const cls_rgw_fsio_id& cs,
+                                       std::string marker = MARKER)
+{
+  cls_rgw_fsio_construct_op op;
+  op.caller = GW1;
+  op.seq = seq;
+  op.cs = cs;
+  op.marker = std::move(marker);
+  return op;
+}
+
 const std::string HDR = "user.rgw.fsio.hdr";
 std::string M1;                      // GW1's FSIO-open record
 
@@ -160,10 +172,15 @@ CORO_TEST_F(NeoRadosClsRgwFsio, WriterJoinClonesTheHead, FsioTest) {
   co_await execute(head, make_head());
   cls_rgw_fsio_join_ret jret;
   co_await execute(head, WriteOp{}.exec(f::join(join_op(1, true), &jret)));
-  EXPECT_TRUE(jret.construct);
-  if (!jret.construct) {
+  EXPECT_FALSE(jret.construct);             // §4.1:  at the first data write
+  cls_rgw_fsio_construct_ret cret;
+  co_await execute(head, WriteOp{}.exec(
+                     f::construct(construct_op(2, jret.bound), &cret)));
+  EXPECT_TRUE(cret.construct);
+  if (!cret.construct) {
     co_return;
   }
+  jret.bound = cret.bound;
   /* §2.7, E2:  <marker>~fsio_d<id>_<key part>, after every head:  the
    * head holds data, an inline head segment, so its clone is that
    * segment's data chunk */
@@ -192,10 +209,15 @@ CORO_TEST_F(NeoRadosClsRgwFsio, WriterJoinClonesAnAttributesOnlyHead, FsioTest) 
   co_await execute(head, make_head(false));
   cls_rgw_fsio_join_ret jret;
   co_await execute(head, WriteOp{}.exec(f::join(join_op(1, true), &jret)));
-  EXPECT_TRUE(jret.construct);
-  if (!jret.construct) {
+  EXPECT_FALSE(jret.construct);             // §4.1:  at the first data write
+  cls_rgw_fsio_construct_ret cret;
+  co_await execute(head, WriteOp{}.exec(
+                     f::construct(construct_op(2, jret.bound), &cret)));
+  EXPECT_TRUE(cret.construct);
+  if (!cret.construct) {
     co_return;
   }
+  jret.bound = cret.bound;
   const auto clone = fmt::format("{}~fsio_a{}_{}", MARKER, jret.bound.to_str(),
                                  oid);
   auto ioc = pool();
@@ -212,13 +234,20 @@ CORO_TEST_F(NeoRadosClsRgwFsio, WriterJoinClonesAnAttributesOnlyHead, FsioTest) 
 CORO_TEST_F(NeoRadosClsRgwFsio, WrongMarkerIsEinval, FsioTest) {
   const auto head = head_of(oid);
   co_await execute(head, make_head());
+  cls_rgw_fsio_join_ret jret;
+  co_await execute(head, WriteOp{}.exec(f::join(join_op(1, true), &jret)));
+  ceph::buffer::list before;
+  co_await execute(head, ReadOp{}.get_xattr(HDR, &before));
+  /* §4.1:  the head's clone is fsio_construct's, which names it by the
+   * marker */
   co_await expect_error_code(
-    execute(head, WriteOp{}.exec(f::join(join_op(1, true, "other.1.1")))),
+    execute(head, WriteOp{}.exec(
+              f::construct(construct_op(2, jret.bound, "other.1.1")))),
     sys::errc::invalid_argument);
   /* the op failed whole:  nothing written */
   ceph::buffer::list v;
-  co_await expect_error_code(execute(head, ReadOp{}.get_xattr(HDR, &v)),
-                             sys::errc::no_message_available);
+  co_await execute(head, ReadOp{}.get_xattr(HDR, &v));
+  EXPECT_TRUE(v.contents_equal(before));
   co_return;
 }
 
@@ -424,10 +453,15 @@ CORO_TEST_F(NeoRadosClsRgwFsio, HintAndTruncate, FsioTest) {
   co_await execute(head, make_head());
   cls_rgw_fsio_join_ret jret;
   co_await execute(head, WriteOp{}.exec(f::join(join_op(1, true), &jret)));
-  EXPECT_TRUE(jret.construct);
-  if (!jret.construct) {
+  EXPECT_FALSE(jret.construct);             // §4.1:  at the first data write
+  cls_rgw_fsio_construct_ret cret;
+  co_await execute(head, WriteOp{}.exec(
+                     f::construct(construct_op(2, jret.bound), &cret)));
+  EXPECT_TRUE(cret.construct);
+  if (!cret.construct) {
     co_return;
   }
+  jret.bound = cret.bound;
   cls_rgw_fsio_runs_op rop;
   rop.caller = GW1;
   rop.cs = jret.bound;
@@ -448,7 +482,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, HintAndTruncate, FsioTest) {
 
   cls_rgw_fsio_truncate_op top;
   top.caller = GW1;
-  top.seq = 2;                   // a counted call, after the join's 1
+  top.seq = 3;                   // a counted call, after the construct's 2
   top.cs = jret.bound;
   top.size = 40;
   top.mtime = ceph::real_time(std::chrono::seconds(7));
@@ -493,10 +527,15 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyAndReleaseRepeat, FsioTest) {
   co_await execute(head, make_head());
   cls_rgw_fsio_join_ret jret;
   co_await execute(head, WriteOp{}.exec(f::join(join_op(1, true), &jret)));
-  EXPECT_TRUE(jret.construct);
-  if (!jret.construct) {
+  EXPECT_FALSE(jret.construct);             // §4.1:  at the first data write
+  cls_rgw_fsio_construct_ret cret;
+  co_await execute(head, WriteOp{}.exec(
+                     f::construct(construct_op(2, jret.bound), &cret)));
+  EXPECT_TRUE(cret.construct);
+  if (!cret.construct) {
     co_return;
   }
+  jret.bound = cret.bound;
   cls_rgw_fsio_runs_op rop;
   rop.caller = GW1;
   rop.cs = jret.bound;
@@ -508,7 +547,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyAndReleaseRepeat, FsioTest) {
 
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
-  lop.seq = 2;
+  lop.seq = 3;
   lop.cs = jret.bound;
   lop.writer = true;
   cls_rgw_fsio_leave_ret lret;

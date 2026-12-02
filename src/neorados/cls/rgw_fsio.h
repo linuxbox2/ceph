@@ -69,9 +69,23 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_join, in, ret, ec);
 }
 
+[[nodiscard]] inline auto construct(const cls_rgw_fsio_construct_op& in,
+                                    cls_rgw_fsio_construct_ret* ret = nullptr,
+                                    boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_construct, in, ret, ec);
+}
+
 [[nodiscard]] inline auto ready(const cls_rgw_fsio_runs_op& in)
 {
   return detail::call(m::fsio_ready, in);
+}
+
+[[nodiscard]] inline auto ready(const cls_rgw_fsio_runs_op& in,
+                                cls_rgw_fsio_ready_ret* ret,
+                                boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_ready, in, ret, ec);
 }
 
 [[nodiscard]] inline auto extend(const cls_rgw_fsio_runs_op& in)

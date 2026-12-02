@@ -309,6 +309,11 @@ protected:
     const std::unique_ptr<rgw::sal::Object::FSIOObject>& fh) {
     return static_cast<rgw::sal::RadosFSIOObject*>(fh.get());
   }
+  /* §4.1:  a writer's shadow is built at its first data write;  this is
+   * that write's construction alone, the content left as it is */
+  void construct(const std::unique_ptr<rgw::sal::Object::FSIOObject>& fh) {
+    ASSERT_EQ(0, rados_fsio(fh)->ensure_constructed(env->dpp.get()));
+  }
   /* bytes whose value depends on their offset and the seed, so a read from
    * the wrong place or the wrong content shows */
   static std::string pattern(uint64_t size, int seed) {
@@ -665,9 +670,10 @@ TEST_F(FSIORados, ReaderBindsPublished)
   EXPECT_EQ(std::string(9 << 20, 'r'), back);
 }
 
-/* the driver's step 3, element 2:  a writer's open constructs a shadow
- * (FSIO design §3.1 step 7, §4.1):  the join clones the head, the gateway
- * every tail chunk, and fsio_ready makes it ready */
+/* the driver's step 3, element 2:  a writer's open binds to the published
+ * chunk set, and its first data write constructs a shadow (FSIO design
+ * §3.1 step 7, §4.1):  fsio_construct clones the head, the gateway every
+ * tail chunk, and fsio_ready makes it ready */
 TEST_F(FSIORados, WriterConstructsShadow)
 {
   const std::string data(9 << 20, 'w');
@@ -678,8 +684,20 @@ TEST_F(FSIORados, WriterConstructsShadow)
   auto fh = open("obj", true);
   ASSERT_TRUE(fh);
   auto* hdl = rados_fsio(fh);
-  const auto id = hdl->writing_to();
   const auto h = hdl->handle();
+  {
+    auto rec = records_of(head, h.incarnation);
+    ASSERT_TRUE(rec.hdr);
+    EXPECT_FALSE(rec.hdr->cur_shadow);
+    const auto* p = entry_of(*rec.hdr, hdl->writing_to());
+    ASSERT_NE(nullptr, p);
+    EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, p->state);
+    ASSERT_TRUE(rec.opens);
+    EXPECT_EQ(1u, rec.opens->handles.at(h.handle).chunk_sets.at(
+		    hdl->writing_to()).writers);
+  }
+  construct(fh);
+  const auto id = hdl->writing_to();
 
   auto rec = records_of(head, h.incarnation);
   ASSERT_TRUE(rec.hdr);
@@ -718,10 +736,13 @@ TEST_F(FSIORados, SecondWriterJoinsTheShadow)
   auto fh2 = open("obj", true);
   ASSERT_TRUE(fh1);
   ASSERT_TRUE(fh2);
+  construct(fh1);
+  construct(fh2);
   const auto id = rados_fsio(fh1)->writing_to();
   EXPECT_EQ(id, rados_fsio(fh2)->writing_to());
   auto rec = records_of(head, rados_fsio(fh1)->handle().incarnation);
   ASSERT_TRUE(rec.hdr);
+  ASSERT_TRUE(rec.hdr->cur_shadow);
   EXPECT_EQ(id, *rec.hdr->cur_shadow);
   int shadows = 0;
   for (const auto& x : rec.hdr->chunk_sets) {
@@ -735,16 +756,18 @@ TEST_F(FSIORados, SecondWriterJoinsTheShadow)
   ASSERT_EQ(0, fh1->close(env->dpp.get(), 0));
 }
 
-/* a writer's join after an S3 PUT builds its shadow from the new content
- * (§3.1, the compound op's ID-tag guard) */
+/* a writer's construct after an S3 PUT builds its shadow from the new
+ * content (§3.1, §4.1, the compound op's guard) */
 TEST_F(FSIORados, GuardRetriesAfterAPut)
 {
   ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
   auto fh1 = open("obj", true);
   ASSERT_TRUE(fh1);
+  construct(fh1);
   ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
   auto fh2 = open("obj", true);
   ASSERT_TRUE(fh2);
+  construct(fh2);
   const auto id = rados_fsio(fh2)->writing_to();
   EXPECT_NE(rados_fsio(fh1)->writing_to(), id);
   for (const auto& c : chunks_of("obj")) {
@@ -832,6 +855,7 @@ TEST_F(FSIORados, WriterReadsTheShadow)
   ASSERT_EQ(0, put("obj", a));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
+  construct(w);
   EXPECT_EQ("same", diff(read(w, 0, 9 * MiB), a, a));
   const auto id = rados_fsio(w)->writing_to();
   const auto chunks = chunks_of("obj");
@@ -852,6 +876,7 @@ TEST_F(FSIORados, MissingShadowChunkReadsAsZeros)
   ASSERT_EQ(0, put("obj", a));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
+  construct(w);
   const auto chunks = chunks_of("obj");
   ASSERT_GE(chunks.size(), 2u);
   remove_raw(clone_of(chunks[1], rados_fsio(w)->writing_to()));
@@ -952,6 +977,7 @@ TEST_F(FSIORados, WriteToAFencedChunkFails)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
+  construct(w);
   const auto chunks = chunks_of("obj");
   ASSERT_GE(chunks.size(), 3u);
   const auto c1 = clone_of(chunks[1], rados_fsio(w)->writing_to());
@@ -979,6 +1005,8 @@ TEST_F(FSIORados, HintMergesByMax)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w1 = open("obj", true), w2 = open("obj", true);
   ASSERT_TRUE(w1 && w2);
+  construct(w1);
+  construct(w2);
   const auto id = rados_fsio(w1)->writing_to();
   ASSERT_EQ(id, rados_fsio(w2)->writing_to());
   ASSERT_EQ(0, write(w1, 20 * MiB - 1, {"a"}));
@@ -999,8 +1027,9 @@ TEST_F(FSIORados, StaleHintRebasesFromTheChunk)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
+  construct(w);
   ASSERT_EQ(0, write(w, 10 * MiB, {"x"}));	// chunk 2, [8, 12) MiB
+  const auto id = rados_fsio(w)->writing_to();
   /* another handle's ftruncate() to 9.5 MiB:  the chunk first, then
    * fsio_truncate (§3.3) */
   const auto head = head_of("obj");
@@ -1150,6 +1179,7 @@ TEST_F(FSIORados, WriteSpanningChunksReportsItsPrefix)
   ASSERT_EQ(0, put("obj", pattern(16 * MiB, 1)));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
+  construct(w);
   const auto third = rados_fsio(w)->shadow_chunk(8 * MiB);
   {
     auto ioc = ioc_of(third.pool);
@@ -1314,6 +1344,7 @@ TEST_F(FSIORados, TruncateToZeroKeepsTheHeadClone)
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   auto* hdl = rados_fsio(w);
+  construct(w);
   const auto c0 = hdl->shadow_chunk(0), c1 = hdl->shadow_chunk(4 * MiB);
   ASSERT_EQ(0, w->ftruncate(env->dpp.get(), 0, 0));
   auto b0 = bytes_of(c0);
@@ -1338,6 +1369,7 @@ TEST_F(FSIORados, TruncateOfAFencedChunkFails)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
+  construct(w);
   const auto c2 = rados_fsio(w)->shadow_chunk(8 * MiB);
   {
     auto ioc = ioc_of(c2.pool);
@@ -1364,6 +1396,7 @@ TEST_F(FSIORados, TruncateHeardTwiceRebases)
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   auto* hdl = rados_fsio(w);
+  construct(w);
   const auto id = hdl->writing_to();
   hdl->send_sequenced_twice(true);
   ASSERT_EQ(0, w->ftruncate(env->dpp.get(), 5 * MiB, 0));
@@ -1501,7 +1534,8 @@ protected:
     }
   }
   /* §3.4, W15:  a published stripe removed, so construction's clone of
-   * it fails */
+   * it fails:  at the writer's first data write (§4.1), which fails;  the
+   * open itself binds, and builds nothing */
   void construction_abandons(bool on) {
     rados()->gc_manifest_override(on);
     ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -1511,8 +1545,10 @@ protected:
     auto obj = bucket->get_object(rgw_obj_key("obj"));
     auto [r, fh] = obj->get_fsio_handle(
       env->dpp.get(), rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE);
-    EXPECT_EQ(-EAGAIN, r);
-    EXPECT_FALSE(fh);
+    ASSERT_EQ(0, r);
+    ASSERT_TRUE(fh);
+    EXPECT_EQ(-EAGAIN, write(fh, 0, {"x"}));
+    ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
     auto rec = records_of(head_of("obj"), 0);
     if (rec.hdr) {
       EXPECT_FALSE(rec.hdr->cur_shadow) << "the shadow was not abandoned";
@@ -1688,6 +1724,7 @@ TEST_F(FSIORadosGC, NoVersion2WhileOff)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
+  construct(w);
   const auto id = rados_fsio(w)->writing_to();
   rados()->gc_manifest_override(false);
   /* a discarded shadow's collection */
@@ -1872,6 +1909,10 @@ TEST_F(FSIORados, BeginWriteMovesTheReaderToTheShadow)
   const auto published = hdl->bound();
   ASSERT_EQ(0, fh->begin_write(env->dpp.get(),
 			       rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE));
+  /* §4.1:  the reader follows once the first data write builds the
+   * shadow;  until then it stays on the published content */
+  EXPECT_EQ(published, hdl->bound());
+  construct(fh);
   const auto shadow = hdl->writing_to();
   EXPECT_EQ(shadow, hdl->bound());
   auto rec = records_of(head_of("obj"), hdl->handle().incarnation);
@@ -1892,9 +1933,12 @@ TEST_F(FSIORados, SecondWriterLeavesTheFirstWriting)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w1 = open("obj", true), w2 = open("obj", true);
   ASSERT_TRUE(w1 && w2);
-  const auto id = rados_fsio(w1)->writing_to();
   const auto h1 = rados_fsio(w1)->handle(), h2 = rados_fsio(w2)->handle();
+  /* §4.1, S1 (a):  w2's first write builds the shadow and moves w1, which
+   * never writes, into it;  w1's end_write publishes it from its leave's
+   * reply */
   ASSERT_EQ(0, write(w2, 4 * MiB, {"two"}));
+  const auto id = rados_fsio(w2)->writing_to();
   ASSERT_EQ(0, w2->end_write(env->dpp.get(), 0));
   auto rec = records_of(head_of("obj"), h1.incarnation);
   ASSERT_TRUE(rec.opens);
@@ -2084,8 +2128,8 @@ protected:
   cls_rgw_fsio_id shadow;
   RGWObjManifest source;
 
-  /* join as writer, construct (the head clone is the join's), ready;
-   * the shadow's chunk 1 changed at its first byte */
+  /* join as writer, then construct (the head clone is fsio_construct's,
+   * §4.1), ready;  the shadow's chunk 1 changed at its first byte */
   void construct_shadow(const std::string& key) {
     const auto head = head_of(key);
     ph = cls_rgw_fsio_handle{rados()->fsio_incarnation(), PUBLISHER};
@@ -2096,10 +2140,21 @@ protected:
     in.nonce = 1;
     in.counter_seed = 1;
     in.marker = bucket->get_marker();
-    cls_rgw_fsio_join_ret ret;
+    cls_rgw_fsio_join_ret jret;
     neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::join(in, &ret));
+    op.exec(neorados::cls::rgw_fsio::join(in, &jret));
     neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(op),
+		  ceph::async::use_blocked);
+    ASSERT_FALSE(jret.construct);
+    cls_rgw_fsio_construct_op cin;
+    cin.caller = ph;
+    cin.seq = 2;
+    cin.cs = jret.bound;
+    cin.marker = bucket->get_marker();
+    cls_rgw_fsio_construct_ret ret;
+    neorados::WriteOp cop;
+    cop.exec(neorados::cls::rgw_fsio::construct(cin, &ret));
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(cop),
 		  ceph::async::use_blocked);
     ASSERT_TRUE(ret.construct);
     shadow = ret.bound;
@@ -2137,7 +2192,7 @@ protected:
     const auto head = head_of(key);
     cls_rgw_fsio_leave_op in;
     in.caller = ph;
-    in.seq = 2;
+    in.seq = 3;
     in.cs = shadow;
     in.writer = true;
     cls_rgw_fsio_leave_ret ret;
@@ -2925,8 +2980,8 @@ TEST_F(FSIORadosCreate, TruncateAtTheOpen)
 
 /* the driver's step 3, element 4:  a join that must wait (FSIO design
  * §3.1 step 5, §4.1, W13).  The test holds a shadow constructing itself:
- * a raw fsio_join as writer under a handle number of its own, its
- * fsio_ready sent or not */
+ * a raw fsio_join as writer under a handle number of its own and its
+ * fsio_construct, its fsio_ready sent or not */
 class FSIORadosWait : public FSIORados {
 protected:
   static constexpr uint64_t CONSTRUCTOR = 999999;
@@ -2952,10 +3007,21 @@ protected:
     in.nonce = 1;
     in.counter_seed = 1;
     in.marker = bucket->get_marker();
-    cls_rgw_fsio_join_ret ret;
+    cls_rgw_fsio_join_ret jret;
     neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::join(in, &ret));
+    op.exec(neorados::cls::rgw_fsio::join(in, &jret));
     neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(op),
+		  ceph::async::use_blocked);
+    ASSERT_FALSE(jret.construct);
+    cls_rgw_fsio_construct_op cin;
+    cin.caller = constructor();
+    cin.seq = 2;
+    cin.cs = jret.bound;
+    cin.marker = bucket->get_marker();
+    cls_rgw_fsio_construct_ret ret;
+    neorados::WriteOp cop;
+    cop.exec(neorados::cls::rgw_fsio::construct(cin, &ret));
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(cop),
 		  ceph::async::use_blocked);
     ASSERT_TRUE(ret.construct);
     constructing = ret.bound;
@@ -3392,6 +3458,7 @@ TEST_F(FSIORadosVersioned, VersionedWriterClonesTheInstance)
   auto fh = open("obj", true);
   ASSERT_TRUE(fh);
   auto* hdl = rados_fsio(fh);
+  construct(fh);			// its first data write's (§4.1)
   const auto id = hdl->writing_to();
   auto rec = records_of(olh, hdl->handle().incarnation);
   ASSERT_TRUE(rec.hdr);
@@ -3491,6 +3558,7 @@ TEST_F(FSIORadosVersioned, WriterConstructsFromTheDeferredSibling)
 
   ASSERT_EQ(0, fh->begin_write(env->dpp.get(),
 			       rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE));
+  construct(fh);			// its first data write's (§4.1)
   const auto id = rados_fsio(fh)->writing_to();
   /* the instance head's clone carries the old manifest */
   auto ic = clone_of(ih, id);
@@ -3667,8 +3735,10 @@ TEST_F(FSIORadosVersionedPublish, PublisherCountsItsReaders)
   auto a = open("obj", false);
   ASSERT_TRUE(a);
   ASSERT_EQ(0, a->begin_write(env->dpp.get(), 0));	// its reader follows
+  construct(a);
   auto b = open("obj", true);
   ASSERT_TRUE(b);
+  construct(b);
   ASSERT_EQ(rados_fsio(a)->writing_to(), rados_fsio(b)->writing_to());
   const auto ha = rados_fsio(a)->handle();
   ASSERT_EQ(0, a->end_write(env->dpp.get(), 0));	// b still writes
@@ -3701,8 +3771,8 @@ TEST_F(FSIORadosVersionedPublish, ReleaseBeforeTheInstanceWrite)
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   const auto h = rados_fsio(w)->handle();
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   /* its attribute clone unreadable:  the publish cannot read its
    * attributes */
   rados_fsio(w)->fail_attr_read();
@@ -3740,8 +3810,8 @@ TEST_F(FSIORadosVersionedPublish, AmbiguousInstanceWriteThatDidNot)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   rados_fsio(w)->lose_instance_reply(2);
   EXPECT_GT(0, w->end_write(env->dpp.get(), 0));
   EXPECT_FALSE(bytes_of(instance_of("obj", rados_fsio(w)->placed_instance())));
@@ -3785,8 +3855,8 @@ TEST_F(FSIORadosVersionedPublish, DeletedVersionCollectsItsHeadSegment)
   const auto old_chunks = chunks_of("obj", i1);
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
   const auto i2 = olh_instance("obj");
   ASSERT_NE(i1, i2);
@@ -3854,8 +3924,8 @@ TEST_F(FSIORadosPublishWait, BusyHeadWritePastTheWait)
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   const auto h = rados_fsio(w)->handle();
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   rados_fsio(w)->busy_publish_calls(1000);
   EXPECT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
   EXPECT_EQ(std::optional(cls_rgw_fsio_cs_state::READY), state_of(id));
@@ -3880,8 +3950,8 @@ TEST_F(FSIORadosPublishWait, BusyLinkPastTheWait)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   auto* hdl = rados_fsio(w);
   hdl->after_instance_write([&] { hdl->busy_publish_calls(1000); });
   EXPECT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
@@ -3927,8 +3997,8 @@ TEST_F(FSIORadosPublishWait, CloseHandsOffAnUncompletedPublish)
   ASSERT_EQ(0, put("obj", a));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   rados_fsio(w)->busy_publish_calls(1000);
   EXPECT_EQ(-EAGAIN, w->close(env->dpp.get(), 0));
   const auto head = head_of("obj");
@@ -3959,8 +4029,8 @@ TEST_F(FSIORadosPublishWait, CloseHandsOffAWrittenVersion)
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   const auto h = rados_fsio(w)->handle();
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   auto* hdl = rados_fsio(w);
   hdl->after_instance_write([&] { hdl->busy_publish_calls(1000); });
   EXPECT_EQ(-EAGAIN, w->close(env->dpp.get(), 0));
@@ -3987,8 +4057,8 @@ TEST_F(FSIORadosPublishWait, RefusedCloseDiscardsTheShadow)
   ASSERT_EQ(3u, chunks.size());
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, w->close(env->dpp.get(),
 			rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD));
   std::string now;
@@ -4030,10 +4100,11 @@ TEST_F(FSIORadosPublishWait, RefusedVersionedShadowDrainedByAJoiner)
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
   auto w1 = open("obj", true);
   ASSERT_TRUE(w1);
-  const auto id = rados_fsio(w1)->writing_to();
   ASSERT_EQ(0, write(w1, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w1)->writing_to();
   auto w2 = open("obj", true);
   ASSERT_TRUE(w2);
+  construct(w2);
   ASSERT_EQ(id, rados_fsio(w2)->writing_to()) << "the second writer joins";
   const auto discard = rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD;
   ASSERT_EQ(0, w1->close(env->dpp.get(), discard));
@@ -4057,8 +4128,8 @@ TEST_F(FSIORadosPublishWait, ReleasedPublishIsDiscarded)
   ASSERT_EQ(0, put("obj", a));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  const auto id = rados_fsio(w)->writing_to();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
   rados_fsio(w)->busy_publish_calls(1000);
   ASSERT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
   rados_fsio(w)->busy_publish_calls(0);

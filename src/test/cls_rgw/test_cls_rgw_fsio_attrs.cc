@@ -378,3 +378,50 @@ TEST(FSIOAttrCore, FinalizeCarriesTheSession)
   EXPECT_EQ(0755u, p.attrs.identity->mode);
   EXPECT_EQ(rt(20), *p.attrs.wtime);
 }
+
+/* §4.1:  fsio_construct sets the parent lineage tag from what the shadow
+ * is built from:  a deferred shadow keeps the joined content's, so its
+ * publish takes the attributes the supersede kept;  one built from the
+ * head after the binding moved takes the head's (the model's
+ * sample-attrs-ff-3);  a tail-keeping supersede's record is re-keyed */
+TEST(FSIOAttrCore, ConstructSetsTheParentFromWhatItBuilds)
+{
+  const cls_rgw_fsio_id p{1, 0}, sh{2, 0}, q{3, 0};
+  {
+    attr_state s;
+    s.head.identity = cls_rgw_fsio_identity{1, 1, 0644};
+    s.object = true;
+    s.lineage_tag = "lt0";
+    attrs_join(s, p);
+    attrs_replace(s, false);			// an S3 PUT supersedes
+    s.head.identity = cls_rgw_fsio_identity{2, 2, 0600};
+    s.lineage_tag = "lt1";
+    attrs_construct(s, p, sh, attrs_built::deferred);
+    EXPECT_EQ(std::optional<std::string>("lt0"),
+	      s.sessions.at(sh).parent_lineage_tag);
+    auto out = attrs_publish(s, sh, "nfs", rt(30), "lt2");
+    EXPECT_TRUE(out.replaced);
+    EXPECT_EQ((cls_rgw_fsio_identity{1, 1, 0644}), *out.attrs.identity);
+  }
+  {
+    attr_state s;
+    s.object = true;
+    s.lineage_tag = "lt1";
+    attrs_construct(s, q, sh, attrs_built::head);	// no session at q
+    EXPECT_EQ(std::optional<std::string>("lt1"),
+	      s.sessions.at(sh).parent_lineage_tag);
+    EXPECT_FALSE(attrs_publish(s, sh, "nfs", rt(30), "lt2").replaced);
+  }
+  {
+    attr_state s;
+    s.object = true;
+    s.lineage_tag = "lt0";
+    attrs_join(s, p);
+    attrs_replace(s, false);
+    s.lineage_tag = "lt1";			// the tail kept, a new tag
+    ASSERT_TRUE(s.replaced.count("lt0"));
+    attrs_construct(s, p, sh, attrs_built::head_rekey);
+    EXPECT_TRUE(s.replaced.count("lt1"));
+    EXPECT_FALSE(s.replaced.count("lt0"));
+  }
+}

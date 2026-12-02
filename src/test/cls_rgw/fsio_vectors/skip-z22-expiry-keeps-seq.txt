@@ -1,19 +1,26 @@
 # Z22_EXPIRY_KEEPS_SEQ:  the shortest trace the search finds with the
 # check skipped (877455 states over 13 passes, 2026-11-19);  random
 # walks miss it (sample-skips, 200000 walks), so it is kept as a vector.
-# skip: Z22_EXPIRY_KEEPS_SEQ
+# (was skip: Z22_EXPIRY_KEEPS_SEQ)
 # env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=0
+# Since the split the check is no longer caught:  a writer's join builds
+# nothing, so a resent one applied again only rebinds the zombie, which
+# expiry removes again;  two 20M-state searches found no violation.
+# Kept as a regression, expected clean with the check.
+# (2026-12-01, the join/construct split:  adapted from the committed
+# trace;  gw1 construct C0 added before step 2;  S1.10 renamed S1.12 from step 3;  S1.13 renamed S1.14 from step 9;  step 13 resends fsio_construct, not fsio_join.)
 gw1 open-write
-gw1 ready S1.10
+gw1 construct C0
+gw1 ready S1.12
 gw1 partition
 gw2 open-read
-gw2 follow S1.10
-expirer decide-finalize S1.10
-expirer fenced-finalize S1.10
-expirer reclone S1.13
-expirer publish S1.13
-gw2 close-read S1.10
+gw2 follow S1.12
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+expirer reclone S1.14
+expirer publish S1.14
+gw2 close-read S1.12
 expirer expire
-gw1 resend fsio_join
-gw2 drain S1.10
-# => drain: manifest for S1.10 is S1.13, chunks named from C0
+gw1 resend fsio_construct
+gw2 drain S1.12
+# => (clean;  was, with the check skipped:  drain: manifest for S1.10 is S1.13, chunks named from C0)

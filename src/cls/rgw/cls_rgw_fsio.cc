@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -214,7 +215,14 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
     auto& v = h.hdr->chunk_sets;
     for (auto i = v.begin(); i != v.end(); ) {
       auto b = h.bound(i->id);
-      bool idle = b.readers == 0 && b.writers == 0;
+      /* §4.1, F5:  a constructing shadow being cloned from it counts as
+       * bound:  its writers may go back to it (§3.8) */
+      const bool parent_of = std::any_of(
+	v.begin(), v.end(), [&](const cls_rgw_fsio_chunk_set& s) {
+	  return s.state == state::CONSTRUCTING && s.shadow &&
+	    s.shadow->parent && *s.shadow->parent == i->id;
+	});
+      bool idle = b.readers == 0 && b.writers == 0 && !parent_of;
       if (idle && i->state == state::PUBLISHED) {
 	i = v.erase(i);
 	continue;
@@ -240,16 +248,39 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
   }
 }
 
-void expire_readers(cls_rgw_fsio_head& h, const expired_t& expired)
+/* §3.1 step 2, §3.8:  a presumed-dead incarnation's reader opens, and its
+ * writer opens on a chunk set that is not a shadow:  never constructed,
+ * so nothing written (§4.1);  a writer open on a shadow goes only by a
+ * fenced finalize (§3.7, Y3) */
+void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired)
 {
+  if (h.hdr) {
+    std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
+      return expired.count(c.incarnation) > 0;
+    });
+  }
   for (auto inc : expired) {
     auto i = h.opens.find(inc);
     if (i == h.opens.end()) {
       continue;
     }
     for (auto& [hd, ho] : i->second.handles) {    // every handle (Z4)
+      bool on_shadow = false;
       for (auto& [cs, c] : ho.chunk_sets) {
 	c.readers = 0;
+	const auto* e = h.hdr ? h.hdr->find(cs) : nullptr;
+	if (!e || !e->is_shadow()) {
+	  c.writers = 0;
+	}
+	on_shadow |= c.writers > 0;
+      }
+      /* §4.1:  a move's reader count is its writer open's, which on a
+       * shadow only a fenced finalize removes */
+      if (ho.moved_from && on_shadow && h.hdr &&
+	  h.hdr->find(*ho.moved_from)) {
+	++ho.chunk_sets[*ho.moved_from].readers;
+      } else {
+	ho.moved_from.reset();
       }
     }
   }
@@ -334,6 +365,25 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
   return r;
 }
 
+namespace {
+int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
+		   construct_out& out, cls_rgw_fsio_effects& fx);
+}
+
+int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
+	      cls_rgw_fsio_effects& fx)
+{
+  if (already_applied(h, in.caller, in.seq)) {
+    out.already_applied = true;
+    return 0;
+  }
+  int r = construct_once(h, in, out, fx);
+  if (r == 0) {
+    applied(h, in.caller, in.seq);
+  }
+  return r;
+}
+
 int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
 	  const expired_t& expired, leave_out& out, cls_rgw_fsio_effects& fx,
@@ -394,6 +444,196 @@ bool others_bound(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   return false;
 }
 
+/* §3.1 step 6:  the published chunk set, its entry created if absent */
+cls_rgw_fsio_id bind_published(cls_rgw_fsio_hdr& hdr, bool versioned)
+{
+  if (auto* p = published_chunk_set(hdr)) {
+    return p->id;
+  }
+  cls_rgw_fsio_chunk_set cs;
+  cs.id = hdr.draw();
+  cs.state = state::PUBLISHED;
+  if (versioned) {
+    cs.manifest_at = at::INSTANCE;
+    cs.instance = hdr.cur_instance;
+  } else {
+    cs.manifest_at = at::HEAD;
+  }
+  hdr.chunk_sets.push_back(cs);
+  return cs.id;
+}
+
+/* §3.1 step 7:  a shadow, constructing;  the current generation's is
+ * named by cur_shadow and, unversioned and not created, has the head
+ * cloned in this op;  versioned the OLH holds no content and the gateway
+ * clones the instance head itself (§4.1), and a created head holds none
+ * either:  the gateway writes the shadow's attribute clone (Z24) */
+cls_rgw_fsio_id new_shadow(cls_rgw_fsio_head& h,
+			   const cls_rgw_fsio_handle& constructor,
+			   bool versioned, bool head_data, bool current,
+			   cls_rgw_fsio_effects& fx)
+{
+  auto& hdr = *h.hdr;
+  cls_rgw_fsio_chunk_set cs;
+  cs.id = hdr.draw();
+  cs.state = state::CONSTRUCTING;
+  cs.manifest_at = at::SHADOW;
+  cs.shadow.emplace();
+  cs.shadow->constructor = constructor;
+  if (versioned) {
+    cs.shadow->base = hdr.cur_instance;	// §2.2, 8h
+  }
+  if (current) {
+    hdr.cur_shadow = cs.id;
+    if (!versioned && !hdr.created) {
+      fx.clones.push_back(cls_rgw_fsio_clone{
+	  cs.id, head_data ? 'd' : 'a', {},
+	  FSIO_SKIP_CHECK(W1_SHADOW_STORES_PSEUDO_MANIFEST) ? ceph::buffer::list{} : h.manifest});
+    }
+  }
+  hdr.chunk_sets.push_back(cs);
+  return cs.id;
+}
+
+/* §4.1, S1 (a):  of a handle's reader count on `cs`, its move's, which
+ * no read open of its own can give up */
+uint32_t moved_count(const cls_rgw_fsio_handle_opens& ho,
+		     const cls_rgw_fsio_id& cs)
+{
+  return ho.moved_from == cs ? 1 : 0;
+}
+
+/* §4.1, S1 (a):  the reader count a moved writer holds on the chunk set
+ * it joined, given up at its next sequenced call */
+void drop_moved(cls_rgw_fsio_handle_opens& ho)
+{
+  if (!ho.moved_from) {
+    return;
+  }
+  if (auto i = ho.chunk_sets.find(*ho.moved_from);
+      i != ho.chunk_sets.end() && i->second.readers > 0) {
+    --i->second.readers;
+  }
+  ho.moved_from.reset();
+}
+
+/* §4.1, S1 (a):  every writer open bound to `from` moves to `to`, with
+ * its identity and join order;  lazy expiry has removed the dead's.  Each
+ * but the caller's is not told, and its gateway reads `from` until its
+ * next sequenced call:  a reader count there holds it */
+void move_writers(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& from,
+		  const cls_rgw_fsio_id& to, const cls_rgw_fsio_handle& caller)
+{
+  for (auto& [inc, o] : h.opens) {
+    for (auto& [hd, ho] : o.handles) {
+      auto i = ho.chunk_sets.find(from);
+      if (i == ho.chunk_sets.end() || i->second.writers == 0) {
+	continue;
+      }
+      auto& d = ho.chunk_sets[to];
+      d.writers += i->second.writers;
+      d.writer_identity = i->second.writer_identity;
+      d.joined_seq = i->second.joined_seq;
+      i->second.writers = 0;
+      if (cls_rgw_fsio_handle{inc, hd} != caller &&
+	  ho.moved_from != std::optional(from) &&
+	  !FSIO_SKIP_CHECK(MOVED_WRITER_READS_JOINED)) {
+	drop_moved(ho);
+	++ho.chunk_sets[from].readers;
+	ho.moved_from = from;
+      }
+    }
+  }
+}
+
+/* §3.4, §4.1:  the chunk set holding the caller's writer open:  the one
+ * it names, or, moved since by another writer's construction (S1 (a)) or
+ * an abandon sending it back (§3.8), its one writer open's */
+cls_rgw_fsio_id writer_binding(cls_rgw_fsio_head& h,
+			       const cls_rgw_fsio_handle& caller,
+			       const cls_rgw_fsio_id& named)
+{
+  auto* o = h.find(caller);
+  if (!o) {
+    return named;
+  }
+  if (auto i = o->chunk_sets.find(named);
+      i != o->chunk_sets.end() && i->second.writers) {
+    return named;
+  }
+  for (const auto& [id, c] : o->chunk_sets) {
+    if (c.writers) {
+      return id;
+    }
+  }
+  return named;
+}
+
+/* §3.8, W15:  a constructing shadow abandoned:  its entry and its
+ * constructor's open go;  the writers S1 (a) moved into it go back where
+ * their generation stands, the published chunk set while it is still
+ * cur_shadow, a deferred generation's parent;  otherwise their opens go,
+ * nothing written (§4.1) */
+void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id)
+{
+  auto& hdr = *h.hdr;
+  const auto* e = hdr.find(id);
+  if (!e || e->state != state::CONSTRUCTING || !e->shadow) {
+    return;
+  }
+  const bool current = hdr.cur_shadow && *hdr.cur_shadow == id;
+  const auto parent = e->shadow->parent;
+  const auto constructor = e->shadow->constructor;
+  auto& v = hdr.chunk_sets;
+  v.erase(std::remove_if(v.begin(), v.end(),
+			 [&](const auto& x) { return x.id == id; }),
+	  v.end());
+  if (current && !FSIO_SKIP_CHECK(CUR_SHADOW_ABANDON)) {
+    hdr.cur_shadow.reset();
+  }
+  /* the writers moved into it, never written */
+  bool others = false;
+  for (const auto& [inc, o] : h.opens) {
+    for (const auto& [hd, ho] : o.handles) {
+      auto i = ho.chunk_sets.find(id);
+      others |= i != ho.chunk_sets.end() && i->second.writers &&
+	cls_rgw_fsio_handle{inc, hd} != constructor;
+    }
+  }
+  std::optional<cls_rgw_fsio_id> back;
+  if (others && parent) {
+    if (hdr.find(*parent)) {
+      back = *parent;
+    }
+  } else if (others && current && !hdr.created) {
+    back = bind_published(hdr, !is_null(hdr.cur_instance));
+  }
+  for (auto& [inc, o] : h.opens) {
+    for (auto& [hd, ho] : o.handles) {
+      auto i = ho.chunk_sets.find(id);
+      if (i == ho.chunk_sets.end()) {
+	continue;
+      }
+      const auto c = i->second;
+      const cls_rgw_fsio_handle who{inc, hd};
+      if (c.writers && who != constructor) {
+	if (back) {
+	  auto& d = ho.chunk_sets[*back];
+	  d.writers += c.writers;
+	  d.writer_identity = c.writer_identity;
+	  d.joined_seq = c.joined_seq;
+	  if (ho.moved_from == back) {
+	    drop_moved(ho);		// its writer open holds what it reads
+	  }
+	} else {
+	  hdr.released.insert(who);	// its close ends its kept number
+	}
+      }
+      ho.chunk_sets.erase(id);
+    }
+  }
+}
+
 int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	      cls_rgw_fsio_effects& fx)
 {
@@ -439,7 +679,7 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * created holds nothing to expire, and before 3. gives it its header
    * settle() would take it for an empty tracking-only head */
   if (!creating) {
-    expire_readers(h, in.expired);
+    lazy_expire(h, in.expired);
     std::vector<cls_rgw_fsio_id> drained;
     settle(h, drained, fx, in.caller);
   }
@@ -464,6 +704,7 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
       hdr.cur_instance.clear();
       hdr.cur_shadow.reset();
       hdr.created = true;
+      h.lineage_tag.reset();	// a new generation:  a new tag below
     }
   } else if (!is_null(in.instance)) {
     hdr.created = false;	// §3.4, 8i:  the name has a current version
@@ -519,49 +760,24 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     }
     bind = sh->id;
   } else if (!in.writer) {
-    auto* p = published_chunk_set(hdr);
-    if (!p) {
-      cls_rgw_fsio_chunk_set cs;
-      cs.id = hdr.draw();
-      cs.state = state::PUBLISHED;
-      if (versioned) {
-	cs.manifest_at = at::INSTANCE;
-	cs.instance = hdr.cur_instance;
-      } else {
-	cs.manifest_at = at::HEAD;
-      }
-      hdr.chunk_sets.push_back(cs);
-      bind = cs.id;
-    } else {
-      bind = p->id;
+    bind = bind_published(hdr, versioned);
+  } else if (auto* sh = current_shadow(hdr)) {
+    bind = sh->id;
+    sh->uncompleted_publish.reset();	// 8j:  its close publishes now
+  } else if (hdr.created) {
+    /* 0., 7.:  a create constructs at its join, the object key existing
+     * from its create;  the created head given its lineage tag, the new
+     * file's write session's parent lineage tag (§3.1, §4.1) */
+    bind = new_shadow(h, in.caller, versioned, in.head_data, true, fx);
+    if (!h.lineage_tag) {
+      h.lineage_tag = fmt::format("fsio.{}", bind.to_str());
     }
+    hdr.find(bind)->shadow->parent_lineage_tag = h.lineage_tag;
+    out.construct = true;
   } else {
-    auto* sh = current_shadow(hdr);
-    if (sh) {
-      bind = sh->id;
-      sh->uncompleted_publish.reset();	// 8j:  its close publishes now
-    } else {
-      cls_rgw_fsio_chunk_set cs;
-      cs.id = hdr.draw();
-      cs.state = state::CONSTRUCTING;
-      cs.manifest_at = at::SHADOW;
-      cs.shadow.emplace();
-      if (versioned) {
-	cs.shadow->base = hdr.cur_instance;	// §2.2, 8h
-      }
-      hdr.chunk_sets.push_back(cs);
-      hdr.cur_shadow = cs.id;
-      bind = cs.id;
-      out.construct = true;
-      /* 7. versioned, the OLH holds no content:  the gateway clones the
-       * instance head itself (§4.1);  a created head holds none either,
-       * and the gateway writes the shadow's attribute clone (Z24) */
-      if (!versioned && !hdr.created) {
-	fx.clones.push_back(cls_rgw_fsio_clone{
-	    cs.id, in.head_data ? 'd' : 'a', {},
-	    FSIO_SKIP_CHECK(W1_SHADOW_STORES_PSEUDO_MANIFEST) ? ceph::buffer::list{} : h.manifest});
-      }
-    }
+    /* §4.1 step 1:  bound as a reader is;  its first data write
+     * constructs (fsio_construct) */
+    bind = bind_published(hdr, versioned);
   }
   auto& c = h.counts(in.caller, bind);
   if (in.writer) {
@@ -588,6 +804,121 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     }
   }
   out.others = others_bound(h, in.caller, bind);
+  return 0;
+}
+
+int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
+		   construct_out& out, cls_rgw_fsio_effects& fx)
+{
+  if (!h.hdr) {
+    return -EINVAL;
+  }
+  lazy_expire(h, in.expired);
+  {
+    std::vector<cls_rgw_fsio_id> drained;	// the FSIO expirer sends them
+    settle(h, drained, fx, in.caller);
+  }
+  auto* o = h.find(in.caller);
+  if (!h.hdr || !o) {
+    return -EINVAL;
+  }
+  /* the chunk set it joined, or where it was moved since */
+  const auto from = writer_binding(h, in.caller, in.cs);
+  if (!o->chunk_sets.count(from) || o->chunk_sets[from].writers == 0) {
+    return -EINVAL;
+  }
+  auto& hdr = *h.hdr;
+  const auto* e = hdr.find(from);
+  if (!e) {
+    return -EINVAL;
+  }
+  const bool versioned = !is_null(hdr.cur_instance);
+  cls_rgw_fsio_id to;
+  if (e->is_shadow()) {
+    /* moved here by another writer's construction (S1 (a)):  usable once
+     * its constructor readies it */
+    if (e->state == state::CONSTRUCTING) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
+    to = e->id;
+  } else if (e->state == state::RETIRED && !e->shares_tail) {
+    /* a deferred generation's shadow, cloned from the leaf clone by the
+     * gateway (F5);  not the current generation's */
+    if (!e->clone) {
+      return -EINVAL;
+    }
+    const auto r = *e->clone;
+    const auto tag = e->lineage_tag;
+    to = new_shadow(h, in.caller, versioned, in.head_data, false, fx);
+    auto& sh = *hdr.find(to)->shadow;
+    sh.parent = from;
+    sh.parent_lineage_tag = tag;
+    out.clone_from = r;
+    out.construct = true;
+    move_writers(h, from, to, in.caller);
+  } else if (e->state == state::PUBLISHED && e != published_chunk_set(hdr)) {
+    /* versioned:  a version the OLH no longer names, the generation it
+     * joined;  the gateway clones that instance head (§4.1), but the null
+     * version's content is the head's own (§2.5a), cloned here */
+    const auto inst = e->instance;
+    const bool on_head = e->manifest_at == at::HEAD;
+    to = new_shadow(h, in.caller, versioned, in.head_data, false, fx);
+    auto& sh = *hdr.find(to)->shadow;
+    sh.parent = from;
+    if (inst) {
+      sh.base = *inst;
+    }
+    if (on_head) {
+      fx.clones.push_back(cls_rgw_fsio_clone{
+	  to, in.head_data ? 'd' : 'a', {},
+	  FSIO_SKIP_CHECK(W1_SHADOW_STORES_PSEUDO_MANIFEST) ? ceph::buffer::list{} : h.manifest});
+    }
+    out.construct = true;
+    move_writers(h, from, to, in.caller);
+  } else if (e->state == state::PUBLISHED || e->state == state::RETIRED) {
+    /* the published chunk set, or one a tail-keeping supersede retired,
+     * whose leaf clone has no content:  the current generation, built
+     * from the head (§4.1, S2 (i)) */
+    if (auto* sh = current_shadow(hdr)) {
+      if (sh->state != state::READY) {
+	return -CLS_RGW_ERR_FSIO_BUSY;
+      }
+      sh->uncompleted_publish.reset();	// 8j
+      to = sh->id;
+    } else {
+      to = new_shadow(h, in.caller, versioned, in.head_data, true, fx);
+      if (!versioned) {
+	hdr.find(to)->shadow->parent_lineage_tag = h.lineage_tag;
+      }
+      out.construct = true;
+    }
+    move_writers(h, from, to, in.caller);
+  } else {
+    return -EINVAL;
+  }
+  if (auto* c = h.find(in.caller)) {
+    drop_moved(*c);			// it now reads its shadow
+  }
+  {
+    std::vector<cls_rgw_fsio_id> drained;
+    settle(h, drained, fx, in.caller);
+    if (!drained.empty()) {
+      out.drained = drained.front();
+    }
+  }
+  out.bound = to;
+  if (const auto* t = h.hdr ? h.hdr->find(to) : nullptr) {
+    out.state = t->state;
+    if (t->shadow) {
+      out.trunc_epoch = t->shadow->trunc_epoch;
+      out.size_hint = t->shadow->size_hint;
+      out.mtime_hint = t->shadow->mtime_hint;
+      if (!t->shadow->extent.empty()) {
+	out.last_run = t->shadow->extent.back();
+      }
+    }
+  }
+  out.others = others_bound(h, in.caller, to);
   return 0;
 }
 
@@ -629,7 +960,8 @@ void add_run(std::vector<cls_rgw_fsio_run>& extent, cls_rgw_fsio_run run,
 int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  const cls_rgw_fsio_id& cs,
 	  const std::vector<cls_rgw_fsio_run>& runs,
-	  uint64_t size, ceph::real_time mtime, size_t max_runs)
+	  uint64_t size, ceph::real_time mtime, size_t max_runs,
+	  std::optional<cls_rgw_fsio_id>* drained)
 {
   if (!h.hdr) {
     return -EINVAL;
@@ -642,10 +974,22 @@ int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (!o || !o->chunk_sets.count(cs) || o->chunk_sets[cs].writers == 0) {
     return -EINVAL;
   }
+  /* §4.1, F5:  a deferred generation's parent, drained once its shadow
+   * is ready:  reported to every application, a repeat's included, for
+   * the constructor to send */
+  auto report_parent = [&] {
+    const auto* x = h.hdr ? h.hdr->find(cs) : nullptr;
+    if (drained && x && x->shadow && x->shadow->parent) {
+      if (const auto* p = h.hdr->find(*x->shadow->parent); p && p->drained) {
+	*drained = p->id;
+      }
+    }
+  };
   /* §2.2, A2:  idempotent by its effect:  a repeat finding the shadow
    * ready changes nothing (not even extent, which fsio_extend may have
    * grown since) and succeeds */
   if (e->state == state::READY) {
+    report_parent();
     return 0;
   }
   if (e->state != state::CONSTRUCTING) {
@@ -658,6 +1002,12 @@ int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   for (const auto& r : runs) {
     add_run(e->shadow->extent, r, max_runs);
   }
+  /* §4.1, F5:  a deferred generation's parent counts as bound only until
+   * fsio_ready:  it may drain now, for the constructor to send */
+  std::vector<cls_rgw_fsio_id> d;
+  cls_rgw_fsio_effects fx;
+  settle(h, d, fx, caller);
+  report_parent();
   return 0;
 }
 
@@ -780,14 +1130,41 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 namespace {
 
 int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
-	       const cls_rgw_fsio_id& cs, bool writer, const expired_t& expired,
-	       leave_out& out, cls_rgw_fsio_effects& fx,
-	       const publish_intent* intent, bool handoff, bool discard,
-	       const size_report* report)
+	       const cls_rgw_fsio_id& named, bool writer,
+	       const expired_t& expired, leave_out& out,
+	       cls_rgw_fsio_effects& fx, const publish_intent* intent,
+	       bool handoff, bool discard, const size_report* report)
 {
+  /* §3.8:  a writer whose open an abandon removed, its generation gone
+   * (`released`):  its close ends its last sequence number, which none of
+   * its earlier calls can still need.  Any other writer with no open here
+   * fails, keeping its hint (H1) */
+  auto end_kept = [&] {
+    if (!writer || !h.hdr || !h.hdr->released.erase(caller)) {
+      return false;
+    }
+    if (auto* c = h.find(caller)) {
+      drop_moved(*c);
+    }
+    if (auto i = h.opens.find(caller.incarnation);
+	!h.find(caller) && i != h.opens.end()) {
+      i->second.seqs.erase(caller.handle);
+      if (i->second.handles.empty() && i->second.seqs.empty()) {
+	h.opens.erase(i);
+      }
+    }
+    std::vector<cls_rgw_fsio_id> drained;
+    settle(h, drained, fx, caller);
+    if (!drained.empty()) {
+      out.drained = drained.front();
+    }
+    out.left = named;
+    return true;
+  };
   if (!h.hdr) {
     return -EINVAL;
   }
+  cls_rgw_fsio_id cs = named;
   /* §3.4, 2026-11-25:  a writer's size report first, under fsio_hint's
    * rules (§3.3);  one naming another truncate epoch applies nothing, the
    * leave included */
@@ -806,11 +1183,20 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       }
     }
   }
-  expire_readers(h, expired);
+  lazy_expire(h, expired);
   auto* o = h.find(caller);
-  if (!o || !o->chunk_sets.count(cs)) {
-    return -EINVAL;
+  /* §3.4:  a writer that named the chunk set it joined, moved since
+   * (S1 (a), §3.8):  its one writer open */
+  if (writer) {
+    cs = writer_binding(h, caller, cs);
   }
+  /* a released writer's record may hold only its move's reader count */
+  if (!o || !o->chunk_sets.count(cs) ||
+      (writer && o->chunk_sets[cs].writers == 0 &&
+       h.hdr->released.count(caller))) {
+    return end_kept() ? 0 : -EINVAL;
+  }
+  out.left = cs;
   auto& c = o->chunk_sets[cs];
   auto* e = h.hdr->find(cs);
   /* versioned:  the version of the content the open read (§2.5, W7) */
@@ -824,6 +1210,21 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (writer) {
     if (c.writers == 0 || !e) {
       return -EINVAL;
+    }
+    drop_moved(*o);
+    if (!e->is_shadow()) {
+      /* §4.1:  a writer that never constructed wrote nothing:  it leaves
+       * as a reader does, nothing to publish or hand off */
+      if (handoff) {
+	return -EINVAL;
+      }
+      --c.writers;
+      std::vector<cls_rgw_fsio_id> drained;
+      settle(h, drained, fx, caller);
+      if (!drained.empty()) {
+	out.drained = drained.front();
+      }
+      return 0;
     }
     if (handoff) {
       /* §3.4, 8j:  a hand-off:  the writer's open goes and the publish is
@@ -847,24 +1248,27 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       }
       return 0;
     }
-    if (h.bound(cs).writers == 1) {
+    if (e->state == state::CONSTRUCTING) {
       /* §3.4:  a constructor that gives up abandons its shadow, its GC
-       * entry already sent (W15) */
-      if (e->state == state::CONSTRUCTING &&
-	  !FSIO_SKIP_CHECK(W15_CONSTRUCTOR_MAY_ABANDON)) {
-	auto& v = h.hdr->chunk_sets;
-	v.erase(std::remove_if(v.begin(), v.end(),
-			       [&](const auto& x) { return x.id == cs; }),
-		v.end());
-	if (h.hdr->cur_shadow && *h.hdr->cur_shadow == cs) {
-	  h.hdr->cur_shadow.reset();
+       * entry already sent (W15), the writers moved into it sent back
+       * (§3.8);  another writer, moved here and never written, leaves */
+      if (e->shadow && e->shadow->constructor == caller) {
+	if (FSIO_SKIP_CHECK(W15_CONSTRUCTOR_MAY_ABANDON)) {
+	  return -EINVAL;
 	}
-	o->chunk_sets.erase(cs);
+	clear_constructing(h, cs);
 	out.abandoned = true;
-	std::vector<cls_rgw_fsio_id> drained;
-	settle(h, drained, fx, caller);
-	return 0;
+      } else {
+	--c.writers;
       }
+      std::vector<cls_rgw_fsio_id> drained;
+      settle(h, drained, fx, caller);
+      if (!drained.empty()) {
+	out.drained = drained.front();
+      }
+      return 0;
+    }
+    if (h.bound(cs).writers == 1) {
       /* §3.4:  the last writer freezes its shadow;  only a ready shadow
        * can enter publishing (§4.2) */
       if (e->state != state::READY) {
@@ -900,12 +1304,18 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	}
       }
       out.publishing = true;
+      /* §4.1:  the reader count its move held, given up above */
+      std::vector<cls_rgw_fsio_id> drained;
+      settle(h, drained, fx, caller);
+      if (!drained.empty()) {
+	out.drained = drained.front();
+      }
       return 0;
     }
     --c.writers;
   } else {
-    if (c.readers == 0) {
-      return -EINVAL;
+    if (c.readers <= moved_count(*o, cs)) {
+      return -EINVAL;			// §4.1:  not its move's count
     }
     --c.readers;
   }
@@ -947,7 +1357,7 @@ int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   auto* o = h.find(caller);
   if (!o || !o->chunk_sets.count(from) ||
-      o->chunk_sets[from].readers < readers) {
+      o->chunk_sets[from].readers < readers + moved_count(*o, from)) {
     return -EINVAL;
   }
   o->chunk_sets[from].readers -= readers;
@@ -1078,6 +1488,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       prev->manifest_at = at::CLONE;
       prev->clone = in.r;
       prev->after = sharers;
+      prev->lineage_tag = h.lineage_tag;	// §4.1:  a deferred shadow's parent's
     } else if (!sharers.empty()) {
       cls_rgw_fsio_chunk_set t;
       t.id = hdr.draw();
@@ -1085,11 +1496,13 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       t.manifest_at = at::CLONE;
       t.clone = in.r;
       t.after = sharers;
+      t.lineage_tag = h.lineage_tag;
       hdr.chunk_sets.push_back(t);
     } else {
       out.born_drained = true;
     }
     end_tail_sharing(hdr);
+    h.lineage_tag.reset();		// the head recreated:  RGW's write sets it
     sh = hdr.find(sh_id);
     sh->state = state::PUBLISHED;
     sh->manifest_at = at::HEAD;
@@ -1142,18 +1555,23 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 	p->state = state::RETIRED;
 	p->manifest_at = at::CLONE;
 	p->clone = in.r;
+	p->lineage_tag = h.lineage_tag;
 	out.keep_tail = true;
       }
     }
     if (is_null(hdr.cur_instance)) {
       hdr.cur_shadow.reset();        // the current version gone
     }
+    h.lineage_tag.reset();
     return 0;
   }
 
   /* SUPERSEDE, DELETE:  the head object's content replaced;  its tags
-   * go with it (the recreated head keeps the OLH attributes only);  an
-   * S3 PUT makes a created name an S3 object (Z24) */
+   * go with it (the recreated head keeps the OLH attributes only), its
+   * lineage tag too, the content's (§3.5;  a retired entry records it
+   * below, before the head is recreated);  an S3 PUT makes a created
+   * name an S3 object (Z24) */
+  const auto lineage = std::exchange(h.lineage_tag, std::nullopt);
   h.tags.clear();
   if (h.hdr && in.mode == replace_mode::SUPERSEDE) {
     h.hdr->created = false;
@@ -1183,6 +1601,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     p->clone = in.r;
     p->shares_tail = keeps;
     p->after = sharers;
+    p->lineage_tag = lineage;	// §4.1:  a deferred shadow's parent's
     kept = true;
   } else if (!sharers.empty()) {
     fx.clones.push_back(cls_rgw_fsio_clone{in.r, 'G', record_of_head(h)});
@@ -1192,6 +1611,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     t.manifest_at = at::CLONE;
     t.clone = in.r;
     t.after = sharers;
+    t.lineage_tag = lineage;
     hdr.chunk_sets.push_back(t);
     kept = true;
   }
@@ -1391,9 +1811,19 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     for (auto& [hd, ho] : o.handles) {
       auto c = ho.chunk_sets.find(from);
       if (c != ho.chunk_sets.end()) {
+	if (c->second.writers) {
+	  drop_moved(ho);		// §4.1:  with its writer open
+	}
 	c->second.writers = 0;
       }
     }
+  }
+  {
+    /* what the move's count held drains:  marked, for the pass's
+     * fsio_expire to send */
+    std::vector<cls_rgw_fsio_id> drained;
+    cls_rgw_fsio_effects none;
+    settle(h, drained, none, finalizer);
   }
   const auto f_extent = f->shadow ? f->shadow->extent :
     std::vector<cls_rgw_fsio_run>{};
@@ -1434,19 +1864,13 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 {
   /* §3.8, A29:  a clear is justified only by a dead constructor;  checked
    * in this op, before any change, as a fenced finalize checks (W5) */
-  if (clear && h.hdr && h.hdr->find(*clear) &&
-      !FSIO_SKIP_CHECK(A29_CLEAR_RECHECKS_CONSTRUCTOR)) {
-    for (const auto& [inc, o] : h.opens) {
-      for (const auto& [hd, ho] : o.handles) {
-	auto c = ho.chunk_sets.find(*clear);
-	if (c != ho.chunk_sets.end() && c->second.writers &&
-	    !expired.count(inc)) {
-	  return -CLS_RGW_ERR_FSIO_CONFLICT;
-	}
-      }
+  if (clear && h.hdr && !FSIO_SKIP_CHECK(A29_CLEAR_RECHECKS_CONSTRUCTOR)) {
+    if (const auto* e = h.hdr->find(*clear); e && e->shadow &&
+	!expired.count(e->shadow->constructor.incarnation)) {
+      return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
-  expire_readers(h, expired);
+  lazy_expire(h, expired);
   /* §3.8:  take over the dead incarnations' publishes in flight (W6) */
   if (h.hdr && !FSIO_SKIP_CHECK(W6_EXPIRE_TAKES_OVER_PUBLISH)) {
     for (auto& e : h.hdr->chunk_sets) {
@@ -1457,21 +1881,11 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     }
   }
   if (clear && h.hdr) {
-    auto& v = h.hdr->chunk_sets;
-    v.erase(std::remove_if(v.begin(), v.end(), [&](const auto& e) {
-	      return e.id == *clear && e.state == state::CONSTRUCTING;
-	    }),
-	    v.end());
-    if (!FSIO_SKIP_CHECK(CUR_SHADOW_ABANDON) &&
-	h.hdr->cur_shadow && *h.hdr->cur_shadow == *clear &&
-	!h.hdr->find(*clear)) {
-      h.hdr->cur_shadow.reset();
-    }
-    for (auto& [inc, o] : h.opens) {
-      for (auto& [hd, ho] : o.handles) {
-	ho.chunk_sets.erase(*clear);
-      }
-    }
+    clear_constructing(h, *clear);
+    /* the writers it released that are presumed dead:  no close comes */
+    std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
+      return expired.count(c.incarnation) > 0;
+    });
   }
   settle(h, out.drained, fx, caller);
   /* §3.8, A28:  a ready shadow whose writers are all presumed dead, or a
@@ -1504,8 +1918,17 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
 	      cls_rgw_fsio_effects& fx)
 {
+  if (h.hdr) {
+    /* §3.8:  and any of its writers an abandon released, whose record
+     * may already be gone */
+    std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
+      return c.incarnation == incarnation;
+    });
+  }
   auto i = h.opens.find(incarnation);
   if (i == h.opens.end()) {
+    std::vector<cls_rgw_fsio_id> drained;
+    settle(h, drained, fx);              // the header goes if now empty
     return 0;
   }
   i->second.seqs.clear();

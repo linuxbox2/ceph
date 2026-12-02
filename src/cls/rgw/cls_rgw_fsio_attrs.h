@@ -249,8 +249,27 @@ struct attr_state {
  * tag */
 void attrs_create(attr_state& s, const std::string& lineage_tag);
 
-/* a write session begins:  its parent lineage tag the head's */
+/* a write session begins:  its parent lineage tag the head's.  At the
+ * join, so a supersede before the first data write keeps the joined
+ * content's attributes for a deferred construct (attrs_replace) */
 void attrs_join(attr_state& s, const cls_rgw_fsio_id& cs);
+
+/* what a construct builds its shadow from (§4.1) */
+enum class attrs_built {
+  deferred,	// a retired entry's leaf clone:  the joined content
+  head,		// the head:  the current generation
+  head_rekey,	// the head, after a tail-keeping supersede (round 28 RGW 6)
+};
+
+/* §4.1:  fsio_construct moves the session of the chunk set the writer is
+ * bound to, `from`, to its shadow `to`, and sets the parent lineage tag
+ * from what the shadow is built from:  a deferred shadow keeps the
+ * joined content's;  one built from the head takes the head's, a
+ * tail-keeping supersede's replaced-content record re-keyed to it.  With
+ * no session at `from` (a binding moved since its join) one begins;  a
+ * session already at `to` is joined */
+void attrs_construct(attr_state& s, const cls_rgw_fsio_id& from,
+		     const cls_rgw_fsio_id& to, attrs_built built);
 
 /* a data write of the session:  `data_written`;  unprivileged,
  * `unpriv_written` and the conditional setid clear of the head's mode

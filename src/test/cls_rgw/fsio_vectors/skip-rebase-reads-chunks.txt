@@ -7,10 +7,13 @@
 # violation.
 # skip: REBASE_READS_CHUNKS
 # env: FSIO_MODEL_ROLES=w+w FSIO_MODEL_S3_OPS=0 FSIO_MODEL_SIZES=1 FSIO_MODEL_RESENDS=0
+# (2026-12-01, the join/construct split:  re-recorded from
+# skips-search;  a write now constructs at its first data write.)
 gw1 open-write
-gw1 ready S1.10
+gw1 construct C0
+gw1 ready S1.12
 gw1.2 open-write
-gw1 truncate S1.10
-gw1.2 write S1.10
-gw1.2 close-write S1.10
-# => gw1.2 closes S1.10, its hint 5 short of its write to 20
+gw1 truncate S1.12
+gw1.2 write S1.12
+gw1.2 close-write S1.12
+# => gw1.2 closes S1.12, its hint 5 short of its write to 20

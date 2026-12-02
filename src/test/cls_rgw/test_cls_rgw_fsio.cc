@@ -39,12 +39,46 @@ cls_rgw_fsio_head head(const std::string& manifest)
   return h;
 }
 
-/* joining as writer, which constructs a shadow, then fsio_ready */
+/* §4.1:  a writer's join, then its first data write's fsio_construct when
+ * the join bound it to no shadow;  `out` as the join gave it before the
+ * split, the shadow and whether this call built it.  For the tests
+ * written for construction at the join */
+int join_and_construct(cls_rgw_fsio_head& h, fsio::join_in in,
+		       fsio::join_out& out, cls_rgw_fsio_effects& fx)
+{
+  int r = fsio::join(h, in, out, fx);
+  if (r < 0 || !in.writer || out.already_applied) {
+    return r;
+  }
+  const auto* e = h.hdr ? h.hdr->find(out.bound) : nullptr;
+  if (e && e->is_shadow()) {
+    return r;
+  }
+  fsio::construct_out co;
+  r = fsio::construct(h, {in.caller, next_seq(), out.bound, in.expired,
+			  in.head_data}, co, fx);
+  if (r < 0) {
+    return r;
+  }
+  out.bound = co.bound;
+  out.construct = co.construct;
+  out.state = co.state;
+  out.others = co.others;
+  out.trunc_epoch = co.trunc_epoch;
+  out.size_hint = co.size_hint;
+  out.mtime_hint = co.mtime_hint;
+  out.last_run = co.last_run;
+  return 0;
+}
+
+/* a writer's join and first data write, which construct a shadow, then
+ * fsio_ready */
 cls_rgw_fsio_id construct(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc)
 {
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  EXPECT_EQ(0, fsio::join(h, {inc, next_seq(), true, 1, 10, {}}, out, fx));
+  EXPECT_EQ(0, join_and_construct(h, {inc, next_seq(), true, 1, 10, {}}, out,
+				  fx));
   EXPECT_TRUE(out.construct);
   EXPECT_EQ(0, fsio::ready(h, inc, out.bound, {{0, 0}}));
   return out.bound;
@@ -88,12 +122,14 @@ int publish(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc, const cls_rgw_
   return fsio::replace_head(h, in, out, fx);
 }
 
-/* joining as writer constructs a new shadow:  cur_shadow is clear */
+/* a writer's join and first data write construct a new shadow:
+ * cur_shadow is clear */
 cls_rgw_fsio_id join_writer_constructs(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc)
 {
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  EXPECT_EQ(0, fsio::join(h, {inc, next_seq(), true, 1, 10, {}}, out, fx));
+  EXPECT_EQ(0, join_and_construct(h, {inc, next_seq(), true, 1, 10, {}}, out,
+				  fx));
   EXPECT_TRUE(out.construct);
   return out.bound;
 }
@@ -206,7 +242,7 @@ TEST(cls_rgw_fsio, J8_handoff_leaves_an_uncompleted_publish)
   /* a writer joining binds it and clears the field:  its close publishes */
   fsio::join_out jo;
   cls_rgw_fsio_effects jfx;
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
   EXPECT_EQ(s, jo.bound);
   EXPECT_FALSE(h.hdr->find(s)->uncompleted_publish);
   leave_writer(h, GW2, s);
@@ -219,7 +255,7 @@ TEST(cls_rgw_fsio, J8_handoff_with_another_writer_sets_nothing)
   auto s = construct(h, GW1);
   fsio::join_out jo;
   cls_rgw_fsio_effects jfx;
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
   fsio::leave_out out;
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, true, {}, out, fx, nullptr,
@@ -263,7 +299,7 @@ TEST(cls_rgw_fsio, H8_discard_retires_and_drains)
    * new shadow:  a gateway's is random (§6.8) */
   fsio::join_out jo;
   cls_rgw_fsio_effects jfx;
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 2, 10, {}}, jo, jfx));
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 2, 10, {}}, jo, jfx));
   EXPECT_TRUE(jo.construct);
   EXPECT_NE(s, jo.bound);
 }
@@ -296,7 +332,7 @@ TEST(cls_rgw_fsio, H8_discard_with_another_writer)
   auto s = construct(h, GW1);
   fsio::join_out jo;
   cls_rgw_fsio_effects jfx;
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
   ASSERT_EQ(s, jo.bound);
   const auto out = discard(h, GW1, s);
   EXPECT_FALSE(out.drained);
@@ -351,7 +387,7 @@ TEST(cls_rgw_fsio, J8_expirer_takes_an_uncompleted_publish)
   auto busy = h;
   fsio::join_out jo;
   cls_rgw_fsio_effects jfx;
-  ASSERT_EQ(0, fsio::join(busy, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
+  ASSERT_EQ(0, join_and_construct(busy, {GW2, next_seq(), true, 1, 10, {}}, jo, jfx));
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
 	    fsio::take_uncompleted(busy, EXPIRER, s));
   ASSERT_EQ(0, fsio::take_uncompleted(h, EXPIRER, s));
@@ -424,7 +460,8 @@ TEST(cls_rgw_fsio, Z24_create_makes_a_created_head)
 }
 
 /* §3.1 step 0:  an S3 object fails an exclusive create;  an unchecked
- * one joins it as an ordinary writer, cloning its head */
+ * one joins it as an ordinary writer, whose first data write clones its
+ * head (§4.1) */
 TEST(cls_rgw_fsio, Z24_create_of_an_s3_object)
 {
   auto h = head("C0");
@@ -434,7 +471,11 @@ TEST(cls_rgw_fsio, Z24_create_of_an_s3_object)
   EXPECT_FALSE(h.hdr && h.hdr->created);
   ASSERT_EQ(0, create_join(h, GW1, fsio::create_mode::UNCHECKED, out, fx));
   EXPECT_FALSE(h.hdr->created);
-  EXPECT_TRUE(out.construct);
+  EXPECT_FALSE(out.construct);
+  EXPECT_TRUE(fx.clones.empty());
+  fsio::construct_out co;
+  ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), out.bound, {}}, co, fx));
+  EXPECT_TRUE(co.construct);
   EXPECT_EQ(1u, fx.clones.size());
 }
 
@@ -672,7 +713,7 @@ void a29_clear_rechecks_constructor()
   join_reader(h, GW2);
   fsio::join_out jout;
   cls_rgw_fsio_effects jfx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jout, jfx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, jout, jfx));
   ASSERT_TRUE(jout.construct);
   fsio::expire_out out;
   cls_rgw_fsio_effects fx;
@@ -770,7 +811,7 @@ void w1_shadow_carries_its_pseudo_manifest()
   auto h = head("C0");
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
   ASSERT_TRUE(out.construct);
   ASSERT_EQ(1u, fx.clones.size());
   EXPECT_EQ('a', fx.clones[0].role);
@@ -837,7 +878,7 @@ void cur_shadow_abandon_clears_it()
   join_reader(h, GW2);
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));  // GW1 dies
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));  // GW1 dies
   fsio::expire_out eout;
   cls_rgw_fsio_effects efx;
   ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, out.bound, eout, efx));
@@ -880,7 +921,7 @@ TEST(cls_rgw_fsio, two_handles_one_incarnation)
   auto s = construct(h, GW1);
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1B, next_seq(), true, 1, 10, {}}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1B, next_seq(), true, 1, 10, {}}, out, fx));
   ASSERT_EQ(s, out.bound);
   ASSERT_EQ(1u, h.opens.size());                   // one record, two handles
   EXPECT_EQ(2u, h.opens[I1].handles.size());
@@ -1028,7 +1069,7 @@ TEST(cls_rgw_fsio, Z11_runs_carried_to_the_finalize)
   auto h = head("C0");
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
   const auto s = out.bound;
   ASSERT_EQ(0, fsio::ready(h, GW1, s, runs{{0, 3}, {8, 9}}));
   EXPECT_EQ((runs{{0, 3}, {8, 9}}), h.hdr->find(s)->shadow->extent);
@@ -1063,6 +1104,13 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
   EXPECT_LE(size(cls_rgw_fsio_finalize_ret{big}), cap);
   EXPECT_LE(size(cls_rgw_fsio_expire_ret{true, true}), cap);
   EXPECT_LE(size(cls_rgw_fsio_remove_version_ret{true}), cap);
+  l.left = big;
+  EXPECT_LE(size(l), cap);
+  cls_rgw_fsio_construct_ret c{big, true, true, big, 0xff, true, UINT64_MAX,
+			       UINT64_MAX,
+			       ceph::real_time(std::chrono::seconds(UINT32_MAX)),
+			       cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
+  EXPECT_LE(size(c), cap);
 }
 
 /* W20:  only the recorded publisher may release a publishing shadow
@@ -1115,7 +1163,7 @@ TEST(cls_rgw_fsio, J8_handoff_of_a_written_version)
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   fsio::publish_intent intent{"I2", "tok", 77};
   fsio::leave_out lout;
@@ -1160,7 +1208,7 @@ TEST(cls_rgw_fsio, I8_absent_create_begins_a_new_generation)
   h.id_tag = "t0";
   fsio::join_out o1;
   cls_rgw_fsio_effects fx1;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, o1, fx1));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, o1, fx1));
   ASSERT_EQ(0, fsio::ready(h, GW1, o1.bound, {{0, 0}}));
   fsio::join_out o2;
   cls_rgw_fsio_effects fx2;
@@ -1479,7 +1527,7 @@ TEST(cls_rgw_fsio_versioned, join_binds_to_the_named_instance)
   /* a writer allocates the shadow;  the gateway clones the instance */
   fsio::join_out wout;
   cls_rgw_fsio_effects wfx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, wout, wfx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, wout, wfx));
   EXPECT_TRUE(wout.construct);
   EXPECT_TRUE(wfx.clones.empty());
   /* the OLH now names I2:  a new current generation */
@@ -1496,7 +1544,7 @@ TEST(cls_rgw_fsio_versioned, leave_records_the_publish_intent)
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   fsio::publish_intent intent{"I2", "tok", 77};
   fsio::leave_out lout;
@@ -1515,7 +1563,7 @@ TEST(cls_rgw_fsio_versioned, publish_sets_the_shadow_published_at_its_instance)
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   join_reader(h, GW2, "I1");                       // binds I1's entry
   fsio::publish_intent intent{"I2", "tok", 77};
@@ -1542,7 +1590,7 @@ TEST(cls_rgw_fsio_versioned, complete_admits_only_a_dead_publisher)
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   auto c0 = join_reader(h, GW2, "I1");
   ASSERT_EQ(0, fsio::rebind(h, GW2, next_seq(), c0, out.bound, 1));  // keeps the entry
@@ -1577,7 +1625,7 @@ void w7_leave_returns_the_version_read()
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   auto c0 = join_reader(h, GW2, "I1");
   auto c1 = join_reader(h, GW3, "I1");
@@ -1607,7 +1655,7 @@ void w7_rebind_into_publishing_waits()
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   auto c0 = join_reader(h, GW2, "I1");
   fsio::publish_intent intent{"I2", "tok", 77};
@@ -1629,7 +1677,7 @@ void v1_finalize_requires_the_aborted_claim()
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   fsio::publish_intent intent{"I2", "tok", 77};
   fsio::leave_out lout;
@@ -1660,7 +1708,7 @@ void resume_replaces_the_claim()
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   fsio::publish_intent intent{"I2", "tok", 77};
   fsio::leave_out lout;
@@ -1698,7 +1746,7 @@ void v2_complete_after_takeover_removes_the_dead_writer()
   auto h = olh();
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
   join_reader(h, GW2, "I1");                       // keeps the header
   fsio::publish_intent intent{"I2", "tok", 77};
@@ -1978,7 +2026,7 @@ TEST(cls_rgw_fsio_repeat, ready_sets_the_starting_hint)
   auto h = head("C0");
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}, 42, secs(9)));
   const auto& sh = *h.hdr->find(out.bound)->shadow;
   EXPECT_EQ(42u, sh.size_hint);
@@ -2136,7 +2184,7 @@ TEST(cls_rgw_fsio_rebind, null_into_publishing_waits)
   const auto p = join_reader(h, GW2, "null");
   fsio::join_out jout;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "null"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "null"},
 			  jout, fx));
   ASSERT_TRUE(jout.construct);
   ASSERT_EQ(0, fsio::ready(h, GW1, jout.bound, {{0, 0}}));
@@ -2168,10 +2216,10 @@ TEST(cls_rgw_fsio_identity, join_and_freeze_record_it)
   auto h = head("C0");
   fsio::join_out j1, j2;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, {}, "alice"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, {}, "alice"},
 			  j1, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, j1.bound, {{0, 0}}));
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}, {}, "bob"},
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}, {}, "bob"},
 			  j2, fx));
   const auto& a = h.find(GW1)->chunk_sets[j1.bound];
   const auto& b = h.find(GW2)->chunk_sets[j2.bound];
@@ -2197,10 +2245,10 @@ TEST(cls_rgw_fsio_identity, finalize_records_the_last_joined)
   auto h = head("C0");
   fsio::join_out j1, j2;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, {}, "alice"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, {}, "alice"},
 			  j1, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, j1.bound, {{0, 0}}));
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}, {}, "bob"},
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}, {}, "bob"},
 			  j2, fx));
   cls_rgw_fsio_id to, to2;
   ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, j1.bound, {I1, I2}, to));
@@ -2219,7 +2267,7 @@ TEST(cls_rgw_fsio_identity, writer_identity_updates_a_writer)
   auto h = head("C0");
   fsio::join_out j;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, {}, "alice"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, {}, "alice"},
 			  j, fx));
   ASSERT_EQ(0, fsio::writer_identity(h, GW1, j.bound, "carol"));
   EXPECT_EQ("carol", h.find(GW1)->chunk_sets[j.bound].writer_identity);
@@ -2236,7 +2284,7 @@ TEST(cls_rgw_fsio_join_reply, carries_what_the_gateway_needs)
   auto h = head("C0");
   fsio::join_out w1;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, w1, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, w1, fx));
   ASSERT_TRUE(w1.construct);
   EXPECT_EQ(cls_rgw_fsio_cs_state::CONSTRUCTING, w1.state);
   EXPECT_FALSE(w1.others);                         // alone
@@ -2247,7 +2295,7 @@ TEST(cls_rgw_fsio_join_reply, carries_what_the_gateway_needs)
   ASSERT_EQ(0, fsio::hint(h, GW1, w1.bound, 0, 300, secs(7), ho));
 
   fsio::join_out w2;
-  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}}, w2, fx));
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, w2, fx));
   EXPECT_EQ(w1.bound, w2.bound);
   EXPECT_EQ(cls_rgw_fsio_cs_state::READY, w2.state);
   EXPECT_TRUE(w2.others);                          // GW1's writer
@@ -2273,7 +2321,7 @@ void join_binds_linked_publish()
   const auto p1 = join_reader(h, GW2, "v1");
   fsio::join_out jout;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
 			  jout, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, jout.bound, {{0, 0}}));
   fsio::publish_intent pi{"v2", "t1"};
@@ -2308,7 +2356,7 @@ TEST(cls_rgw_fsio_join, publish_onto_null_is_not_linked)
   auto h = head("C0");
   fsio::join_out jout;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
 			  jout, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, jout.bound, {{0, 0}}));
   leave_writer(h, GW1, jout.bound);     // publishing, onto the head
@@ -2327,7 +2375,7 @@ TEST(cls_rgw_fsio_join, linked_publish_of_a_deferred_generation)
   auto h = head("C0");
   fsio::join_out jout;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
 			  jout, fx));
   ASSERT_EQ(0, fsio::ready(h, GW1, jout.bound, {{0, 0}}));
   fsio::publish_intent pi{"v2", "t1"};
@@ -2347,6 +2395,40 @@ TEST(cls_rgw_fsio_join, linked_publish_of_a_deferred_generation)
       e.instance && *e.instance == "v2";
   }
   EXPECT_EQ(0, published_at_v2);
+}
+
+/* §4.1, S1 (a):  a writer moved before its first write holds a reader
+ * count on the chunk set it joined, which its gateway still reads:  an S3
+ * PUT retires it with its content, not collected;  the writer's own
+ * construct gives the count up */
+void moved_writer_reads_what_it_joined()
+{
+  auto h = head("C0");
+  fsio::join_out j1, j2;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, j1, fx));
+  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), true, 1, 10, {}}, j2, fx));
+  const auto p = j1.bound;
+  fsio::construct_out co;
+  ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), p, {}}, co, fx));
+  EXPECT_EQ(1u, h.bound(p).readers);
+  ASSERT_TRUE(h.hdr->find(p));
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  ASSERT_EQ(0, supersede(h, 2000));
+  const auto* rp = h.hdr->find(p);
+  ASSERT_TRUE(rp);
+  EXPECT_EQ(cls_rgw_fsio_cs_state::RETIRED, rp->state);
+  EXPECT_FALSE(rp->drained);
+  fsio::construct_out c2;
+  ASSERT_EQ(0, fsio::construct(h, {GW2, next_seq(), p, {}}, c2, fx));
+  EXPECT_EQ(co.bound, c2.bound);
+  EXPECT_EQ(0u, h.bound(p).readers);
+  EXPECT_EQ(std::optional(p), c2.drained);
+}
+
+TEST(cls_rgw_fsio_construct, moved_writer_reads_what_it_joined)
+{
+  moved_writer_reads_what_it_joined();
 }
 
 TEST(cls_rgw_fsio, each_check_is_detected)
@@ -2380,6 +2462,8 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::NULL_REMOVAL_RETIRES,
      null_removal_retires_the_head_chunk_set},
     {cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON, w15_constructor_abandons},
+    {cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED,
+     moved_writer_reads_what_it_joined},
     {cls_rgw_fsio_check::W20_RELEASE_CHECKS_PUBLISHER,
      w20_release_requires_the_publisher},
     {cls_rgw_fsio_check::RESUME_REPLACES_CLAIM, resume_replaces_the_claim},
@@ -2402,4 +2486,375 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     EXPECT_GT(results.size(), 0) << "check " << int(check)
 				 << " not detected";
   }
+}
+
+/* --- the join/construct split (§3.1 step 7, §4.1) --- */
+
+namespace {
+
+/* a writer's join alone:  bound as a reader would be */
+cls_rgw_fsio_id join_writer(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc)
+{
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(0, fsio::join(h, {inc, next_seq(), true, 1, 10, {}}, out, fx));
+  EXPECT_FALSE(out.construct);
+  return out.bound;
+}
+
+int construct_call(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc,
+		   const cls_rgw_fsio_id& cs, fsio::construct_out& out,
+		   cls_rgw_fsio_effects& fx, const fsio::expired_t& expired = {})
+{
+  return fsio::construct(h, {inc, next_seq(), cs, expired}, out, fx);
+}
+
+} // anonymous namespace
+
+/* §4.1 step 1:  a writer's join draws nothing;  its first data write's
+ * fsio_construct builds the current shadow from the head, its parent
+ * lineage tag the head's */
+TEST(cls_rgw_fsio_construct, join_binds_and_construct_builds)
+{
+  auto h = head("C0");
+  h.lineage_tag = "L0";
+  const auto p = join_writer(h, GW1);
+  ASSERT_EQ(state::PUBLISHED, h.hdr->find(p)->state);
+  EXPECT_FALSE(h.hdr->cur_shadow);
+  fsio::construct_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, out, fx));
+  EXPECT_TRUE(out.construct);
+  EXPECT_FALSE(out.clone_from);
+  EXPECT_EQ(std::optional(out.bound), h.hdr->cur_shadow);
+  ASSERT_EQ(1u, fx.clones.size());          // the head, in the op
+  EXPECT_EQ(out.bound, fx.clones.front().r);
+  const auto& sh = *h.hdr->find(out.bound)->shadow;
+  EXPECT_EQ(std::optional<std::string>("L0"), sh.parent_lineage_tag);
+  EXPECT_EQ(GW1, sh.constructor);
+  EXPECT_EQ(1u, h.bound(out.bound).writers);
+}
+
+/* S1 (a):  construction moves every writer of the generation;  one moved
+ * into a shadow still constructing waits, then rebinds */
+TEST(cls_rgw_fsio_construct, S1a_moves_every_writer)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  ASSERT_EQ(p, join_writer(h, GW2));
+  fsio::construct_out o1;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, o1, fx));
+  EXPECT_EQ(2u, h.bound(o1.bound).writers);
+  fsio::construct_out o2;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, construct_call(h, GW2, p, o2, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, o1.bound, {{0, 0}}));
+  ASSERT_EQ(0, construct_call(h, GW2, p, o2, fx));
+  EXPECT_FALSE(o2.construct);
+  EXPECT_EQ(o1.bound, o2.bound);
+}
+
+/* §4.1:  bound to a retired chunk set:  a deferred generation's shadow,
+ * not current, its parent and parent lineage tag the retired entry's,
+ * the leaf clone to clone from, every writer moved;  the parent does not
+ * drain while it is being built */
+TEST(cls_rgw_fsio_construct, deferred_generation)
+{
+  auto h = head("C0");
+  h.lineage_tag = "L0";
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  ASSERT_EQ(0, supersede(h, 2000));           // an S3 PUT
+  const auto* rp = h.hdr->find(p);
+  ASSERT_EQ(state::RETIRED, rp->state);
+  EXPECT_EQ(std::optional<std::string>("L0"), rp->lineage_tag);
+  EXPECT_FALSE(h.lineage_tag);
+  h.lineage_tag = "L1";                      // the PUT's
+  fsio::construct_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, out, fx));
+  EXPECT_TRUE(out.construct);
+  EXPECT_EQ(std::optional(cls_rgw_fsio_id{2000, 0}), out.clone_from);
+  EXPECT_TRUE(fx.clones.empty());            // the gateway clones (F5)
+  EXPECT_FALSE(h.hdr->cur_shadow);
+  const auto& sh = *h.hdr->find(out.bound)->shadow;
+  EXPECT_EQ(std::optional(p), sh.parent);
+  EXPECT_EQ(std::optional<std::string>("L0"), sh.parent_lineage_tag);
+  EXPECT_EQ(2u, h.bound(out.bound).writers);
+  ASSERT_TRUE(h.hdr->find(p));
+  EXPECT_FALSE(h.hdr->find(p)->drained);
+}
+
+/* §3.1 step 2, §3.8:  a dead writer that never constructed is expired as
+ * a reader is;  one on a shadow is not */
+TEST(cls_rgw_fsio_construct, expiry_removes_an_unconstructed_writer)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_reader(h, GW3);
+  fsio::expire_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, out, fx));
+  EXPECT_EQ(0u, h.bound(p).writers);
+  auto h2 = head("C0");
+  const auto s = construct(h2, GW1);
+  ASSERT_EQ(0, fsio::expire(h2, EXPIRER, {I1}, std::nullopt, out, fx));
+  EXPECT_EQ(1u, h2.bound(s).writers);
+}
+
+/* §4.1:  fsio_construct expires first, so a dead writer is not moved */
+TEST(cls_rgw_fsio_construct, construct_moves_only_live_writers)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, out, fx, {I2}));
+  EXPECT_EQ(1u, h.bound(out.bound).writers);
+}
+
+/* §3.4 (a):  a moved writer's leave names the chunk set it joined and
+ * applies to the shadow;  the last of them publishes it */
+TEST(cls_rgw_fsio_construct, moved_writer_leave_finds_its_shadow)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  fsio::leave_out l1;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), co.bound, true, {}, l1, fx));
+  EXPECT_FALSE(l1.publishing);
+  fsio::leave_out l2;
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), p, true, {}, l2, fx));
+  EXPECT_TRUE(l2.publishing);
+  EXPECT_EQ(co.bound, l2.left);
+  EXPECT_EQ(0, publish(h, GW2, co.bound));
+}
+
+/* §4.1:  a moved writer's leave that freezes the shadow still gives up
+ * its move's reader count, and reports the retired entry that drains */
+TEST(cls_rgw_fsio_construct, publishing_leave_reports_the_moved_drain)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  ASSERT_EQ(0, supersede(h, 2000));
+  ASSERT_EQ(state::RETIRED, h.hdr->find(p)->state);
+  fsio::leave_out l1;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), co.bound, true, {}, l1, fx));
+  fsio::leave_out l2;
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), p, true, {}, l2, fx));
+  EXPECT_TRUE(l2.publishing);
+  EXPECT_EQ(co.bound, l2.left);
+  EXPECT_EQ(std::optional(p), l2.drained);
+}
+
+/* §4.1:  a handle's own read open and its move's count on one chunk set:
+ * its read leave gives up only the first, and a second fails (H1), as
+ * does a rebind of the move's count (the model's sample-fff-2) */
+TEST(cls_rgw_fsio_construct, read_leave_keeps_the_moved_count)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  ASSERT_EQ(p, join_reader(h, GW2));
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  EXPECT_EQ(2u, h.bound(p).readers);
+  fsio::leave_out lo;
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), p, false, {}, lo, fx));
+  EXPECT_EQ(1u, h.bound(p).readers);
+  EXPECT_EQ(-EINVAL, fsio::rebind(h, GW2, next_seq(), p, co.bound, 1));
+  EXPECT_EQ(-EINVAL, fsio::leave(h, GW2, next_seq(), p, false, {}, lo, fx));
+  EXPECT_EQ(1u, h.bound(p).readers);
+}
+
+/* §4.1:  a move's reader count goes with its writer open:  lazy expiry
+ * keeps it while that open is on a shadow;  the fenced finalize that
+ * takes the open takes it too, and the entry it held is marked drained
+ * for the expirer (the model's sample-fff-2) */
+TEST(cls_rgw_fsio_construct, moved_count_goes_with_the_writer_open)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  ASSERT_EQ(0, supersede(h, 2000));
+  fsio::join_out jo;
+  ASSERT_EQ(0, fsio::join(h, {GW3, next_seq(), false, 1, 10, {I1, I2}}, jo, fx));
+  EXPECT_EQ(1u, h.bound(p).readers);
+  EXPECT_FALSE(h.hdr->find(p)->drained);
+  cls_rgw_fsio_id to;
+  ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, co.bound, {I1, I2}, to));
+  EXPECT_EQ(0u, h.bound(p).readers);
+  ASSERT_TRUE(h.hdr->find(p));
+  EXPECT_TRUE(h.hdr->find(p)->drained);
+}
+
+/* §3.8 (b):  the constructor's death abandons the shadow, whatever moved
+ * writers are bound;  they go back to the published chunk set while the
+ * shadow is current, and construct afresh */
+TEST(cls_rgw_fsio_construct, abandon_sends_moved_writers_back)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  fsio::expire_out eo;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	    fsio::expire(h, EXPIRER, {I2}, co.bound, eo, fx))
+    << "a moved writer's death does not abandon it";
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, co.bound, eo, fx));
+  EXPECT_FALSE(h.hdr->find(co.bound));
+  EXPECT_FALSE(h.hdr->cur_shadow);
+  fsio::construct_out again;
+  ASSERT_EQ(0, construct_call(h, GW2, p, again, fx));
+  EXPECT_TRUE(again.construct);
+  EXPECT_NE(co.bound, again.bound);
+}
+
+/* §3.8 (b):  after a supersede the generation is gone:  the moved writers'
+ * opens are removed, and their next construct fails */
+TEST(cls_rgw_fsio_construct, abandon_after_a_supersede_removes_moved_writers)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, supersede(h, 2000));
+  fsio::expire_out eo;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, co.bound, eo, fx));
+  fsio::construct_out again;
+  EXPECT_EQ(-EINVAL, construct_call(h, GW2, p, again, fx));
+  /* its close ends the last sequence number kept for it */
+  fsio::leave_out lo;
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), p, true, {}, lo, fx));
+  EXPECT_FALSE(h.opens.count(I2));
+  EXPECT_TRUE(!h.hdr || h.hdr->released.empty());
+}
+
+/* §3.8:  a released writer presumed dead sends no close:  its released
+ * entry goes at the abandon that expires it, or with its last sequence
+ * numbers when it dies later */
+TEST(cls_rgw_fsio_construct, dead_released_writer_is_forgotten)
+{
+  for (const bool dead_at_abandon : {true, false}) {
+    auto h = head("C0");
+    const auto p = join_writer(h, GW1);
+    join_writer(h, GW2);
+    fsio::construct_out co;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+    ASSERT_EQ(0, supersede(h, 2000));
+    fsio::expire_out eo;
+    if (dead_at_abandon) {
+      ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1, I2}, co.bound, eo, fx));
+    } else {
+      ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, co.bound, eo, fx));
+      ASSERT_TRUE(h.hdr && !h.hdr->released.empty());
+      ASSERT_EQ(0, fsio::drop_seqs(h, I2, fx));
+    }
+    EXPECT_TRUE(!h.hdr || h.hdr->released.empty()) << dead_at_abandon;
+  }
+  /* its record already gone (the model's sample-fff-2):  dropping its
+   * sequence numbers still forgets it, and the empty header goes */
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, supersede(h, 2000));
+  fsio::expire_out eo;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, co.bound, eo, fx));
+  ASSERT_TRUE(h.hdr && !h.hdr->released.empty());
+  h.opens.erase(I2);
+  ASSERT_EQ(0, fsio::drop_seqs(h, I2, fx));
+  EXPECT_TRUE(!h.hdr || h.hdr->released.empty());
+}
+
+/* §2.5a:  a writer of the null version, no longer current when it
+ * constructs:  the null version's content is still the head's, cloned */
+TEST(cls_rgw_fsio_construct, noncurrent_null_clones_the_head)
+{
+  auto h = head("C0");
+  h.olh = true;
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, "null"}, jo, fx));
+  ASSERT_FALSE(jo.construct);
+  join_reader(h, GW2, "I2");                 // a versioned PUT made I2 current
+  ASSERT_EQ("I2", h.hdr->cur_instance);
+  ASSERT_EQ(cls_rgw_fsio_manifest_at::HEAD, h.hdr->find(jo.bound)->manifest_at);
+  fsio::construct_out out;
+  ASSERT_EQ(0, construct_call(h, GW1, jo.bound, out, fx));
+  EXPECT_TRUE(out.construct);
+  EXPECT_FALSE(out.clone_from);
+  ASSERT_EQ(1u, fx.clones.size());
+  EXPECT_EQ(out.bound, fx.clones.front().r);
+  EXPECT_EQ(std::optional(jo.bound), h.hdr->find(out.bound)->shadow->parent);
+}
+
+/* §3.8, H1:  a writer whose open a fenced finalize took, not released:
+ * its leave still fails, so its hint stays for the expirer */
+TEST(cls_rgw_fsio_construct, finalized_writer_leave_still_fails)
+{
+  auto h = head("C0");
+  const auto s = construct(h, GW1);
+  cls_rgw_fsio_id to;
+  ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
+  fsio::leave_out lo;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, true, {}, lo, fx));
+}
+
+/* W15, (b):  a constructor that gives up abandons the shadow with moved
+ * writers bound, and sends them back */
+TEST(cls_rgw_fsio_construct, constructor_gives_up_with_moved_writers)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  fsio::leave_out lo;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), co.bound, true, {}, lo, fx));
+  EXPECT_TRUE(lo.abandoned);
+  EXPECT_FALSE(h.hdr->find(co.bound));
+  fsio::construct_out again;
+  ASSERT_EQ(0, construct_call(h, GW2, p, again, fx));
+  EXPECT_TRUE(again.construct);
+}
+
+/* §3.1 step 0:  a create constructs at its join and gives the created head
+ * a lineage tag, the shadow's parent lineage tag */
+TEST(cls_rgw_fsio_construct, create_gives_a_lineage_tag)
+{
+  cls_rgw_fsio_head h;
+  fsio::join_in in{GW1, next_seq(), true, 1, 10, {}};
+  in.create = fsio::create_mode::UNCHECKED;
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, in, out, fx));
+  EXPECT_TRUE(out.construct);
+  ASSERT_TRUE(h.lineage_tag);
+  EXPECT_EQ(h.lineage_tag, h.hdr->find(out.bound)->shadow->parent_lineage_tag);
 }

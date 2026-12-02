@@ -6,18 +6,25 @@
 # the reader's open here started a new generation and the violation was
 # a second published entry at once;  a reader joining with the linked
 # instance now binds to S1.10 (design §3.1 step 4).
-# skip: V2_COMPLETE_REMOVES_DEAD_WRITERS
+# (was skip: V2_COMPLETE_REMOVES_DEAD_WRITERS)
 # replay: search
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1 FSIO_MODEL_LIVELOCK=1
+# Since the split the check is no longer caught:  expiry removes a
+# dead writer's open on a chunk set that is not a shadow, the published
+# one the completion left included.  Kept as a regression, expected
+# clean with the check (the skips tier searches the skipped check).
+# (2026-12-01, the join/construct split:  adapted from the committed
+# trace;  gw1 construct C0 added before step 4;  S1.10 renamed S1.12 from step 5.)
 gw1 read-olh-write
 gw1 count I1
 gw1 open-write I1
-gw1 ready S1.10
-gw1 close-write S1.10
+gw1 construct C0
+gw1 ready S1.12
+gw1 close-write S1.12
 gw1 publish-hint
 gw1 placeholder I2
-gw1 close-leave S1.10
-gw1 publish-read S1.10
+gw1 close-leave S1.12
+gw1 publish-read S1.12
 gw1 instance-write I2
 gw1 link I2
 gw1 crash
@@ -26,4 +33,4 @@ gw2 count I2
 gw2 open-read I2
 expirer hint I2 for 1
 expirer complete I2
-# => livelock:  1 states from which no end state is reachable
+# => (clean;  was, with the check skipped:  livelock:  1 states from which no end state is reachable)

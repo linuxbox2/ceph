@@ -7,11 +7,14 @@
 # Replayed with the check skipped, it reproduces the violation.
 # skip: LOST_TRUNCATE_KEEPS_EPOCH
 # env: FSIO_MODEL_ROLES=w+w FSIO_MODEL_S3_OPS=0 FSIO_MODEL_SIZES=1 FSIO_MODEL_LOST_REPLY=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+# (2026-12-01, the join/construct split:  re-recorded from
+# skips-search;  a write now constructs at its first data write.)
 gw1 open-write
-gw1 ready S1.10
-gw1 truncate S1.10 (reply lost)
+gw1 construct C0
+gw1 ready S1.12
+gw1 truncate S1.12 (reply lost)
 gw1.2 open-write
-gw1.2 truncate S1.10
-gw1 resend fsio_truncate S1.10 (reply lost)
-gw1 report S1.10
-# => S1.10's hint 5 exceeds what its truncate epoch 2 holds, 3
+gw1.2 truncate S1.12
+gw1 resend fsio_truncate S1.12 (reply lost)
+gw1 report S1.12
+# => S1.12's hint 5 exceeds what its truncate epoch 2 holds, 3

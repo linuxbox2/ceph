@@ -12,8 +12,9 @@ edition = "2021"
 //! output, traces included, goes to `<out>/<name>.log`.
 //!
 //!   fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N (8)]
-//!                      [--seconds S] TIER...
+//!                      [--seconds S] [--only NAME,...] TIER...
 //!
+//! --only NAME[,NAME...] keeps the runs whose name contains one of them.
 //! --seconds caps each run's time (FSIO_MODEL_SECONDS);  a run that
 //! reaches it is a partial sample, as at the state limit.  The attribute
 //! runs (FSIO_MODEL_ATTRS) are in smoke, quick and sample, named
@@ -349,7 +350,11 @@ fn skip_table() -> Vec<Check> {
         ("V1_FINALIZE_REQUIRES_ABORTED_CLAIM", ver, none, true),
         ("W9_HINT_SPARES_WRITTEN_VERSION", ver, none, true),
         ("W9_HINT_WAITS_FOR_WRITER", ver, none, true),
-        ("V2_COMPLETE_REMOVES_DEAD_WRITERS", ver, none, true),
+        /* since the join/construct split (2026-12-01), expiry removes a dead
+         * writer's open on a chunk set that is not a shadow, the published
+         * one its completion left included:  skipped, nothing shows;  its
+         * vector kept as a regression */
+        ("V2_COMPLETE_REMOVES_DEAD_WRITERS", ver, none, false),
         ("V3_FINALIZER_HINTS_PLACEHOLDER", ver, &[("FSIO_MODEL_ROLES", "w")], true),
         ("V4_HINT_WAITS_FOR_GRACE", ver, none, true),
         ("V4_PUBLISHER_KEEPS_HINT", null,
@@ -387,6 +392,10 @@ fn skip_table() -> Vec<Check> {
         ("W10_RELEASE_ONLY_WITH_LIVE_CLAIM", ver, none, true),
         ("W10_RELEASE_ABORTS_CLAIM_FIRST", ver, none, true),
         ("W15_CONSTRUCTOR_MAY_ABANDON", unv, none, true),
+        /* S1 (a):  a moved writer, not told, reads what it joined */
+        ("MOVED_WRITER_READS_JOINED", unv,
+         &[("FSIO_MODEL_ROLES", "w+w"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_SIZES", "1")],
+         true),
         /* the model's expirer clears only a dead constructor's shadow;  the
          * unit test detects it */
         ("A29_CLEAR_RECHECKS_CONSTRUCTOR", unv, NARROW, false),
@@ -450,8 +459,13 @@ fn skip_table() -> Vec<Check> {
         /* Z22:  resends (FSIO_MODEL_RESENDS, on by default) */
         ("Z22_COUNTED_CALL_CHECKS_SEQ", unv,
          &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0")], true),
+        /* since the join/construct split (2026-12-01), a writer's join
+         * builds nothing:  resent after expiry and applied again, it only
+         * binds the zombie to the published chunk set, which expiry removes
+         * again;  no violation found by two 20M-state searches;  its vector
+         * kept as a regression */
         ("Z22_EXPIRY_KEEPS_SEQ", unv,
-         &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0")], true),
+         &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0")], false),
         ("Z22_ABANDON_WAITS_FOR_GRACE", unv,
          &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SHORTEST", "0")],
          true),
@@ -677,6 +691,7 @@ fn main() {
     let mut out = PathBuf::from("build/fsio-model-runs");
     let mut jobs = 8;               // a modest default;  --jobs N for more
     let mut seconds: Option<u64> = None;
+    let mut only: Vec<String> = Vec::new();
     let mut tiers = Vec::new();
     while !args.is_empty() {
         let a = args.remove(0);
@@ -685,11 +700,12 @@ fn main() {
             "--out" => out = PathBuf::from(args.remove(0)),
             "--jobs" => jobs = args.remove(0).parse().expect("--jobs N"),
             "--seconds" => seconds = Some(args.remove(0).parse().expect("--seconds S")),
+            "--only" => only = args.remove(0).split(',').map(str::to_string).collect(),
             t => tiers.push(t.to_string()),
         }
     }
     if tiers.is_empty() {
-        eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N] [--seconds S] \
+        eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N] [--seconds S] [--only NAME,...] \
                    smoke|quick|vectors|skips|skips-search|sample|sample-skips|cluster ...");
         std::process::exit(2);
     }
@@ -709,6 +725,9 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if !only.is_empty() {
+        runs.retain(|r| only.iter().any(|o| r.name.contains(o.as_str())));
     }
     std::fs::create_dir_all(&out).expect("create the output directory");
     /* the cluster tier's runs take sudo -n:  one password, asked here */

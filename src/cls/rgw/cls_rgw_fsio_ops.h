@@ -162,6 +162,107 @@ struct cls_rgw_fsio_join_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_join_ret)
 
+/* fsio_construct (§4.1):  a writer's first data write builds its shadow */
+struct cls_rgw_fsio_construct_op {
+  cls_rgw_fsio_handle caller;
+  uint64_t seq = 0;
+  cls_rgw_fsio_id cs;            // the chunk set its writer open is bound to
+  std::set<uint64_t> expired;
+  std::string marker;            // the bucket's, to name a head clone (§2.7)
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(caller, bl);
+    encode(seq, bl);
+    encode(cs, bl);
+    encode(expired, bl);
+    encode(marker, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(caller, bl);
+    decode(seq, bl);
+    decode(cs, bl);
+    decode(expired, bl);
+    decode(marker, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_construct_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_construct_op)
+
+struct cls_rgw_fsio_construct_ret {
+  cls_rgw_fsio_id bound;         // the shadow the writer open is now bound to
+  bool construct = false;        // the caller builds it, then fsio_ready
+  bool already_applied = false;
+  /* a deferred generation's shadow:  the leaf clone f(head, r) to clone
+   * into its attribute clone (F5) */
+  std::optional<cls_rgw_fsio_id> clone_from;
+  uint8_t state = 0;             // cls_rgw_fsio_cs_state:  the shadow's
+  bool others = false;
+  uint64_t trunc_epoch = 0;
+  uint64_t size_hint = 0;
+  ceph::real_time mtime_hint;
+  std::optional<cls_rgw_fsio_run> last_run;
+  std::optional<cls_rgw_fsio_id> drained;   // for the caller to send (§3.4)
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(bound, bl);
+    encode(construct, bl);
+    encode(already_applied, bl);
+    encode(clone_from, bl);
+    encode(state, bl);
+    encode(others, bl);
+    encode(trunc_epoch, bl);
+    encode(size_hint, bl);
+    encode(mtime_hint, bl);
+    encode(last_run, bl);
+    encode(drained, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(bound, bl);
+    decode(construct, bl);
+    decode(already_applied, bl);
+    decode(clone_from, bl);
+    decode(state, bl);
+    decode(others, bl);
+    decode(trunc_epoch, bl);
+    decode(size_hint, bl);
+    decode(mtime_hint, bl);
+    decode(last_run, bl);
+    decode(drained, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_construct_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_construct_ret)
+
+/* fsio_ready's reply:  a deferred generation's parent, drained once its
+ * shadow is ready, for the constructor to send (§4.1, F5) */
+struct cls_rgw_fsio_ready_ret {
+  std::optional<cls_rgw_fsio_id> drained;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(drained, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(drained, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_ready_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_ready_ret)
+
 /* fsio_ready, fsio_extend */
 struct cls_rgw_fsio_runs_op {
   cls_rgw_fsio_handle caller;
@@ -274,9 +375,12 @@ struct cls_rgw_fsio_leave_ret {
   /* its report named another truncate epoch:  nothing applied, the leave
    * included (§3.4) */
   bool stale = false;
+  /* the chunk set it applied to:  a writer's moved since it named it
+   * (§3.4, S1 (a)) */
+  cls_rgw_fsio_id left;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(3, 1, bl);
     encode(already_applied, bl);
     encode(publishing, bl);
     encode(abandoned, bl);
@@ -284,10 +388,11 @@ struct cls_rgw_fsio_leave_ret {
     encode(instance, bl);
     encode(drained, bl);
     encode(stale, bl);
+    encode(left, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(3, bl);
     decode(already_applied, bl);
     decode(publishing, bl);
     decode(abandoned, bl);
@@ -296,6 +401,9 @@ struct cls_rgw_fsio_leave_ret {
     decode(drained, bl);
     if (struct_v >= 2) {
       decode(stale, bl);
+    }
+    if (struct_v >= 3) {
+      decode(left, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -913,6 +1021,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_list_ret)
 
 namespace cls::rgw::method {
 constexpr auto fsio_join = ClsMethod<RdWrTag, ClassId>("fsio_join");
+constexpr auto fsio_construct = ClsMethod<RdWrTag, ClassId>("fsio_construct");
 constexpr auto fsio_ready = ClsMethod<RdWrTag, ClassId>("fsio_ready");
 constexpr auto fsio_extend = ClsMethod<RdWrTag, ClassId>("fsio_extend");
 constexpr auto fsio_hint = ClsMethod<RdWrTag, ClassId>("fsio_hint");
