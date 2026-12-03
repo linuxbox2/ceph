@@ -197,11 +197,18 @@ struct Session {
 
 /* the key:  the head's attributes (an S3 object's, a created head's, or
  * a tracking-only head's), whether an S3 object exists, its content's
- * lineage (a number that changes whenever the content does), and the
- * open write sessions */
+ * lineage (a number that changes whenever the content does), the open
+ * write sessions, and the head's own time */
 struct State {
   bool exists = false;
   Attrs head;
+  /* the head's own time, its RADOS mtime:  what S3 shows as
+   * Last-Modified, and NFS in the third last-write state (§4.6 Times).
+   * An S3 write, a copy and a publish set it;  an rgw_file change through
+   * the head (fsio_setattrs) moves it by 1 ns, so it stays (§2.2), or sets
+   * it on a head with none;  the data path and a creating join do not, so
+   * a created head has none until its first such write */
+  std::optional<Time> own;
   uint64_t lineage = 0;
   uint64_t next_lineage = 1;
   std::map<SessionId, Session> sessions;
@@ -213,6 +220,20 @@ struct Published { Attrs attrs;  bool replaced = false; };
 
 /* one event applied;  a Publish's result through `published` */
 void apply(State& s, const Event& e, Published* published = nullptr);
+
+/* the times GETATTR shows from the head (§4.6 Times, §4.7 rule 15), with
+ * no live session's report over them:  the last-write states (present,
+ * `wtime`;  a new file never written, `mtime_set` alone;  never touched by
+ * NFS, neither, the head's own time);  `mtime` when its set is at or after
+ * the last write, a tie to the explicit time, at least the publish time
+ * when that set was server time;  else max(the last write, the publish
+ * time);  ctime and atime their fields, else the head's own time.  None:
+ * the head has no time to show (a created head's RADOS mtime, 0) */
+struct Shown {
+  std::optional<Time> mtime, ctime, atime;
+  bool operator==(const Shown&) const = default;
+};
+Shown shown(const State& s);
 
 /* --- over a history --- */
 

@@ -3,8 +3,8 @@
 
 /* The attribute oracle against FSIO on RADOS's attribute tables (design
  * §3.5):  one test per cell of "At the publish" and "What the other
- * writers do", RADOS, unversioned, and the setid rules of §4.6.  Each
- * test names its cell.
+ * writers do", RADOS, unversioned, the setid rules of §4.6, and the times
+ * GETATTR shows (§4.6 Times).  Each test names its cell or rule.
  *
  * Not yet covered:  atime and system metadata on replaced content, system
  * metadata per copy directive, the time fields on a self-copy (the oracle
@@ -341,4 +341,128 @@ TEST(FSIOAttrOracle, AnotherPublishReplaces)
   log.push_back(DataWrite{1, 1, true, 40});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
+}
+
+/* --- the times GETATTR shows (§4.6 Times) --- */
+
+State fold(const Log& log)
+{
+  State s;
+  for (const auto& e : log) {
+    apply(s, e);
+  }
+  return s;
+}
+
+RgwFileChange set_mtime(Time value, Time now)
+{
+  RgwFileChange c;
+  c.mtime_set = value;
+  c.now = now;
+  c.privileged = true;
+  return c;
+}
+
+/* the third last-write state:  the object's own time, for all three */
+TEST(FSIOAttrOracle, NeverTouchedShowsTheObjectsTime)
+{
+  State s = fold({S3Put{"alice", {}, 10}});
+  EXPECT_EQ(shown(s), (Shown{10, 10, 10}));
+}
+
+/* the first-setattr wtime:  a chmod moves ctime, not the mtime shown;
+ * nor the atime, the head's own time, which an in-place change moves by
+ * 1 ns only (§2.2) */
+TEST(FSIOAttrOracle, FirstChangeKeepsTheShownMtime)
+{
+  RgwFileChange c = chmod(0600, 20);
+  c.head_time = 10;
+  State s = fold({S3Put{"alice", {}, 10}, c});
+  EXPECT_EQ(s.head.wtime, 10);
+  EXPECT_EQ(shown(s), (Shown{10, 20, 10}));
+  EXPECT_EQ(s.own, 10);
+}
+
+/* the write wins:  max(the last write, the publish time) */
+TEST(FSIOAttrOracle, WriteShowsAtLeastThePublishTime)
+{
+  Log log = begin();
+  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(Publish{1, "alice", 30});
+  EXPECT_EQ(shown(fold(log)).mtime, 30);
+}
+
+/* an explicit set after the last write shows its value */
+TEST(FSIOAttrOracle, ExplicitSetAfterTheWriteShows)
+{
+  Log log = begin();
+  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(Publish{1, "alice", 30});
+  log.push_back(set_mtime(5, 40));
+  const Shown sh = shown(fold(log));
+  EXPECT_EQ(sh.mtime, 5);
+  EXPECT_EQ(sh.ctime, 40);
+}
+
+/* a write after the set:  the write's time, at least the publish's */
+TEST(FSIOAttrOracle, WriteAfterTheSetShows)
+{
+  Log log = begin();
+  log.push_back(set_mtime(5, 20));
+  log.push_back(DataWrite{1, 1, true, 30});
+  log.push_back(Publish{1, "alice", 40});
+  EXPECT_EQ(shown(fold(log)).mtime, 40);
+}
+
+/* a tie between the set and the last write goes to the explicit time */
+TEST(FSIOAttrOracle, TieGoesToTheExplicitTime)
+{
+  Log log = begin();
+  log.push_back(DataWrite{1, 1, true, 30});
+  log.push_back(Publish{1, "alice", 30});
+  RgwFileChange c = set_mtime(5, 30);
+  log.push_back(c);
+  EXPECT_EQ(shown(fold(log)).mtime, 5);
+}
+
+/* a server-time set gives way to the publish that makes content visible */
+TEST(FSIOAttrOracle, ServerTimeSetGivesWayToThePublish)
+{
+  Log log = begin();
+  RgwFileChange c = set_mtime(20, 20);
+  c.server_time = true;
+  log.push_back(c);
+  log.push_back(Publish{1, "alice", 40});
+  EXPECT_EQ(shown(fold(log)).mtime, 40);
+}
+
+/* a new file never written shows its explicit times past its publish,
+ * which writes no wtime */
+TEST(FSIOAttrOracle, NeverWrittenNewFileShowsItsTimes)
+{
+  RgwFileChange c;
+  c.creation = true;
+  c.mtime_set = 15;
+  c.atime = 15;
+  c.now = 15;
+  State s = fold({c, Join{1, 1, true}, Publish{1, "alice", 30}});
+  EXPECT_FALSE(s.head.wtime);
+  const Shown sh = shown(s);
+  EXPECT_EQ(sh.mtime, 15);
+  EXPECT_EQ(sh.atime, 15);
+  EXPECT_EQ(sh.ctime, 30);
+}
+
+/* a creating join moves no head time:  a created head has none to show
+ * until a write or change gives it one */
+TEST(FSIOAttrOracle, CreatedHeadHasNoOwnTime)
+{
+  RgwFileChange c;
+  c.creation = true;
+  c.uid = 0;
+  c.now = 15;
+  State s = fold({c, Join{1, 1, true}});
+  EXPECT_FALSE(s.own);
+  EXPECT_FALSE(shown(s).mtime);
+  EXPECT_FALSE(shown(s).atime);
 }

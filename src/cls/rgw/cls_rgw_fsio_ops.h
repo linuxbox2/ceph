@@ -275,6 +275,9 @@ struct cls_rgw_fsio_setattrs_op {
   cls_rgw_fsio_change change;
   bool creation = false;         // a create's own setattr:  no chown clear
   ceph::real_time mtime;         // must exceed the head's (step 3)
+  /* the gateway's clock, for the time fields it sets (ctime, §4.6, A.4);
+   * the head's RADOS mtime is `mtime`, an in-place change's + 1 ns (§2.2) */
+  ceph::real_time now;
   /* §4.6, A.8:  the conditional setid clear for the session of this
    * shadow, in place of `change` */
   std::optional<cls_rgw_fsio_id> clear_setid;
@@ -291,6 +294,7 @@ struct cls_rgw_fsio_setattrs_op {
     encode(mtime, bl);
     encode(clear_setid, bl);
     encode(xattr_flags, bl);
+    encode(now, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -302,6 +306,7 @@ struct cls_rgw_fsio_setattrs_op {
     decode(mtime, bl);
     decode(clear_setid, bl);
     decode(xattr_flags, bl);
+    decode(now, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

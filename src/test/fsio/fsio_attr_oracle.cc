@@ -124,11 +124,19 @@ void apply(State& s, const Event& e, Published* published)
 	  clear_setid(s.head.identity.mode) != s.head.identity.mode) {
 	first_change(s.head, w->head_time);
 	s.head.identity.mode = clear_setid(s.head.identity.mode);
+	if (!s.own) {
+	  s.own = w->now;		// an fsio_setattrs:  + 1 ns (§2.2)
+	}
       }
     }
   } else if (const auto* c = std::get_if<RgwFileChange>(&e)) {
     first_change(s.head, c->head_time);
     apply_change(s.head, *c);
+    /* fsio_setattrs:  + 1 ns (§2.2), or now on a head with no mtime;  a
+     * creating join moves none */
+    if (!c->creation && !s.own) {
+      s.own = c->now;
+    }
     /* a mode set leaving a setid bit:  the publish's mask no longer
      * applies (§3.5 unpriv_written) */
     const bool setid = c->mode && s.head.identity.has(Identity::MODE) &&
@@ -150,6 +158,7 @@ void apply(State& s, const Event& e, Published* published)
       s.head.acl = put_default_acl(p->owner);
     }
     s.exists = true;
+    s.own = p->now;
   } else if (const auto* cp = std::get_if<S3Copy>(&e)) {
     const Attrs& from = cp->self ? s.head : cp->source;
     Attrs a = cp->self ? s.head : without_times(cp->source);
@@ -173,6 +182,7 @@ void apply(State& s, const Event& e, Published* published)
     }
     s.head = a;
     s.exists = true;
+    s.own = cp->now;
   } else if (const auto* t = std::get_if<S3Tagging>(&e)) {
     s.head.tags = t->tags;
   } else if (const auto* acl = std::get_if<S3PutAcl>(&e)) {
@@ -191,6 +201,7 @@ void apply(State& s, const Event& e, Published* published)
     replace_content(s);
     s.exists = false;
     s.head = Attrs{};
+    s.own.reset();
   } else if (const auto* r = std::get_if<Rewrite>(&e)) {
     if (r->temporary_delete_at) {
       s.head.delete_at = r->temporary_delete_at;
@@ -247,12 +258,50 @@ void apply(State& s, const Event& e, Published* published)
     replace_content(s);
     s.head = a;
     s.exists = true;
+    s.own = p->now;
     if (published) {
       *published = out;
     }
   } else if (const auto* d = std::get_if<Discard>(&e)) {
     s.sessions.erase(d->session);
   }
+}
+
+namespace {
+
+std::optional<Time> later(const std::optional<Time>& a,
+			  const std::optional<Time>& b)
+{
+  if (!a) {
+    return b;
+  }
+  if (!b) {
+    return a;
+  }
+  return std::max(*a, *b);
+}
+
+} // anonymous namespace
+
+Shown shown(const State& s)
+{
+  const Attrs& a = s.head;
+  std::optional<Time> wtime = a.wtime;
+  if (!wtime && !a.mtime_set) {
+    wtime = s.own;			// never touched by NFS
+  }
+  Shown out;
+  if (a.mtime && a.mtime_set && (!wtime || *a.mtime_set >= *wtime)) {
+    out.mtime = a.mtime;
+    if (a.mtime_server) {
+      out.mtime = later(out.mtime, a.publish_time);
+    }
+  } else {
+    out.mtime = later(wtime ? wtime : s.own, a.publish_time);
+  }
+  out.ctime = a.ctime ? a.ctime : s.own;
+  out.atime = a.atime ? a.atime : s.own;
+  return out;
 }
 
 Published publish(const Log& log, size_t at)

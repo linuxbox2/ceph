@@ -105,6 +105,14 @@ int RadosFSIOObject::exec(const std::string& oid,
   return ceph::from_error_code(ec);
 }
 
+int RadosFSIOObject::exec_head(const std::string& oid,
+			       const neorados::IOContext& ioc,
+			       neorados::WriteOp op)
+{
+  op.set_mtime(ceph::real_time{});
+  return exec(oid, ioc, std::move(op));
+}
+
 const char* RadosFSIOObject::phase_name(Phase p)
 {
   static constexpr const char* names[] = {
@@ -360,7 +368,7 @@ int RadosFSIOObject::count(const DoutPrefixProvider* dpp)
   cls_rgw_fsio_ocnt_add_ret ret;
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::ocnt_add(in, &ret));
-  int r = exec(inst_oid, inst_ioc, std::move(op));
+  int r = exec_head(inst_oid, inst_ioc, std::move(op));
   if (r == 0 && !ret.gone) {
     counted = true;
     /* the content it is counted for, by the tag a deferred record names
@@ -395,7 +403,7 @@ int RadosFSIOObject::uncount(const DoutPrefixProvider* dpp)
     cls_rgw_fsio_flags_ret ret;
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::ocnt_remove(in, &ret));
-    if (int r = exec(inst_oid, inst_ioc, std::move(op)); r < 0) {
+    if (int r = exec_head(inst_oid, inst_ioc, std::move(op)); r < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ocnt_remove on {}:  {}",
 		    inst_oid, cpp_strerror(-r));
       return r;
@@ -534,7 +542,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       }
     }
     op.exec(neorados::cls::rgw_fsio::join(in, ret));
-    r = exec(head_oid, head_ioc, std::move(op));
+    r = exec_head(head_oid, head_ioc, std::move(op));
     if (r == -ECANCELED) {
       ++t;
       continue;			// an S3 write or a relink landed:  read again
@@ -697,7 +705,7 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
     op.clone_to(cls_rgw_fsio_clone_name(marker, src.head_size ? 'd' : 'a',
 					id, inst_oid),
 		CLONE_DROPS, {{"user.rgw.fsio.pm", src.manifest}});
-    int r = exec(inst_oid, inst_ioc, std::move(op));
+    int r = exec_head(inst_oid, inst_ioc, std::move(op));
     if (r == -ECANCELED) {
       /* the version was rewritten or removed since the count:  its content
        * is the deferred record's, kept on the sibling f(instance, r), which
@@ -725,7 +733,7 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
       sop.clone_to(cls_rgw_fsio_clone_name(marker, sib_size ? 'd' : 'a', id,
 					   inst_oid),
 		   CLONE_DROPS, {{"user.rgw.fsio.pm", rec.manifest}});
-      r = exec(sibling, sioc, std::move(sop));
+      r = exec_head(sibling, sioc, std::move(sop));
       if (int e = make_geometry(dpp, rec.manifest, &deferred); e < 0) {
 	return e;
       }
@@ -755,7 +763,7 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   int r;
   {
     Timed timed{*this, Phase::ready};	// plan 9g
-    r = exec(head_oid, head_ioc, std::move(op));
+    r = exec_head(head_oid, head_ioc, std::move(op));
   }
   if (r == 0) {
     wsize = size;		// the join saw the shadow before fsio_ready set it
@@ -828,7 +836,7 @@ int RadosFSIOObject::sequenced(const DoutPrefixProvider* dpp,
   for (int i = 0; i < (twice ? 2 : 1); ++i) {
     neorados::WriteOp op;
     build(op);
-    r = exec(head_oid, head_ioc, std::move(op));
+    r = exec_head(head_oid, head_ioc, std::move(op));
     if (r < 0) {
       return r;
     }
@@ -1281,7 +1289,7 @@ int RadosFSIOObject::reserve(const DoutPrefixProvider* dpp, uint64_t index)
   int r;
   {
     Timed timed{*this, Phase::extend};	// plan 9g
-    r = exec(head_oid, head_ioc, std::move(op));
+    r = exec_head(head_oid, head_ioc, std::move(op));
   }
   if (r == -CLS_RGW_ERR_FSIO_BUSY) {
     /* §3.7:  the shadow is publishing:  a fenced finalize froze its extent,
@@ -1566,7 +1574,11 @@ int RadosFSIOObject::do_report_hint(const DoutPrefixProvider* dpp)
     cls_rgw_fsio_hint_size_ret ret;
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::hint(in, &ret));
-    if (int r = exec(head_oid, head_ioc, std::move(op)); r < 0) {
+    /* §2.2:  a created head's size hint moves its mtime, so other
+     * gateways' change attribute moves as a new file grows */
+    if (int r = created_head ? exec(head_oid, head_ioc, std::move(op))
+			     : exec_head(head_oid, head_ioc, std::move(op));
+	r < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_hint of {} on {}:  {}",
 		    wcs.to_str(), head_oid, cpp_strerror(-r));
       return r;
@@ -1681,6 +1693,10 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     return 0;
   }
   wcs = ret.bound;
+  /* §4.5:  the end of this handle's writes is its session's;  a handle an
+   * earlier session's open kept open starts afresh, the session's size
+   * from the join's hint, which carries this handle's reports */
+  hwm = 0;
   attr_role = 0;			// plan 9g:  a new shadow's clone
   /* §4.1:  bound to the generation it joined;  its first data write
    * builds the shadow.  Until then it reads that content, as a reader */
@@ -1740,6 +1756,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   /* Z24:  a writer joined a name with no S3 object:  a created head */
   const bool created = !counted && !src.id_tag.length() &&
     !src.manifest.length();
+  created_head = created;
   if (ret.construct) {
     int r = created ? construct_created(dpp, wcs) : construct(dpp, src, wcs);
     if (r < 0) {
@@ -1847,7 +1864,7 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
   int rr;
   {
     Timed timed{*this, Phase::ready};	// plan 9g
-    rr = exec(head_oid, head_ioc, std::move(rop));
+    rr = exec_head(head_oid, head_ioc, std::move(rop));
   }
   if (int r = rr; r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ready of {} on {}:  {}",
@@ -1979,7 +1996,7 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
   int rr;
   {
     Timed timed{*this, Phase::ready};	// plan 9g
-    rr = exec(head_oid, head_ioc, std::move(rop));
+    rr = exec_head(head_oid, head_ioc, std::move(rop));
   }
   if (rr < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ready of {} on {}:  {}",
@@ -2042,7 +2059,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     in.privileged = privileged;
     ret = cls_rgw_fsio_construct_ret{};
     op.exec(neorados::cls::rgw_fsio::construct(in, &ret));
-    int r = exec(head_oid, head_ioc, std::move(op));
+    int r = exec_head(head_oid, head_ioc, std::move(op));
     if (r == -ECANCELED) {
       ++t;
       continue;
@@ -2327,7 +2344,7 @@ int RadosFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
       neorados::WriteOp op;
       op.exec(neorados::cls::rgw_fsio::writer_identity(
 		cls_rgw_fsio_identity_op{h, wcs, identity}));
-      if (int r = exec(head_oid, head_ioc, std::move(op)); r < 0) {
+      if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
 	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_writer_identity on {}:  {}",
 		      head_oid, cpp_strerror(-r));
 	return r;
@@ -2489,7 +2506,7 @@ int RadosFSIOObject::drain(const DoutPrefixProvider* dpp, cls_rgw_fsio_id id)
     cls_rgw_fsio_forget_ret ret;
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::forget(cls_rgw_fsio_cs_op{h, id}, &ret));
-    if (int r = exec(head_oid, head_ioc, std::move(op)); r < 0) {
+    if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_forget of {} on {}:  {}",
 		    id.to_str(), head_oid, cpp_strerror(-r));
       return r;
@@ -2543,7 +2560,7 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
     in.sent.push_back(d.clone);
   }
   fop.exec(neorados::cls::rgw_fsio::ocnt_forget(in));
-  (void)exec(inst_oid, inst_ioc, std::move(fop));
+  (void)exec_head(inst_oid, inst_ioc, std::move(fop));
   return 0;
 }
 
@@ -3197,10 +3214,11 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     return e;
   }
   p->policy.encode(attrs[RGW_ATTR_ACL]);
-  p->mtime = std::max(wmtime_hint, wmtime);
-  if (ceph::real_clock::is_zero(p->mtime)) {
-    p->mtime = ceph::real_clock::now();
-  }
+  /* the strict publish mtime (A.5):  max(now, hint + 1 ns, head + 1 ns),
+   * the head's by the CLS head write's check and resend;  S3's
+   * Last-Modified is the publish's (A.4) */
+  p->mtime = std::max(ceph::real_clock::now(),
+		      std::max(wmtime_hint, wmtime) + std::chrono::nanoseconds(1));
   /* the ETag by the SAL's rule (§3.5, E1):  the content's MD5, read
    * through this handle up to the scanned size;  under rgw_non_md5_etag,
    * RGW's opaque form with the shadow's id */
@@ -3535,7 +3553,7 @@ int RadosFSIOObject::place(const DoutPrefixProvider* dpp,
     neorados::WriteOp op;
     op.create(true);
     op.setxattr("user.rgw.fsio.claim", std::move(claim));
-    r = exec(oid, ioc, std::move(op));
+    r = exec_head(oid, ioc, std::move(op));
   }
   if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the placeholder for {} of {}:  {}",
@@ -3602,11 +3620,11 @@ int RadosFSIOObject::release_versioned(const DoutPrefixProvider* dpp,
   neorados::WriteOp op;
   op.cmpxattr("user.rgw.fsio.claim", neorados::cmp_op::eq, token);
   op.setxattr("user.rgw.fsio.claim", std::move(aborted));
-  if (int r = exec(oid, ioc, std::move(op)); r == 0) {
+  if (int r = exec_head(oid, ioc, std::move(op)); r == 0) {
     neorados::WriteOp rop;
     rop.exec(neorados::cls::rgw_fsio::publish_release(
 	       cls_rgw_fsio_cs_op{h, wcs}));
-    if (int e = exec(head_oid, head_ioc, std::move(rop)); e < 0) {
+    if (int e = exec_head(head_oid, head_ioc, std::move(rop)); e < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish_release of {}:  {}",
 		    wcs.to_str(), cpp_strerror(-e));
     }
@@ -3787,7 +3805,7 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   if (int r = publish_wait(dpp, until, [&] {
 	neorados::WriteOp op;
 	op.exec(neorados::cls::rgw_fsio::replace_head(in, &ret));
-	return exec(head_oid, head_ioc, std::move(op));
+	return exec_head(head_oid, head_ioc, std::move(op));
       }); r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish of {} on {}:  {}",
 		  wcs.to_str(), head_oid, cpp_strerror(-r));
@@ -3893,7 +3911,7 @@ int RadosFSIOObject::leave_count(const DoutPrefixProvider* dpp,
   cls_rgw_fsio_flags_ret ret;
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::ocnt_remove(in, &ret));
-  if (int r = exec(oid, ioc, std::move(op)); r < 0 && r != -ENOENT) {
+  if (int r = exec_head(oid, ioc, std::move(op)); r < 0 && r != -ENOENT) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ocnt_remove on {}:  {}", oid,
 		  cpp_strerror(-r));
     return r;
@@ -3980,7 +3998,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
 	neorados::WriteOp op;
 	op.exec(neorados::cls::rgw_fsio::publish_release(
 		  cls_rgw_fsio_cs_op{h, wcs}));
-	(void)exec(head_oid, head_ioc, std::move(op));
+	(void)exec_head(head_oid, head_ioc, std::move(op));
 	return p;
       }
       return finished(ret.drained);
@@ -3996,7 +4014,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::publish_release(
 	      cls_rgw_fsio_cs_op{h, wcs}));
-    if (int r = exec(head_oid, head_ioc, std::move(op)); r < 0) {
+    if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish_release of {}:  {}",
 		    wcs.to_str(), cpp_strerror(-r));
       return r;
@@ -4083,7 +4101,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       neorados::WriteOp op;
       op.exec(neorados::cls::rgw_fsio::publish_release(
 		cls_rgw_fsio_cs_op{h, wcs}));
-      if (int r = exec(head_oid, head_ioc, std::move(op)); r < 0) {
+      if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
 	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish_release of {}:  {}",
 		      wcs.to_str(), cpp_strerror(-r));
       }
@@ -4483,8 +4501,11 @@ int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
     in.id_tag = index.tag();
     in.id_tag.push_back('\0');		// as RGW writes RGW_ATTR_ID_TAG
   }
-  /* a new head has no RADOS mtime until its first write sets one */
-  in.mtime = ceph::real_clock::is_zero(*mtime) ? ceph::real_clock::now() :
+  /* the time fields' clock, the gateway's (§4.6, A.4);  the head's RADOS
+   * mtime an in-place change's + 1 ns (§2.2), and a new head has none
+   * until its first write sets one */
+  in.now = ceph::real_clock::now();
+  in.mtime = ceph::real_clock::is_zero(*mtime) ? in.now :
     *mtime + std::chrono::nanoseconds(1);
   /* step 3:  resent at the head's mtime + 1 ns, the guard re-checked by
    * every send, no re-read */

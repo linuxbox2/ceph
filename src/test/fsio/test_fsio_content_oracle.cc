@@ -348,3 +348,26 @@ TEST(ContentOracle, AGetattrFollowsAnotherGatewaysLiveSession)
   k.ok(Getattr{A});
   EXPECT_TRUE(k.reads(A, 1, "abcdef"));
 }
+
+/* §4.7 rule 8:  after a removal a reader keeps its content until its
+ * handle's last open ends, a re-creation by S3 notwithstanding */
+TEST(ContentOracle, RemovalPinsReadersUntilTheirLastOpen)
+{
+  State s;
+  ASSERT_TRUE(apply(s, S3Put{"old"}));
+  ASSERT_TRUE(apply(s, Open{1, 1, false}));
+  ASSERT_TRUE(apply(s, S3Delete{}));
+  ASSERT_TRUE(apply(s, Getattr{1}));
+  ASSERT_TRUE(apply(s, S3Put{"new"}));
+  ASSERT_TRUE(apply(s, Getattr{1}));
+  auto e = read(s, 1, 1);
+  ASSERT_TRUE(e);
+  EXPECT_TRUE(admits(*e, "old"));
+  /* its last open ended:  the next open reads the new object */
+  ASSERT_TRUE(apply(s, Close{1, 1}));
+  ASSERT_TRUE(apply(s, Open{1, 2, false}));
+  e = read(s, 1, 2);
+  ASSERT_TRUE(e);
+  EXPECT_TRUE(admits(*e, "new"));
+}
+

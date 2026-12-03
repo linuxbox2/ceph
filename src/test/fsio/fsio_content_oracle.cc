@@ -296,6 +296,9 @@ bool apply_getattr(State& s, const Getattr& e)
     return true;
   }
   auto& hd = it->second;
+  if (hd.removed) {
+    return true;			// §4.7 rule 8
+  }
   const Shadow* live = nullptr;
   if (s.cur) {
     const auto& sh = s.shadows.at(*s.cur);
@@ -399,6 +402,11 @@ bool apply(State& s, const Event& e)
     [&](const S3Delete&) {
       s.object.reset();
       s.cur.reset();
+      for (auto& [h, hd] : s.handles) {
+	if (!hd.opens.empty()) {
+	  hd.removed = true;
+	}
+      }
       return true;
     },
     [&](const S3CopySelf&) {

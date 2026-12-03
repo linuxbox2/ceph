@@ -135,6 +135,9 @@ struct Handle {
   std::map<OpenId, OpenRec> opens;
   std::optional<ShadowId> writing;
   std::optional<ShadowId> kept;		// C8 (b)
+  /* §4.7 rule 8:  a removal while it held opens:  its readers keep their
+   * content, and follow nothing, until its last open ends */
+  bool removed = false;
   std::map<ShadowId, Binding> bindings;
   bool operator==(const Handle&) const = default;
 };

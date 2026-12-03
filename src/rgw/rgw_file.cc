@@ -1212,6 +1212,9 @@ namespace rgw {
 	  missing = fd != nullptr;
 	  lock_guard guard(rgw_fh->mtx);
 	  f->attrs_read = ceph::mono_clock::now();
+	  if (missing) {
+	    f->removed = true;		// §4.7 rule 8
+	  }
 	} else if (r == -ENOENT || r == -ENOTSUP) {
 	  /* stat_view()'s ENOTSUP is "the S3 op path's":  for a file, no
 	   * object */
@@ -2709,6 +2712,18 @@ namespace rgw {
             specp = &spec;
           }
         }
+        /* G8:  a create given no times takes the create's time as its
+         * mtime and atime, as POSIX creat sets all three (§4.6, A.4);  the
+         * driver applies the change only if it creates */
+        if (specp && specp->set) {
+          const auto now = real_clock::now();
+          if (! cset.mtime) {
+            cset.mtime = now;
+          }
+          if (! cset.atime) {
+            cset.atime = now;
+          }
+        }
         const rgw_owner writer = fs->fsio_writer();
         auto f_result = fd ?
           fd->open(&dp, fo->sal_object->get_key(), hopen_flags, specp,
@@ -3809,6 +3824,8 @@ namespace rgw {
           }
           /* reset fsio handles so re-opens see correct state */
           f->fsio_hdl.reset();
+          f->removed = false;		// §4.7 rule 8:  its last open ended
+          f->content_base.reset();
           f->sal_object.reset();
           f->sal_bucket.reset();    /* nsfs keeps the bucket directory open */
         }

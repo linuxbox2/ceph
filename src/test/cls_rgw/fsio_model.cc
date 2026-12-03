@@ -604,6 +604,7 @@ int m_setattrs(cls_rgw_fsio_head& h, const fsio::setattrs_in& in)
   op.change = in.change;
   op.creation = in.creation;
   op.mtime = in.now;
+  op.now = in.now;
   op.clear_setid = in.clear_setid;
   if (!cl.on) {
     return fsio::setattrs(h, in);

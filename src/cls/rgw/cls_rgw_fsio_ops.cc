@@ -551,7 +551,7 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.creation = op.creation;
   sin.clear_setid = op.clear_setid;
   sin.xattr_flags = op.xattr_flags;
-  sin.now = op.mtime;			// gateway time (§4.6, A.4)
+  sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
   if (l.attrs.unix1) {
     /* symlinks and directories keep the legacy path (§4.6) */

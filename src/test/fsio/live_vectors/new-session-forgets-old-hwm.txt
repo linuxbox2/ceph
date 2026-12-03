@@ -1,0 +1,27 @@
+# a handle a reader kept open across sessions starts its next session's
+# size afresh:  the earlier session's high-water mark (12) is not the new
+# writer's, whose content is s1wxy (§4.5)
+# found by live-1k-2m-s3, 2026-12-03
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1
+setattr A 0 atime 1200000605000000000
+open B 0 1 w
+write B 0 1 8 J
+setxattr B 0 shape v3
+write B 0 1 7 QR
+truncate A 0 2
+s3copyself 0
+open B 0 2 r
+write B 0 1 9 PQR unpriv
+write B 0 1 7 DEFG
+close B 0 1
+open A 0 3 r
+setxattr B 0 shape v12
+s3put 0 s13
+open A 0 4 w
+close B 0 2
+setattr A 0 gid 1000
+open B 0 5 r
+setxattr B 0 color v18
+close A 0 3
+write A 0 4 2 wxy

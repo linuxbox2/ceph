@@ -245,6 +245,9 @@ private:
   /* Z24:  a created head's shadow:  its attribute clone written here,
    * the fresh layout as its pseudo-manifest, then fsio_ready */
   int construct_created(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id);
+  /* Z24:  joined a created head, whose size hint moves its mtime (§2.2,
+   * sixteenth review C3):  other gateways see a new file grow */
+  bool created_head = false;
   /* §2.4:  a shadow's pseudo-manifest, from its attribute clone */
   int shadow_pm(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id,
 		ceph::buffer::list* pm);
@@ -455,6 +458,11 @@ private:
 		 boost::container::flat_map<std::string, ceph::buffer::list>* xattrs);
   int exec(const std::string& oid, const neorados::IOContext& ioc,
 	   neorados::WriteOp op);
+  /* §2.2:  an op to a head, an instance head or an OLH head that is not
+   * an S3 write:  an explicit zero mtime, so the head's RADOS mtime (S3's
+   * Last-Modified, RADOS's change attribute) does not move */
+  int exec_head(const std::string& oid, const neorados::IOContext& ioc,
+  		neorados::WriteOp op);
   /* §4.5:  one call's chunk operations;  a write piece waiting for its
    * chunk's op in flight;  per chunk, at most one write op in flight, the
    * writes arriving meanwhile waiting in arrival order */

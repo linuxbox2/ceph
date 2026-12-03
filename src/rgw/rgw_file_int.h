@@ -333,6 +333,14 @@ namespace rgw {
       /* §4.7 rule 7:  a head read showed what a reader should rebind to or
        * follow;  the next READ revalidates first.  Under mtx */
       bool view_due{false};
+      /* §4.7 rule 7:  the published content the handle's readers follow
+       * from, the last head view's tail tag:  kept when fsio_view is
+       * dropped for a change's re-read;  none until the first.  Under mtx */
+      std::optional<std::string> content_base;
+      /* §4.7 rule 8:  a GETATTR found the name gone while the handle held
+       * opens:  its readers keep their content, and follow nothing, until
+       * its last open ends.  Under mtx */
+      bool removed{false};
       /* §3.9:  the view its last stat, lookup or change gave it, which an
        * attribute change is guarded on;  under the handle's mtx */
       rgw::sal::FSIOView fsio_view;
@@ -975,12 +983,14 @@ namespace rgw {
 	/* §4.7 rule 7:  the published content replaced, or a live session
 	 * with data written appearing or growing:  the next READ revalidates
 	 * first.  The first view seen sets the base */
-	if (f->fsio_view.valid &&
-	    (view.content_tag != f->fsio_view.content_tag ||
-	     (view.live && (! f->fsio_view.live ||
-			    view.live_size != f->fsio_view.live_size)))) {
+	const bool replaced = f->content_base &&
+	  view.content_tag != *f->content_base;
+	const bool grew = f->fsio_view.valid && view.live &&
+	  (! f->fsio_view.live || view.live_size != f->fsio_view.live_size);
+	if (! f->removed && (replaced || grew)) {
 	  f->view_due = true;
 	}
+	f->content_base = view.content_tag;
 	f->fsio_view = view;
 	f->attrs_read = ceph::mono_clock::now();
       }

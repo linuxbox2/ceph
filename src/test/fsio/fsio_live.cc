@@ -23,7 +23,27 @@
  * observer:  the identity GETATTR shows where the head has a key (an
  * absent key is the export's default, which the handle keeps from its
  * own state, unchecked), and the xattrs, exactly;  and S3 HEAD's user
- * metadata and identity keys, exactly.  Times are increment 2b's.
+ * metadata and identity keys, exactly.
+ *
+ * Increment 2b:  the times.  The attribute oracle's times are event
+ * indices;  each event's call is bracketed by this process's clock, the
+ * clock librgw stamps with, and an observed time must fall in the
+ * bracket of the event the oracle names (the bracket's end widened by
+ * 1 us for the 1 ns steps an in-place change and max(now, previous +
+ * 1 ns) add, one per change;  events are milliseconds apart), a client-set time
+ * exactly (a literal, far above any index).  A create given no times
+ * takes the create's time as its mtime and atime, with mtime_set (G8).
+ * S3 HEAD's stored time fields are checked always;  GETATTR's times
+ * against the head's view (rule 15) while the gateway does not write the
+ * object (rule 13:  a write open or a kept binding) and no session with
+ * data written is live:  the writer's overlay (A.5) and the publish
+ * alias (A.6) are not built, and when they are the writer's own view is
+ * checked by them.  A self-copy's ctime (round 24) is attribute stage
+ * 2's, with set_copy_attrs():  unchecked from one until the next event
+ * that writes ctime.  An S3 PUT re-creating a removed key while the
+ * gateway still holds opens on the removed content is not a step:  what
+ * old opens, new opens and a deferred session see there is not settled
+ * (§4.7 rule 8 against rules 2 and 11, open question 2).
  *
  * Configuration, in the environment:
  *   FSIO_LIVE_WALKS    walks (20)          FSIO_LIVE_SEED    seed (1)
@@ -118,6 +138,7 @@ struct Step {
   uint64_t off = 0, size = 0;
   std::string bytes;
   std::optional<uint32_t> uid, gid, mode;	// setattr
+  std::optional<int64_t> atime, mtime;	// setattr:  client times, in ns
   std::string name, value;		// setxattr, rmxattr
 
   std::string str() const {
@@ -140,6 +161,12 @@ struct Step {
       }
       if (mode) {
 	a += fmt::format(" mode 0{:o}", *mode);
+      }
+      if (atime) {
+	a += fmt::format(" atime {}", *atime);
+      }
+      if (mtime) {
+	a += fmt::format(" mtime {}", *mtime);
       }
       return a;
     }
@@ -198,6 +225,10 @@ struct Step {
       }
       std::string f, v;
       while (in >> f >> v) {
+	if (f == "atime" || f == "mtime") {
+	  (f == "atime" ? s.atime : s.mtime) = std::stoll(v);
+	  continue;
+	}
 	const uint32_t n = std::stoul(v, nullptr, f == "mode" ? 8 : 10);
 	if (f == "uid") {
 	  s.uid = n;
@@ -459,9 +490,24 @@ public:
     std::vector<std::string> names;
     std::vector<co::State> st;		// the oracle, per key
     std::vector<ao::State> at;		// the attribute oracle, per key
-    /* the attribute oracle's times, an event's index:  times are checked
-     * from increment 2b */
+    /* per key:  a self-copy's ctime, stage 2's, not yet overwritten */
+    std::vector<bool> copy_ctime;
+    /* the attribute oracle's times, an event's index;  each index's
+     * bracket on this process's clock, in ns:  the step's start, and the
+     * time the event was taken, after its call returned */
     ao::Time now = 0;
+    std::vector<std::pair<int64_t, int64_t>> brackets{{0, 0}};
+    int64_t step_start = 0;
+
+    static int64_t wall() {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	ceph::real_clock::now().time_since_epoch()).count();
+    }
+
+    ao::Time tick() {
+      brackets.emplace_back(step_start, wall());
+      return ++now;
+    }
     /* per key, per working mount:  its handle, and its opens */
     struct Opened { rgw_open_fd fd = nullptr;  bool writer = false; };
     struct Slot {
@@ -483,6 +529,7 @@ public:
       }
       st.resize(L.keys);
       at.resize(L.keys);
+      copy_ctime.resize(L.keys);
       slots.resize(L.keys);
     }
 
@@ -515,12 +562,13 @@ public:
       for (int k = 0; k < L.keys; ++k) {
 	if (!L.create) {
 	  const std::string seed = fmt::format("{}{}", "seed", k);
+	  step_start = wall();
 	  if (int r = L.s3_put(names[k], seed); r < 0) {
 	    std::cerr << "the walk's initial PUT:  " << r << "\n";
 	    return r;
 	  }
 	  co::apply(st[k], co::S3Put{seed});
-	  ao::apply(at[k], ao::S3Put{L.uid, {}, ++now});
+	  ao::apply(at[k], ao::S3Put{L.uid, {}, tick()});
 	}
 	for (int m = 0; m < WORKING; ++m) {
 	  slots[k][m].minted = L.create;
@@ -559,7 +607,11 @@ public:
 	    c.uid = 0;
 	    c.gid = 0;
 	    c.mode = 0666;
-	    c.now = ++now;
+	    /* G8:  given no times, the create's time as mtime and atime, as
+	     * POSIX creat sets all three */
+	    c.now = tick();
+	    c.mtime_set = c.now;
+	    c.atime = c.now;
 	    ao::apply(a, c);
 	  }
 	  ao::apply(a, ao::Join{id, GW, true});
@@ -580,7 +632,8 @@ public:
 	  }
 	}
 	if (sid) {
-	  ao::apply(a, ao::DataWrite{*sid, GW, *data, ++now});
+	  const ao::Time t = tick();
+	  ao::apply(a, ao::DataWrite{*sid, GW, *data, t, a.own});
 	}
       }
       for (const auto& [id, sh] : after.shadows) {
@@ -593,7 +646,8 @@ public:
 	 * one this step built and ended */
 	const bool current = (before.cur && *before.cur == id) || !was;
 	if (sh.written || (sh.created && current)) {
-	  ao::apply(a, ao::Publish{id, L.uid, ++now});
+	  ao::apply(a, ao::Publish{id, L.uid, tick()});
+	  copy_ctime[k] = false;
 	} else {
 	  ao::apply(a, ao::Discard{id});
 	}
@@ -603,6 +657,7 @@ public:
     void run(const Step& s) {
       trace.push_back(s.str());
       ++steps;
+      step_start = wall();
       if (s.op == "open") {
 	open(s);
       } else if (s.op == "write") {
@@ -618,7 +673,8 @@ public:
       } else if (s.op == "s3put") {
 	expect_rc(s, L.s3_put(names[s.k], s.bytes), 0);
 	co::apply(st[s.k], co::S3Put{s.bytes});
-	ao::apply(at[s.k], ao::S3Put{L.uid, {}, ++now});
+	ao::apply(at[s.k], ao::S3Put{L.uid, {}, tick()});
+	copy_ctime[s.k] = false;
       } else if (s.op == "s3delete") {
 	const bool had = co::s3_get(st[s.k]).has_value();
 	const int r = L.s3_delete(names[s.k]);
@@ -626,15 +682,17 @@ public:
 	  expect_rc(s, r, 0);
 	}
 	co::apply(st[s.k], co::S3Delete{});
-	ao::apply(at[s.k], ao::S3Delete{++now});
+	ao::apply(at[s.k], ao::S3Delete{tick()});
+	copy_ctime[s.k] = false;
       } else if (s.op == "s3copyself") {
 	expect_rc(s, L.s3_copy_self(names[s.k]), 0);
 	co::apply(st[s.k], co::S3CopySelf{});
 	ao::S3Copy c;
 	c.self = true;
 	c.owner = L.uid;
-	c.now = ++now;
+	c.now = tick();
 	ao::apply(at[s.k], c);
+	copy_ctime[s.k] = true;
       }
       observe();
     }
@@ -754,10 +812,25 @@ public:
 	mask |= RGW_SETATTR_MODE;
 	c.mode = s.mode;
       }
+      auto ts = [](int64_t ns) {
+	return timespec{time_t(ns / 1000000000), long(ns % 1000000000)};
+      };
+      if (s.atime) {
+	sb.st_atim = ts(*s.atime);
+	mask |= RGW_SETATTR_ATIME;
+	c.atime = s.atime;
+      }
+      if (s.mtime) {
+	sb.st_mtim = ts(*s.mtime);
+	mask |= RGW_SETATTR_MTIME;
+	c.mtime_set = s.mtime;
+      }
       expect_rc(s, rgw_setattr(L.mounts[s.m].fs, slot.fh, &sb, mask,
 			       RGW_SETATTR_FLAG_NONE), 0);
-      c.now = ++now;
+      c.head_time = at[s.k].own;
+      c.now = tick();
       ao::apply(at[s.k], c);
+      copy_ctime[s.k] = false;
     }
 
     void xattr(const Step& s) {
@@ -777,8 +850,10 @@ public:
 				  RGW_RMXATTR_FLAG_NONE), 0);
 	c.user_meta[s.name] = std::nullopt;
       }
-      c.now = ++now;
+      c.head_time = at[s.k].own;
+      c.now = tick();
       ao::apply(at[s.k], c);
+      copy_ctime[s.k] = false;
     }
 
     /* --- the observations --- */
@@ -808,6 +883,79 @@ public:
 	out += fmt::format("{}{}={:?}", out.size() > 1 ? " " : "", k, v);
       }
       return out + "}";
+    }
+
+    /* --- times --- */
+
+    /* a client's literal time is far above any event index */
+    static constexpr ao::Time LITERAL = ao::Time(1) << 40;
+
+    static int64_t ns_of(const struct timespec& t) {
+      return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+    }
+
+    std::string show_time(const std::optional<ao::Time>& t) const {
+      if (!t) {
+	return "none (0)";
+      }
+      if (*t >= LITERAL) {
+	return fmt::format("{} (set)", *t);
+      }
+      return fmt::format("event {}'s [{}, {}]", *t, brackets.at(*t).first,
+			 brackets.at(*t).second + SLACK);
+    }
+
+    /* the oracle's time, observed:  none is 0;  a literal exactly;  an
+     * event's index within its bracket, its end widened for the 1 ns
+     * steps (SLACK) */
+    static constexpr int64_t SLACK = 1000;
+    bool admits(const std::optional<ao::Time>& want, int64_t got) const {
+      if (!want) {
+	return got == 0;
+      }
+      if (*want >= LITERAL) {
+	return got == *want;
+      }
+      const auto& [lo, hi] = brackets.at(*want);
+      return lo <= got && got <= hi + SLACK;
+    }
+
+    void check_time(const std::string& who, const char* field,
+		    const std::optional<ao::Time>& want, int64_t got) {
+      if (!admits(want, got)) {
+	fail(fmt::format("{}:  {} {}, the oracle expects {}", who, field, got,
+			 show_time(want)));
+      }
+    }
+
+    /* the gateway writes the object (rule 13:  a write open, or a kept
+     * binding), or a session with data written is live:  the writer's own
+     * view is the overlay's (A.5, not built), and the head's view carries
+     * the session's report */
+    static bool live_data(const co::State& c) {
+      if (auto h = c.handles.find(GW);
+	  h != c.handles.end() && (h->second.writing || h->second.kept)) {
+	return true;
+      }
+      for (const auto& [id, sh] : c.shadows) {
+	if (!sh.ended && sh.written) {
+	  return true;
+	}
+      }
+      return false;
+    }
+
+    /* GETATTR's times, against the head's view */
+    void check_times(const std::string& who, int k, const struct stat& sb) {
+      if (live_data(st[k]) || !co::exists(st[k])) {
+	return;
+      }
+      const ao::Shown want = ao::shown(at[k]);
+      check_time(who + " GETATTR", "mtime", want.mtime, ns_of(sb.st_mtim));
+      if (!copy_ctime[k]) {
+	check_time(who + " GETATTR", "ctime", want.ctime, ns_of(sb.st_ctim));
+      }
+      check_time(who + " GETATTR", "atime", want.atime, ns_of(sb.st_atim));
     }
 
     /* the identity GETATTR shows:  each key the head has, exactly */
@@ -930,6 +1078,45 @@ public:
 	fail(fmt::format("S3 HEAD key {}:  user metadata {}, the oracle "
 			 "expects {}", k, show(meta), show(w.user_meta)));
       }
+      /* the stored time fields:  present as the oracle's are, each in its
+       * event's bracket or exactly */
+      auto stored = [&](std::string_view name) -> std::optional<int64_t> {
+	auto i = attrs.find(std::string(name));
+	if (i == attrs.end()) {
+	  return std::nullopt;
+	}
+	auto t = uf::decode_time(i->second);
+	if (!t) {
+	  fail(fmt::format("S3 HEAD key {}:  {} does not decode", k, name));
+	}
+	return t->sec * 1000000000 + t->nsec;
+      };
+      const std::pair<std::string_view, const std::optional<ao::Time>*>
+	fields[] = {{uf::ATTR_MTIME, &w.mtime}, {uf::ATTR_ATIME, &w.atime},
+		    {uf::ATTR_CTIME, &w.ctime}, {uf::ATTR_MTIME_SET, &w.mtime_set},
+		    {uf::ATTR_WTIME, &w.wtime},
+		    {uf::ATTR_PUBLISH_TIME, &w.publish_time}};
+      for (const auto& [name, want] : fields) {
+	if (copy_ctime[k] && name == uf::ATTR_CTIME) {
+	  continue;
+	}
+	const auto got = stored(name);
+	const std::string who = fmt::format("S3 HEAD key {} {}", k, name);
+	if (got.has_value() != want->has_value()) {
+	  fail(fmt::format("{}:  {}, the oracle {}", who,
+			   got ? fmt::format("stored {}", *got) : "absent",
+			   *want ? "expects " + show_time(**want) :
+			   "has none"));
+	}
+	if (got) {
+	  check_time(who, "stored", *want, *got);
+	}
+      }
+      if (attrs.contains(std::string(uf::ATTR_MTIME_SERVER)) != w.mtime_server) {
+	fail(fmt::format("S3 HEAD key {}:  mtime_server {}, the oracle {}", k,
+			 !w.mtime_server ? "present" : "absent",
+			 w.mtime_server ? "sets it" : "does not"));
+      }
       ao::Identity wid = w.identity;
       wid.mode &= 07777;
       if (!wid.has(ao::Identity::UID)) wid.uid = 0;
@@ -965,6 +1152,7 @@ public:
 	    if (co::exists(st[k])) {
 	      check_xattrs(who, L.mounts[m].fs, slot.fh, at[k].head);
 	    }
+	    check_times(who, k, sb);
 	    /* the head re-read (bound 0) marks the view;  the reads below
 	     * revalidate (§4.7 rule 7) */
 	    co::apply(st[k], co::Getattr{GW});
@@ -1010,6 +1198,7 @@ public:
 	    check_size(who, co::getattr(st[k], GW), r, sb);
 	    check_identity(who, at[k].head.identity, sb);
 	    check_xattrs(who, obs.fs, fh, at[k].head);
+	    check_times(who, k, sb);
 	  } catch (...) {
 	    rgw_fh_rele(obs.fs, fh, RGW_FH_RELE_FLAG_NONE);
 	    throw;
@@ -1097,11 +1286,18 @@ public:
 					     06755, 02745};
 	    Step a = s;
 	    a.op = "setattr";
+	    /* a client's times:  2008 and on, whole seconds and not */
+	    auto client_time = [&]() {
+	      return int64_t(1200000000) * 1000000000 +
+		int64_t(pick(1000)) * 1000000000 + pick(2) * 500000000;
+	    };
 	    do {
 	      if (coin(0.4)) a.uid = ids[pick(3)];
 	      if (coin(0.4)) a.gid = ids[pick(3)];
-	      if (coin(0.6)) a.mode = modes[pick(7)];
-	    } while (!a.uid && !a.gid && !a.mode);
+	      if (coin(0.5)) a.mode = modes[pick(7)];
+	      if (coin(0.3)) a.atime = client_time();
+	      if (coin(0.3)) a.mtime = client_time();
+	    } while (!a.uid && !a.gid && !a.mode && !a.atime && !a.mtime);
 	    c.push_back({0.3, a});
 	    static const char* xnames[] = {"color", "shape"};
 	    Step x = s;
@@ -1125,7 +1321,12 @@ public:
 	  p.k = k;
 	  p.op = "s3put";
 	  p.bytes = fmt::format("s{}", steps % 100);
-	  c.push_back({0.3, p});
+	  /* not a re-creation the gateway's opens of the removed content
+	   * still see (the header) */
+	  if (auto h = st[k].handles.find(GW);
+	      h == st[k].handles.end() || !h->second.removed) {
+	    c.push_back({0.3, p});
+	  }
 	  Step d = p;
 	  d.op = "s3delete";
 	  d.bytes.clear();
