@@ -5737,6 +5737,20 @@ out:
 
 static std::atomic<uint64_t> fsio_build_seq{0};
 
+/* inject-fork-race:  stand in for another instance which forked first,
+ * so the build's exclusive create loses with EEXIST and joins its shadow */
+static void fork_race_winner(int sdir_fd, const std::string& leaf)
+{
+  int rfd = ::openat(sdir_fd, leaf.c_str(),
+		     O_RDWR | O_CREAT | O_EXCL, 0644);
+  if (rfd >= 0) {
+    static const char marker[] = "RACEWON";
+    [[maybe_unused]] ssize_t nw =
+      ::write(rfd, marker, sizeof(marker) - 1);
+    ::close(rfd);
+  }
+}
+
 /* Apply what a create asked for to a shadow which has no name yet.
  *
  * Order matters.  Size first, because a truncate moves mtime;  then the
@@ -5781,6 +5795,145 @@ static int apply_create_spec(const DoutPrefixProvider* dpp,
   }
   return 0;
 }
+
+/* A shadow, built away from its name and linked into place:  a COW
+ * clone of the published object, or a new object.  Returns its
+ * descriptor, or an error;  joined:  another instance linked one first,
+ * and the descriptor is that one's. */
+static int build_shadow(const DoutPrefixProvider* dpp, NSFSDriver* driver,
+			rgw::sal::Bucket* bucket, int parent_fd, int sdir_fd,
+			const std::string& leaf, bool clone,
+			const Object::FSIOCreateSpec* spec, bool& joined)
+{
+  joined = false;
+  /* Build the shadow away from its name, then link it into place.
+   *
+   * The name must appear only when the view is complete.  Creating it at
+   * .shadow/<leaf> first and finishing it afterwards leaves a window in
+   * which another opener rendezvouses onto a bare inode -- and if the
+   * finishing step then fails, an attribute-less shadow is left behind
+   * which rejects every later exclusive create on that name, with nothing
+   * to reap it.  linkat(2) fails with EEXIST rather than replacing, so it
+   * supplies the same exclusivity O_CREAT|O_EXCL did, at the point where
+   * the file is ready.  Same shape as POSIXStrategy::link_temp_file(). */
+  int build_fd = -1;
+  std::string tmp_name;  /* empty when the build used O_TMPFILE */
+
+  if (clone) {
+    /* COW clone of the published object.  clone_file() works by name, so
+     * this arm needs a named temp rather than O_TMPFILE. */
+    tmp_name = std::string(nsfs::TMP_LINK_PREFIX) + std::to_string(::getpid()) +
+      "_" + std::to_string(fsio_build_seq.fetch_add(1));
+    int ret = driver->get_fs_strategy()->clone_file(
+      dpp, parent_fd, leaf, sdir_fd, tmp_name, true /* excl */);
+    if (ret < 0) {
+      return ret;
+    }
+    build_fd = ::openat(sdir_fd, tmp_name.c_str(), O_RDWR);
+    if (build_fd < 0) {
+      int err = -errno;
+      ::unlinkat(sdir_fd, tmp_name.c_str(), 0);
+      return err;
+    }
+    /* carry the source's attributes onto the clone */
+    int src_fd = ::openat(parent_fd, leaf.c_str(), O_RDONLY);
+    if (src_fd >= 0) {
+      copy_xattrs_fd(dpp, src_fd, build_fd);
+      ::close(src_fd);
+    }
+  } else {
+    /* New object.  O_TMPFILE keeps it nameless until the link, so a
+     * failure or a crash leaves nothing at all behind -- the inode is
+     * reclaimed when the descriptor closes. */
+    build_fd = ::openat(sdir_fd, ".", O_TMPFILE | O_RDWR, 0644);
+    if ((build_fd < 0) &&
+	((errno == EOPNOTSUPP) || (errno == EISDIR) || (errno == EINVAL))) {
+      /* filesystem without O_TMPFILE:  fall back to a named temp */
+      tmp_name = std::string(nsfs::TMP_LINK_PREFIX) + std::to_string(::getpid()) +
+	"_" + std::to_string(fsio_build_seq.fetch_add(1));
+      build_fd = ::openat(sdir_fd, tmp_name.c_str(),
+			  O_RDWR | O_CREAT | O_EXCL, 0644);
+    }
+    if (build_fd < 0) {
+      return -errno;
+    }
+    /* stamp default private ACL (owner with FULL_CONTROL) */
+    RGWAccessControlPolicy policy;
+    ACLOwner acl_owner;
+    acl_owner.id = bucket->get_owner();
+    policy.set_owner(acl_owner);
+    policy.get_acl().create_default(acl_owner.id,
+				    acl_owner.display_name);
+    buffer::list acl_bl;
+    policy.encode(acl_bl);
+    std::string xname = make_xattr_name(RGW_ATTR_ACL);
+    if (::fsetxattr(build_fd, xname.c_str(),
+		    acl_bl.c_str(), acl_bl.length(), 0) < 0) {
+      int err = -errno;
+      ::close(build_fd);
+      if ((! tmp_name.empty()) &&
+	  (! driver->fsio_skip_cleanup_injected())) {
+	::unlinkat(sdir_fd, tmp_name.c_str(), 0);
+      }
+      return err;
+    }
+  }
+
+  /* whatever the caller wants set at create, applied before the name
+   * exists rather than by a second call afterwards */
+  {
+    int ret = apply_create_spec(dpp, driver, build_fd, spec);
+    if (ret < 0) {
+      ::close(build_fd);
+      if ((! tmp_name.empty()) &&
+	  (! driver->fsio_skip_cleanup_injected())) {
+	::unlinkat(sdir_fd, tmp_name.c_str(), 0);
+      }
+      return ret;
+    }
+  }
+
+  /* COMMIT:  the name appears, complete, or not at all */
+  int link_rc = 0;
+  if (unlikely(driver->fsio_link_fail_injected())) {
+    link_rc = -EIO;
+  } else if (tmp_name.empty()) {
+    char proc_path[PATH_MAX];
+    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", build_fd);
+    if (::linkat(AT_FDCWD, proc_path, sdir_fd, leaf.c_str(),
+		 AT_SYMLINK_FOLLOW) < 0) {
+      link_rc = -errno;
+    }
+  } else {
+    if (::linkat(sdir_fd, tmp_name.c_str(), sdir_fd, leaf.c_str(), 0) < 0) {
+      link_rc = -errno;
+    }
+  }
+
+  /* the temp has served its purpose on every outcome -- including an
+   * injected failure, which short-circuits the link above */
+  if ((! tmp_name.empty()) && (! driver->fsio_skip_cleanup_injected())) {
+    ::unlinkat(sdir_fd, tmp_name.c_str(), 0);
+  }
+
+  if (link_rc == -EEXIST) {
+    /* another instance forked the same shadow first.  Join the winner
+     * rather than clobbering it;  ours is discarded unnamed. */
+    ::close(build_fd);
+    int fd = ::openat(sdir_fd, leaf.c_str(), O_RDWR);
+    if (fd < 0) {
+      return -errno;
+    }
+    joined = true;
+    return fd;
+  }
+
+  if (link_rc < 0) {
+    ::close(build_fd);
+    return link_rc;
+  }
+  return build_fd;
+} /* build_shadow */
 
 Object::FSIOResult NSFSObject::get_fsio_handle(const DoutPrefixProvider* dpp,
 						uint32_t flags,
@@ -5905,154 +6058,42 @@ Object::FSIOResult NSFSObject::get_fsio_handle(const DoutPrefixProvider* dpp,
     return FSIOResult{0, std::move(hdl)};
   }
 
+  if (for_write && src_exists && !(flags & FSIOObject::OPEN_FLAG_TRUNC) &&
+      !spec) {
+    /* FSIO design §4.1:  a writer binds as a reader does, and its first
+     * data write builds the shadow (construct()).  A create, a truncate
+     * and a create's attributes still build here */
+    hdl->shadow_fd = ::openat(parent_fd, leaf.c_str(), O_RDONLY);
+    if (hdl->shadow_fd < 0) {
+      return FSIOResult{-errno, nullptr};
+    }
+    hdl->binding = FSIOObject::Binding::PUBLISHED;
+    commit_sdir();
+    hdl->writing = true;
+    hdl->deferred = true;
+    return FSIOResult{0, std::move(hdl)};
+  }
+
   /* falling through with !for_write means OPEN_FLAG_CREATE on an
    * object which does not exist:  there is nothing to bind to, so
    * the shadow is the object's initial content */
 
   if (unlikely(driver->fork_race_injected()) && for_write) {
-    /* inject-fork-race: stand in for another instance which forked first,
-     * so the linkat below loses with EEXIST and joins its shadow */
-    int rfd = ::openat(sdir_fd, leaf.c_str(),
-		       O_RDWR | O_CREAT | O_EXCL, 0644);
-    if (rfd >= 0) {
-      static const char marker[] = "RACEWON";
-      [[maybe_unused]] ssize_t nw =
-	::write(rfd, marker, sizeof(marker) - 1);
-      ::close(rfd);
-    }
+    fork_race_winner(sdir_fd, leaf);
   }
 
-  /* Build the shadow away from its name, then link it into place.
-   *
-   * The name must appear only when the view is complete.  Creating it at
-   * .shadow/<leaf> first and finishing it afterwards leaves a window in
-   * which another opener rendezvouses onto a bare inode -- and if the
-   * finishing step then fails, an attribute-less shadow is left behind
-   * which rejects every later exclusive create on that name, with nothing
-   * to reap it.  linkat(2) fails with EEXIST rather than replacing, so it
-   * supplies the same exclusivity O_CREAT|O_EXCL did, at the point where
-   * the file is ready.  Same shape as POSIXStrategy::link_temp_file(). */
-  int build_fd = -1;
-  std::string tmp_name;  /* empty when the build used O_TMPFILE */
-
-  if (src_exists && !(flags & FSIOObject::OPEN_FLAG_TRUNC)) {
-    /* COW clone of the published object.  clone_file() works by name, so
-     * this arm needs a named temp rather than O_TMPFILE. */
-    tmp_name = std::string(nsfs::TMP_LINK_PREFIX) + std::to_string(::getpid()) +
-      "_" + std::to_string(fsio_build_seq.fetch_add(1));
-    int ret = driver->get_fs_strategy()->clone_file(
-      dpp, parent_fd, leaf, sdir_fd, tmp_name, true /* excl */);
-    if (ret < 0) {
-      return FSIOResult{ret, nullptr};
-    }
-    build_fd = ::openat(sdir_fd, tmp_name.c_str(), O_RDWR);
-    if (build_fd < 0) {
-      int err = -errno;
-      ::unlinkat(sdir_fd, tmp_name.c_str(), 0);
-      return FSIOResult{err, nullptr};
-    }
-    /* carry the source's attributes onto the clone */
-    int src_fd = ::openat(parent_fd, leaf.c_str(), O_RDONLY);
-    if (src_fd >= 0) {
-      copy_xattrs_fd(dpp, src_fd, build_fd);
-      ::close(src_fd);
-    }
-  } else {
-    /* New object.  O_TMPFILE keeps it nameless until the link, so a
-     * failure or a crash leaves nothing at all behind -- the inode is
-     * reclaimed when the descriptor closes. */
-    build_fd = ::openat(sdir_fd, ".", O_TMPFILE | O_RDWR, 0644);
-    if ((build_fd < 0) &&
-	((errno == EOPNOTSUPP) || (errno == EISDIR) || (errno == EINVAL))) {
-      /* filesystem without O_TMPFILE:  fall back to a named temp */
-      tmp_name = std::string(nsfs::TMP_LINK_PREFIX) + std::to_string(::getpid()) +
-	"_" + std::to_string(fsio_build_seq.fetch_add(1));
-      build_fd = ::openat(sdir_fd, tmp_name.c_str(),
-			  O_RDWR | O_CREAT | O_EXCL, 0644);
-    }
-    if (build_fd < 0) {
-      return FSIOResult{-errno, nullptr};
-    }
-    /* stamp default private ACL (owner with FULL_CONTROL) */
-    RGWAccessControlPolicy policy;
-    ACLOwner acl_owner;
-    acl_owner.id = bucket->get_owner();
-    policy.set_owner(acl_owner);
-    policy.get_acl().create_default(acl_owner.id,
-				    acl_owner.display_name);
-    buffer::list acl_bl;
-    policy.encode(acl_bl);
-    std::string xname = make_xattr_name(RGW_ATTR_ACL);
-    if (::fsetxattr(build_fd, xname.c_str(),
-		    acl_bl.c_str(), acl_bl.length(), 0) < 0) {
-      int err = -errno;
-      ::close(build_fd);
-      if ((! tmp_name.empty()) &&
-	  (! driver->fsio_skip_cleanup_injected())) {
-	::unlinkat(sdir_fd, tmp_name.c_str(), 0);
-      }
-      return FSIOResult{err, nullptr};
-    }
+  bool joined = false;
+  int build_fd = build_shadow(dpp, driver, bucket, parent_fd, sdir_fd, leaf,
+			      src_exists &&
+			      !(flags & FSIOObject::OPEN_FLAG_TRUNC),
+			      spec, joined);
+  if (build_fd < 0) {
+    return FSIOResult{build_fd, nullptr};
   }
-
-  /* whatever the caller wants set at create, applied before the name
-   * exists rather than by a second call afterwards */
-  {
-    int ret = apply_create_spec(dpp, driver, build_fd, spec);
-    if (ret < 0) {
-      ::close(build_fd);
-      if ((! tmp_name.empty()) &&
-	  (! driver->fsio_skip_cleanup_injected())) {
-	::unlinkat(sdir_fd, tmp_name.c_str(), 0);
-      }
-      return FSIOResult{ret, nullptr};
-    }
-  }
-
-  /* COMMIT:  the name appears, complete, or not at all */
-  int link_rc = 0;
-  if (unlikely(driver->fsio_link_fail_injected())) {
-    link_rc = -EIO;
-  } else if (tmp_name.empty()) {
-    char proc_path[PATH_MAX];
-    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", build_fd);
-    if (::linkat(AT_FDCWD, proc_path, sdir_fd, leaf.c_str(),
-		 AT_SYMLINK_FOLLOW) < 0) {
-      link_rc = -errno;
-    }
-  } else {
-    if (::linkat(sdir_fd, tmp_name.c_str(), sdir_fd, leaf.c_str(), 0) < 0) {
-      link_rc = -errno;
-    }
-  }
-
-  /* the temp has served its purpose on every outcome -- including an
-   * injected failure, which short-circuits the link above */
-  if ((! tmp_name.empty()) && (! driver->fsio_skip_cleanup_injected())) {
-    ::unlinkat(sdir_fd, tmp_name.c_str(), 0);
-  }
-
-  if (link_rc == -EEXIST) {
-    /* another instance forked the same shadow first.  Join the winner
-     * rather than clobbering it;  ours is discarded unnamed. */
-    ::close(build_fd);
-    hdl->shadow_fd = ::openat(sdir_fd, leaf.c_str(), O_RDWR);
-    if (hdl->shadow_fd < 0) {
-      return FSIOResult{-errno, nullptr};
-    }
-    hdl->resumed_existing = true;
-    hdl->binding = FSIOObject::Binding::SHADOW;
-    commit_sdir();
-    hdl->writing = for_write;
-    return FSIOResult{0, std::move(hdl)};
-  }
-
-  if (link_rc < 0) {
-    ::close(build_fd);
-    return FSIOResult{link_rc, nullptr};
-  }
-
   hdl->shadow_fd = build_fd;
+  /* before anything which can fail:  a joined shadow is not ours to
+   * remove, and the destructor decides that from resumed_existing */
+  hdl->resumed_existing = joined;
   hdl->binding = FSIOObject::Binding::SHADOW;
   commit_sdir();
   hdl->writing = for_write;
@@ -6083,6 +6124,13 @@ int NSFSObject::NSFSFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
   if (shadow_fd < 0) {
     return -EBADF;
   }
+  if (int r = construct(); r < 0) {
+    return r;
+  }
+  if (binding != Binding::SHADOW) {
+    /* only a shadow is mutable--the published object is not */
+    return -EPERM;
+  }
   ssize_t ret = ::pwritev(shadow_fd, iov, iovcnt, ofs);
   if (ret < 0) {
     return -errno;
@@ -6107,16 +6155,22 @@ int NSFSObject::NSFSFSIOObject::commit(const DoutPrefixProvider* dpp, uint32_t f
 int NSFSObject::NSFSFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 						const rgw_owner* writer)
 {
-  int r = binding == Binding::SHADOW ? 0 : reclone(dpp, OPEN_FLAG_NONE);
-  if (r == 0) {
-    writing = true;
+  /* FSIO design §4.1:  off a shadow, the first data write builds one */
+  if (binding != Binding::SHADOW) {
+    deferred = true;
   }
-  return r;
+  writing = true;
+  return 0;
 }
 
 int NSFSObject::NSFSFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
 {
   writing = false;
+  if (deferred) {
+    /* it never wrote:  nothing to publish */
+    deferred = unlinked = false;
+    return 0;
+  }
   if (flags & WRITE_FLAG_DISCARD) {
     /* FSIO design §3.5 item 4, 8h:  refused:  the shadow's name goes, and
      * the next begin_write() reclones from the published object;  the
@@ -6346,55 +6400,91 @@ int NSFSObject::NSFSFSIOObject::reclone(const DoutPrefixProvider* dpp, uint32_t 
     }
   }
 
-  int new_fd{-1};
-  bool joined{false};
+  if (unlikely(driver->fork_race_injected())) {
+    fork_race_winner(shadow_dir_fd, leaf_name);
+  }
+
   bool src_exists =
     (::faccessat(parent_fd, leaf_name.c_str(), F_OK, 0) == 0);
-
-  if (src_exists) {
-    int ret = driver->get_fs_strategy()->clone_file(
-      dpp, parent_fd, leaf_name, shadow_dir_fd, leaf_name, true /* excl */);
-    if (ret == -EEXIST) {
-      joined = true;
-    } else if (ret < 0) {
-      return ret;
-    } else {
-      new_fd = ::openat(shadow_dir_fd, leaf_name.c_str(), O_RDWR);
-    }
-  } else {
-    new_fd = ::openat(shadow_dir_fd, leaf_name.c_str(),
-		      O_RDWR | O_CREAT | O_EXCL, 0644);
-    if ((new_fd < 0) && (errno == EEXIST)) {
-      joined = true;
-    }
-  }
-
-  if (joined) {
-    /* another instance re-forked first;  adopt its shadow */
-    new_fd = ::openat(shadow_dir_fd, leaf_name.c_str(), O_RDWR);
-  }
+  bool joined{false};
+  int new_fd = build_shadow(dpp, driver, src_obj->get_bucket(), parent_fd,
+			    shadow_dir_fd, leaf_name, src_exists, nullptr,
+			    joined);
   if (new_fd < 0) {
-    return -errno;
-  }
-
-  if (src_exists && ! joined) {
-    /* copy xattrs from published object to new shadow */
-    int src_fd = ::openat(parent_fd, leaf_name.c_str(), O_RDONLY);
-    if (src_fd >= 0) {
-      copy_xattrs_fd(dpp, src_fd, new_fd);
-      ::close(src_fd);
-    }
+    return new_fd;
   }
 
   /* atomically swap the fd so readers transition seamlessly */
   if (::dup2(new_fd, shadow_fd) < 0) {
     int err = -errno;
     ::close(new_fd);
-    ::unlinkat(shadow_dir_fd, shadow_name.c_str(), 0);
+    if (! joined) {
+      ::unlinkat(shadow_dir_fd, shadow_name.c_str(), 0);
+    }
     return err;
   }
   ::close(new_fd);
 
+  /* a joined shadow is not ours to remove;  and it is at the name, where
+   * an earlier one discard() moved was not */
+  resumed_existing = joined;
+  shadow_name = leaf_name;
+  binding = Binding::SHADOW;
+  return 0;
+}
+
+/* a deferred writer's first data write:  its shadow, built now */
+int NSFSObject::NSFSFSIOObject::construct()
+{
+  if (! deferred) {
+    return 0;
+  }
+  const DoutPrefix dp(driver->ctx(), dout_subsys, "nsfs fsio: ");
+  int r = unlinked ? construct_unlinked(&dp) : reclone(&dp, OPEN_FLAG_NONE);
+  if (r == 0) {
+    deferred = unlinked = false;
+  }
+  return r;
+}
+
+/* the name went while this writer was deferred:  built from the file it
+ * holds, at a reserved temporary name, as discard() leaves a built one;
+ * publish() renames it over the name at close, last writer wins
+ * (FSIO_RADOS_DESIGN.md §3.6) */
+int NSFSObject::NSFSFSIOObject::construct_unlinked(const DoutPrefixProvider* dpp)
+{
+  if (shadow_dir_fd < 0) {
+    shadow_dir_fd = open_shadow_dir(parent_fd);
+    if (shadow_dir_fd < 0) {
+      return shadow_dir_fd;
+    }
+  }
+  struct stat st;
+  if (::fstat(shadow_fd, &st) < 0) {
+    return -errno;
+  }
+  std::string tmp = std::string(nsfs::TMP_LINK_PREFIX) +
+    std::to_string(::getpid()) + "_" +
+    std::to_string(fsio_build_seq.fetch_add(1));
+  int new_fd = ::openat(shadow_dir_fd, tmp.c_str(),
+			O_RDWR | O_CREAT | O_EXCL, 0644);
+  if (new_fd < 0) {
+    return -errno;
+  }
+  int r = driver->get_fs_strategy()->copy_range(dpp, shadow_fd, 0, new_fd, 0,
+						 st.st_size);
+  if (r == 0) {
+    copy_xattrs_fd(dpp, shadow_fd, new_fd);
+    if (::dup2(new_fd, shadow_fd) < 0) {
+      r = -errno;
+    }
+  }
+  ::close(new_fd);
+  if (r < 0) {
+    ::unlinkat(shadow_dir_fd, tmp.c_str(), 0);
+    return r;
+  }
+  shadow_name = std::move(tmp);
   binding = Binding::SHADOW;
   return 0;
 }
@@ -6504,6 +6594,9 @@ int NSFSObject::NSFSFSIOObject::ftruncate(const DoutPrefixProvider* dpp,
   if (shadow_fd < 0) {
     return -EBADF;
   }
+  if (int r = construct(); r < 0) {
+    return r;
+  }
   if (binding != Binding::SHADOW) {
     /* only a shadow is mutable--the published object is not */
     return -EPERM;
@@ -6518,6 +6611,12 @@ int NSFSObject::NSFSFSIOObject::discard(const DoutPrefixProvider* dpp,
    * (FSIO_RADOS_DESIGN.md §3.6), but leaves the name's view now:  moved
    * to a reserved temporary name in .shadow, which lookups and new opens
    * do not find, and which publish() renames over the name at close */
+  if (deferred) {
+    /* nothing built yet:  its first data write builds from the file it
+     * holds (construct_unlinked()) */
+    unlinked = true;
+    return 0;
+  }
   if (binding != Binding::SHADOW ||
       shadow_dir_fd < 0 || shadow_name.empty() ||
       shadow_name.starts_with(nsfs::TMP_LINK_PREFIX)) {

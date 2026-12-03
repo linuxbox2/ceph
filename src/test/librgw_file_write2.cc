@@ -1359,11 +1359,15 @@ TEST(OPEN2, SHADOW_COW_FAILURE_LEAVES_NO_TEMP)
       ASSERT_EQ(ret, 0);
 
       {
-	/* O_RDWR with no O_TRUNC on an existing object:  the COW clone arm */
+	/* O_RDWR with no O_TRUNC on an existing object:  its first data
+	 * write takes the COW clone arm (FSIO design §4.1) */
 	Open2Helper o2h(fs, bucket_fh);
 	ASSERT_EQ(get<0>(o2h.lookup(name)), 0);
-	EXPECT_NE(get<0>(o2h.open(O_RDWR, RGW_OPEN_FLAG_NONE)), 0)
-	    << hint << " did not fail the open";
+	auto ofw = o2h.open(O_RDWR, RGW_OPEN_FLAG_NONE);
+	ASSERT_EQ(get<0>(ofw), 0);
+	EXPECT_NE(get<0>(o2h.write(get<1>(ofw), data, 0, data.length())), 0)
+	    << hint << " did not fail the first write";
+	ASSERT_EQ(o2h.close(get<1>(ofw)), 0);
       }
       ASSERT_EQ(fsio_inject(&dp, hint, false), 0);
       ASSERT_EQ(fsio_inject(&dp, "inject-fsio-skip-cleanup", false), 0);
@@ -3486,11 +3490,16 @@ TEST(OPEN2, FORK_RACE_JOINS_WINNER)
     ASSERT_EQ(driver->driver_hint(&dp, "inject-fork-race",
 				  {{"enable", "true"}}), 0);
 
-    /* we lose the fork:  the content is the winner's shadow, not a
-     * clone of the published object */
+    /* its first data write forks (FSIO design §4.1), and loses:  the
+     * content is the winner's shadow, not a clone of the published
+     * object.  It writes the winner's own first bytes, so the content
+     * read back is the winner's */
     auto ofw1 = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
     ASSERT_EQ(get<0>(ofw1), 0);
     auto w1 = get<1>(ofw1);
+    ASSERT_FALSE(shadow_exists("race1"));
+    const std::string ra{won.substr(0, 2)};
+    ASSERT_EQ(get<0>(o2h->write(w1, ra, 0, ra.length())), 0);
 
     auto rdr = o2h->read(w1, 0, won.length());
     ASSERT_EQ(get<0>(rdr), 0);
@@ -3509,7 +3518,7 @@ TEST(OPEN2, FORK_RACE_JOINS_WINNER)
 TEST(OPEN2, GUARDS_ON_PUBLISHED_BINDING)
 {
   /* the FSIO guards which refuse to mutate or publish a handle bound to
-   * the published object.  every caller reclones first, so they are
+   * the published object.  every mutation reclones first, so they are
    * unreachable through the API;  inject-skip-reclone makes reclone() a
    * no-op so the binding stays PUBLISHED and the guards are reached */
   if (! fsio_inspectable()) {
@@ -3580,6 +3589,9 @@ TEST(OPEN2, GUARDS_ON_PUBLISHED_BINDING)
 
     auto ofw1 = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
     ASSERT_EQ(get<0>(ofw1), 0);
+    /* its first data write builds the shadow (FSIO design §4.1):  not
+     * built, the write refuses, as ftruncate() does */
+    ASSERT_EQ(get<0>(o2h->write(get<1>(ofw1), a4, 0, a4.length())), -EPERM);
     /* last writer close tries to publish a non-shadow binding */
     ASSERT_EQ(o2h->close(get<1>(ofw1)), -EINVAL);
 
@@ -5199,11 +5211,15 @@ TEST(OPEN2, SHADOW_FORK_IS_REFLINKED)
 	 "cannot distinguish a reflink from a copy, so this test proves "
 	 "nothing";
 
-  /* Subject:  reopening an existing object for write, without TRUNC,
-   * COW-forks it into .shadow/ via clone_file(). */
+  /* Subject:  a writer of an existing object, opened without TRUNC,
+   * COW-forks it into .shadow/ via clone_file() at its first write. */
   {
     auto ofw = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
     ASSERT_EQ(get<0>(ofw), 0);
+    /* its first data write forks (FSIO design §4.1):  one byte, the same
+     * byte, which unshares one block of the 4 MiB */
+    const std::string z{"z"};
+    ASSERT_EQ(get<0>(o2h->write(get<1>(ofw), z, 0, z.length())), 0);
     ASSERT_TRUE(sf::exists(shadow_path(name))) << "no shadow was forked";
 
     const int shadow_shared = shared_extent_count(shadow_path(name));

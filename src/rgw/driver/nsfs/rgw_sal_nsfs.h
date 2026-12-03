@@ -1268,6 +1268,11 @@ public:
    std::string leaf_name;
    bool ephemeral{false};
    bool writing{false};
+   /* a writer whose shadow its first data write builds (FSIO design
+    * §4.1);  unlinked:  its name went first, so it builds from the
+    * file it holds */
+   bool deferred{false};
+   bool unlinked{false};
    std::vector<std::unique_ptr<nsfs::Directory>> dir_chain;
 
    friend class NSFSObject;
@@ -1290,6 +1295,8 @@ public:
     virtual int end_write(const DoutPrefixProvider* dpp, uint32_t flags) override;
     int publish(const DoutPrefixProvider* dpp, uint32_t flags);
     int reclone(const DoutPrefixProvider* dpp, uint32_t flags);
+    int construct();
+    int construct_unlinked(const DoutPrefixProvider* dpp);
     virtual int close(const DoutPrefixProvider* dpp, uint32_t flags) override;
     virtual int discard(const DoutPrefixProvider* dpp, uint32_t flags) override;
     virtual int ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
