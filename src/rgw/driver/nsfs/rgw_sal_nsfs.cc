@@ -84,6 +84,17 @@ static inline std::string make_xattr_name(const std::string& key) {
   return NSFS_XATTR_PREFIX + key;
 }
 
+/* an FSIO attribute call takes user metadata as the bare value;  stored
+ * as an S3 write stores it, a counted string with its terminator */
+static inline std::string fsio_attr_value(const std::string& key,
+					  const buffer::list& val) {
+  std::string sval = val.to_str();
+  if (key.starts_with(RGW_ATTR_META_PREFIX)) {
+    sval.push_back('\0');
+  }
+  return sval;
+}
+
 static inline bool parse_xattr_name(const std::string& xattr, std::string& key) {
   if (xattr.compare(0, NSFS_RGW_XATTR_PREFIX.size(), NSFS_RGW_XATTR_PREFIX) == 0) {
     key = RGW_ATTR_PFX + xattr.substr(NSFS_RGW_XATTR_PREFIX.size());
@@ -6439,7 +6450,7 @@ int NSFSObject::NSFSFSIOObject::fsetattr(const DoutPrefixProvider* dpp, const st
     return 0;
   }
   std::string xname = make_xattr_name(name);
-  std::string sval = val.to_str();
+  std::string sval = fsio_attr_value(name, val);
   if (::fsetxattr(shadow_fd, xname.c_str(),
 		   sval.c_str(), sval.length(), 0) < 0) {
     return -errno;
@@ -6465,8 +6476,9 @@ int NSFSObject::NSFSFSIOObject::fsetattrs(const DoutPrefixProvider* dpp, Attrs& 
       continue; /* empty value means "leave this attr alone" */
     }
     std::string xname = make_xattr_name(key);
+    std::string sval = fsio_attr_value(key, bl);
     if (::fsetxattr(shadow_fd, xname.c_str(),
-		     bl.c_str(), bl.length(), 0) < 0) {
+		     sval.c_str(), sval.length(), 0) < 0) {
       return -errno;
     }
   }
