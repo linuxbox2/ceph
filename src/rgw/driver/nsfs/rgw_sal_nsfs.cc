@@ -6173,6 +6173,14 @@ int NSFSObject::NSFSFSIOObject::publish(const DoutPrefixProvider* dpp, uint32_t 
 	  r < 0) {
 	return r;
       }
+      /* the read-back is the gateway's, not an access:  on a relatime or
+       * strictatime mount it moved atime, which can hold the atime half
+       * of an exclusive create's verifier */
+      const struct timespec times[2] = {sst.st_atim, {0, UTIME_OMIT}};
+      if (::futimens(shadow_fd, times) < 0) {
+	ldpp_dout_fmt(dpp, 0, "{}: restoring atime after the etag pass "
+		      "failed: {}", __func__, cpp_strerror(errno));
+      }
       etag_bl.append(hex);
     }
     fsetattr(dpp, RGW_ATTR_ETAG, etag_bl, 0);
