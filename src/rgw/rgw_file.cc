@@ -1630,7 +1630,8 @@ namespace rgw {
 	  ? exposed_attr_name(k)
 	  : unprefix_xattr_keystr(k);
 
-	if (svk.empty()) {
+	/* the S3 Files identity is GETATTR's, not an xattr (§4.6) */
+	if (svk.empty() || rgw::unix_fields::reserved_meta_name(svk)) {
 	  continue;
 	}
 
@@ -1669,8 +1670,9 @@ namespace rgw {
 	  ? exposed_attr_name(k.first)
 	  : unprefix_xattr_keystr(k.first);
 
-	/* skip entries not matching prefix */
-	if (svk.empty())
+	/* skip entries not matching prefix, and the S3 Files identity,
+	 * which is GETATTR's (§4.6) */
+	if (svk.empty() || rgw::unix_fields::reserved_meta_name(svk))
 	  continue;
 
 	rgw_xattrstr xattr_k = { const_cast<char*>(svk.data()),

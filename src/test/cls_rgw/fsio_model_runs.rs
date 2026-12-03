@@ -60,7 +60,10 @@ edition = "2021"
 //!            starting absent with creates.  Needs what the cluster tier
 //!            does, and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the
 //!            test user (testid);  under sudo, as it reads root's keyring.
-//!            A violation's vector replays with FSIO_LIVE_PREFIX
+//!            A violation's vector replays with FSIO_LIVE_PREFIX;  the
+//!            vectors kept in src/test/fsio/live_vectors/ are replayed
+//!            too, each as one walk in its "# env:" configuration,
+//!            expected clean
 //!
 //! A run passes when it is clean, or, for a skip check, when it finds a
 //! violation;  a run that reaches FSIO_MODEL_LIMIT is reported as a
@@ -292,8 +295,11 @@ struct Vector {
 }
 
 fn read_vectors(src: &Path) -> Vec<Vector> {
-    let dir = src.join("fsio_vectors");
-    let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
+    read_vectors_in(&src.join("fsio_vectors"))
+}
+
+fn read_vectors_in(dir: &Path) -> Vec<Vector> {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
     names.sort();
@@ -691,6 +697,23 @@ fn live() -> Vec<Run> {
         .collect()
 }
 
+/* the live checker's kept vectors:  each replayed as one walk, clean */
+fn live_vectors(here: &Path) -> Vec<Run> {
+    let dir = here.parent().unwrap().join("fsio").join("live_vectors");
+    read_vectors_in(&dir)
+        .iter()
+        .map(|v| {
+            let stem = v.path.file_stem().unwrap().to_string_lossy().to_string();
+            let mut r = run(&format!("live-vector-{stem}"), &[]);
+            r.env = v.env.clone();
+            r.env.push(("FSIO_LIVE_PREFIX".into(), v.path.to_string_lossy().into()));
+            r.sudo = true;
+            r.live = true;
+            r
+        })
+        .collect()
+}
+
 /* each skip check under random walks, on its shared configuration and
  * its own roles only (none of the narrowing the search needed):  how
  * many walks each takes to be caught, or that walks miss it */
@@ -801,7 +824,10 @@ fn main() {
             "sample" => runs.extend(sample()),
             "sample-skips" => runs.extend(sample_skips()),
             "cluster" => runs.extend(cluster()),
-            "live" => runs.extend(live()),
+            "live" => {
+                runs.extend(live());
+                runs.extend(live_vectors(&here));
+            }
             other => {
                 eprintln!("unknown tier {other}");
                 std::process::exit(2);

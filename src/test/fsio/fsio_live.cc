@@ -4,7 +4,8 @@
 /* The live open2 checker (layer 2):  random walks over librgw's file API
  * and S3 operations through the SAL, in one process against a RADOS
  * vstart, each step's observations compared with the content oracle
- * (fsio_content_oracle.h) fed the walk's own events.
+ * (fsio_content_oracle.h) and the attribute oracle (fsio_attr_oracle.h)
+ * fed the walk's own events.
  *
  * Stage 1 (inflight/fsio-live-checker.md):  one gateway, one mount, as
  * nfs-ganesha has one export of a bucket:  clients A and B, and an
@@ -13,6 +14,16 @@
  * observer's lookups are fresh each time.  After every step:  A's and
  * B's GETATTR size and each open's read of the whole file, the
  * observer's lookup and GETATTR, and S3 GET.
+ *
+ * Increment 2a:  the attributes.  The attribute oracle follows the
+ * content oracle's sessions (a shadow built is a Join, one ended a
+ * Publish or a Discard, a write or truncate between them a DataWrite);
+ * setattr (uid, gid, mode), setxattr and rmxattr are steps, and about a
+ * third of writes are unprivileged.  After every step, on A, B and the
+ * observer:  the identity GETATTR shows where the head has a key (an
+ * absent key is the export's default, which the handle keeps from its
+ * own state, unchecked), and the xattrs, exactly;  and S3 HEAD's user
+ * metadata and identity keys, exactly.  Times are increment 2b's.
  *
  * Configuration, in the environment:
  *   FSIO_LIVE_WALKS    walks (20)          FSIO_LIVE_SEED    seed (1)
@@ -56,11 +67,16 @@
 #include "rgw_lib.h"
 #include "rgw_sal.h"
 
+#include "rgw_unix_fields.h"
+
+#include "fsio_attr_oracle.h"
 #include "fsio_content_oracle.h"
 
 #define dout_subsys ceph_subsys_rgw
 
 namespace co = fsio::oracle::content;
+namespace ao = fsio::oracle;
+namespace uf = rgw::unix_fields;
 
 namespace {
 
@@ -92,13 +108,17 @@ struct Mount {
 /* one step of a walk, as a vector line */
 struct Step {
   std::string op;			// open write close setsize truncate
+					// setattr setxattr rmxattr
 					// s3put s3delete s3copyself
   int m = 0;				// mount
   int k = 0;				// key
   int o = 0;				// open id
   bool writer = false, create = false, excl = false, trunc = false;
+  bool unpriv = false;			// a write without CAP_FSETID
   uint64_t off = 0, size = 0;
   std::string bytes;
+  std::optional<uint32_t> uid, gid, mode;	// setattr
+  std::string name, value;		// setxattr, rmxattr
 
   std::string str() const {
     if (op == "open") {
@@ -107,8 +127,27 @@ struct Step {
 			 excl ? " excl" : "", trunc ? " trunc" : "");
     }
     if (op == "write") {
-      return fmt::format("write {} {} {} {} {}", mount_name(m), k, o, off,
-			 bytes);
+      return fmt::format("write {} {} {} {} {}{}", mount_name(m), k, o, off,
+			 bytes, unpriv ? " unpriv" : "");
+    }
+    if (op == "setattr") {
+      std::string a = fmt::format("setattr {} {}", mount_name(m), k);
+      if (uid) {
+	a += fmt::format(" uid {}", *uid);
+      }
+      if (gid) {
+	a += fmt::format(" gid {}", *gid);
+      }
+      if (mode) {
+	a += fmt::format(" mode 0{:o}", *mode);
+      }
+      return a;
+    }
+    if (op == "setxattr") {
+      return fmt::format("setxattr {} {} {} {}", mount_name(m), k, name, value);
+    }
+    if (op == "rmxattr") {
+      return fmt::format("rmxattr {} {} {}", mount_name(m), k, name);
     }
     if (op == "close") {
       return fmt::format("close {} {} {}", mount_name(m), k, o);
@@ -147,6 +186,39 @@ struct Step {
     }
     if (s.op == "write") {
       if (!mount() || !(in >> s.k >> s.o >> s.off >> s.bytes)) {
+	return std::nullopt;
+      }
+      std::string flag;
+      s.unpriv = (in >> flag) && flag == "unpriv";
+      return s;
+    }
+    if (s.op == "setattr") {
+      if (!mount() || !(in >> s.k)) {
+	return std::nullopt;
+      }
+      std::string f, v;
+      while (in >> f >> v) {
+	const uint32_t n = std::stoul(v, nullptr, f == "mode" ? 8 : 10);
+	if (f == "uid") {
+	  s.uid = n;
+	} else if (f == "gid") {
+	  s.gid = n;
+	} else if (f == "mode") {
+	  s.mode = n;
+	} else {
+	  return std::nullopt;
+	}
+      }
+      return s;
+    }
+    if (s.op == "setxattr") {
+      if (!mount() || !(in >> s.k >> s.name >> s.value)) {
+	return std::nullopt;
+      }
+      return s;
+    }
+    if (s.op == "rmxattr") {
+      if (!mount() || !(in >> s.k >> s.name)) {
 	return std::nullopt;
       }
       return s;
@@ -193,6 +265,7 @@ public:
   int keys = 1;
   bool s3 = false;
   bool create = false;
+  std::string uid;			// the mount's user:  S3's owner, the publisher
 
   int setup(librgw_t h, const std::string& uid, const std::string& akey,
 	    const std::string& skey) {
@@ -287,6 +360,9 @@ public:
     return del->delete_obj(&dp, null_yield, 0);
   }
 
+  /* the COPY directive:  the attributes kept, which the oracle states;
+   * REPLACE's identity carry is the attribute build's stage 2
+   * (set_copy_attrs()) */
   int s3_copy_self(const std::string& name) {
     auto b = sal_bucket();
     if (!b) {
@@ -301,10 +377,24 @@ public:
     return obj->copy_object(owner, rgw_user(), nullptr, rgw_zone_id(),
 			    dst.get(), b.get(), b.get(), rgw_placement_rule(),
 			    nullptr, nullptr, nullptr, nullptr, false,
-			    nullptr, nullptr, rgw::sal::ATTRSMOD_REPLACE,
+			    nullptr, nullptr, rgw::sal::ATTRSMOD_NONE,
 			    false, attrs, RGWObjCategory::Main, 0,
 			    boost::none, nullptr, &tag, &etag, nullptr,
 			    nullptr, nullptr, &dp, null_yield);
+  }
+
+  /* S3 HEAD's attributes:  0 and the object's xattrs, or -ENOENT */
+  int s3_head(const std::string& name, rgw::sal::Attrs* attrs) {
+    auto b = sal_bucket();
+    if (!b) {
+      return -EIO;
+    }
+    auto obj = b->get_object(rgw_obj_key(name));
+    if (int r = obj->get_obj_attrs(null_yield, &dp); r < 0) {
+      return r;
+    }
+    *attrs = obj->get_attrs();
+    return 0;
   }
 
   /* S3 GET as radosgw's RGWGetObj reads it:  iterate() */
@@ -368,6 +458,10 @@ public:
     Live& L;
     std::vector<std::string> names;
     std::vector<co::State> st;		// the oracle, per key
+    std::vector<ao::State> at;		// the attribute oracle, per key
+    /* the attribute oracle's times, an event's index:  times are checked
+     * from increment 2b */
+    ao::Time now = 0;
     /* per key, per working mount:  its handle, and its opens */
     struct Opened { rgw_open_fd fd = nullptr;  bool writer = false; };
     struct Slot {
@@ -388,6 +482,7 @@ public:
 	names.push_back(fmt::format("{}k{}", tag, k));
       }
       st.resize(L.keys);
+      at.resize(L.keys);
       slots.resize(L.keys);
     }
 
@@ -425,6 +520,7 @@ public:
 	    return r;
 	  }
 	  co::apply(st[k], co::S3Put{seed});
+	  ao::apply(at[k], ao::S3Put{L.uid, {}, ++now});
 	}
 	for (int m = 0; m < WORKING; ++m) {
 	  slots[k][m].minted = L.create;
@@ -441,6 +537,69 @@ public:
 
     /* --- a step's call and its oracle event --- */
 
+    /* The attribute oracle follows the content oracle's sessions, from
+     * its state before a step and after:  a shadow built is a Join;  a
+     * write or truncate (`data`, its privilege) a DataWrite on the shadow
+     * it wrote;  a shadow ended a Publish if it wrote, or was the current
+     * creation, else a Discard -- the content oracle's own rule
+     * (finish()). */
+    void follow(int k, const co::State& before,
+		std::optional<bool> data = std::nullopt) {
+      const co::State& after = st[k];
+      ao::State& a = at[k];
+      for (const auto& [id, sh] : after.shadows) {
+	if (!before.shadows.contains(id)) {
+	  if (sh.created) {
+	    /* a create with no attributes of its own carries the handle's
+	     * identity in its creating join (A.1):  a new file handle's,
+	     * owner 0, group 0, RGW_RWMODE */
+	    ao::RgwFileChange c;
+	    c.privileged = true;
+	    c.creation = true;
+	    c.uid = 0;
+	    c.gid = 0;
+	    c.mode = 0666;
+	    c.now = ++now;
+	    ao::apply(a, c);
+	  }
+	  ao::apply(a, ao::Join{id, GW, true});
+	}
+      }
+      if (data) {
+	std::optional<co::ShadowId> sid;
+	if (auto h = after.handles.find(GW);
+	    h != after.handles.end() && h->second.writing) {
+	  sid = *h->second.writing;
+	} else {
+	  /* a truncate with no open:  it joined, truncated and left */
+	  for (const auto& [id, sh] : after.shadows) {
+	    auto b = before.shadows.find(id);
+	    if (sh.ended && (b == before.shadows.end() || !b->second.ended)) {
+	      sid = id;
+	    }
+	  }
+	}
+	if (sid) {
+	  ao::apply(a, ao::DataWrite{*sid, GW, *data, ++now});
+	}
+      }
+      for (const auto& [id, sh] : after.shadows) {
+	auto b = before.shadows.find(id);
+	const bool was = b != before.shadows.end();
+	if (!sh.ended || (was && b->second.ended)) {
+	  continue;
+	}
+	/* current when it ended:  the current shadow before the step, or
+	 * one this step built and ended */
+	const bool current = (before.cur && *before.cur == id) || !was;
+	if (sh.written || (sh.created && current)) {
+	  ao::apply(a, ao::Publish{id, L.uid, ++now});
+	} else {
+	  ao::apply(a, ao::Discard{id});
+	}
+      }
+    }
+
     void run(const Step& s) {
       trace.push_back(s.str());
       ++steps;
@@ -452,9 +611,14 @@ public:
 	close(s);
       } else if (s.op == "setsize" || s.op == "truncate") {
 	truncate(s);
+      } else if (s.op == "setattr") {
+	setattr(s);
+      } else if (s.op == "setxattr" || s.op == "rmxattr") {
+	xattr(s);
       } else if (s.op == "s3put") {
 	expect_rc(s, L.s3_put(names[s.k], s.bytes), 0);
 	co::apply(st[s.k], co::S3Put{s.bytes});
+	ao::apply(at[s.k], ao::S3Put{L.uid, {}, ++now});
       } else if (s.op == "s3delete") {
 	const bool had = co::s3_get(st[s.k]).has_value();
 	const int r = L.s3_delete(names[s.k]);
@@ -462,9 +626,15 @@ public:
 	  expect_rc(s, r, 0);
 	}
 	co::apply(st[s.k], co::S3Delete{});
+	ao::apply(at[s.k], ao::S3Delete{++now});
       } else if (s.op == "s3copyself") {
 	expect_rc(s, L.s3_copy_self(names[s.k]), 0);
 	co::apply(st[s.k], co::S3CopySelf{});
+	ao::S3Copy c;
+	c.self = true;
+	c.owner = L.uid;
+	c.now = ++now;
+	ao::apply(at[s.k], c);
       }
       observe();
     }
@@ -497,7 +667,9 @@ public:
       expect_rc(s, r, can ? 0 : -ESTALE);
       if (r == 0) {
 	slot.opens[s.o] = Opened{fd, s.writer};
+	const co::State before = std::move(st[s.k]);
 	st[s.k] = std::move(next);
+	follow(s.k, before, s.trunc ? std::optional<bool>(true) : std::nullopt);
       }
     }
 
@@ -505,7 +677,7 @@ public:
       auto& slot = slots[s.k][s.m];
       struct iovec iov{const_cast<char*>(s.bytes.data()), s.bytes.size()};
       uint64_t n = 0;
-      const rgw_call_ctx ctx{uint64_t(s.m + 1), 1};
+      const rgw_call_ctx ctx{uint64_t(s.m + 1), s.unpriv ? 0u : 1u};
       const int r = rgw_writev2(slot.opens.at(s.o).fd, &iov, 1, s.off, &n,
 				&ctx, RGW_WRITE_FLAG_NONE);
       expect_rc(s, r, 0);
@@ -514,7 +686,9 @@ public:
 			 s.bytes.size()));
       }
       slot.wrote = true;
+      const co::State before = st[s.k];
       co::apply(st[s.k], co::Write{GW, s.off, s.bytes});
+      follow(s.k, before, !s.unpriv);
     }
 
     void close(const Step& s) {
@@ -527,7 +701,9 @@ public:
 	slot.wrote = false;
       }
       expect_rc(s, r, 0);
+      const co::State before = st[s.k];
       co::apply(st[s.k], co::Close{GW, co::OpenId(s.o)});
+      follow(s.k, before);
     }
 
     void truncate(const Step& s) {
@@ -547,11 +723,62 @@ public:
 						    s.size});
       if (can) {
 	expect_rc(s, r, 0);
+	const co::State before = std::move(st[s.k]);
 	st[s.k] = std::move(next);
+	follow(s.k, before, true);
       } else if (r >= 0) {
 	fail(fmt::format("{}:  returned {} on a key with no content", s.str(),
 			 r));
       }
+    }
+
+    /* an rgw_file attribute change:  through the head, in place (A.1) */
+    void setattr(const Step& s) {
+      auto& slot = slots[s.k][s.m];
+      struct stat sb{};
+      uint32_t mask = 0;
+      ao::RgwFileChange c;
+      c.privileged = true;
+      if (s.uid) {
+	sb.st_uid = *s.uid;
+	mask |= RGW_SETATTR_UID;
+	c.uid = s.uid;
+      }
+      if (s.gid) {
+	sb.st_gid = *s.gid;
+	mask |= RGW_SETATTR_GID;
+	c.gid = s.gid;
+      }
+      if (s.mode) {
+	sb.st_mode = *s.mode;
+	mask |= RGW_SETATTR_MODE;
+	c.mode = s.mode;
+      }
+      expect_rc(s, rgw_setattr(L.mounts[s.m].fs, slot.fh, &sb, mask,
+			       RGW_SETATTR_FLAG_NONE), 0);
+      c.now = ++now;
+      ao::apply(at[s.k], c);
+    }
+
+    void xattr(const Step& s) {
+      auto& slot = slots[s.k][s.m];
+      rgw_xattr x{{const_cast<char*>(s.name.data()), uint32_t(s.name.size())},
+		  {const_cast<char*>(s.value.data()), uint32_t(s.value.size())}};
+      rgw_xattrlist xl{&x, 1};
+      ao::RgwFileChange c;
+      c.privileged = true;
+      if (s.op == "setxattr") {
+	expect_rc(s, rgw_setxattrs(L.mounts[s.m].fs, slot.fh, &xl,
+				   RGW_SETXATTR_FLAG_NONE), 0);
+	c.user_meta[s.name] = s.value;
+      } else {
+	x.val = {nullptr, 0};
+	expect_rc(s, rgw_rmxattrs(L.mounts[s.m].fs, slot.fh, &xl,
+				  RGW_RMXATTR_FLAG_NONE), 0);
+	c.user_meta[s.name] = std::nullopt;
+      }
+      c.now = ++now;
+      ao::apply(at[s.k], c);
     }
 
     /* --- the observations --- */
@@ -575,6 +802,154 @@ public:
       }
     }
 
+    static std::string show(const std::map<std::string, std::string>& m) {
+      std::string out = "{";
+      for (const auto& [k, v] : m) {
+	out += fmt::format("{}{}={:?}", out.size() > 1 ? " " : "", k, v);
+      }
+      return out + "}";
+    }
+
+    /* the identity GETATTR shows:  each key the head has, exactly */
+    void check_identity(const std::string& who, const ao::Identity& want,
+			const struct stat& sb) {
+      if (want.has(ao::Identity::UID) && sb.st_uid != want.uid) {
+	fail(fmt::format("{}:  GETATTR uid {}, the oracle expects {}", who,
+			 sb.st_uid, want.uid));
+      }
+      if (want.has(ao::Identity::GID) && sb.st_gid != want.gid) {
+	fail(fmt::format("{}:  GETATTR gid {}, the oracle expects {}", who,
+			 sb.st_gid, want.gid));
+      }
+      if (want.has(ao::Identity::MODE) &&
+	  (sb.st_mode & 07777) != (want.mode & 07777)) {
+	fail(fmt::format("{}:  GETATTR mode 0{:o}, the oracle expects 0{:o}",
+			 who, sb.st_mode & 07777, want.mode & 07777));
+      }
+    }
+
+    static int names_cb(rgw_xattrlist* xl, void* arg, uint32_t) {
+      auto* v = static_cast<std::vector<std::string>*>(arg);
+      for (uint32_t i = 0; i < xl->xattr_cnt; ++i) {
+	v->emplace_back(xl->xattrs[i].key.val, xl->xattrs[i].key.len);
+      }
+      return 0;
+    }
+
+    static int values_cb(rgw_xattrlist* xl, void* arg, uint32_t) {
+      auto* m = static_cast<std::map<std::string, std::string>*>(arg);
+      for (uint32_t i = 0; i < xl->xattr_cnt; ++i) {
+	const auto& x = xl->xattrs[i];
+	(*m)[std::string(x.key.val, x.key.len)] =
+	  std::string(x.val.val ? x.val.val : "", x.val.len);
+      }
+      return 0;
+    }
+
+    /* the xattrs an NFS client lists, and their values:  the user
+     * metadata, exactly;  the exposed attributes (rgw.etag) aside */
+    void check_xattrs(const std::string& who, rgw_fs* fs, rgw_file_handle* fh,
+		      const ao::Attrs& want) {
+      std::vector<std::string> names;
+      if (int r = rgw_lsxattrs(fs, fh, nullptr, names_cb, &names,
+			       RGW_LSXATTR_FLAG_NONE); r < 0) {
+	fail(fmt::format("{}:  lsxattrs returned {}", who, r));
+      }
+      std::map<std::string, std::string> got;
+      for (auto& n : names) {
+	if (n.starts_with("rgw.")) {
+	  continue;
+	}
+	rgw_xattr x{{n.data(), uint32_t(n.size())}, {nullptr, 0}};
+	rgw_xattrlist xl{&x, 1};
+	std::map<std::string, std::string> v;
+	if (int r = rgw_getxattrs(fs, fh, &xl, values_cb, &v,
+				  RGW_GETXATTR_FLAG_NONE); r < 0) {
+	  fail(fmt::format("{}:  getxattrs {} returned {}", who, n, r));
+	}
+	auto it = v.find(n);
+	if (it == v.end()) {
+	  fail(fmt::format("{}:  lsxattrs listed {}, getxattrs found none", who,
+			   n));
+	}
+	got[n] = it->second;
+      }
+      if (got != want.user_meta) {
+	fail(fmt::format("{}:  xattrs {}, the oracle expects {}", who,
+			 show(got), show(want.user_meta)));
+      }
+    }
+
+    /* S3 HEAD:  the user metadata and the identity keys, exactly, with
+     * the terminator an S3 write stores taken off, as emission does */
+    void check_s3_head(int k) {
+      const bool want = at[k].exists;
+      if (want != co::s3_get(st[k]).has_value()) {
+	fail(fmt::format("key {}:  the attribute oracle {} an object, the "
+			 "content oracle {}", k, want ? "has" : "has no",
+			 want ? "none" : "has one"));
+      }
+      if (!want) {
+	return;
+      }
+      rgw::sal::Attrs attrs;
+      if (int r = L.s3_head(names[k], &attrs); r < 0) {
+	fail(fmt::format("S3 HEAD key {}:  returned {}", k, r));
+      }
+      std::map<std::string, std::string> meta;
+      ao::Identity id;
+      for (const auto& [key, bl] : attrs) {
+	if (!key.starts_with(uf::META_PREFIX)) {
+	  continue;
+	}
+	std::string v = bl.to_str();
+	if (!v.empty() && v.back() == '\0') {
+	  v.pop_back();
+	}
+	if (key == uf::FILE_OWNER) {
+	  if (auto x = uf::parse_id(v)) {
+	    id.set_uid(*x);
+	  }
+	} else if (key == uf::FILE_GROUP) {
+	  if (auto x = uf::parse_id(v)) {
+	    id.set_gid(*x);
+	  }
+	} else if (key == uf::FILE_PERMISSIONS) {
+	  if (auto x = uf::parse_permissions(v)) {
+	    id.set_mode(*x & 07777);
+	  }
+	} else {
+	  std::string name = key.substr(uf::META_PREFIX.size());
+	  if (!uf::reserved_meta_name(name)) {
+	    meta[name] = v;
+	  }
+	}
+      }
+      const ao::Attrs& w = at[k].head;
+      if (meta != w.user_meta) {
+	fail(fmt::format("S3 HEAD key {}:  user metadata {}, the oracle "
+			 "expects {}", k, show(meta), show(w.user_meta)));
+      }
+      ao::Identity wid = w.identity;
+      wid.mode &= 07777;
+      if (!wid.has(ao::Identity::UID)) wid.uid = 0;
+      if (!wid.has(ao::Identity::GID)) wid.gid = 0;
+      if (!wid.has(ao::Identity::MODE)) wid.mode = 0;
+      if (id != wid) {
+	auto fmt_id = [](const ao::Identity& i) {
+	  return fmt::format("{}{}{}",
+			     i.has(ao::Identity::UID) ?
+			       fmt::format("uid {} ", i.uid) : "",
+			     i.has(ao::Identity::GID) ?
+			       fmt::format("gid {} ", i.gid) : "",
+			     i.has(ao::Identity::MODE) ?
+			       fmt::format("mode 0{:o}", i.mode) : "");
+	};
+	fail(fmt::format("S3 HEAD key {}:  identity [{}], the oracle expects "
+			 "[{}]", k, fmt_id(id), fmt_id(wid)));
+      }
+    }
+
     void observe() {
       for (int k = 0; k < L.keys; ++k) {
 	for (int m = 0; m < WORKING; ++m) {
@@ -584,8 +959,12 @@ public:
 	    struct stat sb{};
 	    const int r = rgw_getattr(L.mounts[m].fs, slot.fh, &sb,
 				      RGW_GETATTR_FLAG_NONE);
-	    check_size(fmt::format("{} key {}", mount_name(m), k),
-		       co::getattr(st[k], GW), r, sb);
+	    const std::string who = fmt::format("{} key {}", mount_name(m), k);
+	    check_size(who, co::getattr(st[k], GW), r, sb);
+	    check_identity(who, at[k].head.identity, sb);
+	    if (co::exists(st[k])) {
+	      check_xattrs(who, L.mounts[m].fs, slot.fh, at[k].head);
+	    }
 	    /* the head re-read (bound 0) marks the view;  the reads below
 	     * revalidate (§4.7 rule 7) */
 	    co::apply(st[k], co::Getattr{GW});
@@ -626,9 +1005,16 @@ public:
 	if (r == 0) {
 	  struct stat sb{};
 	  r = rgw_getattr(obs.fs, fh, &sb, RGW_GETATTR_FLAG_NONE);
+	  const std::string who = fmt::format("OBS key {}", k);
+	  try {
+	    check_size(who, co::getattr(st[k], GW), r, sb);
+	    check_identity(who, at[k].head.identity, sb);
+	    check_xattrs(who, obs.fs, fh, at[k].head);
+	  } catch (...) {
+	    rgw_fh_rele(obs.fs, fh, RGW_FH_RELE_FLAG_NONE);
+	    throw;
+	  }
 	  rgw_fh_rele(obs.fs, fh, RGW_FH_RELE_FLAG_NONE);
-	  check_size(fmt::format("OBS key {}", k), co::getattr(st[k], GW), r,
-		     sb);
 	  co::apply(st[k], co::Getattr{GW});
 	}
 	std::string got;
@@ -648,6 +1034,7 @@ public:
 	  fail(fmt::format("S3 GET (iterate) key {}:  returned {} {:?}, the "
 			   "oracle expects {:?}", k, gi, iter, *want));
 	}
+	check_s3_head(k);
       }
     }
 
@@ -690,6 +1077,8 @@ public:
 		w.bytes.push_back(char(base + i > (m == 0 ? 'z' : 'Z') ?
 				       base : base + i));
 	      }
+	      /* about a third without CAP_FSETID (Q4) */
+	      w.unpriv = coin(1.0 / 3);
 	      c.push_back({2.0, w});
 	    }
 	    Step cl = s;
@@ -701,6 +1090,35 @@ public:
 	  t.op = coin(0.5) ? "setsize" : "truncate";
 	  t.size = pick(9);
 	  c.push_back({0.3, t});
+	  /* the attribute changes, on a name that exists */
+	  if (co::exists(st[k]) && !slot.minted) {
+	    static const uint32_t ids[] = {1000, 1001, 2000};
+	    static const uint32_t modes[] = {0644, 0600, 0755, 04755, 02755,
+					     06755, 02745};
+	    Step a = s;
+	    a.op = "setattr";
+	    do {
+	      if (coin(0.4)) a.uid = ids[pick(3)];
+	      if (coin(0.4)) a.gid = ids[pick(3)];
+	      if (coin(0.6)) a.mode = modes[pick(7)];
+	    } while (!a.uid && !a.gid && !a.mode);
+	    c.push_back({0.3, a});
+	    static const char* xnames[] = {"color", "shape"};
+	    Step x = s;
+	    x.op = "setxattr";
+	    x.name = xnames[pick(2)];
+	    x.value = fmt::format("v{}", steps % 100);
+	    c.push_back({0.3, x});
+	    const auto& um = at[k].head.user_meta;
+	    if (!um.empty()) {
+	      Step rx = s;
+	      rx.op = "rmxattr";
+	      auto it = um.begin();
+	      std::advance(it, pick(int(um.size())));
+	      rx.name = it->first;
+	      c.push_back({0.15, rx});
+	    }
+	  }
 	}
 	if (L.s3) {
 	  Step p;
@@ -783,6 +1201,7 @@ int main(int argc, char** argv)
   L.keys = std::max(1, env_int("FSIO_LIVE_KEYS", 1));
   L.s3 = env_int("FSIO_LIVE_S3", 0);
   L.create = env_int("FSIO_LIVE_CREATE", 0);
+  L.uid = uid;
   if (L.setup(h, uid, akey, skey) < 0) {
     librgw_shutdown(h);
     return 2;
@@ -807,7 +1226,8 @@ int main(int argc, char** argv)
       if (!s) {
 	std::cout << fmt::format("prefix step {:?} is not available;  the "
 				 "actions are:  open write close setsize "
-				 "truncate s3put s3delete s3copyself\n", line);
+				 "truncate setattr setxattr rmxattr s3put "
+				 "s3delete s3copyself\n", line);
 	librgw_shutdown(h);
 	return 1;
       }

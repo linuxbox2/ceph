@@ -1,0 +1,9 @@
+# lsxattrs lists no S3 Files identity key:  the file-group a setattr
+# writes is GETATTR's, never an NFS xattr (reserved_meta_name(), §4.6)
+# found by live-1k-2m-s3, 2026-12-03
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1
+open B 0 1 r
+setsize B 0 4
+s3copyself 0
+setattr A 0 gid 2000

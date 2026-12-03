@@ -1,0 +1,9 @@
+# a create with no attributes of its own carries the new handle's
+# identity, owner 0, group 0, mode 0666, in its creating join (A.1);
+# lsxattrs lists none of it
+# found by live-1k-2m-create, 2026-12-03
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_CREATE=1
+open B 0 1 r
+open B 0 2 w trunc
+open A 0 3 w create excl

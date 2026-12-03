@@ -2075,9 +2075,10 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     }
   }
   wcs = ret.bound;
-  /* §4.6:  an unprivileged first write sends its conditional clear when
-   * the head's mode has a bit for it */
-  if (!privileged && ret.setid) {
+  /* §4.6:  the session's first unprivileged write sends the conditional
+   * clear when the head's mode has a bit for it -- this write, or a later
+   * one when this one is privileged (pwritev()) */
+  if (ret.setid) {
     clear_due = true;
   }
   if (ret.construct) {
