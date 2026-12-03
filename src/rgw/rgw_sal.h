@@ -1214,6 +1214,12 @@ struct FSIOView {
   ceph::real_time mtime;
   bool valid{false};			/* the driver keeps one */
   bool has_uid{false}, has_gid{false}, has_mode{false};
+  /* what a reader's rebind or follow is triggered by (§4.7 rule 7):  the
+   * published content's tail tag, and a live write session with data
+   * written, at its reported size */
+  std::string content_tag;
+  bool live{false};
+  uint64_t live_size{0};
 };
 
 class Object {
@@ -1282,6 +1288,14 @@ class Object {
        * for a driver whose published object belongs to its writer */
       virtual int begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 			      const rgw_owner* writer = nullptr) = 0;
+      /* a read open after the handle's first (FSIO design W12):  the
+       * handle becomes a reader if it is not one -- of its own shadow if
+       * it writes -- and, with no writer on it, its readers rebind to the
+       * published content if that moved.  A driver whose handle reads
+       * without it returns 0 */
+      virtual int revalidate(const DoutPrefixProvider* dpp, uint32_t flags) {
+	return 0;
+      }
       /* this handle's last write open returned while read opens remain:
        * the driver publishes if no writer remains, and the handle stays
        * a reader */

@@ -32,19 +32,19 @@ edition = "2021"
 //! restarted, since no step talks to it.  The pool's objects are listed
 //! before the steps, and after each step that uses it a check that the
 //! step added names of its own:  `cls` under its tests' marker,
-//! `cluster-tier` under `fsiom.`, the driver steps any (a bucket's
+//! `cluster-tier` under `fsiom.`, the driver steps and `live` any (a bucket's
 //! marker is made with it).  Its logs go to `<run>/<kind>/`, its summary
 //! lines read `harness@fastec`.  `clone-to` selects its tests' own pool
 //! parameters by kind.  On an EC kind, `cls` runs the CLS head test and
 //! the neorados CLS test on the kind's pool (`FSIO_TEST_POOL`, which
-//! they otherwise make for themselves), not the core's unit tests or the
-//! `nm` check, which take no pool;  `cluster-tier` runs on it
+//! they otherwise make for themselves), not the core's or the content
+//! oracle's unit tests or the `nm` check, which take no pool;  `cluster-tier` runs on it
 //! (`FSIO_MODEL_POOL`).  `model` and `nsfs-librgw` take no pool.
 //!
 //! Steps:
-//!   cls            the core's unit tests (no cluster), the CLS head
-//!                  test and the neorados CLS test, and libcls_rgw
-//!                  calling no RGW symbol                     (RADOS)
+//!   cls            the core's and the content oracle's unit tests (no
+//!                  cluster), the CLS head test and the neorados CLS
+//!                  test, and libcls_rgw calling no RGW symbol (RADOS)
 //!   librgw-rados   ceph_test_librgw_file_fsio_put            (RADOS)
 //!   clone-to       the neorados CLONE_TO and pool-type tests, on the
 //!                  kind's own pool parameters                (RADOS)
@@ -55,8 +55,14 @@ edition = "2021"
 //!                  session by phase, with WITH_RGW_FSIO_PHASES  (RADOS)
 //!   write2-rados   write2, and nfsns with every group flag    (RADOS)
 //!   cluster-tier   the model's cluster tier, the origin check off (RADOS)
+//!   live           the live open2 checker's tier:  random walks over
+//!                  librgw and S3 in one process, checked by the content
+//!                  oracle                                     (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
-//!   nsfs-librgw    write2, and nfsns with every group flag    (nsfs)
+//!   nsfs-librgw    write2, and nfsns with every group flag but
+//!                  --marker1:  a smoke test of this branch's stale
+//!                  nsfs copy, whose 2,048 synced creates would
+//!                  dominate the run                           (nsfs)
 //! Presets:
 //!   driver   cls librgw-rados clone-to harness bench write2-rados
 //!   core     cls cluster-tier model
@@ -97,8 +103,8 @@ edition = "2021"
 //! with its assertions' text;  `--tests` lists every test, the passing
 //! ones with their time, on the console and in the summary.
 //!
-//! `--debug-rgw LEVEL` starts the harness and the librgw tests, over
-//! RADOS and over nsfs, with RGW's debug output at LEVEL on stderr, into
+//! `--debug-rgw LEVEL` starts the harness, the librgw tests and the live
+//! checker, over RADOS and over nsfs, with RGW's debug output at LEVEL on stderr, into
 //! their logs (`CEPH_ARGS`:  they take it only at startup, and sudo drops
 //! the caller's environment);  with `--filter`, for a failing test's
 //! trace.
@@ -136,9 +142,9 @@ const AWS_KEY: &str = "0555b35654ad1656d804";
 const AWS_SECRET: &str = "h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==";
 
 const STEPS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "cluster-tier", "model", "nsfs-librgw"];
+                         "cluster-tier", "live", "model", "nsfs-librgw"];
 const RADOS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "cluster-tier"];
+                         "cluster-tier", "live"];
 
 /// --pool:  the data pool kinds the RADOS steps run on (plan 9h)
 #[derive(Clone, Copy, PartialEq)]
@@ -212,7 +218,7 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
     o.timeout.unwrap_or(match step {
         "build" => 1200,
         "model" => 1800,
-        "cluster-tier" => 1200,
+        "cluster-tier" | "live" => 1200,
         "bench" => 900,
         "nsfs-librgw" | "write2-rados" => 300,
         "rados-stop" | "rados-chown" => 120,
@@ -261,13 +267,14 @@ fn main() {
         let mut targets = vec!["vstart-base", "erasure_code_plugins", "ceph-conf"];
         for s in &o.steps {
             targets.extend(match *s {
-                "cls" => &["cls_rgw", "unittest_cls_rgw_fsio", "ceph_test_cls_rgw_fsio_head",
-                           "ceph_test_neorados_cls_rgw_fsio"][..],
+                "cls" => &["cls_rgw", "unittest_cls_rgw_fsio", "unittest_fsio_content_oracle",
+                           "ceph_test_cls_rgw_fsio_head", "ceph_test_neorados_cls_rgw_fsio"][..],
                 "librgw-rados" => &["rgw", "ceph_test_librgw_file_fsio_put"][..],
                 "clone-to" => &["ceph_test_neorados_pool_type", "ceph_test_neorados_write_operations"][..],
                 "harness" => &["unittest_rgw_fsio_geometry", "ceph_test_rgw_fsio_rados"][..],
                 "bench" => &["ceph_test_rgw_fsio_rados"][..],
                 "cluster-tier" | "model" => &["ceph_test_cls_rgw_fsio_model"][..],
+                "live" => &["rgw", "ceph_test_rgw_fsio_live"][..],
                 "nsfs-librgw" | "write2-rados" =>
                     &["rgw", "ceph_test_librgw_file_write2", "ceph_test_librgw_file_nfsns"][..],
                 _ => &[][..],
@@ -401,7 +408,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
             /* an EC kind's pool for the tests that otherwise make their own */
             let on_pool = if pool == Pool::Replicated { String::new() } else { format!(" FSIO_TEST_POOL={EC_POOL}") };
             let cmds: Vec<Cmd> = match *s {
-                /* the core's unit tests and the nm check take no pool:
+                /* the unit tests and the nm check take no pool:
                  * the replicated pass covers them */
                 "cls" if pool != Pool::Replicated => vec![
                     sh("cls", "the CLS head test", format!("env CEPH_CONF={conf}{on_pool} bin/ceph_test_cls_rgw_fsio_head{gf}")),
@@ -411,6 +418,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     sh("cls", "libcls_rgw calls no RGW symbol",
                        "! nm -D --undefined-only lib/libcls_rgw.so | c++filt | grep ' rgw_'".into()),
                     sh("cls", "the core's unit tests", format!("bin/unittest_cls_rgw_fsio{gf}")),
+                    sh("cls", "the content oracle's unit tests", format!("bin/unittest_fsio_content_oracle{gf}")),
                     sh("cls", "the CLS head test", format!("env CEPH_CONF={conf} bin/ceph_test_cls_rgw_fsio_head{gf}")),
                     sh("cls", "the neorados CLS test", format!("env CEPH_CONF={conf} bin/ceph_test_neorados_cls_rgw_fsio{gf}")),
                 ],
@@ -493,6 +501,32 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                               cwd: o.src.clone(), sudo: true },
                     ]
                 }
+                /* the runner's live tier:  its buckets are on the kind's
+                 * pool, the default placement's */
+                "live" => {
+                    let runner = match model_runner(o) {
+                        Some(r) => r,
+                        None => {
+                            summary.push(line("live", "the runner's build", false, "cargo reported no executable"));
+                            failed = true;
+                            continue;
+                        }
+                    };
+                    vec![Cmd { step: "live", what: "the live open2 checker".into(), tag: pool.tag(),
+                               argv: vec!["env".into(), format!("CEPH_CONF={conf}"),
+                                          format!("AWS_ACCESS_KEY_ID={AWS_KEY}"),
+                                          format!("AWS_SECRET_ACCESS_KEY={AWS_SECRET}")]
+                                   .into_iter()
+                                   /* --debug-rgw:  the checker's librgw, through the runner */
+                                   .chain(o.debug_rgw.map(|l| format!(
+                                       "CEPH_ARGS=--debug-rgw={l} --debug-ms=0 --log-to-stderr=true")))
+                                   .chain([runner,
+                                          "--live-bin".into(), b.join("bin/ceph_test_rgw_fsio_live").display().to_string(),
+                                          "--out".into(), run_dir.join("live").display().to_string(),
+                                          "--jobs".into(), "4".into(), "live".into()])
+                                   .collect(),
+                               cwd: o.src.clone(), sudo: true }]
+                }
                 _ => vec![],
             };
             for c in &cmds {
@@ -549,11 +583,16 @@ fn nsfs_phase(o: &Opts, run_dir: &Path, summary: &mut Vec<String>) -> bool {
     let keys = format!("env AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}'{}",
                        debug_env(o));
     let cmds = [
-        sh("an nsfs gateway", "../src/script/rgw/rgw-vstart.sh --store nsfs --clean".into()),
+        /* rgw-vstart.sh returns before the gateway's startup ends, and its
+         * startup holds the user database's write lock:  a librgw INIT
+         * then fails "database is locked".  It answers HTTP once done */
+        sh("an nsfs gateway", "../src/script/rgw/rgw-vstart.sh --store nsfs --clean \
+            && for i in $(seq 60); do curl -s -o /dev/null http://localhost:8000 && exit 0; \
+            sleep 1; done; echo the gateway did not answer; exit 1".into()),
         sh("write2", format!("{keys} bin/ceph_test_librgw_file_write2 --create --userid testid \"{conf}\"")),
-        sh("nfsns, every group", format!(
+        sh("nfsns, every group but marker1", format!(
             "{keys} bin/ceph_test_librgw_file_nfsns --create --userid testid \
-             --hier1 --dirs1 --marker1 --setattr --rename --readf --writef \"{conf}\"")),
+             --hier1 --dirs1 --setattr --rename --readf --writef \"{conf}\"")),
     ];
     let mut failed = false;
     for (i, c) in cmds.iter().enumerate() {
@@ -798,7 +837,7 @@ fn pool_names(pool: Pool, step: &str) -> Option<&'static str> {
     match step {
         "cls" => Some(r"^zone\.4125\.1[_~]"),
         "cluster-tier" => Some(r"^fsiom\."),
-        "librgw-rados" | "harness" | "bench" | "write2-rados" => Some("."),
+        "librgw-rados" | "harness" | "bench" | "write2-rados" | "live" => Some("."),
         _ => None,
     }
 }

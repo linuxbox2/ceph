@@ -1529,6 +1529,20 @@ options:
   - rgw
   min: 1
   with_legacy: true
+- name: rgw_nfs_attr_revalidate_secs
+  type: secs
+  level: advanced
+  desc: How old a file's cached attributes may be before librgw's GETATTR
+    re-reads them
+  long_desc: An NFS GETATTR that reaches librgw answers from the file
+    handle's cached attributes while they are younger than this, and
+    otherwise re-reads the object's head first;  0 re-reads every time.  It
+    is a backstop, as the FSIO invalidations push changes to other gateways,
+    and the only bound for an S3 write to an object NFS has not touched,
+    which sends none (FSIO design 7, 4.6).
+  default: 3
+  services:
+  - rgw
 - name: rgw_nfs_max_gc
   type: int
   level: advanced

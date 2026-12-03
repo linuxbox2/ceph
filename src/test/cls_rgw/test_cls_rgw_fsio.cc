@@ -2272,6 +2272,45 @@ TEST(cls_rgw_fsio_rebind, from_retired_drains)
   EXPECT_TRUE(h.hdr->find(old)->drained);
 }
 
+/* round 26 (2026-12-02):  a handle that writes binds its readers to its
+ * own shadow, a deferred generation's too;  another handle cannot, nor
+ * can the writer once it has left */
+void rebind_to_own_binding()
+{
+  auto h = head("C0");
+  auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, supersede(h));           // an S3 PUT:  s1 deferred
+  ASSERT_NE(h.hdr->cur_shadow, std::optional<cls_rgw_fsio_id>{s1});
+  const auto cur = join_reader(h, GW1);	// the reader joined while writing
+  const auto other = join_reader(h, GW2);
+  EXPECT_EQ(-EINVAL, fsio::rebind(h, GW2, next_seq(), other, s1, 1));
+  EXPECT_EQ(0, fsio::rebind(h, GW1, next_seq(), cur, s1, 1));
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[s1].readers);
+}
+
+TEST(cls_rgw_fsio_rebind, to_own_deferred_shadow)
+{
+  rebind_to_own_binding();
+}
+
+/* and a writer not yet constructed:  the content it joined, retired by an
+ * S3 PUT, is where its handle's reader binds (§4.1, round 26) */
+TEST(cls_rgw_fsio_rebind, to_own_unconstructed_writers_content)
+{
+  auto h = head("C0");
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}, {}}, w, fx));
+  ASSERT_EQ(0, supersede(h));           // an S3 PUT:  w.bound retired
+  ASSERT_NE(cls_rgw_fsio_cs_state::PUBLISHED, h.hdr->find(w.bound)->state);
+  const auto cur = join_reader(h, GW1);	// the reader joined while writing
+  ASSERT_NE(w.bound, cur);
+  const auto other = join_reader(h, GW2);
+  EXPECT_EQ(-EINVAL, fsio::rebind(h, GW2, next_seq(), other, w.bound, 1));
+  EXPECT_EQ(0, fsio::rebind(h, GW1, next_seq(), cur, w.bound, 1));
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[w.bound].readers);
+}
+
 /* A23, §3.5, Y16, Z14:  a writer's join records its identity and the
  * order it joined in;  the freeze records the publisher's identity */
 TEST(cls_rgw_fsio_identity, join_and_freeze_record_it)
@@ -2604,6 +2643,7 @@ TEST(cls_rgw_fsio, each_check_is_detected)
      closing_writer_stays_bound_until_the_publish},
     {cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS,
      closing_writer_stays_bound_until_the_publish},
+    {cls_rgw_fsio_check::REBIND_TO_OWN_BINDING, rebind_to_own_binding},
     {cls_rgw_fsio_check::W20_RELEASE_CHECKS_PUBLISHER,
      w20_release_requires_the_publisher},
     {cls_rgw_fsio_check::RESUME_REPLACES_CLAIM, resume_replaces_the_claim},

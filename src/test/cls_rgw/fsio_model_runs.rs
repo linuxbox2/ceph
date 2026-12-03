@@ -11,8 +11,8 @@ edition = "2021"
 //! its longest run.  Each prints its summary as it ends;  its full
 //! output, traces included, goes to `<out>/<name>.log`.
 //!
-//!   fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N (8)]
-//!                      [--seconds S] [--only NAME,...] TIER...
+//!   fsio_model_runs.rs [--bin PATH] [--live-bin PATH] [--out DIR]
+//!                      [--jobs N (8)] [--seconds S] [--only NAME,...] TIER...
 //!
 //! --only NAME[,NAME...] keeps the runs whose name contains one of them.
 //! --seconds caps each run's time (FSIO_MODEL_SECONDS);  a run that
@@ -23,6 +23,12 @@ edition = "2021"
 //! Tiers:
 //!   smoke    small bounds over every configuration kind;  for every change
 //!   quick    the checkpoint tier, before a commit
+//!   dev      a minute's check while building on the core:  one cheap run
+//!            per mechanism (two gateways, two handles, sizes, S3 under a
+//!            writer, creation, discard, hand-off, versioned, a gateway
+//!            reading while writing under a PUT), the attribute run and
+//!            every vector capped at 60 seconds;  quick stays the
+//!            checkpoint
 //!   vectors  the vectors in fsio_vectors/ that are not a skipped
 //!            check's:  a search from each, in its "# env:" configuration
 //!   skips    every skip check, each expected to be caught:  replayed
@@ -46,6 +52,15 @@ edition = "2021"
 //!            and the OSDs' origin check off, since the model sends
 //!            every incarnation's calls from one client:
 //!            `ceph config set osd rgw_fsio_check_origin false`
+//!   live     the live open2 checker (ceph_test_rgw_fsio_live, --live-bin):
+//!            random walks over librgw's file API and S3 through the SAL,
+//!            two working mounts and an observer in one process, checked
+//!            by the content oracle;  in four configurations:  one key,
+//!            one key with S3 PUT/DELETE/self-copy, two keys, one key
+//!            starting absent with creates.  Needs what the cluster tier
+//!            does, and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the
+//!            test user (testid);  under sudo, as it reads root's keyring.
+//!            A violation's vector replays with FSIO_LIVE_PREFIX
 //!
 //! A run passes when it is clean, or, for a skip check, when it finds a
 //! violation;  a run that reaches FSIO_MODEL_LIMIT is reported as a
@@ -69,6 +84,8 @@ struct Run {
     measure: bool,
     /* runs against the cluster, under sudo */
     sudo: bool,
+    /* the live checker's, not the model's */
+    live: bool,
 }
 
 fn run(name: &str, env: &[(&str, &str)]) -> Run {
@@ -78,6 +95,7 @@ fn run(name: &str, env: &[(&str, &str)]) -> Run {
         expect_violation: false,
         measure: false,
         sudo: false,
+        live: false,
     }
 }
 
@@ -231,6 +249,31 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-attrs-w-create", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
                                          ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                          ("FSIO_MODEL_RESENDS", "0")]));
+    v
+}
+
+/* dev:  one cheap run per mechanism, picked by their times (2026-12-02,
+ * Matt:  "I'd really like to define a more compact set of model runs for
+ * incremental development on higher level features");  what runs long
+ * is capped, a partial sample rather than a pass */
+const DEV_SECONDS: &str = "60";
+
+fn dev(src: &Path) -> Vec<Run> {
+    const PICK: &[&str] = &["smoke-wr", "quick-w+r", "quick-w+w-sizes", "smoke-w-s3",
+                            "quick-w-create", "quick-w-discard", "quick-w-handoff",
+                            "quick-ww-discard", "smoke-v-w", "smoke-attrs-w-s3"];
+    let mut v: Vec<Run> = smoke().into_iter().chain(quick())
+        .filter(|r| PICK.contains(&r.name.as_str()))
+        .collect();
+    /* round 26:  a gateway reading while it writes, under an S3 PUT */
+    v.push(run("dev-f-s3", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"),
+                             ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+                             ("FSIO_MODEL_CRASHES", "0"),
+                             ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
+    v.extend(vectors(src));
+    for r in &mut v {
+        r.env.push(("FSIO_MODEL_SECONDS".into(), DEV_SECONDS.into()));
+    }
     v
 }
 
@@ -392,7 +435,13 @@ fn skip_table() -> Vec<Check> {
         ("W10_RELEASE_ONLY_WITH_LIVE_CLAIM", ver, none, true),
         ("W10_RELEASE_ABORTS_CLAIM_FIRST", ver, none, true),
         ("W15_CONSTRUCTOR_MAY_ABANDON", unv, none, true),
-        /* C8 (b):  a writer closing while its session continues */
+        /* round 26:  a writing gateway's reader follows its own shadow,
+         * deferred by an S3 PUT (kept as a vector) */
+        ("REBIND_TO_OWN_BINDING", unv,
+         &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_RESENDS", "0"),
+           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
+                /* C8 (b):  a writer closing while its session continues */
         ("LEAVE_KEEPS_CLOSING_WRITER", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
         ("PUBLISH_DROPS_KEPT_READERS", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
         /* S1 (a):  a moved writer, not told, reads what it joined */
@@ -617,6 +666,31 @@ fn cluster() -> Vec<Run> {
         .collect()
 }
 
+/* the live open2 checker's configurations (inflight/fsio-live-checker.md):
+ * each walk drives librgw and S3 against the cluster */
+const LIVE_WALKS: &str = "50";
+
+fn live() -> Vec<Run> {
+    let configs: &[(&str, Env)] = &[
+        ("live-1k-2m", &[("FSIO_LIVE_KEYS", "1")]),
+        ("live-1k-2m-s3", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_S3", "1")]),
+        ("live-2k-2m", &[("FSIO_LIVE_KEYS", "2")]),
+        ("live-1k-2m-create", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_CREATE", "1")]),
+    ];
+    configs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, env))| {
+            let mut r = run(name, env);
+            r.env.push(("FSIO_LIVE_WALKS".into(), LIVE_WALKS.into()));
+            r.env.push(("FSIO_LIVE_SEED".into(), (i + 1).to_string()));
+            r.sudo = true;
+            r.live = true;
+            r
+        })
+        .collect()
+}
+
 /* each skip check under random walks, on its shared configuration and
  * its own roles only (none of the narrowing the search needed):  how
  * many walks each takes to be caught, or that walks miss it */
@@ -649,7 +723,8 @@ fn walk_vector(r: &Run, text: &str) -> Option<String> {
         .map(|l| l.trim_start_matches("[fsio-model] ").trim_end_matches(':').to_string())
         .unwrap_or_default();
     let env: Vec<String> = r.env.iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "FSIO_MODEL_WALKS" | "FSIO_MODEL_SEED"))
+        .filter(|(k, _)| !matches!(k.as_str(), "FSIO_MODEL_WALKS" | "FSIO_MODEL_SEED" |
+                                              "FSIO_LIVE_WALKS" | "FSIO_LIVE_SEED"))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     let mut v = format!("# {what}\n# found by {}, {walk};  to keep it, name the\n\
@@ -691,6 +766,7 @@ fn main() {
     /* run from the worktree root:  the paths below are relative to it */
     let here = PathBuf::from("src/test/cls_rgw");
     let mut bin = PathBuf::from("build/bin/ceph_test_cls_rgw_fsio_model");
+    let mut live_bin = PathBuf::from("build/bin/ceph_test_rgw_fsio_live");
     let mut out = PathBuf::from("build/fsio-model-runs");
     let mut jobs = 8;               // a modest default;  --jobs N for more
     let mut seconds: Option<u64> = None;
@@ -700,6 +776,7 @@ fn main() {
         let a = args.remove(0);
         match a.as_str() {
             "--bin" => bin = PathBuf::from(args.remove(0)),
+            "--live-bin" => live_bin = PathBuf::from(args.remove(0)),
             "--out" => out = PathBuf::from(args.remove(0)),
             "--jobs" => jobs = args.remove(0).parse().expect("--jobs N"),
             "--seconds" => seconds = Some(args.remove(0).parse().expect("--seconds S")),
@@ -708,8 +785,8 @@ fn main() {
         }
     }
     if tiers.is_empty() {
-        eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--out DIR] [--jobs N] [--seconds S] [--only NAME,...] \
-                   smoke|quick|vectors|skips|skips-search|sample|sample-skips|cluster ...");
+        eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--live-bin PATH] [--out DIR] [--jobs N] [--seconds S] \
+                   [--only NAME,...] smoke|quick|dev|vectors|skips|skips-search|sample|sample-skips|cluster|live ...");
         std::process::exit(2);
     }
     let mut runs = Vec::new();
@@ -717,12 +794,14 @@ fn main() {
         match t.as_str() {
             "smoke" => runs.extend(smoke()),
             "quick" => runs.extend(quick()),
+            "dev" => runs.extend(dev(&here)),
             "vectors" => runs.extend(vectors(&here)),
             "skips" => runs.extend(skips(&here)),
             "skips-search" => runs.extend(skips_search()),
             "sample" => runs.extend(sample()),
             "sample-skips" => runs.extend(sample_skips()),
             "cluster" => runs.extend(cluster()),
+            "live" => runs.extend(live()),
             other => {
                 eprintln!("unknown tier {other}");
                 std::process::exit(2);
@@ -736,12 +815,12 @@ fn main() {
     /* the cluster tier's runs take sudo -n:  one password, asked here */
     if runs.iter().any(|r| r.sudo) {
         if std::env::var("CEPH_CONF").is_err() {
-            eprintln!("the cluster tier needs CEPH_CONF");
+            eprintln!("the cluster and live tiers need CEPH_CONF");
             std::process::exit(2);
         }
         let ok = Command::new("sudo").arg("-v").status().map(|s| s.success());
         if !matches!(ok, Ok(true)) {
-            eprintln!("the cluster tier needs sudo");
+            eprintln!("the cluster and live tiers need sudo");
             std::process::exit(2);
         }
     }
@@ -755,6 +834,7 @@ fn main() {
         let queue = Arc::clone(&queue);
         let failed = Arc::clone(&failed);
         let bin = bin.clone();
+        let live_bin = live_bin.clone();
         let out = out.clone();
         workers.push(std::thread::spawn(move || loop {
             let Some(r) = queue.lock().unwrap().pop_front() else { break };
@@ -775,16 +855,18 @@ fn main() {
                 if let Ok(conf) = std::env::var("CEPH_CONF") {
                     c.arg(format!("CEPH_CONF={conf}"));
                 }
-                if let Ok(pool) = std::env::var("FSIO_MODEL_POOL") {
-                    c.arg(format!("FSIO_MODEL_POOL={pool}"));
+                for k in ["FSIO_MODEL_POOL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "CEPH_ARGS"] {
+                    if let Ok(v) = std::env::var(k) {
+                        c.arg(format!("{k}={v}"));
+                    }
                 }
                 for (k, v) in &env {
                     c.arg(format!("{k}={v}"));
                 }
-                c.arg(&bin);
+                c.arg(if r.live { &live_bin } else { &bin });
                 c
             } else {
-                let mut c = Command::new(&bin);
+                let mut c = Command::new(if r.live { &live_bin } else { &bin });
                 c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                 c
             };

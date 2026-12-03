@@ -1207,10 +1207,11 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
   return r;
 }
 int counted_rebind(cls_rgw_fsio_head& h, Gw& g, const fid_t& from,
-		   const fid_t& to, uint32_t readers)
+		   const fid_t& to, uint32_t readers,
+		   fsio::rebind_out* pout = nullptr)
 {
   const auto seq = g.seq + 1;
-  int r = m_rebind(h, hd(g), seq, from, to, readers);
+  int r = m_rebind(h, hd(g), seq, from, to, readers, pout);
   g.resend.reset();
   if (r == 0) {
     g.seq = seq;
@@ -2891,6 +2892,59 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}
       }
     }
+    if (!o.writer && w0.head.hdr) {
+      /* round 26 (2026-12-02):  a reader of a gateway that writes follows
+       * what its writer is bound to -- its shadow, or the content a writer
+       * not yet constructed joined -- a deferred generation's too;  once per shadow,
+       * not once per gateway as the follow above:  a reader that followed
+       * the current shadow follows again when an S3 write defers it */
+      const auto& c = w0.head.hdr->cur_shadow;
+      for (const auto& wo : g.opens) {
+	const auto* t = wo.writer ? w0.head.hdr->find(wo.cs) : nullptr;
+	if (!t || t->id == o.cs || (c && t->id == *c) ||
+	    (t->is_shadow() &&
+	     !(t->state == state::READY || t->state == state::PUBLISHING))) {
+	  continue;
+	}
+	auto to = t->id;
+	/* the reader reads what its writer reads:  the writer's storage */
+	const auto storage = wo.storage;
+	acts.push_back({fmt::format("gw{} follow own {}", glabel(g), sname(to)),
+	    [gi, oi, to, storage](World& w) -> std::optional<std::string> {
+	      auto& g = w.gws[gi];
+	      auto& o = g.opens[oi];
+	      fsio::rebind_out out;
+	      const int r = counted_rebind(w.head, g, o.cs, to, 1, &out);
+	      if (r == 0) {
+		g.did_follow = 1;
+		o.cs = to;
+		o.storage = storage;
+		if (out.drained) {
+		  /* from content an S3 write retired, its last reader gone
+		   * (§3.4, A19):  the drain is the follower's */
+		  g.step = DRAIN_SEND;
+		  g.step_cs = *out.drained;
+		}
+	      } else if (r != -CLS_RGW_ERR_FSIO_BUSY) {
+		/* refused only while the head still holds the gateway's writer
+		 * on `to` and its reader on the source:  an expired gateway's
+		 * opens are gone, and EINVAL is right for it */
+		const auto* rec = w.head.find(hd(g));
+		const bool held = rec && rec->chunk_sets.count(to) &&
+		  rec->chunk_sets.at(to).writers > 0 &&
+		  rec->chunk_sets.count(o.cs) &&
+		  rec->chunk_sets.at(o.cs).readers > 0;
+		if (held) {
+		  return fmt::format("gw{}'s reader cannot follow its writer's "
+				     "binding {}:  fsio_rebind returned {}",
+				     glabel(g), sname(to), r);
+		}
+	      }
+	      return std::nullopt;
+	    }});
+	break;
+      }
+    }
     for (int lost = 0; lost < 3; ++lost) {
     /* lost == 2:  the close refused by policy (§3.5 item 4, 8h) */
     const bool refused = lost == 2;
@@ -3760,6 +3814,59 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }                              // BUSY:  follows later (§3, W7)
 	      return std::nullopt;
 	    }});
+      }
+    }
+    if (!o.writer && w0.head.hdr) {
+      /* round 26 (2026-12-02):  a reader of a gateway that writes follows
+       * what its writer is bound to -- its shadow, or the content a writer
+       * not yet constructed joined -- a deferred generation's too;  once per shadow,
+       * not once per gateway as the follow above:  a reader that followed
+       * the current shadow follows again when an S3 write defers it */
+      const auto& c = w0.head.hdr->cur_shadow;
+      for (const auto& wo : g.opens) {
+	const auto* t = wo.writer ? w0.head.hdr->find(wo.cs) : nullptr;
+	if (!t || t->id == o.cs || (c && t->id == *c) ||
+	    (t->is_shadow() &&
+	     !(t->state == state::READY || t->state == state::PUBLISHING))) {
+	  continue;
+	}
+	auto to = t->id;
+	/* the reader reads what its writer reads:  the writer's storage */
+	const auto storage = wo.storage;
+	acts.push_back({fmt::format("gw{} follow own {}", glabel(g), sname(to)),
+	    [gi, oi, to, storage](World& w) -> std::optional<std::string> {
+	      auto& g = w.gws[gi];
+	      auto& o = g.opens[oi];
+	      fsio::rebind_out out;
+	      const int r = counted_rebind(w.head, g, o.cs, to, 1, &out);
+	      if (r == 0) {
+		g.did_follow = 1;
+		o.cs = to;
+		o.storage = storage;
+		if (out.drained) {
+		  /* from content an S3 write retired, its last reader gone
+		   * (§3.4, A19):  the drain is the follower's */
+		  g.step = DRAIN_SEND;
+		  g.step_cs = *out.drained;
+		}
+	      } else if (r != -CLS_RGW_ERR_FSIO_BUSY) {
+		/* refused only while the head still holds the gateway's writer
+		 * on `to` and its reader on the source:  an expired gateway's
+		 * opens are gone, and EINVAL is right for it */
+		const auto* rec = w.head.find(hd(g));
+		const bool held = rec && rec->chunk_sets.count(to) &&
+		  rec->chunk_sets.at(to).writers > 0 &&
+		  rec->chunk_sets.count(o.cs) &&
+		  rec->chunk_sets.at(o.cs).readers > 0;
+		if (held) {
+		  return fmt::format("gw{}'s reader cannot follow its writer's "
+				     "binding {}:  fsio_rebind returned {}",
+				     glabel(g), sname(to), r);
+		}
+	      }
+	      return std::nullopt;
+	    }});
+	break;
       }
     }
     if (o.writer && cfg.discard) {
@@ -6380,6 +6487,7 @@ TEST(FSIOModel, Explore)
       {"OCNT_FORGET_NAMES_SENT", cls_rgw_fsio_check::OCNT_FORGET_NAMES_SENT},
       {"LEAVE_KEEPS_CLOSING_WRITER",
        cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER},
+      {"REBIND_TO_OWN_BINDING", cls_rgw_fsio_check::REBIND_TO_OWN_BINDING},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},

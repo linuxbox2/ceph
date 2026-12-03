@@ -326,6 +326,13 @@ namespace rgw {
       /* design §7:  whether this file's opens take the FSIO path, from its
        * first open's RGWOpenRequest;  read only while it has an open */
       bool fsio_path{false};
+      /* when the cached attributes last came from the head
+       * (set_fsio_stat(), or GETATTR's re-read):  GETATTR re-reads past
+       * rgw_nfs_attr_revalidate_secs, at once if never.  Under mtx */
+      ceph::mono_time attrs_read{};
+      /* §4.7 rule 7:  a head read showed what a reader should rebind to or
+       * follow;  the next READ revalidates first.  Under mtx */
+      bool view_due{false};
       /* §3.9:  the view its last stat, lookup or change gave it, which an
        * attribute change is guarded on;  under the handle's mtx */
       rgw::sal::FSIOView fsio_view;
@@ -400,6 +407,8 @@ namespace rgw {
     static constexpr uint32_t FLAG_EXACT_MATCH = 0x0800;
     static constexpr uint32_t FLAG_MOUNT = 0x1000;
     static constexpr uint32_t FLAG_IN_CB = 0x2000;
+    /* stat():  the head's view, not the FSIO handle's (R6) */
+    static constexpr uint32_t FLAG_STAT_HEAD = 0x8000;
 
 #define CREATE_FLAGS(x) \
     ((x) & ~(RGWFileHandle::FLAG_CREATE|RGWFileHandle::FLAG_LOCK))
@@ -632,7 +641,7 @@ namespace rgw {
 
       /* if an FSIO handle is active, get live size/mtime from shadow */
       auto* f = get_if<file>(&variant_type);
-      if (f && f->fsio_hdl) {
+      if (f && f->fsio_hdl && !(flags & FLAG_STAT_HEAD)) {
 	struct stat shadow_st;
 	if (f->fsio_hdl->fstat(&shadow_st, 0) == 0) {
 	  state.size = shadow_st.st_size;
@@ -963,7 +972,17 @@ namespace rgw {
 	state.unix_mode = st.st_mode;
       }
       if (auto* f = std::get_if<file>(&variant_type)) {
+	/* §4.7 rule 7:  the published content replaced, or a live session
+	 * with data written appearing or growing:  the next READ revalidates
+	 * first.  The first view seen sets the base */
+	if (f->fsio_view.valid &&
+	    (view.content_tag != f->fsio_view.content_tag ||
+	     (view.live && (! f->fsio_view.live ||
+			    view.live_size != f->fsio_view.live_size)))) {
+	  f->view_due = true;
+	}
 	f->fsio_view = view;
+	f->attrs_read = ceph::mono_clock::now();
       }
     }
 
@@ -2794,6 +2813,8 @@ public:
   static constexpr uint32_t FLAG_NONE =   0x000;
   static constexpr uint32_t FLAG_WRITE =  0x001;
   static constexpr uint32_t FLAG_CREATE = 0x002;
+  /* a read open of a name with no S3 object:  bucket-only (RGWOpen) */
+  static constexpr uint32_t FLAG_UNPUBLISHED = 0x004;
 
   /* TODO: check args */
   RGWOpenRequest(CephContext* _cct, std::unique_ptr<rgw::sal::User> _user,
@@ -2804,6 +2825,7 @@ public:
     if (flags & (FLAG_WRITE | FLAG_CREATE)) {
       write_open = true;
     }
+    unpublished = flags & FLAG_UNPUBLISHED;
     op = this;
   }
 
@@ -2812,7 +2834,9 @@ public:
 
   /* getters */
 
-  bool only_bucket() override { return (flags & (FLAG_WRITE | FLAG_CREATE)); }
+  bool only_bucket() override {
+    return (flags & (FLAG_WRITE | FLAG_CREATE | FLAG_UNPUBLISHED));
+  }
 
   int op_init() override {
     // assign driver, s, and dialect_handler

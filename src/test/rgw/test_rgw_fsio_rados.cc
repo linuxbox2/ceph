@@ -513,7 +513,8 @@ protected:
   }
 
   /* the presence hints a handle holds on a head or an instance head,
-   * found on the shard of that head's oid (§2.7) */
+   * found on the shard of that head's oid (§2.7);  a shard holds other
+   * instance heads' hints too, so an instance head's are its own key's */
   int presence_hints(const rgw_raw_obj& head, const cls_rgw_fsio_handle& h,
 		     cls_rgw_fsio_hint_target target =
 		       cls_rgw_fsio_hint_target::HEAD,
@@ -535,7 +536,10 @@ protected:
     return std::count_if(ret.hints.begin(), ret.hints.end(),
 			 [&](const cls_rgw_fsio_hint& x) {
 			   return x.kind == kind && x.handle == h.handle &&
-			     x.target == target;
+			     x.target == target &&
+			     (target != cls_rgw_fsio_hint_target::INSTANCE_HEAD ||
+			      instance_of(x.key.name, x.key.instance).oid ==
+				head.oid);
 			 });
   }
 
@@ -563,6 +567,32 @@ protected:
       bl.claim_append(part);
     }
     *data = bl.to_str();
+    return 0;
+  }
+
+  /* the object as radosgw's GET reads it:  iterate(), the manifest's
+   * stripes in order */
+  int get_iterate(const std::string& key, std::string* data) {
+    struct Collect : public RGWGetDataCB {
+      std::string data;
+      int handle_data(ceph::buffer::list& bl, off_t ofs, off_t len) override {
+	data.append(bl.c_str() + ofs, len);
+	return 0;
+      }
+    } c;
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto rop = obj->get_read_op();
+    if (int r = rop->prepare(null_yield, env->dpp.get()); r < 0) {
+      return r;
+    }
+    const int64_t size = obj->get_size();
+    if (size > 0) {
+      if (int r = rop->iterate(env->dpp.get(), 0, size - 1, &c, null_yield);
+	  r < 0) {
+	return r;
+      }
+    }
+    *data = std::move(c.data);
     return 0;
   }
 };
@@ -2125,6 +2155,46 @@ TEST_F(FSIORadosGC, SmallPublishedFileReads)
   std::string now;
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_EQ("012abc6789", now);
+}
+
+/* a publish that grew the object within its head segment records the
+ * head size the chunk holds:  with the parent's, iterate() -- radosgw's
+ * GET, and a copy's first-chunk read -- read the head chunk's start again
+ * past the old head size, and a copy onto itself wrote that back
+ * (found by the live checker, 2026-12-02) */
+TEST_F(FSIORadosGC, GrownPastItsHeadSizeIteratesAndCopies)
+{
+  ASSERT_EQ(0, put("obj", "0123456789"));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 10, {"abcdef"}));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  const std::string want = "0123456789abcdef";
+  std::string got;
+  ASSERT_EQ(0, get("obj", &got));
+  EXPECT_EQ(want, got);
+  ASSERT_EQ(0, get_iterate("obj", &got));
+  EXPECT_EQ(want, got);
+  {
+    RGWObjectCtx sctx(env->driver), dctx(env->driver);
+    auto info = bucket->get_info();
+    const rgw_obj o(bucket->get_key(), rgw_obj_key("obj"));
+    std::map<std::string, ceph::buffer::list> attrs;
+    jspan_context trace(false, false);
+    ceph::real_time mtime;
+    ASSERT_EQ(0, rados()->copy_obj(sctx, dctx, owner, rgw_user(), nullptr,
+				   rgw_zone_id(), o, o, info, info,
+				   info.placement_rule, nullptr, &mtime, nullptr,
+				   nullptr, false, nullptr, nullptr,
+				   RGWRados::ATTRSMOD_REPLACE, false, attrs,
+				   RGWObjCategory::Main, 0, ceph::real_time(),
+				   nullptr, nullptr, nullptr, nullptr, nullptr,
+				   nullptr, env->dpp.get(), null_yield, trace));
+  }
+  ASSERT_EQ(0, get("obj", &got));
+  EXPECT_EQ(want, got) << "the copy onto itself";
+  ASSERT_EQ(0, get_iterate("obj", &got));
+  EXPECT_EQ(want, got) << "the copy onto itself";
 }
 
 /* §2.7:  the publish takes its size from the chunks */

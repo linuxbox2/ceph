@@ -1158,6 +1158,72 @@ namespace rgw {
     default:
       break;
     };
+    if (auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type)) {
+      /* the gateway's live view, if it has the file open:  it answers
+       * while the gateway writes, or once the name is gone (R6, as
+       * clarified 2026-12-02);  otherwise the head */
+      const std::shared_ptr<rgw::sal::Object::FSIOObject> live = f->fsio_hdl;
+      bool writes, expired;
+      {
+	lock_guard guard(rgw_fh->mtx);
+	writes = f->write_opens > 0;
+	/* never read from the head (a handle a lookup made without a
+	 * view):  due now */
+	expired = ceph::mono_clock::now() - f->attrs_read >=
+	  cct->_conf.get_val<std::chrono::seconds>(
+	    "rgw_nfs_attr_revalidate_secs");
+      }
+      bool missing = false;
+      ldout_fmt(cct, 10, "rgw getattr: {} due {} live {}",
+		rgw_fh->object_name(), expired, !!live);
+      if (expired) {
+	/* the cached attributes are past their bound (§4.6 Freshness):
+	 * the head */
+	const DoutPrefix dp(cct, dout_subsys, "rgw getattr: ");
+	std::unique_ptr<rgw::sal::Bucket> b;
+	int r = g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()), &b,
+	  null_yield);
+	auto* fd = (r == 0) ? b->fsio() : nullptr;
+	struct stat hst;
+	memset(&hst, 0, sizeof(hst));
+	rgw::sal::FSIOView view;
+	r = fd ? fd->stat_view(&dp, rgw_obj_key(rgw_fh->relative_object_name()),
+			       &hst, nullptr, &view, 0) : -ENOTSUP;
+	ldpp_dout_fmt(&dp, 10, "{} re-read {}:  {} size {} view {}",
+		      rgw_fh->object_name(), rgw_fh->relative_object_name(), r,
+		      hst.st_size, view.valid);
+	if (r == 0) {
+	  lock_guard guard(rgw_fh->mtx);
+	  if (view.valid) {
+	    rgw_fh->set_fsio_stat(hst, view);
+	    f->fsio_view = view;
+	  } else {
+	    rgw_fh->set_size(hst.st_size);
+	    rgw_fh->set_mtime(hst.st_mtim);
+	    rgw_fh->set_ctime(hst.st_ctim);
+	    rgw_fh->set_atime(hst.st_atim);
+	    f->attrs_read = ceph::mono_clock::now();
+	  }
+	} else if (! fd || ((r == -ENOENT || r == -ENOTSUP) && live)) {
+	  /* a bucket FSIO does not serve, or a name the instance still has
+	   * open (a session an S3 DELETE deferred):  the attributes it has,
+	   * asked again only past the bound */
+	  missing = fd != nullptr;
+	  lock_guard guard(rgw_fh->mtx);
+	  f->attrs_read = ceph::mono_clock::now();
+	} else if (r == -ENOENT || r == -ENOTSUP) {
+	  /* stat_view()'s ENOTSUP is "the S3 op path's":  for a file, no
+	   * object */
+	  return -ESTALE;
+	} else {
+	  return r;
+	}
+      }
+      if (! (live && (writes || missing))) {
+	return rgw_fh->stat(st, RGWFileHandle::FLAG_STAT_HEAD);
+      }
+    }
     /* if rgw_fh is a directory, mtime will be advanced */
     return rgw_fh->stat(st);
   } /* RGWLibFS::getattr */
@@ -2658,6 +2724,33 @@ namespace rgw {
         }
       }
 
+      /* §3.1 step 1, R6:  an open without create joining an open the
+       * handle holds, of a name that is gone, fails as any new open of it
+       * does;  the handle's reading or writing asks the head nothing */
+      const bool creates = (rgw_openflags & RGW_OPEN_FLAG_CREATE) ||
+        (createmode >= RGW_CREATEMODE_UNCHECKED);
+      if (! creates && f->fsio_hdl && ! created &&
+          f->sal_bucket && f->sal_object) {
+        if (auto* fd = f->sal_bucket->fsio()) {
+          struct stat hst;
+          rgw::sal::FSIOView v;
+          const int r = fd->stat_view(&dp, f->sal_object->get_key(), &hst,
+                                      nullptr, &v, 0);
+          if (r == -ENOENT || r == -ENOTSUP) {
+            return -ENOENT;
+          }
+        }
+      }
+
+      /* W12:  a read open after the file's first */
+      if (! write_open && f->fsio_hdl && ! created) {
+        if (int rc = f->fsio_hdl->revalidate(&dp, 0); rc < 0) {
+          ldpp_dout_fmt(&dp, 0, "{} {} failed to revalidate for a read open "
+			"rc={}", __func__, obj_name, rc);
+          return rc;
+        }
+      }
+
       /* this handle's first write open, on a handle an earlier open made:
        * the driver joins as a writer (one this open made with
        * OPEN_FLAG_WRITE already is) */
@@ -2781,12 +2874,23 @@ namespace rgw {
     if (rgw_openflags & RGW_OPEN_FLAG_CREATE) {
       op_flags |= RGWOpenRequest::FLAG_CREATE;
     }
-    RGWOpenRequest req(cct, driver->get_user(fs->get_user()->user_id),
-                       bkt_name, obj_name, op_flags);
-    int rc = g_rgwlib->get_fe()->execute_req(&req);
+    RGWOpenRequest req0(cct, driver->get_user(fs->get_user()->user_id),
+			bkt_name, obj_name, op_flags);
+    int rc = g_rgwlib->get_fe()->execute_req(&req0);
+    /* §3.1 step 1:  a name created and not yet published has no S3
+     * object, which a read open's object load requires;  bucket-only,
+     * and the driver's join returns ENOENT for a name that does not exist
+     * (2026-12-02) */
+    std::optional<RGWOpenRequest> req1;
+    if (rc == -ENOENT && ! (op_flags & RGWOpenRequest::FLAG_WRITE)) {
+      req1.emplace(cct, driver->get_user(fs->get_user()->user_id), bkt_name,
+		   obj_name, op_flags | RGWOpenRequest::FLAG_UNPUBLISHED);
+      rc = g_rgwlib->get_fe()->execute_req(&*req1);
+    }
     if (rc < 0) {
       return rc;
     }
+    RGWOpenRequest& req = req1 ? *req1 : req0;
     const bool serves = req.sal_bucket->have_fsio();
     if (! serves) {
       ldpp_dout_fmt(fs, 4, "{} {}: bucket {} does not serve FSIO;  the legacy path",
@@ -3313,7 +3417,7 @@ namespace rgw {
         if (open->global && ! open->established) {
           guard.unlock();
           if (int rc = open_global(O_RDONLY, RGW_OPEN_FLAG_V3); rc < 0) {
-            return rc;
+            return rc == -ENOENT ? -ESTALE : rc;	// §3.1 step 1:  by handle
           }
           continue;
         }
@@ -3325,6 +3429,18 @@ namespace rgw {
            * writer's session ends at the interval after its last write,
            * however long readers keep reading */
           arm_stateless_timer();
+        }
+        if (f->view_due && f->fsio_hdl && (f->write_opens == 0)) {
+          /* §4.7 rule 7:  a head read showed the published content
+           * replaced, or another gateway's live session:  rebind or follow
+           * before reading.  Best effort:  a failure reads what is bound */
+          f->view_due = false;
+          CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+          const DoutPrefix dp(cct, dout_subsys, "rgw readv: ");
+          if (int r = f->fsio_hdl->revalidate(&dp, 0); r < 0) {
+            ldpp_dout_fmt(&dp, 1, "{} {}:  revalidate before a read:  {}",
+                          __func__, object_name(), r);
+          }
         }
         hdl = f->fsio_hdl;
         gen = open->gen;
@@ -3403,7 +3519,7 @@ namespace rgw {
             (! open->established || ! open->is_write_open())) {
           guard.unlock();
           if (int rc = open_global(O_RDWR, RGW_OPEN_FLAG_V3); rc < 0) {
-            return rc;
+            return rc == -ENOENT ? -ESTALE : rc;	// §3.1 step 1:  by handle
           }
           continue;
         }
@@ -3544,7 +3660,11 @@ namespace rgw {
         if (!! rc) {
           return rc;
         }
-      } else if (f->write_opens == 0) {
+      }
+      const uint32_t writers = f->write_opens;
+      if (open) {
+        /* its own open does the publish */
+      } else if (writers == 0) {
         /* no writer holds it:  the truncate is this handle's write */
         const rgw_owner writer = fs->fsio_writer();
         rc = f->fsio_hdl->begin_write(
@@ -3560,7 +3680,7 @@ namespace rgw {
 		      __func__, object_name(), size, rc);
       } else {
         set_size(size);
-        if (! open && (f->write_opens == 0)) {
+        if (! open && (writers == 0)) {
           /* readers may be attached, but no writer will publish this */
           f->fsio_view.valid = false;	// §3.9:  the publish moves the head
           rc = f->fsio_hdl->end_write(
@@ -4724,6 +4844,14 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     rc = rgw_fh->open2(&open, posix_flags, flags, args);
   }
   *open_fd = open_to_fd(open);
+  /* §3.1 step 1:  an open is by handle -- the name was resolved by
+   * rgw_lookup(), whose ENOENT a missing name gets -- so an object gone
+   * since, with no create asked, is ESTALE */
+  const bool creates = (flags & RGW_OPEN_FLAG_CREATE) ||
+    (args && args->createmode != RGW_CREATEMODE_NONE);
+  if (rc == -ENOENT && ! creates) {
+    return -ESTALE;
+  }
   return rc;
 }
 

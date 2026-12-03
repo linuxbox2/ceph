@@ -560,6 +560,12 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       return r;
     }
     seq = in.seq;
+    if (writer) {
+      /* the create was this join's:  a later write session on the handle
+       * joins the name it made (§3.1 step 1) */
+      create = 0;
+      creation.reset();
+    }
     return 0;
   }
   return -EAGAIN;
@@ -875,6 +881,12 @@ int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
     std::lock_guard l{state_lock};
     st->st_size = std::max(wsize, hwm);
     mtime = std::max(wmtime_hint, wmtime);
+  } else if (reader_on_shadow) {
+    /* a reader on the shadow, its handle's or a creation's, as its reads
+     * see it (preadv()):  after its handle's write ends too */
+    std::lock_guard l{state_lock};
+    st->st_size = std::max(wsize, hwm);
+    mtime = std::max(wmtime_hint, wmtime);
   } else {
     st->st_size = rgeo.size();
     mtime = rmtime;
@@ -1019,13 +1031,16 @@ int RadosFSIOObject::find_moved_segment(const DoutPrefixProvider* dpp)
     seg_moved = cls_rgw_fsio_clone_name(marker, 'G', rec.clone, seg_oid);
     return 0;
   }
-  /* §2.3:  an overwrite or a removal made the generation's leaf clone */
+  /* §2.3:  an overwrite or a removal made the generation's leaf clone;
+   * the published read's binding:  a reader's, or a writer's not yet
+   * constructed (§4.1:  it reads what it joined) */
+  const auto& bound = reading ? cs : wcs;
   cls_rgw_fsio_hdr hdr;
   if (int r = read_header(dpp, &hdr); r < 0) {
     return r;
   }
   for (const auto& e : hdr.chunk_sets) {
-    if (e.id == cs && e.manifest_at == cls_rgw_fsio_manifest_at::CLONE &&
+    if (e.id == bound && e.manifest_at == cls_rgw_fsio_manifest_at::CLONE &&
 	e.clone) {
       std::lock_guard l{state_lock};
       seg_moved = cls_rgw_fsio_clone_name(marker, 'G', *e.clone, seg_oid);
@@ -1033,7 +1048,7 @@ int RadosFSIOObject::find_moved_segment(const DoutPrefixProvider* dpp)
     }
   }
   ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the head segment of {} moved from {}, "
-		"but its chunk set names no clone", cs.to_str(), seg_oid);
+		"but its chunk set names no clone", bound.to_str(), seg_oid);
   return -EIO;
 }
 
@@ -1674,7 +1689,31 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     st == cls_rgw_fsio_cs_state::READY ||
     st == cls_rgw_fsio_cs_state::PUBLISHING;
   if (!constructed) {
-    if (!reading) {
+    std::optional<cls_rgw_fsio_id> drained;
+    if (reading && cs != wcs) {
+      /* one view per instance:  the handle's reader, on content the join
+       * found superseded, reads what its writer reads (W12, R6);  it
+       * follows the shadow when the writer constructs it */
+      cls_rgw_fsio_rebind_ret rb;
+      int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+	cls_rgw_fsio_rebind_op rin;
+	rin.caller = h;
+	rin.seq = seq + 1;
+	rin.from = cs;
+	rin.to = wcs;
+	rin.readers = 1;
+	op.exec(neorados::cls::rgw_fsio::rebind(rin, &rb));
+      });
+      if (r < 0) {
+	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_rebind of {} to {}:  {}",
+		      cs.to_str(), wcs.to_str(), cpp_strerror(-r));
+      } else {
+	cs = wcs;
+	reader_on_shadow = false;
+	drained = rb.drained;
+      }
+    }
+    if (!reading || cs == wcs) {
       rgeo = g;
       rmtime = src.mtime;
       seg_oid = src.oid;
@@ -1683,7 +1722,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     }
     writing = true;
     binding = Binding::PUBLISHED;
-    return 0;
+    return drained ? drain(dpp, *drained) : 0;
   }
   wgeo = g;
   wsize = ret.size_hint;
@@ -2095,9 +2134,161 @@ int RadosFSIOObject::adopt_shadow(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+/* W12:  a read open after the handle's first */
+int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
+{
+  drain_io();			// §4.5:  a rebind moves what reads bind to
+  if (!reading) {
+    if (!writing && kept) {
+      bool live = false;
+      if (int r = check_kept(dpp, &live); r < 0) {
+	return r;
+      }
+      if (live) {
+	return 0;		// C8 (b):  its reads are the kept shadow's
+      }
+    }
+    if (writing && !constructed) {
+      /* a writer not yet constructed reads the content it joined (§4.1):
+       * its reader joins, then binds there too (round 26), and the
+       * writer's view stays */
+      const auto geo = rgeo;
+      const auto mt = rmtime;
+      const auto so = seg_oid;
+      const auto st = seg_tag;
+      const auto sm = seg_moved;
+      if (int r = open(dpp, false, nullptr); r < 0) {
+	return r;
+      }
+      if (cs != wcs) {
+	cls_rgw_fsio_rebind_ret rb;
+	int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+	  cls_rgw_fsio_rebind_op rin;
+	  rin.caller = h;
+	  rin.seq = seq + 1;
+	  rin.from = cs;
+	  rin.to = wcs;
+	  rin.readers = 1;
+	  op.exec(neorados::cls::rgw_fsio::rebind(rin, &rb));
+	});
+	if (r < 0) {
+	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_rebind of {} to {}:  {}",
+			cs.to_str(), wcs.to_str(), cpp_strerror(-r));
+	  return r;
+	}
+	cs = wcs;
+	reader_on_shadow = false;
+	if (rb.drained) {
+	  if (int d = drain(dpp, *rb.drained); d < 0) {
+	    return d;
+	  }
+	}
+      }
+      rgeo = geo;
+      rmtime = mt;
+      seg_oid = so;
+      seg_tag = st;
+      seg_moved = sm;
+      return 0;
+    }
+    if (int r = open(dpp, false, nullptr); r < 0) {
+      return r;
+    }
+    return follow_own_shadow(dpp);
+  }
+  if (writing) {
+    return follow_own_shadow(dpp);
+  }
+  /* no writer here:  bound to the published content still? */
+  cls_rgw_fsio_hdr hdr;
+  if (int r = read_header(dpp, &hdr);
+      r < 0 && r != -ENOENT && r != -ENODATA) {
+    return r;
+  }
+  /* §4.7 rule 7, best effort:  another gateway's live session with data
+   * written is followed, its reported size the follower's end */
+  const cls_rgw_fsio_chunk_set* cur = nullptr;
+  if (hdr.cur_shadow) {
+    for (const auto& c : hdr.chunk_sets) {
+      if (c.id == *hdr.cur_shadow && c.shadow && c.shadow->data_written &&
+	  c.state == cls_rgw_fsio_cs_state::READY) {
+	cur = &c;
+      }
+    }
+  }
+  if (cur) {
+    if (cs != cur->id) {
+      ceph::buffer::list pm;
+      if (int r = shadow_pm(dpp, cur->id, &pm); r < 0) {
+	return r;
+      }
+      FSIOGeometry g;
+      if (int r = make_geometry(dpp, pm, &g); r < 0) {
+	return r;
+      }
+      cls_rgw_fsio_rebind_ret rb;
+      int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+	cls_rgw_fsio_rebind_op rin;
+	rin.caller = h;
+	rin.seq = seq + 1;
+	rin.from = cs;
+	rin.to = cur->id;
+	rin.readers = 1;
+	op.exec(neorados::cls::rgw_fsio::rebind(rin, &rb));
+      });
+      if (r < 0) {
+	return r;			// the reader stays where it was
+      }
+      cs = wcs = cur->id;
+      wgeo = g;
+      reader_on_shadow = true;
+      if (rb.drained) {
+	if (int d = drain(dpp, *rb.drained); d < 0) {
+	  return d;
+	}
+      }
+    }
+    std::lock_guard l{state_lock};
+    wsize = cur->shadow->size_hint;
+    wmtime_hint = cur->shadow->mtime_hint;
+    return 0;
+  }
+  for (const auto& c : hdr.chunk_sets) {
+    if (c.id == cs && c.state == cls_rgw_fsio_cs_state::PUBLISHED &&
+	!reader_on_shadow) {
+      return 0;
+    }
+  }
+  /* it moved -- or the session it followed was published or ended:  the
+   * handle's readers to the published content (R6), the new binding
+   * before the old is given up */
+  const auto old = cs;
+  const bool old_on_shadow = reader_on_shadow;
+  reading = false;
+  reader_on_shadow = false;
+  if (int r = open(dpp, false, nullptr); r < 0) {
+    reading = true;
+    reader_on_shadow = old_on_shadow;
+    return r;
+  }
+  cls_rgw_fsio_leave_ret ret;
+  if (int r = leave(dpp, old, false, &ret); r < 0 && r != -EINVAL) {
+    return r;
+  } else if (r == 0 && ret.drained) {
+    return drain(dpp, *ret.drained);
+  }
+  return 0;
+}
+
 int RadosFSIOObject::follow_own_shadow(const DoutPrefixProvider* dpp)
 {
-  if (!reading || cs == wcs || !constructed) {
+  if (!reading || !constructed) {
+    return 0;
+  }
+  if (cs == wcs) {
+    /* joined onto it already (a creation's reader):  its reads, and fstat,
+     * are the shadow's */
+    reader_on_shadow = true;
     return 0;
   }
   cls_rgw_fsio_rebind_ret ret;
@@ -2925,6 +3116,11 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   }
   m.set_fsio(wcs);
   m.set_obj_size(size);
+  /* the head segment's chunk holds the object up to max_head_size, as a
+   * PUT's head does:  the parent's head size, kept from the pseudo-
+   * manifest, would leave the head iterator's next stripe naming that
+   * chunk again from its start (get_obj_iterate():  a copy, an S3 GET) */
+  m.set_head_size(std::min(size, m.get_max_head_size()));
   p->size = size;
   /* the publishing identity:  the publishing record's, which the freeze
    * copied from the freezing handle's write open (§3.5, Z14, Y16) */
@@ -4467,6 +4663,8 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
     if (view) {
       auto i = xa.find(RGW_ATTR_ID_TAG);
       view->token = i == xa.end() ? std::string{} : i->second.to_str();
+      auto t = xa.find(RGW_ATTR_TAIL_TAG);
+      view->content_tag = t == xa.end() ? std::string{} : t->second.to_str();
       view->mtime = get_mtime();
       view->valid = true;
       view->has_uid = present & cls_rgw_fsio_identity::UID;
@@ -4486,6 +4684,11 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
       if (e.shadow->data_written &&
 	  !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
 	st->st_mtim = ceph::real_clock::to_timespec(e.shadow->mtime_hint);
+      }
+      if (view && e.shadow->data_written &&
+	  e.state == cls_rgw_fsio_cs_state::READY) {
+	view->live = true;
+	view->live_size = e.shadow->size_hint;
       }
     }
   }

@@ -582,6 +582,10 @@ class RGWOpen : public RGWOp {
  protected:
    /* XXX permissions stuff, e.g., read vs write?  Unix... */
   bool write_open{false};
+  /* a read open of a name created and not yet published (§3.1 step 1):
+   * no object to load, so s3:GetObject against the bucket's policy and
+   * ACL, as a write open's s3:PutObject is (2026-12-02) */
+  bool unpublished{false};
  public:
   int verify_permission(optional_yield y) override;
   void execute(optional_yield y) override;

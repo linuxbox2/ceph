@@ -102,6 +102,7 @@ public:
    * later one with another identity replaces it (fsio_writer_identity) */
   int begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 		  const rgw_owner* writer = nullptr) override;
+  int revalidate(const DoutPrefixProvider* dpp, uint32_t flags) override;
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
    * completes;  until it lands the freeze is released and -ENOTSUP */

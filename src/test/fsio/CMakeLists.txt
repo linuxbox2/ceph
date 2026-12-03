@@ -6,3 +6,29 @@ add_executable(unittest_fsio_attr_oracle
   fsio_attr_oracle.cc)
 add_ceph_unittest(unittest_fsio_attr_oracle)
 target_link_libraries(unittest_fsio_attr_oracle ${UNITTEST_LIBS})
+
+# unittest_fsio_content_oracle:  the FSIO content oracle against the
+# design's rules;  gtest only, as the attribute oracle's
+add_executable(unittest_fsio_content_oracle
+  test_fsio_content_oracle.cc
+  fsio_content_oracle.cc)
+add_ceph_unittest(unittest_fsio_content_oracle)
+target_link_libraries(unittest_fsio_content_oracle ${UNITTEST_LIBS})
+
+# ceph_test_rgw_fsio_live:  the live open2 checker (layer 2), random walks
+# over librgw and S3 against a RADOS vstart, checked by the content oracle;
+# run by fsio_model_runs.rs's live tier
+add_executable(ceph_test_rgw_fsio_live
+  fsio_live.cc
+  fsio_content_oracle.cc)
+target_include_directories(ceph_test_rgw_fsio_live
+  PUBLIC "${LUA_INCLUDE_DIR}"
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw"
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados")
+target_link_libraries(ceph_test_rgw_fsio_live
+  rgw
+  librados
+  ceph-common
+  ${EXTRALIBS}
+  ${ALLOC_LIBS})
+install(TARGETS ceph_test_rgw_fsio_live DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -1555,10 +1555,21 @@ int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   auto* f = h.hdr->find(from);
   auto* t = h.hdr->find(to);
+  /* what the caller's own writer is bound to, a deferred generation's
+   * too:  a handle that writes binds its readers there (round 26;
+   * 2026-12-02) -- its shadow, or the content a writer not yet
+   * constructed joined (§4.1), which that writer's open holds */
+  const auto* own = h.find(caller);
+  const bool writes_to = own && t &&
+    own->chunk_sets.count(to) && own->chunk_sets.at(to).writers > 0 &&
+    !FSIO_SKIP_CHECK(REBIND_TO_OWN_BINDING);
+  const bool readable = t && (!t->is_shadow() || t->state == state::READY ||
+			      t->state == state::PUBLISHING);
   /* §3.3:  to the published chunk set (at INSTANCE when versioned, A18)
-   * or the current shadow, ready or publishing */
+   * or the current shadow, ready or publishing, or the caller's own */
   if (!f || !t ||
       !(t == published_chunk_set(*h.hdr) ||
+	(writes_to && readable) ||
 	(h.hdr->cur_shadow && t->id == *h.hdr->cur_shadow &&
 	 (t->state == state::READY || t->state == state::PUBLISHING)))) {
     return -EINVAL;

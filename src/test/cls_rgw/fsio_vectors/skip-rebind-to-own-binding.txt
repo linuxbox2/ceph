@@ -1,0 +1,15 @@
+# REBIND_TO_OWN_BINDING:  round 26 (2026-12-02):  a gateway writing a
+# shadow an S3 PUT deferred binds a read open joined after it to that
+# shadow;  fsio_rebind accepts what the caller's writer is bound to (its
+# shadow, or the content a writer not yet constructed joined) as well as
+# the current shadow.  Found by the live checker (live-1k-2m-s3:  the reader
+# stayed on the PUT's content, EINVAL);  replayed alone it reproduces the
+# violation at once with the check skipped.
+# skip: REBIND_TO_OWN_BINDING
+# env: FSIO_MODEL_ROLES=f FSIO_MODEL_S3_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+s3 put
+gw1 open-read
+gw1 follow own S1.12

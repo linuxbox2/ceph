@@ -3139,7 +3139,14 @@ int RGWOpen::verify_permission(optional_yield y) {
       rgw_iam_add_objtags(this, s, has_s3_existing_tag, has_s3_resource_tag);
     action = s->object_key.instance.empty() ? rgw::IAM::s3GetObject :
       rgw::IAM::s3GetObjectVersion;
-    if (!verify_object_permission(this, s, action)) {
+    if (unpublished) {
+      if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
+				    action)) {
+	s->err.message = fmt::format("missing {} permission",
+				     rgw::IAM::action_bit_string(action));
+	return -EACCES;
+      }
+    } else if (!verify_object_permission(this, s, action)) {
       s->err.message = fmt::format("missing {} permission", rgw::IAM::action_bit_string(action));
       return -EACCES;
     }
