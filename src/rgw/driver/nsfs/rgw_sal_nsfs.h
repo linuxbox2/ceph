@@ -1259,6 +1259,7 @@ public:
  class NSFSFSIOObject : public FSIOObject {
   private:
    NSFSObject* src_obj;
+   std::unique_ptr<NSFSObject> owned;	// src_obj, when opened by key
    NSFSDriver* driver;
    int shadow_fd{-1};
    int shadow_dir_fd{-1};
@@ -1270,6 +1271,7 @@ public:
    std::vector<std::unique_ptr<nsfs::Directory>> dir_chain;
 
    friend class NSFSObject;
+   friend class NSFSFSIODriver;
 
   protected:
    NSFSFSIOObject(NSFSObject* _obj, NSFSDriver* _drv, bool _ephemeral)
@@ -1657,9 +1659,15 @@ public:
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
 			  const rgw_owner* writer) override {
-    auto obj = bucket->get_object(key);
-    return static_cast<NSFSObject*>(obj.get())->get_fsio_handle(
-      dpp, flags, spec, writer);
+    std::unique_ptr<NSFSObject> obj(
+      static_cast<NSFSObject*>(bucket->get_object(key).release()));
+    auto res = obj->get_fsio_handle(dpp, flags, spec, writer);
+    /* the handle points at obj:  it keeps it */
+    if (auto& h = std::get<1>(res)) {
+      static_cast<NSFSObject::NSFSFSIOObject*>(h.get())->owned =
+	std::move(obj);
+    }
+    return res;
   }
   int stat_view(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		struct stat* st, Attrs* attrs, FSIOView* view,
