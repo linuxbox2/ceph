@@ -9,16 +9,32 @@ edition = "2021"
 //! bounds in the environment;  the runs of a tier are independent, so
 //! they run side by side, one core each, and the tier takes as long as
 //! its longest run.  Each prints its summary as it ends;  its full
-//! output, traces included, goes to `<out>/<name>.log`.
+//! output, traces included, goes to `<out>/<name>.log` as it runs.
 //!
 //!   fsio_model_runs.rs [--bin PATH] [--live-bin PATH] [--out DIR]
-//!                      [--jobs N (8)] [--seconds S] [--only NAME,...] TIER...
+//!                      [--jobs N (8)] [--seconds S] [--seed S]
+//!                      [--only NAME,...] TIER...
+//!
+//! Every invocation's output is found the same way.  <out> is a new
+//! directory under /tmp/fsio-runs, `<YYYYMMDD-HHMMSS>-<tiers>`, unless
+//! --out names one;  either way /tmp/fsio-runs/latest links to it, and
+//! /tmp/fsio-runs/INDEX gains a line:  the start time, <out>, the
+//! worktree and the command.  The summary lines also go to
+//! <out>/summary.log.  So `tail -F /tmp/fsio-runs/latest/*.log` follows
+//! the newest invocation's runs.
 //!
 //! --only NAME[,NAME...] keeps the runs whose name contains one of them.
 //! --seconds caps each run's time (FSIO_MODEL_SECONDS);  a run that
 //! reaches it is a partial sample, as at the state limit.  The attribute
 //! runs (FSIO_MODEL_ATTRS) are in smoke, quick and sample, named
 //! *-attrs-*.
+//!
+//! When to run what (provisional, 2026-12-04;  Matt:  "I think it needs
+//! more work, but let's document it this way for now"):
+//!   a step   dev, and skips --only the checks the step touches
+//!   a commit commit:  minutes, not the hour quick takes
+//!   a day, or a milestone (a D-item done, before a push)
+//!            daily:  quick, vectors, skips, sample
 //!
 //! Tiers:
 //!   smoke    small bounds over every configuration kind;  for every change
@@ -36,6 +52,13 @@ edition = "2021"
 //!            searched (SHORTEST, STOP_AT_FIRST);  the refinement
 //!            expected clean
 //!   skips-search  every skip check by search, vector or not
+//!   commit   the check before a commit:  quick's searches that finish
+//!            within a minute;  its longer configurations sampled
+//!            instead, by random walks capped at a minute each, from a
+//!            new seed every invocation (--seed S repeats one;  a
+//!            violation's vector names its seed);  every vector capped
+//!            at a minute;  and the skip checks kept as vectors
+//!   daily    quick, vectors, skips and sample:  every search in full
 //!
 //! A vector whose steps no longer apply fails as STALE VECTOR.  A sample
 //! run's violation is also written as <out>/<name>.vector.txt.
@@ -71,12 +94,15 @@ edition = "2021"
 //! fails.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const LIMIT: &str = "20000000";
+/* where every invocation's output is found (the header comment) */
+const RUNS_ROOT: &str = "/tmp/fsio-runs";
 
 #[derive(Clone)]
 struct Run {
@@ -260,6 +286,36 @@ fn quick() -> Vec<Run> {
  * incremental development on higher level features");  what runs long
  * is capped, a partial sample rather than a pass */
 const DEV_SECONDS: &str = "60";
+
+/* commit:  quick's configurations whose search runs past a minute (the
+ * quick tier of 2026-12-03, at --jobs 2), sampled instead */
+const COMMIT_SECONDS: &str = "60";
+const QUICK_LONG: &[&str] = &[
+    "quick-wr-resend", "quick-v-w-resend", "quick-f2", "quick-w+w-sizes-lost",
+    "quick-wr-lost", "quick-w+r-keep-tail", "quick-wr-create", "quick-ww-create",
+    "quick-v-wr-create-none", "quick-v-ww-create", "quick-w-tags", "quick-wr-tags",
+    "quick-w+r-keep-tail-dup", "quick-attrs-f-3", "quick-attrs-ww-1",
+    "quick-attrs-w-create",
+];
+
+fn commit(src: &Path, seed: u64) -> Vec<Run> {
+    let mut v = Vec::new();
+    for (i, mut r) in quick().into_iter().enumerate() {
+        if QUICK_LONG.contains(&r.name.as_str()) {
+            r.name = r.name.replacen("quick-", "commit-walks-", 1);
+            r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
+            r.env.push(("FSIO_MODEL_SEED".into(), (seed + i as u64).to_string()));
+            r.env.push(("FSIO_MODEL_SECONDS".into(), COMMIT_SECONDS.into()));
+        }
+        v.push(r);
+    }
+    for mut r in vectors(src) {
+        r.env.push(("FSIO_MODEL_SECONDS".into(), COMMIT_SECONDS.into()));
+        v.push(r);
+    }
+    v.extend(skip_vectors(src));
+    v
+}
 
 fn dev(src: &Path) -> Vec<Run> {
     const PICK: &[&str] = &["smoke-wr", "quick-w+r", "quick-w+w-sizes", "smoke-w-s3",
@@ -568,6 +624,21 @@ fn skips(src: &Path) -> Vec<Run> {
         .collect()
 }
 
+/* the skip checks kept as vectors, replayed;  no search */
+fn skip_vectors(src: &Path) -> Vec<Run> {
+    let names: Vec<&str> = skip_table().iter().map(|(c, ..)| *c).collect();
+    read_vectors(src)
+        .iter()
+        .filter(|v| v.skip.as_deref().map_or(false, |c| names.contains(&c)))
+        .map(|v| {
+            let mut r = vector_run(v);
+            let stem = v.path.file_stem().unwrap().to_string_lossy().to_string();
+            r.name = format!("skip-{} ({stem})", v.skip.as_deref().unwrap());
+            r
+        })
+        .collect()
+}
+
 fn skip_search(check: &str) -> Run {
     skips_search().into_iter().find(|r| r.name == format!("skip-{check}")).unwrap()
 }
@@ -784,40 +855,78 @@ fn summary(out: &str) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+/* a line on stdout and in <out>/summary.log */
+fn say(summary: &Mutex<std::fs::File>, line: &str) {
+    println!("{line}");
+    let _ = writeln!(summary.lock().unwrap(), "{line}");
+}
+
+/* <out>, registered:  the latest link replaced by a rename, so a reader
+ * never finds it missing, and a line in INDEX */
+fn register(out: &Path, started: &str) {
+    let root = Path::new(RUNS_ROOT);
+    let abs = std::fs::canonicalize(out).expect("the output directory");
+    let tmp = root.join(format!(".latest.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    if std::os::unix::fs::symlink(&abs, &tmp).is_ok() {
+        let _ = std::fs::rename(&tmp, root.join("latest"));
+    }
+    let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    let cmd: Vec<String> = std::env::args().collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
+        .open(root.join("INDEX")) {
+        let _ = writeln!(f, "{started}  {}  {cwd}  {}", abs.display(), cmd.join(" "));
+    }
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     /* run from the worktree root:  the paths below are relative to it */
     let here = PathBuf::from("src/test/cls_rgw");
     let mut bin = PathBuf::from("build/bin/ceph_test_cls_rgw_fsio_model");
     let mut live_bin = PathBuf::from("build/bin/ceph_test_rgw_fsio_live");
-    let mut out = PathBuf::from("build/fsio-model-runs");
+    let mut out: Option<PathBuf> = None;
     let mut jobs = 8;               // a modest default;  --jobs N for more
     let mut seconds: Option<u64> = None;
     let mut only: Vec<String> = Vec::new();
+    let mut seed: Option<u64> = None;
     let mut tiers = Vec::new();
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
             "--bin" => bin = PathBuf::from(args.remove(0)),
             "--live-bin" => live_bin = PathBuf::from(args.remove(0)),
-            "--out" => out = PathBuf::from(args.remove(0)),
+            "--out" => out = Some(PathBuf::from(args.remove(0))),
             "--jobs" => jobs = args.remove(0).parse().expect("--jobs N"),
             "--seconds" => seconds = Some(args.remove(0).parse().expect("--seconds S")),
+            "--seed" => seed = Some(args.remove(0).parse().expect("--seed S")),
             "--only" => only = args.remove(0).split(',').map(str::to_string).collect(),
             t => tiers.push(t.to_string()),
         }
     }
     if tiers.is_empty() {
         eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--live-bin PATH] [--out DIR] [--jobs N] [--seconds S] \
-                   [--only NAME,...] smoke|quick|dev|vectors|skips|skips-search|sample|sample-skips|cluster|live ...");
+                   [--seed S] [--only NAME,...] smoke|quick|dev|commit|daily|vectors|skips|skips-search|sample|sample-skips|cluster|live ...");
         std::process::exit(2);
     }
+    /* commit's walks:  a new seed each invocation, unless --seed */
+    let seed = seed.unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_secs())
+    });
     let mut runs = Vec::new();
     for t in &tiers {
         match t.as_str() {
             "smoke" => runs.extend(smoke()),
             "quick" => runs.extend(quick()),
             "dev" => runs.extend(dev(&here)),
+            "commit" => runs.extend(commit(&here, seed)),
+            "daily" => {
+                runs.extend(quick());
+                runs.extend(vectors(&here));
+                runs.extend(skips(&here));
+                runs.extend(sample());
+            }
             "vectors" => runs.extend(vectors(&here)),
             "skips" => runs.extend(skips(&here)),
             "skips-search" => runs.extend(skips_search()),
@@ -837,7 +946,17 @@ fn main() {
     if !only.is_empty() {
         runs.retain(|r| only.iter().any(|o| r.name.contains(o.as_str())));
     }
+    let started = Command::new("date").arg("+%Y%m%d-%H%M%S").output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let out = out.unwrap_or_else(|| {
+        Path::new(RUNS_ROOT).join(format!("{started}-{}", tiers.join("+")))
+    });
+    std::fs::create_dir_all(RUNS_ROOT).expect("create the runs root");
     std::fs::create_dir_all(&out).expect("create the output directory");
+    register(&out, &started);
+    let summary_log = Arc::new(Mutex::new(
+        std::fs::File::create(out.join("summary.log")).expect("create summary.log")));
     /* the cluster tier's runs take sudo -n:  one password, asked here */
     if runs.iter().any(|r| r.sudo) {
         if std::env::var("CEPH_CONF").is_err() {
@@ -851,7 +970,10 @@ fn main() {
         }
     }
     let n = runs.len();
-    println!("{n} runs, {jobs} at a time;  logs in {}", out.display());
+    say(&summary_log, &format!("{n} runs, {jobs} at a time;  logs in {}", out.display()));
+    if tiers.iter().any(|t| t == "commit") {
+        say(&summary_log, &format!("commit's walks from seed {seed} (--seed {seed} repeats them)"));
+    }
     let queue = Arc::new(Mutex::new(runs.into_iter().collect::<VecDeque<_>>()));
     let failed = Arc::new(Mutex::new(Vec::<String>::new()));
     let start = Instant::now();
@@ -862,6 +984,7 @@ fn main() {
         let bin = bin.clone();
         let live_bin = live_bin.clone();
         let out = out.clone();
+        let summary_log = Arc::clone(&summary_log);
         workers.push(std::thread::spawn(move || loop {
             let Some(r) = queue.lock().unwrap().pop_front() else { break };
             let t0 = Instant::now();
@@ -934,22 +1057,22 @@ fn main() {
                 .find_map(|l| l.split("sampled by ").nth(1))
                 .and_then(|t| t.split_whitespace().next())
                 .map(|w| format!("{w} walks"));
-            println!("{:<56} {:>18}  {:>7.1}s  {}",
+            say(&summary_log, &format!("{:<56} {:>18}  {:>7.1}s  {}",
                      r.name,
                      walked.unwrap_or_else(|| format!(
                          "{} states", states.map_or("?".into(), |s| s.to_string()))),
                      t0.elapsed().as_secs_f64(),
-                     if states.is_none() { "NO SUMMARY" } else { verdict });
+                     if states.is_none() { "NO SUMMARY" } else { verdict }));
         }));
     }
     for w in workers {
         let _ = w.join();
     }
     let failed = failed.lock().unwrap();
-    println!("{} of {n} as expected, {:.1}s", n - failed.len(),
-             start.elapsed().as_secs_f64());
+    say(&summary_log, &format!("{} of {n} as expected, {:.1}s", n - failed.len(),
+             start.elapsed().as_secs_f64()));
     if !failed.is_empty() {
-        println!("not as expected:  {}", failed.join(", "));
+        say(&summary_log, &format!("not as expected:  {}", failed.join(", ")));
         std::process::exit(1);
     }
 }
