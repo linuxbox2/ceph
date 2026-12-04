@@ -1,0 +1,13 @@
+# UNLINK_HIDES_NAME:  D6 amended (2026-12-03), built 2026-12-04.  An
+# NFS unlink is the client's own removal:  the name is gone for new opens
+# and lookups, as after rm (rule 11), while a session with data written
+# goes on and publishes at its close.  gw1's session has data written;
+# the unlink must clear cur_shadow, so no session is the name's view.
+# Replayed with the check skipped, S1.12 stays the view.
+# skip: UNLINK_HIDES_NAME
+# env: FSIO_MODEL_UNLINK=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw1 open-write
+gw1 construct C0
+s3 delete-read
+nfs unlink
+# => S1.12 is the name's view after an NFS unlink, nothing having made the name again (D6 amended)

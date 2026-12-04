@@ -7699,7 +7699,11 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
   cls_rgw_fsio_replace_op call;
   switch (kind) {
   case head_op::DELETE:
-    call.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::DELETE);
+    /* D6 amended:  an NFS unlink hides the name from new opens while a
+     * session with data written goes on to publish */
+    call.mode = static_cast<uint8_t>(fsio_unlink ?
+				     cls_rgw_fsio::replace_mode::UNLINK :
+				     cls_rgw_fsio::replace_mode::DELETE);
     call.expected_id_tag = delete_id_tag ? *delete_id_tag : std::string{};
     break;
   case head_op::REMOVE_NULL:
@@ -8050,6 +8054,7 @@ fsio_retry:
      * with its instance cleared (§2.5, §2.5a) */
     const auto kind = !obj.key.instance.empty() ? head_op::REMOVE_VERSION :
       bucket_info.versioned() ? head_op::REMOVE_NULL : head_op::DELETE;
+    target->fsio_unlink = params.fsio_unlink;
     target->replace_head(dpp, op, y, kind, &tag);
   }
 

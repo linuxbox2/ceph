@@ -278,6 +278,12 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-attrs-w-create", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
                                          ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                          ("FSIO_MODEL_RESENDS", "0")]));
+    /* D6 amended:  an NFS unlink beside the S3 DELETE (FSIO_MODEL_UNLINK,
+     * off elsewhere) */
+    v.push(run("quick-wr-unlink", &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1"),
+                                    ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_RESENDS", "0"),
+                                    ("FSIO_MODEL_ZOMBIES", "0"),
+                                    ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
     v
 }
 
@@ -423,6 +429,12 @@ const NARROW_W_R: Env = &[("FSIO_MODEL_ROLES", "w+r"), ("FSIO_MODEL_S3_OPS", "0"
                           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
                           ("FSIO_MODEL_SHORTEST", "0")];
 
+/* an NFS unlink (FSIO_MODEL_UNLINK) between two writers, narrow */
+const UNLINK_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                         ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_ZOMBIES", "0"),
+                         ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                         ("FSIO_MODEL_RESENDS", "0")];
+
 type Check = (&'static str, Env, Env, bool);
 
 fn skip_table() -> Vec<Check> {
@@ -514,6 +526,10 @@ fn skip_table() -> Vec<Check> {
          * not (kept as vectors) */
         ("MULTI_DRAIN_HEADER_READ", unv, &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2")], true),
         ("CLOSE_EINVAL_REREADS", unv, &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")], true),
+        /* D6 amended (2026-12-04):  an NFS unlink hides the name (kept as
+         * vectors) */
+        ("UNLINK_HIDES_NAME", unv, UNLINK_WW, true),
+        ("UNLINKED_BUILD_NOT_CURRENT", unv, UNLINK_WW, true),
                 /* C8 (b):  a writer closing while its session continues */
         ("LEAVE_KEEPS_CLOSING_WRITER", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
         ("PUBLISH_DROPS_KEPT_READERS", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
@@ -727,6 +743,10 @@ fn sample() -> Vec<Run> {
                                         ("FSIO_MODEL_ATTRS", "1")]),
         ("sample-attrs-ww-create", vec![("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "2"),
                                         ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1")]),
+        /* D6 amended:  an NFS unlink (FSIO_MODEL_UNLINK);  last, so the
+         * seeds before it stay as they were */
+        ("sample-ff-unlink", vec![("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2"),
+                                  ("FSIO_MODEL_UNLINK", "1")]),
     ];
     configs
         .iter()

@@ -637,6 +637,7 @@ namespace rgw {
 						  &fin_drop_ref);
       }
       RGWDeleteObjRequest req(cct, user->clone(), parent->bucket_name(), oname);
+      req.set_fsio_unlink();	/* the client's own removal hides the name */
       rc = g_rgwlib->get_fe()->execute_req(&req);
       if (! rc) {
 	rc = req.get_ret();

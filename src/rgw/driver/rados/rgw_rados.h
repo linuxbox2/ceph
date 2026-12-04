@@ -847,6 +847,8 @@ public:
     bool fsio_write_keeps_tail = false;
     /* the head write publishes an FSIO shadow (meta.fsio_publish, §3.5) */
     const fsio_publish_spec *fsio_publish = nullptr;
+    /* a DELETE is an NFS client's own unlink, which hides the name (§3.6) */
+    bool fsio_unlink = false;
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
@@ -1032,6 +1034,7 @@ public:
 	bool abortmp;
 	uint64_t parts_accounted_size;
 	obj_version *check_objv;
+        bool fsio_unlink{false}; // an NFS client's own unlink (FSIO §3.6)
 
         DeleteParams() : versioning_status(0), null_verid(false), olh_epoch(0), bilog_flags(0), remove_objs(NULL), high_precision_time(false), zones_trace(nullptr), abortmp(false), parts_accounted_size(0), check_objv(nullptr) {}
       } params;

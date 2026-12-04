@@ -101,6 +101,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   REBIND_TO_OWN_BINDING,               // fsio_rebind, round 26
   MULTI_DRAIN_HEADER_READ,             // the gateway's drain, §3.4 (model)
   CLOSE_EINVAL_REREADS,                // the gateway's reader close, §3.4 (model)
+  UNLINK_HIDES_NAME,                   // fsio_replace_head, an NFS unlink (D6 amended)
+  UNLINKED_BUILD_NOT_CURRENT,          // fsio_construct after an NFS unlink
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -441,7 +443,8 @@ int rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   uint32_t readers, rebind_out* out = nullptr);
 
 enum class replace_mode { SUPERSEDE, DELETE, PUBLISH,
-  REMOVE_NULL };                   // version removal of the null version (§2.5a)
+  REMOVE_NULL,                     // version removal of the null version (§2.5a)
+  UNLINK };                        // an NFS client's own DELETE (§3.6, D6 amended)
 struct replace_in {
   replace_mode mode = replace_mode::SUPERSEDE;
   cls_rgw_fsio_id r;

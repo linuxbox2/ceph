@@ -148,6 +148,21 @@ int remove(cls_rgw_fsio_head& h, uint64_t r = 3000)
   return rc;
 }
 
+/* an NFS unlink:  the same removal, which also hides the name (D6
+ * amended) */
+int nfs_unlink(cls_rgw_fsio_head& h, uint64_t r = 3000)
+{
+  fsio::replace_in in;
+  in.mode = fsio::replace_mode::UNLINK;
+  in.r = cls_rgw_fsio_id{r, 0};
+  in.expected_id_tag = h.id_tag;
+  fsio::replace_out out;
+  cls_rgw_fsio_effects fx;
+  const int rc = fsio::replace_head(h, in, out, fx);
+  h.id_tag.clear();
+  return rc;
+}
+
 int supersede(cls_rgw_fsio_head& h, uint64_t r = 2000)
 {
   fsio::replace_in in;
@@ -3412,4 +3427,53 @@ TEST(cls_rgw_fsio, create_join_carries_the_creation)
   EXPECT_EQ(std::optional(secs(77)), h.attrs.mtime);
   EXPECT_FALSE(h.attrs.wtime);
   EXPECT_EQ(std::optional(secs(90)), h.attrs.ctime);
+}
+
+/* D6 amended:  an NFS unlink hides the name, as after rm:  a session
+ * with data written goes on, but is not the view;  opens without create
+ * fail, and the session publishes at its close, making the name again */
+TEST(cls_rgw_fsio, D6_unlink_hides_a_live_session)
+{
+  auto h = head("C0");
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, nfs_unlink(h));
+  ASSERT_TRUE(h.tracking_only());
+  EXPECT_FALSE(h.hdr->cur_shadow);
+  EXPECT_TRUE(h.hdr->unlinked);
+  ASSERT_TRUE(h.hdr->find(s1)) << "the session goes on";
+  fsio::join_out r;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(-ENOENT, fsio::join(h, {GW2, next_seq(), false, 1, 10, {}}, r,
+				fx));
+  fsio::join_out w;
+  EXPECT_EQ(-ENOENT, fsio::join(h, {GW3, next_seq(), true, 1, 10, {}}, w,
+				fx));
+  leave_writer(h, GW1, s1);
+  ASSERT_EQ(0, publish(h, GW1, s1));
+  EXPECT_TRUE(!h.hdr || !h.hdr->unlinked) << "the name made again";
+}
+
+/* D6 amended:  a writer that had not written builds after the unlink from
+ * what it read, but its session does not become the name's view, as it
+ * does after an S3 DELETE */
+TEST(cls_rgw_fsio, D6_unlinked_build_is_not_current)
+{
+  auto h = head("C0");
+  const auto c0 = join_writer(h, GW1);
+  ASSERT_EQ(0, nfs_unlink(h));
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, c0, co, fx));
+  EXPECT_TRUE(co.construct);
+  EXPECT_FALSE(h.hdr->cur_shadow) << "built, not the name's view";
+  fsio::join_out r;
+  EXPECT_EQ(-ENOENT, fsio::join(h, {GW2, next_seq(), false, 1, 10, {}}, r,
+				fx));
+  auto g = head("C0");
+  const auto g0 = join_writer(g, GW1);
+  ASSERT_EQ(0, remove(g));
+  fsio::construct_out go;
+  ASSERT_EQ(0, construct_call(g, GW1, g0, go, fx));
+  EXPECT_EQ(std::optional(go.bound), g.hdr->cur_shadow)
+    << "after an S3 DELETE, the view (D6)";
 }

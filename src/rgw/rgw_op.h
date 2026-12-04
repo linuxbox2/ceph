@@ -1620,6 +1620,7 @@ protected:
   std::unique_ptr<RGWBulkDelete::Deleter> deleter;
   bool bypass_perm;
   bool bypass_governance_mode;
+  bool fsio_unlink{false}; /* librgw's unlink:  an NFS client's own removal */
 
 public:
   RGWDeleteObj()

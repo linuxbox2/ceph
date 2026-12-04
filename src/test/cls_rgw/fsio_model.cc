@@ -59,6 +59,9 @@
  * one rgw_file change (a chmod setting S_ISUID, or a chown), and the
  * head's attributes and every publish's must agree (§3.5, §4.6);  NFS
  * publishes as "nfs", S3 as "s3";  unversioned.
+ * FSIO_MODEL_UNLINK=1 adds an NFS unlink beside the S3 DELETE (an S3
+ * operation):  the same removal, which also hides the name until something
+ * makes it again (D6 amended);  unversioned.
  * FSIO_MODEL_SKIP_CHECK names one check of the core to skip
  * (cls_rgw_fsio_check), to show the model finds its absence.
  * FSIO_MODEL_MAX_DEPTH (200) bounds a path:  one that reaches it is a
@@ -420,6 +423,7 @@ struct Config {
   bool handoff = false;          // FSIO_MODEL_HANDOFF:  the hand-off (§4.2, 8j)
   bool discard = false;          // FSIO_MODEL_DISCARD:  a refused publish (§3.5, 8h)
   bool attrs = false;            // FSIO_MODEL_ATTRS:  the attributes (§3.5, §4.6)
+  bool unlink = false;           // FSIO_MODEL_UNLINK:  an NFS unlink (D6 amended)
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
 
@@ -1285,6 +1289,9 @@ struct World {
   int s3_budget = 0;
   uint8_t del_phase = 0;
   std::string del_tag, del_tok;
+  /* ghost:  an NFS unlink removed the name, which nothing has made again
+   * (an S3 write, a publish, or the head gone) */
+  uint8_t unlinked = 0;
   ExPhase ex = EX_IDLE;
   fid_t ex_to, ex_from;
   uint64_t ex_inc = EXPIRER;     // the expirer's incarnation;  each crash a new one
@@ -1375,7 +1382,8 @@ struct World {
     encode(gcq, bl);
     for (auto& g : gws) g.encode(bl);
     encode(s3_budget, bl); encode(del_phase, bl); encode(del_tag, bl);
-    encode(del_tok, bl); encode((uint8_t)ex, bl); encode(ex_to, bl);
+    encode(del_tok, bl); encode(unlinked, bl);
+    encode((uint8_t)ex, bl); encode(ex_to, bl);
     encode(ex_from, bl); encode(ex_inc, bl); encode(ex_crashes, bl);
     encode(acked, bl); encode(base, bl); encode(recloned, bl);
     encode(same_data, bl);
@@ -1566,6 +1574,14 @@ void note_tags(World& w)
 {
   if (cfg.tags && w.head_real()) {
     w.content_tags[w.head_tok()] = tok(w.head.tags);
+  }
+}
+
+/* D6 amended:  the name made again ends what an NFS unlink did */
+void note_unlinked(World& w)
+{
+  if (w.head_real() || !w.head.exists) {
+    w.unlinked = 0;
   }
 }
 
@@ -4335,6 +4351,38 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  }
 	  return attr_other(w, oa::S3Delete{tick(w)}, true, "an S3 DELETE");
 	}});
+    /* D6 amended:  an NFS client's own unlink, the same DELETE through
+     * librgw, which hides the name */
+    if (cfg.unlink) {
+      acts.push_back({"nfs unlink",
+	  [](World& w) -> std::optional<std::string> {
+	    fsio::replace_in in;
+	    in.mode = fsio::replace_mode::UNLINK;
+	    in.r = fid_t{w.next_r++, 0};
+	    in.expected_id_tag = w.del_tag;
+	    fsio::replace_out out;
+	    cls_rgw_fsio_effects fx;
+	    auto old = w.head_tok();
+	    if (m_replace_head(w.head, in, out, fx) < 0) {
+	      w.del_phase = 0;
+	      return std::nullopt;
+	    }
+	    --w.s3_budget;
+	    w.del_phase = 0;
+	    apply_clones(w, fx, old);
+	    if (!out.keep_tail && !w.del_tok.empty()) {
+	      w.gcq.push_back({w.del_tok});
+	    }
+	    if (w.head.hdr || !w.head.opens.empty()) {
+	      w.head.id_tag.clear();
+	      w.head.manifest.clear();
+	      w.unlinked = 1;
+	    } else {
+	      w.head = cls_rgw_fsio_head{};
+	    }
+	    return attr_other(w, oa::S3Delete{tick(w)}, true, "an NFS unlink");
+	  }});
+    }
   }
 }
 
@@ -5665,6 +5713,13 @@ void gc_actions(const World& w0, std::vector<Action>& acts)
 
 std::optional<std::string> check_state(const World& w)
 {
+  /* D6 amended, rule 11:  after an NFS unlink no session is the name's
+   * view until something makes the name again */
+  if (w.unlinked && w.head.hdr && w.head.hdr->cur_shadow) {
+    return fmt::format("{} is the name's view after an NFS unlink, nothing "
+		       "having made the name again (D6 amended)",
+		       sname(*w.head.hdr->cur_shadow));
+  }
   /* §3.3:  no stale report raises a hint past what the current truncate
    * epoch holds:  its truncate's size, or a write made in it */
   if (cfg.sizes && w.head.hdr) {
@@ -6220,6 +6275,7 @@ struct Explorer {
       const auto drained_before = drained_ids(w.head);
       auto v = acts[a].run(w);
       note_tags(w);
+      note_unlinked(w);
       note_drains(w, drained_before, acts[a].name);
       if (dump) {
 	dump_state(w, acts[a].name);	// FSIO_MODEL_DUMP in a walk too
@@ -6461,6 +6517,7 @@ struct Explorer {
       path.push_back(a.name);
       auto v = a.run(n);
       note_tags(n);
+      note_unlinked(n);
       note_drains(n, drained_ids(w.head), a.name);
       if (dump && path.size() <= prefix.size()) {
 	dump_state(n, a.name);
@@ -6687,6 +6744,8 @@ TEST(FSIOModel, Explore)
       {"REBIND_TO_OWN_BINDING", cls_rgw_fsio_check::REBIND_TO_OWN_BINDING},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
+      {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},
+      {"UNLINKED_BUILD_NOT_CURRENT", cls_rgw_fsio_check::UNLINKED_BUILD_NOT_CURRENT},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},
@@ -6731,6 +6790,7 @@ TEST(FSIOModel, Explore)
   cfg.handoff = env_int("FSIO_MODEL_HANDOFF", 0) != 0;
   cfg.discard = env_int("FSIO_MODEL_DISCARD", 0) != 0;
   cfg.attrs = env_int("FSIO_MODEL_ATTRS", 0) != 0;
+  cfg.unlink = env_int("FSIO_MODEL_UNLINK", 0) != 0;
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
     for (auto m : ceph::split(d, ",")) {
       cfg.dup.emplace(m);

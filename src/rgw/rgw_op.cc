@@ -6218,6 +6218,7 @@ void RGWDeleteObj::execute(optional_yield y)
       del_op->params.null_verid = null_verid;
       del_op->params.size_match = size_match;
       del_op->params.if_match = if_match;
+      del_op->params.fsio_unlink = fsio_unlink;
 
       if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
         s->object->set_cache_request();

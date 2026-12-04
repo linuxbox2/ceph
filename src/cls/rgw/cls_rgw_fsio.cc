@@ -846,6 +846,7 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
       hdr.cur_instance.clear();
       hdr.cur_shadow.reset();
       hdr.created = true;
+      hdr.unlinked = false;
       h.lineage_tag.reset();	// a new generation:  a new tag below
     }
   } else if (!is_null(in.instance)) {
@@ -1025,8 +1026,9 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     /* after a removal with no session, its data written makes it NFS's one
      * mutable view, a creation under way (D6):  current, built from the
      * removed content it read */
-    if (!versioned && !h.olh) {
-      hdr.cur_shadow = to;
+    if (!versioned && !h.olh &&
+	(!hdr.unlinked || FSIO_SKIP_CHECK(UNLINKED_BUILD_NOT_CURRENT))) {
+      hdr.cur_shadow = to;		// not after an NFS unlink (D6 amended)
     }
     out.clone_from = r;
     out.construct = true;
@@ -1714,7 +1716,10 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx)
 {
-  if (in.mode == replace_mode::DELETE && in.expected_id_tag != h.id_tag) {
+  /* an NFS unlink is an S3 DELETE that also hides the name (below) */
+  const bool removal = in.mode == replace_mode::DELETE ||
+    in.mode == replace_mode::UNLINK;
+  if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
   }
   if (in.mode == replace_mode::PUBLISH && in.versioned) {
@@ -1749,6 +1754,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       h.replaced = std::move(v.replaced);
     }
     hdr.created = false;               // the name is an S3 object (Z24)
+    hdr.unlinked = false;              // and found again (D6 amended)
     /* the previous published chunk set:  the head's content, which the
      * publish replaces (§3.5;  the null version when suspended, §2.5a) */
     auto* prev = head_chunk_set(hdr);
@@ -1842,7 +1848,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     return 0;
   }
 
-  /* SUPERSEDE, DELETE:  the head object's content replaced;  its tags
+  /* SUPERSEDE, DELETE, UNLINK:  the head object's content replaced;  its tags
    * go with it (the recreated head keeps the OLH attributes only), its
    * lineage tag too, the content's (§3.5;  a retired entry records it
    * below, before the head is recreated);  an S3 PUT makes a created
@@ -1852,9 +1858,9 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
    * removal also clears the head's (versioned:  stage 3) */
   if (!h.olh) {
     auto v = attr_view(h);
-    attrs_replace(v, in.mode == replace_mode::DELETE);
+    attrs_replace(v, removal);
     h.replaced = std::move(v.replaced);
-    if (in.mode == replace_mode::DELETE) {
+    if (removal) {
       h.attrs = std::move(v.head);
     }
   }
@@ -1862,6 +1868,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   h.tags.clear();
   if (h.hdr && in.mode == replace_mode::SUPERSEDE) {
     h.hdr->created = false;
+    h.hdr->unlinked = false;
   }
   if (!h.hdr) {
     out.keep_tail = false;
@@ -1910,8 +1917,15 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   if (!FSIO_SKIP_CHECK(CUR_SHADOW_SUPERSEDE) && !live_session(h, hdr)) {
     hdr.cur_shadow.reset();
   }
+  /* D6 amended:  an NFS unlink is the client's own removal, gone for new
+   * opens and lookups (rule 11) as after rm;  a session with data written
+   * goes on, deferred, and publishes at its close, last writer wins */
+  if (in.mode == replace_mode::UNLINK && !FSIO_SKIP_CHECK(UNLINK_HIDES_NAME)) {
+    hdr.cur_shadow.reset();
+    hdr.unlinked = true;
+  }
   out.keep_tail = kept;
-  if (in.mode == replace_mode::DELETE && !h.holds_opens() && hdr.empty()) {
+  if (removal && !h.holds_opens() && hdr.empty()) {
     h.hdr.reset();
   }
   return 0;

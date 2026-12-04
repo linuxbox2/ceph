@@ -184,6 +184,7 @@ void cls_rgw_fsio_hdr::dump(ceph::Formatter *f) const
   encode_json("rename_hold", rename_hold, f);
   encode_json("created", created, f);
   encode_json("released", released, f);
+  encode_json("unlinked", unlinked, f);
 }
 
 std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
@@ -199,6 +200,7 @@ std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
   i.rename_hold = cls_rgw_fsio_handle{7, 1};
   i.created = true;
   i.released.insert(cls_rgw_fsio_handle{8, 1});
+  i.unlinked = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

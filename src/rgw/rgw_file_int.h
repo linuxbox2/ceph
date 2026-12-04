@@ -2603,6 +2603,9 @@ public:
 
   bool only_bucket() override { return true; }
 
+  /* FSIO:  an NFS unlink, not an S3 DELETE (design §3.6, D6 amended) */
+  void set_fsio_unlink() { fsio_unlink = true; }
+
   int op_init() override {
     // assign driver, s, and dialect_handler
     // framework promises to call op_init after parent init

@@ -1422,6 +1422,7 @@ class Object {
 	bool abortmp{false};
 	uint64_t parts_accounted_size{0};
         RGWObjVersionTracker* objv_tracker = nullptr;
+        bool fsio_unlink{false}; //< an NFS client's own unlink (FSIO)
       } params;
 
       struct Result {
