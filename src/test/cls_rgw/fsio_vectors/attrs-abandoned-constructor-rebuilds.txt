@@ -1,0 +1,43 @@
+# The attribute oracle's session after a constructor's abandon:  found
+# 2026-12-04 by sample-attrs-ff-3 (walk 4054 of seed 14).  gw1 builds
+# S1.12, then abandons it as its constructor;  the open fails, so no
+# writer is sent back.  gw1 is expired.  gw2 joins the same session on
+# S1.10, an S3 delete and put make C2 (mode 644), and gw2 constructs:
+# the core moves gw2, which never wrote, to C2 (D4, D6).  The oracle's
+# session had kept `built` set from gw1's construct, so it was not moved,
+# and published C1's 4755 less setuid, 755, against the core's 644.
+# The oracle's Abandon event now clears `built` on the abandoned
+# shadow's session, whether or not its writers are sent back.
+# replay: walk
+# env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
+gw2 chmod 4755
+s3 put
+gw1 chmod 4755
+s3 delete-read
+gw1 open-read
+gw2 open-read
+gw1 open-write
+gw1 construct C1
+gw1 construct-gc S1.12
+gc S1.12
+gw1 construct-leave S1.12
+gw1 crash
+expirer expire
+gw2 open-write
+s3 delete
+s3 put
+gw2 construct C1
+expirer grace 1
+gw2 ready S1.14
+expirer drop-hint 1
+gw2 write S1.14 (unprivileged)
+gw2 close-read C1
+gw2 resend fsio_leave
+gc C0
+gw2 drain S1.10
+gc R1001,C1
+gw2 reread-drains
+gw2 close-write S1.14
+gw2 publish-hint
+gw2 publish S1.14
+# => clean;  before the fix:  attributes of S1.14's publish, the core's mode=644, the oracle's mode=755

@@ -370,6 +370,37 @@ TEST(FSIOAttrOracle, UnwrittenSessionAfterARemovalIsReplaced)
   EXPECT_EQ(1000u, p.attrs.identity.uid) << "the removed content's owner";
 }
 
+/* an abandoned shadow's writers sent to the current content move with
+ * it:  a removal after leaves them the content they were sent to, not
+ * the content they joined (2026-12-04) */
+TEST(FSIOAttrOracle, AbandonedSessionMovesToTheCurrentContent)
+{
+  auto log = begin();
+  log.push_back(Build{1});
+  log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
+  log.push_back(Abandon{1, true});
+  log.push_back(S3Delete{40});
+  log.push_back(DataWrite{1, 1, true, 50});
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(2000u, p.attrs.identity.uid) << "the content it was sent to";
+}
+
+/* not sent to the current content (its open failed), it keeps what it
+ * holds, and moves only at its next build */
+TEST(FSIOAttrOracle, AbandonedSessionNotSentKeepsItsView)
+{
+  auto log = begin();
+  log.push_back(Build{1});
+  log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
+  log.push_back(Abandon{1, false});
+  log.push_back(S3Delete{40});
+  log.push_back(DataWrite{1, 1, true, 50});
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(1000u, p.attrs.identity.uid) << "the content it joined";
+}
+
 /* --- the times GETATTR shows (§4.6 Times) --- */
 
 State fold(const Log& log)

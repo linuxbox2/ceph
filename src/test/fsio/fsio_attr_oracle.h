@@ -180,9 +180,15 @@ struct Discard { SessionId session; };
  * DataWrite implies it), or a creation's join */
 struct Build { SessionId session; };
 
+/* a session's shadow abandoned before any data write (§3.8):  its
+ * writers never wrote, so it is no longer built;  with `to_current`,
+ * its writers sent to the current content (the core's bind_published),
+ * it moves to that content while an object exists, as at a build (D4) */
+struct Abandon { SessionId session;  bool to_current = false; };
+
 using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
 			   S3Tagging, S3PutAcl, SwiftPost, S3Delete, Rewrite,
-			   Publish, Discard, Removed, Build>;
+			   Publish, Discard, Removed, Build, Abandon>;
 using Log = std::vector<Event>;
 
 /* --- the fold --- */
@@ -194,7 +200,9 @@ using Log = std::vector<Event>;
  * construct at its first data write, or a creation's join) a session moves
  * to the current content at its build when there is an object then, and
  * is no longer replaced (D1, D4, 2026-12-03);  with none (removed) it
- * builds from what it holds, replaced */
+ * builds from what it holds, replaced.  An abandoned shadow's session is
+ * no longer built, and moves to the current content then if its writers
+ * are sent there while there is an object (Abandon, 2026-12-04) */
 struct Session {
   bool replaced = false;
   Attrs view;

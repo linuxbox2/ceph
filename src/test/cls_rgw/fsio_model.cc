@@ -1768,12 +1768,20 @@ void attr_abandon(World& w, const cls_rgw_fsio_head& before, const fid_t& s)
   if (back && !w.osession.count(*back)) {
     attr_finalize(w, s, *back);
   }
-  /* the moved writers never wrote:  unbuilt again, their next construct
-   * moves them to the current content, as the core's does (D4) */
-  if (back) {
-    if (auto si = w.oattrs.sessions.find(osid(w, *back));
-	si != w.oattrs.sessions.end()) {
-      si->second.built = false;
+  /* the abandoned shadow's writers never wrote:  its session is no
+   * longer built, whether they were sent back or the open failed;  sent
+   * to the current published content, it moves to it, as the core's
+   * writers do (D4) */
+  const auto* be = back && w.head.hdr ? w.head.hdr->find(*back) : nullptr;
+  const bool to_current = be && be->state == state::PUBLISHED;
+  std::set<oa::SessionId> done;
+  for (const auto& cs : {std::optional<fid_t>{s}, back}) {
+    if (!cs) {
+      continue;
+    }
+    if (auto oi = w.osession.find(*cs); oi != w.osession.end() &&
+	w.oattrs.sessions.count(oi->second) && done.insert(oi->second).second) {
+      oa::apply(w.oattrs, oa::Abandon{oi->second, to_current});
     }
   }
 }

@@ -279,6 +279,13 @@ void apply(State& s, const Event& e, Published* published)
     s.sessions.erase(d->session);
   } else if (const auto* b = std::get_if<Build>(&e)) {
     build(s, s.sessions[b->session]);
+  } else if (const auto* a = std::get_if<Abandon>(&e)) {
+    auto& se = s.sessions[a->session];
+    se.built = false;
+    if (a->to_current && s.exists) {
+      se.replaced = false;
+      se.view = Attrs{};
+    }
   }
 }
 

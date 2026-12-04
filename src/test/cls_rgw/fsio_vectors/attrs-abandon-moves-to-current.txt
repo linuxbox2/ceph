@@ -1,0 +1,39 @@
+# The attribute oracle's session moved by an abandon:  found 2026-12-04
+# by sample-attrs-ff-3 (walk 65823 of seed 14), after the first fix.
+# gw1 and gw2 write on C0 (uid 1000, 4755);  gw1 builds S1.13 and dies;
+# two S3 PUTs make C2 (uid 2000, 644).  The expirer abandons S1.13 and
+# the core sends gw2's writer, which never wrote, to the current
+# published content, C2 (bind_published).  An S3 delete, then gw2 builds
+# after the removal from what it holds:  C2.  The oracle's session had
+# kept C0's view, as it moved only at a build, and published 4755 with
+# uid 1000 against the core's 644 with uid 2000.  The oracle's Abandon
+# event now moves the session when its writers are sent to the current
+# content while an object exists.
+# replay: walk
+# env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
+gw2 open-write
+gw1 open-write
+gw1 construct C0
+gw2 chmod 4755
+gw1 resend fsio_construct
+gw1 partition
+gw1 crash
+expirer grace 1
+s3 put
+s3 put
+s3 delete-read
+gw2 construct C0
+expirer abandon S1.13
+gc S1.13
+s3 delete
+gw2 construct C0
+gw2 ready S1.15
+expirer drop-hint 1
+gw2 reread-drains
+gc R1002,C2
+gw2 close-write S1.15
+gw2 publish-hint
+gc C1
+gw2 resend fsio_leave
+gw2 publish S1.15
+# => clean;  before the fix:  attributes of S1.15's publish, the core's uid=2000 mode=644, the oracle's uid=1000 mode=4755
