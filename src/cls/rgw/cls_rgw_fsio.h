@@ -263,9 +263,9 @@ void attr_apply(cls_rgw_fsio_head& h, const attr_state& s);
 
 /* fsio_stat (§4.7 rules 13, 15;  Z3):  the view GETATTR shows of a name,
  * when it is FSIO's rather than the S3 object's:  a creation under way;
- * a removed name whose current session has data written (D6, rule 11);
- * or the caller's own live session (`session`), whose content an S3
- * write may have replaced.  Its attributes are the session's live ones
+ * the current session with data written, NFS's one mutable view, over an
+ * object or a removed name (D6, rule 11);  or the caller's own session
+ * (`session`), which an NFS unlink left not the name's.  Its attributes are the session's live ones
  * (attrs_live()), a creation not yet written the head's.  NONE:  the S3
  * object path's (an object, a versioned bucket's, none), with the
  * current shadow's hints */

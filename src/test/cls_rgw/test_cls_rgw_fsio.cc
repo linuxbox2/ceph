@@ -3620,17 +3620,19 @@ TEST(cls_rgw_fsio, stat_a_removed_names_session_shows_its_parents_attributes)
   EXPECT_EQ(out.attrs.user_meta, h.attrs.user_meta) << "the publish agrees";
 }
 
-/* §4.7 rule 13, Z3:  the writer's own session after an S3 PUT replaced
- * the head shows the parent's attributes, as its publish will;  the
- * name's view is the PUT's object */
-TEST(cls_rgw_fsio, stat_own_session_after_a_put_shows_its_parents_attributes)
+/* D6, Z3:  a session with data written stays the name's view over an S3
+ * PUT, for every caller:  the parent's attributes, as its publish will
+ * keep */
+TEST(cls_rgw_fsio, stat_session_after_a_put_shows_its_parents_attributes)
 {
   auto h = head_with_attrs();
   const auto s1 = construct(h, GW1);
   ASSERT_EQ(0, put_over(h));
-  fsio::stat_out none;
-  fsio::stat(h, {}, none);
-  EXPECT_EQ(fsio::stat_view_kind::NONE, none.view) << "the PUT's object";
+  fsio::stat_out any;
+  fsio::stat(h, {}, any);
+  ASSERT_EQ(fsio::stat_view_kind::SESSION, any.view) << "the name's view";
+  EXPECT_EQ(std::optional(s1), any.cs);
+  EXPECT_EQ("blue", any.attrs.user_meta["user.rgw.x-amz-meta-color"]);
   fsio::stat_out out;
   fsio::stat(h, {s1}, out);
   ASSERT_EQ(fsio::stat_view_kind::SESSION, out.view);
@@ -3642,8 +3644,8 @@ TEST(cls_rgw_fsio, stat_own_session_after_a_put_shows_its_parents_attributes)
   EXPECT_EQ(out.attrs.user_meta, h.attrs.user_meta) << "the publish agrees";
 }
 
-/* rule 15:  the own session on unreplaced content shows the head's
- * attributes;  without it, the S3 object with the current shadow's hints */
+/* D6:  a session with data written on unreplaced content:  the head's
+ * attributes, its hints, for every caller */
 TEST(cls_rgw_fsio, stat_unreplaced_session_shows_the_heads_attributes)
 {
   auto h = head_with_attrs();
@@ -3653,11 +3655,29 @@ TEST(cls_rgw_fsio, stat_unreplaced_session_shows_the_heads_attributes)
   fsio::stat(h, {s1}, out);
   ASSERT_EQ(fsio::stat_view_kind::SESSION, out.view);
   EXPECT_EQ("round", out.attrs.user_meta["user.rgw.x-amz-meta-shape"]);
-  fsio::stat_out obj;
-  fsio::stat(h, {}, obj);
-  EXPECT_EQ(fsio::stat_view_kind::NONE, obj.view);
-  EXPECT_TRUE(obj.hinted) << "the current shadow's hints";
-  EXPECT_TRUE(obj.live);
+  fsio::stat_out any;
+  fsio::stat(h, {}, any);
+  EXPECT_EQ(fsio::stat_view_kind::SESSION, any.view);
+  EXPECT_EQ("round", any.attrs.user_meta["user.rgw.x-amz-meta-shape"]);
+  EXPECT_TRUE(any.hinted);
+  EXPECT_TRUE(any.live);
+}
+
+/* §3.6:  the session of a file an NFS unlink removed is not the name's
+ * view:  only its own writer's */
+TEST(cls_rgw_fsio, stat_unlinked_session_only_to_its_writer)
+{
+  auto h = head_with_attrs();
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, nfs_unlink(h));
+  h.attrs = {};
+  fsio::stat_out any;
+  fsio::stat(h, {}, any);
+  EXPECT_EQ(fsio::stat_view_kind::NONE, any.view) << "gone for new opens";
+  fsio::stat_out own;
+  fsio::stat(h, {s1}, own);
+  ASSERT_EQ(fsio::stat_view_kind::SESSION, own.view);
+  EXPECT_EQ("blue", own.attrs.user_meta["user.rgw.x-amz-meta-color"]);
 }
 
 /* §4.7 rule 13, Z3:  a creation under way that an S3 PUT replaces:  its

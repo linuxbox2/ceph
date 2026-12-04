@@ -165,9 +165,12 @@ void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
   if (hdr.created) {
     out.view = stat_view_kind::CREATION;
     out.cs = hdr.cur_shadow;
-  } else if (!in.versioned && h.tracking_only() && hdr.cur_shadow &&
+  } else if (!in.versioned && !h.olh && hdr.cur_shadow &&
 	     written(*hdr.cur_shadow)) {
-    out.view = stat_view_kind::SESSION;		// D6, rule 11
+    /* D6:  a session with data written is NFS's one mutable view, which
+     * an S3 write does not end:  over an object, or a removed name (rule
+     * 11) */
+    out.view = stat_view_kind::SESSION;
     out.cs = hdr.cur_shadow;
   } else if (!in.versioned && !h.olh && in.session &&
 	     shadow(*in.session)) {

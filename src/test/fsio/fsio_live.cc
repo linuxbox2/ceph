@@ -998,9 +998,9 @@ public:
     /* the attributes a view shows (§4.7 rules 13, 15;  Z3, 2026-12-04):
      * while the gateway writes a built session, that session's live
      * attributes, on every mount -- the mounts are one user's, so one
-     * handle (the user-salted key), as the content oracle's GW;  a name
-     * with no S3 object whose current session has data written (D6, rule
-     * 11), that session's;  else the head's */
+     * handle (the user-salted key), as the content oracle's GW;  the
+     * current session with data written, NFS's one mutable view, over an
+     * object or none (D6), that session's;  else the head's */
     ao::Attrs want_attrs(int k) const {
       if (has_write_open(st[k])) {
 	if (auto w = writing_session(k)) {
@@ -1008,7 +1008,7 @@ public:
 	}
       }
       const auto& c = st[k];
-      if (!at[k].exists && c.cur && at[k].sessions.contains(*c.cur)) {
+      if (c.cur && at[k].sessions.contains(*c.cur)) {
 	auto sh = c.shadows.find(*c.cur);
 	if (sh != c.shadows.end() && sh->second.written && !sh->second.ended) {
 	  return ao::live(at[k], *c.cur);

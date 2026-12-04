@@ -4251,6 +4251,22 @@ TEST(OPEN2, SESSION_ATTRS_AT_THE_WRITER_AFTER_AN_S3_PUT)
   auto x = o2h->getxattr("color");
   EXPECT_EQ(get<0>(x), 0);
   EXPECT_EQ(get<1>(x), "blue") << "the writer's session's, the parent's";
+  {
+    /* D6:  the session is the name's view for every caller, another
+     * gateway's included:  the driver's view, given no session */
+    const DoutPrefix dp(g_ceph_context, dout_subsys, "write2 test: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    ASSERT_EQ(rgw::g_rgwlib->get_driver()->load_bucket(
+		&dp, rgw_bucket(std::string(), bucket_name), &b, null_yield), 0);
+    auto obj = b->get_object(rgw_obj_key("zput"));
+    struct stat st{};
+    rgw::sal::Attrs view;
+    ASSERT_EQ(fsio_stat(obj.get(), &dp, &st, &view, 0), 0);
+    auto v = view.find(RGW_ATTR_META_PREFIX "color");
+    ASSERT_NE(v, view.end());
+    EXPECT_EQ(v->second.to_str().substr(0, 4), "blue")
+      << "any caller's view is the session's";
+  }
 
   ASSERT_EQ(o2h->close(get<1>(w)), 0);
   EXPECT_EQ(s3_contents("zput"), "BBAA") << "the session published last";
