@@ -3233,7 +3233,22 @@ namespace rgw {
           return rc;
         }
       }
-      (f->read_opens)--;
+      if (open->held && f->held) {
+        /* the global open's rule:  an upgrade goes where a new write open
+         * would, to the view, out of the held slot (D3) */
+        open->held = false;
+        if (--(f->held->opens) == 0) {
+          if (f->fsio_hdl) {
+            if (int r = f->fsio_hdl->release(&dp, f->held->binding); r < 0) {
+              ldpp_dout_fmt(&dp, 1, "{} {}:  releasing the held readers:  {}",
+                            __func__, object_name(), r);
+            }
+          }
+          f->held.reset();
+        }
+      } else {
+        (f->read_opens)--;
+      }
       open->posix_flags = (open->posix_flags & ~O_ACCMODE) | O_RDWR;
       (f->write_opens)++;
       return 0;

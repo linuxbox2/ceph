@@ -4294,6 +4294,55 @@ TEST(OPEN2, GLOBAL_UNLINK_ENDS_THE_SESSION)
   set_finalize_secs("300");
 }
 
+TEST(OPEN2, GLOBAL_UPGRADE_LEAVES_THE_HELD_SLOT)
+{
+  /* the global open's rule with G9:  a v3 reader of content an S3 DELETE
+   * removed is held when a create makes the name again (D3);  its first
+   * v3 WRITE upgrades it as a new write open would, to the view, out of
+   * the held slot, and it reads the new file after */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  set_finalize_secs("1");
+  reset_object("g9v3");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "g9v3", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd w0{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &w0, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(w0, "AAAA", 0), 0);
+  ASSERT_EQ(rgw_close2(w0, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(w0, RGW_RELEASE_FLAG_NONE), 0);
+  ASSERT_EQ(s3_contents("g9v3"), "AAAA");
+
+  rgw_open_fd g{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &g, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3), 0);
+  std::string got;
+  ASSERT_EQ(v3_read(g, 0, 4, &got), 0);
+  ASSERT_EQ(got, "AAAA");
+
+  ASSERT_EQ(s3_delete("g9v3"), 0);
+  rgw_open_fd w1{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &w1, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE), 0)
+    << "a create of the removed name (D4)";
+  ASSERT_EQ(v3_write(w1, "BB", 0), 0);
+  ASSERT_EQ(v3_read(g, 0, 4, &got), 0);
+  EXPECT_EQ(got, "AAAA") << "the v3 reader is held on the removed content";
+
+  ASSERT_EQ(v3_write(g, "C", 2), 0) << "the upgrade";
+  ASSERT_EQ(v3_read(g, 0, 4, &got), 0);
+  EXPECT_EQ(got, "BBC") << "the upgraded open is the view's";
+
+  ASSERT_EQ(rgw_close2(w1, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(w1, RGW_RELEASE_FLAG_NONE), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  EXPECT_EQ(s3_contents("g9v3"), "BBC") << "published at the idle finalize";
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  set_finalize_secs("300");
+}
+
 /* Parks the next i/o admitted on any record, after its admission and
  * before it is issued, until the test releases it:  a finalize is then
  * known to be racing an i/o in flight */
