@@ -33,6 +33,10 @@ edition = "2021"
 //! more work, but let's document it this way for now"):
 //!   a step   dev, and skips --only the checks the step touches
 //!   a commit commit:  minutes, not the hour quick takes
+//!   a group of cycles done
+//!            group:  29 minutes, 27% of daily (2026-12-04;
+//!            Matt:  "could we define something 30% or so of the run
+//!            time of the above daily run")
 //!   a day, or a milestone (a D-item done, before a push)
 //!            daily:  quick, vectors, skips, sample
 //!
@@ -58,6 +62,9 @@ edition = "2021"
 //!            new seed every invocation (--seed S repeats one;  a
 //!            violation's vector names its seed);  every vector capped
 //!            at a minute;  and the skip checks kept as vectors
+//!   group    commit, sample, and quick's longer configurations searched
+//!            depth-first for two minutes each:  the walks' breadth and
+//!            the searches' first depths
 //!   daily    quick, vectors, skips and sample:  every search in full
 //!
 //! A vector whose steps no longer apply fails as STALE VECTOR.  A sample
@@ -303,6 +310,20 @@ const QUICK_LONG: &[&str] = &[
     "quick-w+r-keep-tail-dup", "quick-attrs-f-3", "quick-attrs-ww-1",
     "quick-attrs-w-create",
 ];
+
+/* group:  quick's longer configurations' searches, capped */
+const GROUP_SECONDS: &str = "120";
+
+fn group(src: &Path, seed: u64) -> Vec<Run> {
+    let mut v = commit(src, seed);
+    v.extend(sample());
+    for mut r in quick().into_iter().filter(|r| QUICK_LONG.contains(&r.name.as_str())) {
+        r.name = r.name.replacen("quick-", "group-search-", 1);
+        r.env.push(("FSIO_MODEL_SECONDS".into(), GROUP_SECONDS.into()));
+        v.push(r);
+    }
+    v
+}
 
 fn commit(src: &Path, seed: u64) -> Vec<Run> {
     let mut v = Vec::new();
@@ -939,7 +960,7 @@ fn main() {
     }
     if tiers.is_empty() {
         eprintln!("usage:  fsio_model_runs.rs [--bin PATH] [--live-bin PATH] [--out DIR] [--jobs N] [--seconds S] \
-                   [--seed S] [--only NAME,...] smoke|quick|dev|commit|daily|vectors|skips|skips-search|sample|sample-skips|cluster|live ...");
+                   [--seed S] [--only NAME,...] smoke|quick|dev|commit|group|daily|vectors|skips|skips-search|sample|sample-skips|cluster|live ...");
         std::process::exit(2);
     }
     /* commit's walks:  a new seed each invocation, unless --seed */
@@ -954,6 +975,7 @@ fn main() {
             "quick" => runs.extend(quick()),
             "dev" => runs.extend(dev(&here)),
             "commit" => runs.extend(commit(&here, seed)),
+            "group" => runs.extend(group(&here, seed)),
             "daily" => {
                 runs.extend(quick());
                 runs.extend(vectors(&here));
@@ -1004,7 +1026,7 @@ fn main() {
     }
     let n = runs.len();
     say(&summary_log, &format!("{n} runs, {jobs} at a time;  logs in {}", out.display()));
-    if tiers.iter().any(|t| t == "commit") {
+    if tiers.iter().any(|t| t == "commit" || t == "group") {
         say(&summary_log, &format!("commit's walks from seed {seed} (--seed {seed} repeats them)"));
     }
     let queue = Arc::new(Mutex::new(runs.into_iter().collect::<VecDeque<_>>()));
