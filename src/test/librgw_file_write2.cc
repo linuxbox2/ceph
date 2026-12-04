@@ -4061,6 +4061,57 @@ static void set_finalize_secs(const char* secs)
   g_conf().apply_changes(nullptr);
 }
 
+TEST(OPEN2, CREATE_AFTER_UNLINK_BESIDE_A_WRITER)
+{
+  /* §3.6 (2026-12-04):  rm f;  touch f while another open still writes f.
+   * The create is a new file, the name's view;  the unlinked file's
+   * session goes on, never joinable, and each publishes at its own close,
+   * the later one winning */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("rmtouch");
+
+  struct rgw_file_handle* fa{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "rmtouch", &fa, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd a0{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fa, &a0, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(a0, "0000", 0), 0);
+  ASSERT_EQ(rgw_close2(a0, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(a0, RGW_RELEASE_FLAG_NONE), 0);
+  ASSERT_EQ(s3_contents("rmtouch"), "0000");
+  /* a writer with data written when the unlink comes */
+  rgw_open_fd a{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fa, &a, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE), 0);
+  ASSERT_EQ(v3_write(a, "AAAA", 0), 0);
+
+  ASSERT_EQ(rgw_unlink(fs, bucket_fh, "rmtouch", RGW_UNLINK_FLAG_NONE), 0);
+  ASSERT_FALSE(s3_exists("rmtouch"));
+
+  struct rgw_file_handle* fb{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "rmtouch", &fb, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  EXPECT_NE(fa, fb) << "a new file";
+  rgw_open_fd b{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fb, &b, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE), 0)
+    << "a create beside the unlinked file's session";
+  ASSERT_EQ(v3_write(b, "BB", 0), 0);
+  std::string got;
+  ASSERT_EQ(v3_read(b, 0, 4, &got), 0);
+  EXPECT_EQ(got, "BB") << "the new file, not the unlinked one";
+  ASSERT_EQ(rgw_close2(b, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(b, RGW_RELEASE_FLAG_NONE), 0);
+  EXPECT_EQ(s3_contents("rmtouch"), "BB");
+
+  ASSERT_EQ(rgw_close2(a, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(a, RGW_RELEASE_FLAG_NONE), 0);
+  EXPECT_EQ(s3_contents("rmtouch"), "AAAA") << "the later publish wins";
+
+  (void) rgw_fh_rele(fs, fb, RGW_FH_RELE_FLAG_NONE);
+  (void) rgw_fh_rele(fs, fa, RGW_FH_RELE_FLAG_NONE);
+}
+
 TEST(OPEN2, GLOBAL_FD_SHARED_AND_STABLE)
 {
   if (! fsio_inspectable()) {

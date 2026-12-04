@@ -1,0 +1,22 @@
+# UNLINK_MARKS_GENERATIONS:  §3.6, built 2026-12-04.  After an NFS unlink
+# a session of the unlinked file is deferred and never joinable, however
+# the name is made again.  gw2 opened to write on S1.10, then an S3 PUT
+# made a new generation of the same file and the unlink removed it:  the
+# unlink must mark every earlier generation, S1.10 included, so gw2's
+# first write builds the unlinked file's session, not the name's view.
+# Found by the model:  the first build marked only the content the
+# unlink itself retired.  Replayed with the check skipped, gw2's session
+# becomes the view.
+# skip: UNLINK_MARKS_GENERATIONS
+# env: FSIO_MODEL_UNLINK=1 FSIO_MODEL_CREATE=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=2 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw1 open-write
+gw1 ready S1.10
+gw1 close-write S1.10
+gw1 publish-hint
+gw1 publish S1.10
+gw2 open-write
+s3 put
+s3 delete-read
+nfs unlink
+gw2 construct S1.10
+# => gw2's writer from before an NFS unlink is bound to the name's view S2.12

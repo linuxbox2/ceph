@@ -797,21 +797,11 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
      * exclusive create */
     if (!h.hdr || (!h.hdr->created && !live_session(h, *h.hdr))) {
       /* D4:  with create, a removed name with no session begins a
-       * creation, its readers keeping the removed content (rule 8);  not
-       * beside the deferred session an NFS unlink left (D3, open) */
-      const auto deferred_writer = [&] {
-	if (!h.hdr || !h.hdr->unlinked) {
-	  return false;
-	}
-	for (const auto& e : h.hdr->chunk_sets) {
-	  if (e.is_shadow() && h.bound(e.id).writers) {
-	    return true;
-	  }
-	}
-	return false;
-      };
+       * creation, its readers keeping the removed content (rule 8);  a
+       * session an NFS unlink left goes on beside it, never joinable
+       * (§3.6, 2026-12-04) */
       if (!in.writer || in.create == create_mode::NONE || h.olh ||
-	  deferred_writer() || FSIO_SKIP_CHECK(CREATE_OVER_REMOVED_NAME)) {
+	  FSIO_SKIP_CHECK(CREATE_OVER_REMOVED_NAME)) {
 	return -ENOENT;
       }
       recreating = true;
@@ -856,7 +846,6 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
   if (recreating) {
     hdr.cur_shadow.reset();
     hdr.created = true;
-    hdr.unlinked = false;
     h.lineage_tag.reset();	// a new generation:  a new tag below
   }
   if (in.absent) {
@@ -871,7 +860,6 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
       hdr.cur_instance.clear();
       hdr.cur_shadow.reset();
       hdr.created = true;
-      hdr.unlinked = false;
       h.lineage_tag.reset();	// a new generation:  a new tag below
     }
   } else if (!is_null(in.instance)) {
@@ -1033,15 +1021,17 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     }
     to = e->id;
   } else if (e->state == state::RETIRED && !e->shares_tail &&
-	     (versioned || (!current_shadow(hdr) && h.tracking_only()))) {
+	     (versioned || e->unlinked ||
+	      (!current_shadow(hdr) && h.tracking_only()))) {
     /* a deferred generation's shadow, cloned from the leaf clone by the
      * gateway (F5);  not the current generation's.  Unversioned, only
-     * after a removal with no session:  otherwise a writer that has not
-     * written is a reader, and moves to the current generation (D1, D4,
-     * below) */
+     * after a removal with no session, or an NFS unlink:  otherwise a
+     * writer that has not written is a reader, and moves to the current
+     * generation (D1, D4, below) */
     if (!e->clone) {
       return -EINVAL;
     }
+    const bool unlinked = e->unlinked;
     const auto r = *e->clone;
     const auto tag = e->lineage_tag;
     to = new_shadow(h, in.caller, versioned, in.head_data, false, fx);
@@ -1051,9 +1041,11 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     /* after a removal with no session, its data written makes it NFS's one
      * mutable view, a creation under way (D6):  current, built from the
      * removed content it read */
+    /* after an NFS unlink, a session of the unlinked file:  deferred,
+     * never joinable, whatever made the name since (§3.6, 2026-12-04) */
     if (!versioned && !h.olh &&
-	(!hdr.unlinked || FSIO_SKIP_CHECK(UNLINKED_BUILD_NOT_CURRENT))) {
-      hdr.cur_shadow = to;		// not after an NFS unlink (D6 amended)
+	(!unlinked || FSIO_SKIP_CHECK(UNLINKED_BUILD_NOT_CURRENT))) {
+      hdr.cur_shadow = to;
     }
     out.clone_from = r;
     out.construct = true;
@@ -1779,7 +1771,6 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       h.replaced = std::move(v.replaced);
     }
     hdr.created = false;               // the name is an S3 object (Z24)
-    hdr.unlinked = false;              // and found again (D6 amended)
     /* the previous published chunk set:  the head's content, which the
      * publish replaces (§3.5;  the null version when suspended, §2.5a) */
     auto* prev = head_chunk_set(hdr);
@@ -1893,7 +1884,6 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   h.tags.clear();
   if (h.hdr && in.mode == replace_mode::SUPERSEDE) {
     h.hdr->created = false;
-    h.hdr->unlinked = false;
   }
   if (!h.hdr) {
     out.keep_tail = false;
@@ -1947,7 +1937,17 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
    * goes on, deferred, and publishes at its close, last writer wins */
   if (in.mode == replace_mode::UNLINK && !FSIO_SKIP_CHECK(UNLINK_HIDES_NAME)) {
     hdr.cur_shadow.reset();
-    hdr.unlinked = true;
+  }
+  /* §3.6 (2026-12-04):  every earlier generation of the file the unlink
+   * removed:  a writer bound to one builds the unlinked file's session,
+   * deferred, never joinable, whatever makes the name again */
+  if (in.mode == replace_mode::UNLINK &&
+      !FSIO_SKIP_CHECK(UNLINK_MARKS_GENERATIONS)) {
+    for (auto& e : hdr.chunk_sets) {
+      if (!e.is_shadow() && e.state == state::RETIRED) {
+	e.unlinked = true;
+      }
+    }
   }
   out.keep_tail = kept;
   if (removal && !h.holds_opens() && hdr.empty()) {

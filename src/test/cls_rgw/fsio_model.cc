@@ -358,6 +358,9 @@ struct Gw {
   uint64_t seq = 0;              // its sequenced calls' sequence (Z22)
   std::optional<Resend> resend;  // its latest sequenced call
   uint8_t resent = 0;            // resends made
+  /* ghost:  it held a write open when an NFS unlink came (§3.6):  its
+   * session is the unlinked file's, deferred, never the name's view */
+  uint8_t pre_unlink = 0;
   std::vector<fid_t> owe_drains; // drains it owes (§3.4)
   uint8_t owe_reread = 0;        // the header read after a drain (§3.4)
   void encode(ceph::buffer::list& bl) const {
@@ -386,6 +389,7 @@ struct Gw {
     encode(released, bl); encode(pub_retry, bl);
     encode(pub_began_suspended, bl);
     encode(resent, bl);            // seq:  equal to its records' last_seq
+    encode(pre_unlink, bl);
     encode(owe_drains, bl); encode(owe_reread, bl);
     encode(resend.has_value(), bl);
     if (resend) {
@@ -1580,8 +1584,9 @@ void note_tags(World& w)
 /* D6 amended:  the name made again ends what an NFS unlink did */
 void note_unlinked(World& w)
 {
-  if (w.head_real() || !w.head.exists) {
-    w.unlinked = 0;
+  if (w.head_real() || !w.head.exists ||
+      (w.head.hdr && w.head.hdr->created)) {
+    w.unlinked = 0;			// a creation makes the name again too
   }
 }
 
@@ -1994,6 +1999,13 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	  if (const auto sid = osid(w, out.bound); w.oattrs.sessions.count(sid)) {
 	    oa::apply(w.oattrs, oa::Build{sid});
 	  }
+	}
+	/* §3.6, 2026-12-04:  a writer from before an NFS unlink builds the
+	 * unlinked file's session, never the name's view */
+	if (g.pre_unlink && w.head.hdr && w.head.hdr->cur_shadow &&
+	    *w.head.hdr->cur_shadow == out.bound) {
+	  return fmt::format("gw{}'s writer from before an NFS unlink is "
+			     "bound to the name's view {}", glabel(g), s);
 	}
 	o.cs = out.bound;
 	o.storage = s;
@@ -2847,15 +2859,13 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  auto save = w.head;
 	  /* an S3 object, a creation under way, or a session with data
 	   * written (D6);  not a removed name's tracking-only head */
-	  const bool named = w.head_real() ||
-	    (w.head.hdr && (w.head.hdr->created || live_view(w.head)));
-	  /* D3, open:  the deferred session an NFS unlink left */
-	  bool beside_unlinked = false;
-	  if (w.head.hdr && w.head.hdr->unlinked) {
-	    for (const auto& e : w.head.hdr->chunk_sets) {
-	      beside_unlinked |= e.is_shadow() && w.head.bound(e.id).writers;
-	    }
+	  bool live = false;		// the core's live_session():  data written
+	  if (w.head.hdr && w.head.hdr->cur_shadow && !w.head.olh) {
+	    const auto* e = w.head.hdr->find(*w.head.hdr->cur_shadow);
+	    live = e && e->shadow && e->shadow->data_written;
 	  }
+	  const bool named = w.head_real() ||
+	    (w.head.hdr && (w.head.hdr->created || live));
 	  if (int r = counted_join(w.head, g, in, out, fx); r < 0) {
 	    w.head = save;
 	    if (r == -EEXIST && !named) {
@@ -2863,8 +2873,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 				 "returned EEXIST", inc);
 	    }
 	    /* D4:  with create, a removed name begins a creation */
-	    if (r == -ENOENT && cfg.create && !named && !beside_unlinked &&
-		!w.head.olh) {
+	    if (r == -ENOENT && cfg.create && !named && !w.head.olh) {
 	      return fmt::format("gw{}'s create of a removed name returned "
 				 "ENOENT (D4)", inc);
 	    }
@@ -4393,6 +4402,11 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	      w.head.id_tag.clear();
 	      w.head.manifest.clear();
 	      w.unlinked = 1;
+	      for (auto& g : w.gws) {
+		for (const auto& o : g.opens) {
+		  g.pre_unlink |= o.writer;
+		}
+	      }
 	    } else {
 	      w.head = cls_rgw_fsio_head{};
 	    }
@@ -6763,6 +6777,7 @@ TEST(FSIOModel, Explore)
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},
       {"UNLINKED_BUILD_NOT_CURRENT", cls_rgw_fsio_check::UNLINKED_BUILD_NOT_CURRENT},
       {"CREATE_OVER_REMOVED_NAME", cls_rgw_fsio_check::CREATE_OVER_REMOVED_NAME},
+      {"UNLINK_MARKS_GENERATIONS", cls_rgw_fsio_check::UNLINK_MARKS_GENERATIONS},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},

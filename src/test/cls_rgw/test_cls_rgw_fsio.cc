@@ -3439,7 +3439,6 @@ TEST(cls_rgw_fsio, D6_unlink_hides_a_live_session)
   ASSERT_EQ(0, nfs_unlink(h));
   ASSERT_TRUE(h.tracking_only());
   EXPECT_FALSE(h.hdr->cur_shadow);
-  EXPECT_TRUE(h.hdr->unlinked);
   ASSERT_TRUE(h.hdr->find(s1)) << "the session goes on";
   fsio::join_out r;
   cls_rgw_fsio_effects fx;
@@ -3449,8 +3448,7 @@ TEST(cls_rgw_fsio, D6_unlink_hides_a_live_session)
   EXPECT_EQ(-ENOENT, fsio::join(h, {GW3, next_seq(), true, 1, 10, {}}, w,
 				fx));
   leave_writer(h, GW1, s1);
-  ASSERT_EQ(0, publish(h, GW1, s1));
-  EXPECT_TRUE(!h.hdr || !h.hdr->unlinked) << "the name made again";
+  ASSERT_EQ(0, publish(h, GW1, s1));		// the name made again
 }
 
 /* D6 amended:  a writer that had not written builds after the unlink from
@@ -3500,15 +3498,42 @@ TEST(cls_rgw_fsio, D4_create_over_a_removed_name)
 				 fx));
 }
 
-/* D3, open:  beside the deferred session an NFS unlink left, a create of
- * the name still returns ENOENT */
-TEST(cls_rgw_fsio, D4_create_beside_an_unlinked_session)
+/* §3.6 (2026-12-04):  a create beside the session an NFS unlink left is a
+ * new file, the name's view;  the unlinked file's session goes on,
+ * never joinable, and each publishes at its own close, the later one
+ * winning */
+TEST(cls_rgw_fsio, D6_create_beside_an_unlinked_session_is_a_new_file)
 {
   auto h = head("C0");
-  construct(h, GW1);
+  const auto s1 = construct(h, GW1);
   ASSERT_EQ(0, nfs_unlink(h));
   fsio::join_out w;
   cls_rgw_fsio_effects fx;
-  EXPECT_EQ(-ENOENT, create_join(h, GW2, fsio::create_mode::UNCHECKED, w,
-				 fx));
+  ASSERT_EQ(0, create_join(h, GW2, fsio::create_mode::EXCLUSIVE, w, fx));
+  EXPECT_TRUE(w.construct);
+  EXPECT_NE(s1, w.bound);
+  EXPECT_EQ(std::optional(w.bound), h.hdr->cur_shadow);
+  ASSERT_EQ(0, fsio::ready(h, GW2, w.bound, {{0, 0}}));
+  fsio::join_out r;
+  ASSERT_EQ(0, fsio::join(h, {GW3, next_seq(), false, 1, 10, {}}, r, fx));
+  EXPECT_EQ(w.bound, r.bound) << "a new open joins the new file";
+  ASSERT_TRUE(h.hdr->find(s1)) << "the unlinked file's session goes on";
+}
+
+/* §3.6 (2026-12-04):  a writer from before an NFS unlink that had not
+ * written builds the unlinked file's session at its first write, deferred,
+ * not the new file a create made since */
+TEST(cls_rgw_fsio, D6_unlinked_writer_builds_beside_a_recreation)
+{
+  auto h = head("C0");
+  const auto c0 = join_writer(h, GW1);
+  ASSERT_EQ(0, nfs_unlink(h));
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW2, fsio::create_mode::UNCHECKED, w, fx));
+  fsio::construct_out co;
+  ASSERT_EQ(0, construct_call(h, GW1, c0, co, fx));
+  EXPECT_TRUE(co.construct);
+  EXPECT_NE(w.bound, co.bound) << "not the new file";
+  EXPECT_EQ(std::optional(w.bound), h.hdr->cur_shadow) << "still the view";
 }

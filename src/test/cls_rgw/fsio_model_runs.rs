@@ -288,6 +288,9 @@ fn quick() -> Vec<Run> {
                                          ("FSIO_MODEL_RESENDS", "0")]));
     /* D6 amended:  an NFS unlink beside the S3 DELETE (FSIO_MODEL_UNLINK,
      * off elsewhere) */
+    /* §3.6 (2026-12-04):  a create after an unlink, the unlinked file's
+     * session going on beside it */
+    v.push(run("quick-ww-unlink-create", UNLINK_CREATE_WW));
     v.push(run("quick-wr-unlink", &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1"),
                                     ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_RESENDS", "0"),
                                     ("FSIO_MODEL_ZOMBIES", "0"),
@@ -457,6 +460,12 @@ const UNLINK_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_ROLES", "ww"),
                          ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
                          ("FSIO_MODEL_RESENDS", "0")];
 
+/* an NFS unlink beside creation:  a create after an unlink (§3.6) */
+const UNLINK_CREATE_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CREATE", "1"),
+                                ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "2"),
+                                ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
+                                ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
+
 type Check = (&'static str, Env, Env, bool);
 
 fn skip_table() -> Vec<Check> {
@@ -552,6 +561,9 @@ fn skip_table() -> Vec<Check> {
          * vectors) */
         ("UNLINK_HIDES_NAME", unv, UNLINK_WW, true),
         ("UNLINKED_BUILD_NOT_CURRENT", unv, UNLINK_WW, true),
+        /* §3.6 (2026-12-04):  the unlink marks the file's every earlier
+         * generation (kept as a vector) */
+        ("UNLINK_MARKS_GENERATIONS", unv, UNLINK_CREATE_WW, true),
         /* D4 (2026-12-04):  a create of a removed name begins a creation
          * (kept as a vector) */
         ("CREATE_OVER_REMOVED_NAME", unv,

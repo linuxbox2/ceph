@@ -128,6 +128,7 @@ void cls_rgw_fsio_chunk_set::dump(ceph::Formatter *f) const
   encode_json("publishing", publishing, f);
   encode_json("drained", drained, f);
   encode_json("shares_tail", shares_tail, f);
+  encode_json("unlinked", unlinked, f);
   encode_json("uncompleted_publish", uncompleted_publish, f);
   encode_json("lineage_tag", lineage_tag, f);
   f->open_array_section("after");
@@ -148,6 +149,7 @@ std::list<cls_rgw_fsio_chunk_set> cls_rgw_fsio_chunk_set::generate_test_instance
   i.publishing = cls_rgw_fsio_publishing::generate_test_instances().front();
   i.drained = true;
   i.shares_tail = true;
+  i.unlinked = true;
   i.after = {cls_rgw_fsio_id{2, 7}, cls_rgw_fsio_id{3, 7}};
   i.uncompleted_publish = "v8";
   i.lineage_tag = "lt10";
@@ -184,7 +186,6 @@ void cls_rgw_fsio_hdr::dump(ceph::Formatter *f) const
   encode_json("rename_hold", rename_hold, f);
   encode_json("created", created, f);
   encode_json("released", released, f);
-  encode_json("unlinked", unlinked, f);
 }
 
 std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
@@ -200,7 +201,6 @@ std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
   i.rename_hold = cls_rgw_fsio_handle{7, 1};
   i.created = true;
   i.released.insert(cls_rgw_fsio_handle{8, 1});
-  i.unlinked = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

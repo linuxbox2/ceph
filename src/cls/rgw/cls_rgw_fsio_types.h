@@ -209,6 +209,9 @@ struct cls_rgw_fsio_chunk_set {
   std::optional<cls_rgw_fsio_publishing> publishing;
   bool drained = false;
   bool shares_tail = false;              // a tail-keeping write retired it (§3.6)
+  /* §3.6, D6 amended:  an NFS unlink retired it:  a session built from it
+   * is deferred, never joinable, and publishes at its close */
+  bool unlinked = false;
   std::set<cls_rgw_fsio_id> after;       // drains only after these have (§3.6)
   /* §2.2, §4.2:  a hand-off left the last writer's publish uncompleted,
    * nobody holding it:  that writer's identity (8j) */
@@ -237,6 +240,7 @@ struct cls_rgw_fsio_chunk_set {
     encode(after, bl);
     encode(uncompleted_publish, bl);
     encode(lineage_tag, bl);
+    encode(unlinked, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -257,6 +261,7 @@ struct cls_rgw_fsio_chunk_set {
     decode(uncompleted_publish, bl);
     if (struct_v >= 2) {
       decode(lineage_tag, bl);
+      decode(unlinked, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -300,11 +305,6 @@ struct cls_rgw_fsio_hdr {
   /* §3.8:  the writers an abandon removed, their generation gone:  each
    * one's close ends its last sequence number */
   std::set<cls_rgw_fsio_handle> released;
-  /* §3.6, D6 amended:  an NFS unlink removed the name;  a session it
-   * leaves publishes at its close but is not the name's view, so a writer
-   * building after it does not make the name current.  Cleared when the
-   * name is made again */
-  bool unlinked = false;
 
   cls_rgw_fsio_id draw() { return cls_rgw_fsio_id{next_counter++, nonce}; }
   cls_rgw_fsio_chunk_set* find(const cls_rgw_fsio_id& id);
@@ -317,7 +317,7 @@ struct cls_rgw_fsio_hdr {
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(nonce, bl);
     encode(next_counter, bl);
     encode(cur_shadow, bl);
@@ -327,11 +327,10 @@ struct cls_rgw_fsio_hdr {
     encode(rename_hold, bl);
     encode(created, bl);
     encode(released, bl);
-    encode(unlinked, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(2, bl);
     decode(nonce, bl);
     decode(next_counter, bl);
     decode(cur_shadow, bl);
@@ -342,9 +341,6 @@ struct cls_rgw_fsio_hdr {
     decode(created, bl);
     if (struct_v >= 2) {
       decode(released, bl);
-    }
-    if (struct_v >= 3) {
-      decode(unlinked, bl);
     }
     DECODE_FINISH(bl);
   }
