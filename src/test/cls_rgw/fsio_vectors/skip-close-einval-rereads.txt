@@ -1,0 +1,42 @@
+# CLOSE_EINVAL_REREADS:  found 2026-12-03 building D6 (the sample
+# tier's sample-fff-2);  this trace from sample-skips walks, seed 5.
+# gw2 is partitioned and presumed dead, its writer closed with its
+# reader binding kept (C8 (b)).  gw3's read open's lazy expiry removes
+# gw2's reader opens, draining S1.10, which no reply names.  gw2's
+# reader close then returns EINVAL;  taking it as a failed release
+# (H1), gw2 keeps its hint but sends nothing, and its kept release
+# succeeds and removes the hint.  S1.10 is left drained with no hint
+# leading the FSIO expirer to it.  With the check, a reader close reads
+# its EINVAL as a lost reply (§3, Z22):  it re-reads the head and sends
+# every drained chunk set before deciding the hint (design §3.4 step 4,
+# §4.3 H1).  Replayed with the check skipped, it reproduces the
+# violation.
+# skip: CLOSE_EINVAL_REREADS
+# replay: walk
+# env: FSIO_MODEL_ROLES=fff FSIO_MODEL_S3_OPS=2
+s3 put
+gw2 open-read
+gc C0
+gw2 open-write
+gw3 open-write
+gw2 resend fsio_join
+gw3 construct C1
+s3 put
+gw1 crash
+gw3 ready S1.13
+gw2 partition
+gw2 close-write C1
+gw3 open-read
+gw3 close-read S1.13
+gw3 write S1.13
+gw2 close-read C1
+gw3 close-write S1.13
+gw2 release-kept S1.13
+expirer grace 2
+gw3 publish-hint
+gw3 resend fsio_leave
+expirer grace 1
+gw3 publish S1.13
+gw3 publish-gc
+gc R1002,C2
+# => FSIO state left at the end:  S1.10 drained (by gw3 open-read)

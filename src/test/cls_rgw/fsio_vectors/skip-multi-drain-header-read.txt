@@ -1,0 +1,30 @@
+# MULTI_DRAIN_HEADER_READ:  found 2026-12-03 building D6 (the sample
+# tier's sample-fff-2);  this trace from sample-skips walks, seed 4.
+# gw2's last close (a writer's fsio_leave) empties two retired chunk
+# sets at once, S1.10 and S1.14, and the reply names only the first;
+# gw2 drains S1.10, then, holding nothing on the head, removes its
+# presence hint.  S1.14 is left drained with no hint leading the FSIO
+# expirer to it.  With the check, the gateway reads the header after the
+# drain the reply named and sends every drained chunk set it shows
+# (design §3.4 step 4).  Replayed with the check skipped, it reproduces
+# the violation.
+# skip: MULTI_DRAIN_HEADER_READ
+# replay: walk
+# env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=2
+gw2 open-write
+gw1 open-write
+s3 put
+gw1 construct C0
+s3 delete-read
+gw2 open-read
+gw1 construct-gc S1.13
+gw1 construct-leave S1.13
+gw2 close-read C1
+gw2 resend fsio_leave
+s3 delete
+gw2 close-write C0
+gw1 open-read
+gc S1.13
+gw2 drain S1.10
+gc R1000,C0
+# => FSIO state left at the end:  S1.14 drained (by gw2 close-write C0)

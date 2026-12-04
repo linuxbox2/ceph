@@ -615,6 +615,9 @@ public:
 	    ao::apply(a, c);
 	  }
 	  ao::apply(a, ao::Join{id, GW, true});
+	  if (sh.created) {
+	    ao::apply(a, ao::Build{id});	// a create's join builds it
+	  }
 	}
       }
       if (data) {

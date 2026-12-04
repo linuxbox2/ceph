@@ -246,6 +246,16 @@ cls_rgw_fsio_chunk_set* current_shadow(cls_rgw_fsio_hdr& hdr)
   return hdr.cur_shadow ? hdr.find(*hdr.cur_shadow) : nullptr;
 }
 
+/* D6 (§1.1):  the current session with data written, NFS's one mutable
+ * view of the object, which an S3 write does not end;  unversioned (the
+ * versioned rules are stage 3's) */
+cls_rgw_fsio_chunk_set* live_session(const cls_rgw_fsio_head& h,
+				     cls_rgw_fsio_hdr& hdr)
+{
+  auto* sh = current_shadow(hdr);
+  return !h.olh && sh && sh->shadow && sh->shadow->data_written ? sh : nullptr;
+}
+
 /* removes or drains what empties (§2.2, §3.4);  the drained ids go to the
  * caller, which sends their GC entries and calls forget() */
 void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
@@ -662,10 +672,11 @@ void move_writers(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& from,
       d.writer_identity = i->second.writer_identity;
       d.joined_seq = i->second.joined_seq;
       i->second.writers = 0;
-      if (cls_rgw_fsio_handle{inc, hd} != caller &&
-	  ho.moved_from != std::optional(from) &&
+      /* the gateway reads what it joined until its next sequenced call:
+       * a writer moved again before then keeps its hold there, which a
+       * move after an abandon to new content (D4) would otherwise drop */
+      if (cls_rgw_fsio_handle{inc, hd} != caller && !ho.moved_from &&
 	  !FSIO_SKIP_CHECK(MOVED_WRITER_READS_JOINED)) {
-	drop_moved(ho);
 	++ho.chunk_sets[from].readers;
 	ho.moved_from = from;
       }
@@ -732,7 +743,9 @@ void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id)
     if (hdr.find(*parent)) {
       back = *parent;
     }
-  } else if (others && current && !hdr.created) {
+  } else if (others && current && !hdr.created && !h.tracking_only()) {
+    /* a removal leaves nothing published:  a session D6 carried past it
+     * and abandoned sends its moved writers nowhere, their opens released */
     back = bind_published(hdr, !is_null(hdr.cur_instance));
   }
   for (auto& [inc, o] : h.opens) {
@@ -781,9 +794,10 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     /* 1. a tracking-only head:  the name is deleted, unless it is being
      * created, which exists from its create:  any open joins it but an
      * exclusive create */
-    if (!h.hdr || !h.hdr->created) {
+    if (!h.hdr || (!h.hdr->created && !live_session(h, *h.hdr))) {
       return -ENOENT;
     }
+    /* a session with data written is the name's content (D6, G9) */
     if (in.writer && in.create == create_mode::EXCLUSIVE) {
       return -EEXIST;
     }
@@ -802,9 +816,10 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     return -EEXIST;
   }
   /* 2. lazy expiry, readers only;  what it empties is removed or
-   * drained (§2.2), a drain left to the FSIO expirer.  A head being
-   * created holds nothing to expire, and before 3. gives it its header
-   * settle() would take it for an empty tracking-only head */
+   * drained (§2.2), a drain the next header read finds (§3.4 step 4).
+   * A head being created holds nothing to expire, and before 3. gives
+   * it its header settle() would take it for an empty tracking-only
+   * head */
   if (!creating) {
     lazy_expire(h, in.expired);
     std::vector<cls_rgw_fsio_id> drained;
@@ -886,6 +901,17 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
       return -CLS_RGW_ERR_FSIO_BUSY;
     }
     bind = sh->id;
+  } else if (auto* ls = !in.writer && !versioned ? live_session(h, hdr)
+						   : nullptr) {
+    /* D4:  a new open joins the one mutable view, the session with data
+     * written;  one not ready yet, after a removal, has nothing else */
+    if (ls->state == state::READY) {
+      bind = ls->id;
+    } else if (h.tracking_only()) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    } else {
+      bind = bind_published(hdr, versioned);
+    }
   } else if (!in.writer) {
     bind = bind_published(hdr, versioned);
   } else if (auto* sh = current_shadow(hdr)) {
@@ -980,9 +1006,13 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
       return -CLS_RGW_ERR_FSIO_BUSY;
     }
     to = e->id;
-  } else if (e->state == state::RETIRED && !e->shares_tail) {
+  } else if (e->state == state::RETIRED && !e->shares_tail &&
+	     (versioned || (!current_shadow(hdr) && h.tracking_only()))) {
     /* a deferred generation's shadow, cloned from the leaf clone by the
-     * gateway (F5);  not the current generation's */
+     * gateway (F5);  not the current generation's.  Unversioned, only
+     * after a removal with no session:  otherwise a writer that has not
+     * written is a reader, and moves to the current generation (D1, D4,
+     * below) */
     if (!e->clone) {
       return -EINVAL;
     }
@@ -992,6 +1022,12 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     auto& sh = *hdr.find(to)->shadow;
     sh.parent = from;
     sh.parent_lineage_tag = tag;
+    /* after a removal with no session, its data written makes it NFS's one
+     * mutable view, a creation under way (D6):  current, built from the
+     * removed content it read */
+    if (!versioned && !h.olh) {
+      hdr.cur_shadow = to;
+    }
     out.clone_from = r;
     out.construct = true;
     move_writers(h, from, to, in.caller);
@@ -1869,8 +1905,10 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   if (!keeps) {
     end_tail_sharing(hdr);
   }
-  if (!FSIO_SKIP_CHECK(CUR_SHADOW_SUPERSEDE)) {
-    hdr.cur_shadow.reset();        // a new generation
+  /* a new generation;  a session with data written carries into it, NFS's
+   * one mutable view, and publishes over this write (D6, §3.6) */
+  if (!FSIO_SKIP_CHECK(CUR_SHADOW_SUPERSEDE) && !live_session(h, hdr)) {
+    hdr.cur_shadow.reset();
   }
   out.keep_tail = kept;
   if (in.mode == replace_mode::DELETE && !h.holds_opens() && hdr.empty()) {

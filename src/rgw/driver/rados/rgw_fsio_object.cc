@@ -2479,11 +2479,26 @@ int RadosFSIOObject::collect_shadow(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::drain(const DoutPrefixProvider* dpp, cls_rgw_fsio_id id)
 {
   Timed timed{*this, Phase::cleanup};	// plan 9g
+  std::optional<cls_rgw_fsio_id> next = id;
   for (;;) {
     cls_rgw_fsio_hdr hdr;
     if (int r = read_header(dpp, &hdr); r < 0) {
-      return r;
+      return !next && (r == -ENOENT || r == -ENODATA) ? 0 : r;
     }
+    /* §3.4:  the reply named one drain;  a call's lazy expiry may have
+     * drained more, which the header shows */
+    if (!next) {
+      for (const auto& c : hdr.chunk_sets) {
+	if (c.drained) {
+	  next = c.id;
+	  break;
+	}
+      }
+      if (!next) {
+	return 0;
+      }
+    }
+    id = *next;
     const cls_rgw_fsio_chunk_set* e = nullptr;
     for (const auto& c : hdr.chunk_sets) {
       if (c.id == id) {
@@ -2511,10 +2526,7 @@ int RadosFSIOObject::drain(const DoutPrefixProvider* dpp, cls_rgw_fsio_id id)
 		    id.to_str(), head_oid, cpp_strerror(-r));
       return r;
     }
-    if (!ret.drained) {
-      return 0;
-    }
-    id = *ret.drained;		// §3.6:  a shared tail's holder, drained now
+    next = ret.drained;		// §3.6:  a shared tail's holder, drained now
   }
 }
 
@@ -2643,7 +2655,8 @@ int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
     if (read_header(dpp, &hdr) == 0) {
       for (const auto& c : hdr.chunk_sets) {
 	if (c.drained) {
-	  drain(dpp, c.id);
+	  drain(dpp, c.id);	// and every other the header shows
+	  break;
 	}
       }
     }

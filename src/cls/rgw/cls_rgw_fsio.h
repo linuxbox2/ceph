@@ -99,6 +99,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   C1_PUBLISH_COMPARES_TAGS,            // fsio_replace_head's publish, §3.5
   OLH_BEGUN_ON_TRACKING_ONLY,          // RGW's OLH on a created head, §3.1 (model)
   REBIND_TO_OWN_BINDING,               // fsio_rebind, round 26
+  MULTI_DRAIN_HEADER_READ,             // the gateway's drain, §3.4 (model)
+  CLOSE_EINVAL_REREADS,                // the gateway's reader close, §3.4 (model)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

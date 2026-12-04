@@ -134,6 +134,20 @@ cls_rgw_fsio_id join_writer_constructs(cls_rgw_fsio_head& h, const cls_rgw_fsio_
   return out.bound;
 }
 
+/* an S3 DELETE, the head left tracking-only as the op leaves it */
+int remove(cls_rgw_fsio_head& h, uint64_t r = 3000)
+{
+  fsio::replace_in in;
+  in.mode = fsio::replace_mode::DELETE;
+  in.r = cls_rgw_fsio_id{r, 0};
+  in.expected_id_tag = h.id_tag;
+  fsio::replace_out out;
+  cls_rgw_fsio_effects fx;
+  const int rc = fsio::replace_head(h, in, out, fx);
+  h.id_tag.clear();
+  return rc;
+}
+
 int supersede(cls_rgw_fsio_head& h, uint64_t r = 2000)
 {
   fsio::replace_in in;
@@ -861,18 +875,74 @@ TEST(cls_rgw_fsio, W1_shadow_carries_its_pseudo_manifest)
 }
 
 /* cur_shadow:  after an S3 PUT, a new writer joins new content, not the
- * superseded shadow (design §2.2) */
+ * superseded shadow, when it has no data written -- a creation not yet
+ * written (design §2.2;  D6 keeps one with data written, below) */
 void cur_shadow_supersede_starts_a_generation()
 {
-  auto h = head("C0");
-  auto s1 = construct(h, GW1);           // GW1 still writing
-  ASSERT_EQ(0, supersede(h));
+  cls_rgw_fsio_head h;
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW1, fsio::create_mode::UNCHECKED, out, fx));
+  const auto s1 = out.bound;
+  ASSERT_EQ(0, fsio::ready(h, GW1, s1, {{0, 0}}));
+  ASSERT_EQ(0, supersede(h));            // an S3 PUT makes the name
+  h.id_tag = "t1";
+  h.manifest.append("M1");
   EXPECT_NE(s1, join_writer_constructs(h, GW2));
 }
 
 TEST(cls_rgw_fsio, cur_shadow_supersede_starts_a_generation)
 {
   cur_shadow_supersede_starts_a_generation();
+}
+
+/* D6:  an S3 PUT does not end a session with data written, NFS's one
+ * mutable view:  it stays current, and a new writer and a new reader join
+ * it */
+TEST(cls_rgw_fsio, D6_supersede_keeps_a_live_session)
+{
+  auto h = head("C0");
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, supersede(h));
+  h.id_tag = "t1";
+  ASSERT_EQ(std::optional(s1), h.hdr->cur_shadow);
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, w,
+				  fx));
+  EXPECT_EQ(s1, w.bound);
+  EXPECT_FALSE(w.construct);
+  fsio::join_out r;
+  ASSERT_EQ(0, fsio::join(h, {GW3, next_seq(), false, 1, 10, {}}, r, fx));
+  EXPECT_EQ(s1, r.bound) << "a new open joins the session (D4)";
+}
+
+/* D6, G9:  nor does a DELETE:  the session is the removed name's content,
+ * a creation under way:  opens join it, an exclusive create fails */
+TEST(cls_rgw_fsio, D6_delete_keeps_a_live_session)
+{
+  auto h = head("C0");
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, remove(h));
+  ASSERT_TRUE(h.tracking_only());
+  ASSERT_EQ(std::optional(s1), h.hdr->cur_shadow);
+  fsio::join_out r;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10, {}}, r, fx));
+  EXPECT_EQ(s1, r.bound);
+  fsio::join_out x;
+  EXPECT_EQ(-EEXIST, create_join(h, GW3, fsio::create_mode::EXCLUSIVE, x, fx));
+  fsio::join_out w;
+  ASSERT_EQ(0, create_join(h, GW3, fsio::create_mode::UNCHECKED, w, fx));
+  EXPECT_EQ(s1, w.bound);
+  /* with no session, the removed name has nothing to join */
+  auto g = head("C0");
+  const auto p = join_reader(g, GW1);
+  ASSERT_EQ(0, remove(g));
+  fsio::join_out n;
+  EXPECT_EQ(-ENOENT, fsio::join(g, {GW2, next_seq(), false, 1, 10, {}}, n,
+				fx));
+  (void)p;
 }
 
 /* cur_shadow:  after a publish, the next writer constructs from the
@@ -2278,6 +2348,7 @@ TEST(cls_rgw_fsio_rebind, from_retired_drains)
 void rebind_to_own_binding()
 {
   auto h = head("C0");
+  h.olh = true;		// versioned:  a deferred own shadow (D6 is stage 3's there)
   auto s1 = construct(h, GW1);
   ASSERT_EQ(0, supersede(h));           // an S3 PUT:  s1 deferred
   ASSERT_NE(h.hdr->cur_shadow, std::optional<cls_rgw_fsio_id>{s1});
@@ -2407,11 +2478,19 @@ TEST(cls_rgw_fsio_join_reply, carries_what_the_gateway_needs)
   ASSERT_TRUE(w2.last_run);
   EXPECT_EQ((cls_rgw_fsio_run{8, 9}), *w2.last_run);
 
+  /* D4:  a reader joins the session with data written, its hints */
   fsio::join_out r;
   ASSERT_EQ(0, fsio::join(h, {GW3, next_seq(), false, 1, 10, {}}, r, fx));
-  EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, r.state);
-  EXPECT_FALSE(r.last_run);                        // no shadow record
-  EXPECT_EQ(0u, r.size_hint);
+  EXPECT_EQ(w1.bound, r.bound);
+  EXPECT_EQ(cls_rgw_fsio_cs_state::READY, r.state);
+  EXPECT_EQ(300u, r.size_hint);
+  /* a reader with no session:  the published chunk set, no shadow record */
+  auto g = head("C0");
+  fsio::join_out p;
+  ASSERT_EQ(0, fsio::join(g, {GW3, next_seq(), false, 1, 10, {}}, p, fx));
+  EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, p.state);
+  EXPECT_FALSE(p.last_run);
+  EXPECT_EQ(0u, p.size_hint);
 }
 
 /* §3.1 step 4:  a reader joining with the instance a publish in flight
@@ -2740,23 +2819,23 @@ TEST(cls_rgw_fsio_construct, S1a_moves_every_writer)
  * drain while it is being built */
 TEST(cls_rgw_fsio_construct, deferred_generation)
 {
+  /* after a removal with no session (D6:  current, a creation under way) */
   auto h = head("C0");
   h.lineage_tag = "L0";
   const auto p = join_writer(h, GW1);
   join_writer(h, GW2);
-  ASSERT_EQ(0, supersede(h, 2000));           // an S3 PUT
+  ASSERT_EQ(0, remove(h, 2000));             // an S3 DELETE
   const auto* rp = h.hdr->find(p);
   ASSERT_EQ(state::RETIRED, rp->state);
   EXPECT_EQ(std::optional<std::string>("L0"), rp->lineage_tag);
   EXPECT_FALSE(h.lineage_tag);
-  h.lineage_tag = "L1";                      // the PUT's
   fsio::construct_out out;
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, construct_call(h, GW1, p, out, fx));
   EXPECT_TRUE(out.construct);
   EXPECT_EQ(std::optional(cls_rgw_fsio_id{2000, 0}), out.clone_from);
   EXPECT_TRUE(fx.clones.empty());            // the gateway clones (F5)
-  EXPECT_FALSE(h.hdr->cur_shadow);
+  EXPECT_EQ(std::optional(out.bound), h.hdr->cur_shadow);
   const auto& sh = *h.hdr->find(out.bound)->shadow;
   EXPECT_EQ(std::optional(p), sh.parent);
   EXPECT_EQ(std::optional<std::string>("L0"), sh.parent_lineage_tag);
@@ -2884,6 +2963,29 @@ TEST(cls_rgw_fsio_construct, moved_count_goes_with_the_writer_open)
   EXPECT_TRUE(h.hdr->find(p)->drained);
 }
 
+/* D1, D4:  after an S3 PUT, a writer that has not written moves to the
+ * new content:  its construction is the current generation's, built from
+ * the head, every writer moved */
+TEST(cls_rgw_fsio_construct, after_a_supersede_moves_to_the_current_generation)
+{
+  auto h = head("C0");
+  h.lineage_tag = "L0";
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  ASSERT_EQ(0, supersede(h, 2000));
+  h.id_tag = "t1";
+  h.lineage_tag = "L1";                      // the PUT's
+  fsio::construct_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, out, fx));
+  EXPECT_TRUE(out.construct);
+  EXPECT_FALSE(out.clone_from);
+  EXPECT_EQ(std::optional(out.bound), h.hdr->cur_shadow);
+  EXPECT_EQ(std::optional<std::string>("L1"),
+	    h.hdr->find(out.bound)->shadow->parent_lineage_tag);
+  EXPECT_EQ(2u, h.bound(out.bound).writers);
+}
+
 /* §3.8 (b):  the constructor's death abandons the shadow, whatever moved
  * writers are bound;  they go back to the published chunk set while the
  * shadow is current, and construct afresh */
@@ -2909,10 +3011,13 @@ TEST(cls_rgw_fsio_construct, abandon_sends_moved_writers_back)
 }
 
 /* §3.8 (b):  after a supersede the generation is gone:  the moved writers'
- * opens are removed, and their next construct fails */
+ * opens are removed, and their next construct fails -- versioned (D6 is
+ * stage 3's there);  unversioned, the session carried and abandoned, they
+ * go to the current content (below) */
 TEST(cls_rgw_fsio_construct, abandon_after_a_supersede_removes_moved_writers)
 {
   auto h = head("C0");
+  h.olh = true;
   const auto p = join_writer(h, GW1);
   join_writer(h, GW2);
   fsio::construct_out co;
@@ -2930,6 +3035,30 @@ TEST(cls_rgw_fsio_construct, abandon_after_a_supersede_removes_moved_writers)
   EXPECT_TRUE(!h.hdr || h.hdr->released.empty());
 }
 
+/* D6, D4:  a session carried past an S3 PUT and abandoned (its constructor
+ * died before it was ready):  the moved writers, who never wrote, go to the
+ * current content and construct there */
+TEST(cls_rgw_fsio_construct, abandon_of_a_carried_session_sends_writers_on)
+{
+  auto h = head("C0");
+  const auto p = join_writer(h, GW1);
+  join_writer(h, GW2);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  ASSERT_EQ(0, supersede(h, 2000));
+  h.id_tag = "t1";
+  ASSERT_EQ(std::optional(co.bound), h.hdr->cur_shadow);
+  fsio::expire_out eo;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, co.bound, eo, fx));
+  EXPECT_FALSE(h.hdr->cur_shadow);
+  EXPECT_TRUE(h.hdr->released.empty());
+  fsio::construct_out again;
+  ASSERT_EQ(0, construct_call(h, GW2, p, again, fx));
+  EXPECT_TRUE(again.construct);
+  EXPECT_NE(co.bound, again.bound);
+}
+
 /* §3.8:  a released writer presumed dead sends no close:  its released
  * entry goes at the abandon that expires it, or with its last sequence
  * numbers when it dies later */
@@ -2937,6 +3066,7 @@ TEST(cls_rgw_fsio_construct, dead_released_writer_is_forgotten)
 {
   for (const bool dead_at_abandon : {true, false}) {
     auto h = head("C0");
+    h.olh = true;		// versioned:  D6 is stage 3's there
     const auto p = join_writer(h, GW1);
     join_writer(h, GW2);
     fsio::construct_out co;
@@ -2956,6 +3086,7 @@ TEST(cls_rgw_fsio_construct, dead_released_writer_is_forgotten)
   /* its record already gone (the model's sample-fff-2):  dropping its
    * sequence numbers still forgets it, and the empty header goes */
   auto h = head("C0");
+  h.olh = true;
   const auto p = join_writer(h, GW1);
   join_writer(h, GW2);
   fsio::construct_out co;
@@ -3198,14 +3329,13 @@ TEST(cls_rgw_fsio, construct_sets_the_parent_from_what_it_builds)
     fsio::join_out jo;
     cls_rgw_fsio_effects fx;
     ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jo, fx));
-    ASSERT_EQ(0, supersede(h));		// an S3 PUT, before the first write
-    h.id_tag = "t1";
-    h.lineage_tag = "l1";
-    h.attrs.identity = cls_rgw_fsio_identity{2, 2, 0100600};
+    ASSERT_EQ(0, remove(h));		// an S3 DELETE, before the first write
     ASSERT_TRUE(h.replaced.count("l0")) << "the bound writer's parent kept";
     fsio::construct_out co;
     ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), jo.bound, {}}, co, fx));
-    ASSERT_TRUE(co.clone_from) << "a deferred shadow";
+    ASSERT_TRUE(co.clone_from) << "built from the removed content it read";
+    EXPECT_EQ(std::optional(co.bound), h.hdr->cur_shadow)
+      << "its data written makes it the one view (D6)";
     EXPECT_EQ(std::optional<std::string>("l0"),
 	      h.hdr->find(co.bound)->shadow->parent_lineage_tag);
     ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
@@ -3213,6 +3343,30 @@ TEST(cls_rgw_fsio, construct_sets_the_parent_from_what_it_builds)
     ASSERT_EQ(0, publish(h, GW1, co.bound));
     EXPECT_EQ((cls_rgw_fsio_identity{1, 1, 0100644}), h.attrs.identity)
       << "the replaced content's";
+  }
+  {
+    /* D1, D4:  an S3 PUT before the first write:  a writer that has not
+     * written is a reader, and moves to the new content, built from it */
+    auto h = head("C0");
+    h.attrs.identity = cls_rgw_fsio_identity{1, 1, 0100644};
+    fsio::join_out jo;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jo, fx));
+    ASSERT_EQ(0, supersede(h));
+    h.id_tag = "t1";
+    h.lineage_tag = "l1";
+    h.attrs.identity = cls_rgw_fsio_identity{2, 2, 0100600};
+    fsio::construct_out co;
+    ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), jo.bound, {}}, co, fx));
+    EXPECT_FALSE(co.clone_from) << "built from the head";
+    EXPECT_EQ(std::optional(co.bound), h.hdr->cur_shadow);
+    EXPECT_EQ(std::optional<std::string>("l1"),
+	      h.hdr->find(co.bound)->shadow->parent_lineage_tag);
+    ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+    leave_writer(h, GW1, co.bound);
+    ASSERT_EQ(0, publish(h, GW1, co.bound));
+    EXPECT_EQ((cls_rgw_fsio_identity{2, 2, 0100600}), h.attrs.identity)
+      << "the content it was built from:  unreplaced";
   }
   {
     auto h = head("C0");

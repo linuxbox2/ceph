@@ -1,0 +1,18 @@
+# CUR_SHADOW_SUPERSEDE:  a supersede (an S3 PUT) starts a new generation
+# and clears cur_shadow, so a later write open builds on the new
+# content, not on the superseded shadow.  Since D6 (2026-12-03) a
+# session with data written carries over the PUT instead, NFS's one
+# mutable view, and a plain write's shadow is built at its first data
+# write, so it always has data written;  the check now guards a
+# creation's shadow, built at its join, with nothing written yet.
+# gw1 creates and readies S1.10 with no data;  an S3 PUT makes C1;
+# gw2's new write open must not join S1.10.  Replayed with the check
+# skipped, it reproduces the violation (found 2026-12-04, when the ww
+# search without creation no longer reached it).
+# skip: CUR_SHADOW_SUPERSEDE
+# env: FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_CREATE=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw1 open-write
+gw1 ready S1.10
+s3 put
+gw2 open-write
+# => gw2's new write open joins S1.10, built on , but the head is C1

@@ -103,6 +103,18 @@ void first_change(Attrs& head, const std::optional<Time>& head_time)
   }
 }
 
+/* D1, D4:  a session's build:  with an object, an unbuilt session moves
+ * to it and builds from it, no longer replaced;  removed, it builds from
+ * what it holds */
+void build(State& s, Session& se)
+{
+  if (!se.built && s.exists) {
+    se.replaced = false;
+    se.view = Attrs{};
+  }
+  se.built = true;
+}
+
 } // anonymous namespace
 
 void apply(State& s, const Event& e, Published* published)
@@ -113,6 +125,7 @@ void apply(State& s, const Event& e, Published* published)
     }
   } else if (const auto* w = std::get_if<DataWrite>(&e)) {
     auto& se = s.sessions[w->session];
+    build(s, se);
     if (w->reported) {
       se.last_write = w->now;
     }
@@ -264,6 +277,8 @@ void apply(State& s, const Event& e, Published* published)
     }
   } else if (const auto* d = std::get_if<Discard>(&e)) {
     s.sessions.erase(d->session);
+  } else if (const auto* b = std::get_if<Build>(&e)) {
+    build(s, s.sessions[b->session]);
   }
 }
 

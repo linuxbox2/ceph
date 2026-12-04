@@ -7,6 +7,10 @@
 # nothing, so a resent one applied again only rebinds the zombie, which
 # expiry removes again;  two 20M-state searches found no violation.
 # Kept as a regression, expected clean with the check.
+# (2026-12-03:  cut after the fenced finalize, the search going on from
+# there:  with gw2 bound to S1.12 from its open the steps after it differ.)
+# (2026-12-03, D4:  a read open during a session with data written binds
+# it at its join, so `gw2 follow S1.12` is dropped:  the open-read binds S1.12.)
 # (2026-12-01, the join/construct split:  adapted from the committed
 # trace;  gw1 construct C0 added before step 2;  S1.10 renamed S1.12 from step 3;  S1.13 renamed S1.14 from step 9;  step 13 resends fsio_construct, not fsio_join.)
 gw1 open-write
@@ -14,13 +18,5 @@ gw1 construct C0
 gw1 ready S1.12
 gw1 partition
 gw2 open-read
-gw2 follow S1.12
 expirer decide-finalize S1.12
 expirer fenced-finalize S1.12
-expirer reclone S1.14
-expirer publish S1.14
-gw2 close-read S1.12
-expirer expire
-gw1 resend fsio_construct
-gw2 drain S1.12
-# => (clean;  was, with the check skipped:  drain: manifest for S1.10 is S1.13, chunks named from C0)

@@ -441,7 +441,12 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SHORTEST", "0")], true),
         ("W1_SHADOW_STORES_PSEUDO_MANIFEST", unv, none, true),
-        ("CUR_SHADOW_SUPERSEDE", unv, &[("FSIO_MODEL_ROLES", "ww")], true),
+        /* since D6 a creation's shadow with nothing written (kept as a
+         * vector) */
+        ("CUR_SHADOW_SUPERSEDE", unv,
+         &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CREATE", "1"),
+           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
         ("CUR_SHADOW_PUBLISH", unv, none, true),
         ("CUR_SHADOW_ABANDON", unv, none, true),
         ("W7_LEAVE_RETURNS_VERSION_READ", null, NARROW_W_R, true),
@@ -498,11 +503,17 @@ fn skip_table() -> Vec<Check> {
         ("W10_RELEASE_ABORTS_CLAIM_FIRST", ver, none, true),
         ("W15_CONSTRUCTOR_MAY_ABANDON", unv, none, true),
         /* round 26:  a writing gateway's reader follows its own shadow,
-         * deferred by an S3 PUT (kept as a vector) */
-        ("REBIND_TO_OWN_BINDING", unv,
-         &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_RESENDS", "0"),
+         * deferred by an S3 PUT -- versioned since D6 (2026-12-03), which
+         * keeps an unversioned session with data written current */
+        ("REBIND_TO_OWN_BINDING", ver,
+         &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_RESENDS", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
+        /* §3.4 step 4 (2026-12-03):  the drains no reply names, sent from
+         * the header;  walks catch them, the search within its cap does
+         * not (kept as vectors) */
+        ("MULTI_DRAIN_HEADER_READ", unv, &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2")], true),
+        ("CLOSE_EINVAL_REREADS", unv, &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")], true),
                 /* C8 (b):  a writer closing while its session continues */
         ("LEAVE_KEEPS_CLOSING_WRITER", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
         ("PUBLISH_DROPS_KEPT_READERS", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
@@ -536,7 +547,9 @@ fn skip_table() -> Vec<Check> {
         ("OLH_BEGUN_ON_TRACKING_ONLY", ver,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CREATE", "1"),
            ("FSIO_MODEL_VSTART", "none"), ("FSIO_MODEL_RESENDS", "0")], true),
-        ("FORGET_REPORTS_DRAIN_BY_STATE", unv,
+        /* shows only with the gateway's header read after a drain skipped
+         * too (2026-12-04, §3.4 step 4;  kept as a vector) */
+        ("FORGET_REPORTS_DRAIN_BY_STATE,MULTI_DRAIN_HEADER_READ", unv,
          &[("FSIO_MODEL_ROLES", "w+r"), ("FSIO_MODEL_KEEP_TAIL", "1"),
            ("FSIO_MODEL_DUP", "fsio_forget")], true),
         /* §3, Z22:  a lost reply's resend dropping a hint a takeover

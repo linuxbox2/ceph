@@ -176,9 +176,13 @@ struct Publish { SessionId session;  std::string publisher;  Time now = 0; };
 /* a write session ended with nothing published */
 struct Discard { SessionId session; };
 
+/* a session's shadow built:  the construct at its first data write (a
+ * DataWrite implies it), or a creation's join */
+struct Build { SessionId session; };
+
 using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
 			   S3Tagging, S3PutAcl, SwiftPost, S3Delete, Rewrite,
-			   Publish, Discard, Removed>;
+			   Publish, Discard, Removed, Build>;
 using Log = std::vector<Event>;
 
 /* --- the fold --- */
@@ -186,11 +190,16 @@ using Log = std::vector<Event>;
 /* an open write session as the oracle follows it:  replaced once some
  * event gave the key content of another lineage, sticky;  then `view`,
  * the head's attributes just before that event with every rgw_file
- * change since applied in order */
+ * change since applied in order.  Until its shadow is built (`built`:  the
+ * construct at its first data write, or a creation's join) a session moves
+ * to the current content at its build when there is an object then, and
+ * is no longer replaced (D1, D4, 2026-12-03);  with none (removed) it
+ * builds from what it holds, replaced */
 struct Session {
   bool replaced = false;
   Attrs view;
   bool unpriv_written = false;
+  bool built = false;
   std::optional<Time> last_write;	// its last data write's
   bool operator==(const Session&) const = default;
 };

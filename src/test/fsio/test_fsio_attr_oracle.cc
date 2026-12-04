@@ -182,6 +182,7 @@ TEST(FSIOAttrOracle, ReplacedTakesTheParentAndChanges)
 TEST(FSIOAttrOracle, ReplacedExpiryIsTheParents)
 {
   auto log = begin();
+  log.push_back(DataWrite{1, 1, true, 20});
   log.push_back(SwiftPost{{{"color", "red"}}, {}, Time{5000}});
   Attrs d = obj(2000, 2000, 0600, "t-dave", "dave");
   d.delete_at = 9000;
@@ -205,6 +206,7 @@ TEST(FSIOAttrOracle, DeleteCountsAsReplaced)
 TEST(FSIOAttrOracle, ReplacedIsSticky)
 {
   auto log = begin();
+  log.push_back(DataWrite{1, 1, true, 20});
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(S3Copy{true, false, false, "dave", {}, {}, 35});
   auto p = publish_last(log);
@@ -335,12 +337,37 @@ TEST(FSIOAttrOracle, SelfCopyKeepsTheLineage)
 TEST(FSIOAttrOracle, AnotherPublishReplaces)
 {
   auto log = begin();
+  log.push_back(DataWrite{1, 1, true, 15});
   log.push_back(Join{2, 2, true});
   log.push_back(DataWrite{2, 2, true, 20});
   log.push_back(Publish{2, "alice", 30});
   log.push_back(DataWrite{1, 1, true, 40});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
+}
+
+/* D1, D4:  a session with no data written when new content replaces its
+ * parent is rebased:  it moves to that content and builds from it, so its
+ * publish is unreplaced, the new content's attributes */
+TEST(FSIOAttrOracle, UnwrittenSessionIsRebased)
+{
+  auto log = begin();
+  log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
+  log.push_back(DataWrite{1, 1, true, 40});
+  auto p = publish_last(log, "dave");
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(2000u, p.attrs.identity.uid) << "the new content's owner";
+}
+
+/* after a removal it builds from the removed content:  replaced */
+TEST(FSIOAttrOracle, UnwrittenSessionAfterARemovalIsReplaced)
+{
+  auto log = begin();
+  log.push_back(S3Delete{30});
+  log.push_back(DataWrite{1, 1, true, 40});
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(1000u, p.attrs.identity.uid) << "the removed content's owner";
 }
 
 /* --- the times GETATTR shows (§4.6 Times) --- */

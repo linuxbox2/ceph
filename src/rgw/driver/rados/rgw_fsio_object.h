@@ -313,7 +313,8 @@ private:
 		 bool shadow, uint64_t off, uint64_t len,
 		 ceph::buffer::list* bl);
   /* §3.4 steps 2-3:  a drained chunk set's GC entry, then fsio_forget,
-   * and the same for any holder that hands back */
+   * and the same for any holder that hands back, then for every other
+   * drained chunk set the header shows */
   int drain(const DoutPrefixProvider* dpp, cls_rgw_fsio_id id);
   /* §2.5:  a drained instance count's deferred contents, then
    * fsio_ocnt_forget, any failure of which counts as done */

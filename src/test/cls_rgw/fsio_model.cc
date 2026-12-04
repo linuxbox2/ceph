@@ -355,6 +355,8 @@ struct Gw {
   uint64_t seq = 0;              // its sequenced calls' sequence (Z22)
   std::optional<Resend> resend;  // its latest sequenced call
   uint8_t resent = 0;            // resends made
+  std::vector<fid_t> owe_drains; // drains it owes (§3.4)
+  uint8_t owe_reread = 0;        // the header read after a drain (§3.4)
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(inc, bl); encode(handle, bl); encode(alive, bl);
@@ -381,6 +383,7 @@ struct Gw {
     encode(released, bl); encode(pub_retry, bl);
     encode(pub_began_suspended, bl);
     encode(resent, bl);            // seq:  equal to its records' last_seq
+    encode(owe_drains, bl); encode(owe_reread, bl);
     encode(resend.has_value(), bl);
     if (resend) {
       resend->encode(bl);
@@ -1153,6 +1156,19 @@ int m_rewrite_version(const std::string& inst, cls_rgw_fsio_instance_head& ih,
  * nothing, so its number can be used again.  So a handle record's
  * last_seq always equals the handle's counter, and the state key leaves
  * both out (World::key) */
+std::set<fid_t> drained_ids(const cls_rgw_fsio_head& h)
+{
+  std::set<fid_t> d;
+  if (h.hdr) {
+    for (const auto& e : h.hdr->chunk_sets) {
+      if (e.drained) {
+	d.insert(e.id);
+      }
+    }
+  }
+  return d;
+}
+
 int counted_join(cls_rgw_fsio_head& h, Gw& g, fsio::join_in& in,
 		 fsio::join_out& out, cls_rgw_fsio_effects& fx)
 {
@@ -1178,6 +1194,9 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
   const auto seq = g.seq + 1;
   int r = m_leave(h, hd(g), seq, cs, writer, expired, out, fx, intent,
 		  handoff, discard, report, kept);
+  if (r == 0 && out.drained && !FSIO_SKIP_CHECK(MULTI_DRAIN_HEADER_READ)) {
+    g.owe_reread = 1;		// §3.4:  after the reply's drain, the header
+  }
   g.resend.reset();
   /* §3.4:  a stale report applied nothing, and took no sequence number */
   if (r == 0 && out.stale) {
@@ -1232,6 +1251,9 @@ int counted_construct(cls_rgw_fsio_head& h, Gw& g, fsio::construct_in& in,
 {
   in.seq = g.seq + 1;
   int r = m_construct(h, in, out, fx);
+  if (r == 0 && out.drained && !FSIO_SKIP_CHECK(MULTI_DRAIN_HEADER_READ)) {
+    g.owe_reread = 1;		// §3.4:  after the reply's drain, the header
+  }
   g.resend.reset();
   if (r == 0) {
     g.seq = in.seq;
@@ -1311,6 +1333,9 @@ struct World {
   std::map<fid_t, oa::SessionId> osession;
   oa::SessionId next_osession = 1;
   oa::Time clock = 0;
+  /* ghost:  drained chunk set -> the action that set its drained, which
+   * a leak's message names */
+  std::map<fid_t, std::string> drain_origin;
 
   /* a gateway passes a fresh nonce with every fsio_join, used only if
    * the call creates the header (§2.2, §3.1):  the next one is available, and taken
@@ -1379,9 +1404,11 @@ struct World {
 	encode(id, bl); encode(se.replaced, bl);
 	encode(fsio_attr::to_core(se.view), bl);
 	encode(se.unpriv_written, bl); encode(se.last_write, bl);
+	encode(se.built, bl);
       }
       encode(osession, bl); encode(next_osession, bl); encode(clock, bl);
     }
+    encode(drain_origin, bl);
     return bl.to_str();
   }
 
@@ -1430,7 +1457,8 @@ bool holds_head(const Gw& g)
     return !g.opens.empty();
   }
   /* §4.1, C8 (b):  and a closed writer's kept reader count */
-  return !g.opens.empty() || g.step != NONE || g.kept;
+  return !g.opens.empty() || g.step != NONE || g.kept ||
+    !g.owe_drains.empty() || g.owe_reread;
 }
 
 /* the dead incarnations whose hints lead the expirer to the head:  any on
@@ -1538,6 +1566,21 @@ void note_tags(World& w)
 {
   if (cfg.tags && w.head_real()) {
     w.content_tags[w.head_tok()] = tok(w.head.tags);
+  }
+}
+
+/* which action drained each chunk set */
+void note_drains(World& w, const std::set<fid_t>& before,
+		 const std::string& action)
+{
+  const auto now = drained_ids(w.head);
+  std::erase_if(w.drain_origin, [&](const auto& kv) {
+    return !now.count(kv.first);
+  });
+  for (const auto& id : now) {
+    if (!before.count(id)) {
+      w.drain_origin[id] = action;
+    }
   }
 }
 
@@ -1724,6 +1767,14 @@ void attr_abandon(World& w, const cls_rgw_fsio_head& before, const fid_t& s)
   }
   if (back && !w.osession.count(*back)) {
     attr_finalize(w, s, *back);
+  }
+  /* the moved writers never wrote:  unbuilt again, their next construct
+   * moves them to the current content, as the core's does (D4) */
+  if (back) {
+    if (auto si = w.oattrs.sessions.find(osid(w, *back));
+	si != w.oattrs.sessions.end()) {
+      si->second.built = false;
+    }
   }
 }
 
@@ -1913,6 +1964,13 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	if (from != out.bound) {
 	  attr_construct(w, save, from, out.bound);	// the session moves with it
 	}
+	/* §4.1:  the construct builds the session's shadow:  it moves to the
+	 * current content, or builds from what it holds (D1, D4) */
+	if (cfg.attrs) {
+	  if (const auto sid = osid(w, out.bound); w.oattrs.sessions.count(sid)) {
+	    oa::apply(w.oattrs, oa::Build{sid});
+	  }
+	}
 	o.cs = out.bound;
 	o.storage = s;
 	if (out.construct && cfg.tags) {
@@ -2093,6 +2151,19 @@ std::optional<std::string> lose_join(Gw& g, const fsio::join_in& in)
 
 std::string entry_tail(const World& w, const cls_rgw_fsio_chunk_set& e);
 
+/* D4, D6:  what a new read open joins while there is one:  the current
+ * session with data written, ready -- NFS's one mutable view;  unversioned
+ * (the versioned rules are stage 3's) */
+const cls_rgw_fsio_chunk_set* live_view(const cls_rgw_fsio_head& h)
+{
+  if (!h.hdr || h.olh || !h.hdr->cur_shadow) {
+    return nullptr;
+  }
+  const auto* sh = h.hdr->find(*h.hdr->cur_shadow);
+  return sh && sh->shadow && sh->shadow->data_written &&
+    sh->state == state::READY ? sh : nullptr;
+}
+
 /* §3.5 item 4, 8h:  a refused close's discard leave retired its shadow:
  * its acknowledged writes, every writer's, are the administrator's to
  * lose, as a revoked S3 PUT's are */
@@ -2104,6 +2175,58 @@ void discarded(World& w, const fid_t& cs)
   }
 }
 
+/* §3.4:  a reader close's EINVAL read as a lost reply's (§3, Z22), as
+ * RadosFSIOObject::close() does:  every drained chunk set the header
+ * shows is sent, then presence_hints() decides the hint */
+void reread_after_einval(World& w, Gw& g)
+{
+  for (const auto& id : drained_ids(w.head)) {
+    if (std::find(g.owe_drains.begin(), g.owe_drains.end(), id) ==
+	g.owe_drains.end()) {
+      g.owe_drains.push_back(id);
+    }
+  }
+  g.lost_check = 1;
+}
+
+/* §3.4:  the drains a gateway owes, sent before its next call, as the
+ * gateway sends them before it returns */
+bool owed_drain_actions(const Gw& g, size_t gi, std::vector<Action>& acts)
+{
+  if (g.step != NONE || (g.owe_drains.empty() && !g.owe_reread)) {
+    return false;
+  }
+  if (g.owe_drains.empty()) {
+    /* after a drain, the header read:  every drained chunk set */
+    acts.push_back({fmt::format("gw{} reread-drains", glabel(g)),
+	[gi](World& w) -> std::optional<std::string> {
+	  auto& g = w.gws[gi];
+	  g.owe_reread = 0;
+	  for (const auto& id : drained_ids(w.head)) {
+	    g.owe_drains.push_back(id);
+	  }
+	  return std::nullopt;
+	}});
+    fail_actions(g, gi, acts);
+    return true;
+  }
+  acts.push_back({fmt::format("gw{} drain-owed {}", glabel(g),
+			      sname(g.owe_drains.front())),
+      [gi](World& w) -> std::optional<std::string> {
+	auto& g = w.gws[gi];
+	const auto id = g.owe_drains.front();
+	g.owe_drains.erase(g.owe_drains.begin());
+	const auto* e = w.head.hdr ? w.head.hdr->find(id) : nullptr;
+	if (e && e->drained) {	// another may have sent it meanwhile
+	  g.step = DRAIN_SEND;
+	  g.step_cs = id;
+	}
+	return std::nullopt;
+      }});
+  fail_actions(g, gi, acts);
+  return true;
+}
+
 void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g = w0.gws[gi];
@@ -2112,6 +2235,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   if (g.zombie && w0.graced.count(g.inc)) {
     return;                  // the lease:  stopped, its ops timed out (§4.3)
+  }
+  if (owed_drain_actions(g, gi, acts)) {
+    return;
   }
   auto inc = g.inc;
   if (g.step != NONE) {
@@ -2577,6 +2703,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	    }
 	    g.step = NONE;
+	    if (!FSIO_SKIP_CHECK(MULTI_DRAIN_HEADER_READ)) {
+	      g.owe_reread = 1;		// §3.4:  the rest, from the header
+	    }
 	    return std::nullopt;
 	  }});
       break;
@@ -2607,22 +2736,29 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    w.head = save;
 	    return std::nullopt;
 	  }
+	  /* D4:  a session with data written is the view a new open joins,
+	   * after a removal too (D6:  a creation under way) */
+	  const auto* lv = live_view(save);
 	  if (unpublished) {
-	    const auto* sh = save.hdr && save.hdr->created &&
+	    const auto* sh = save.hdr && (save.hdr->created || lv) &&
 	      save.hdr->cur_shadow ? save.hdr->find(*save.hdr->cur_shadow)
 				   : nullptr;
 	    if (!sh || sh->state != state::READY || out.bound != sh->id) {
 	      return fmt::format("gw{} opened a name with no S3 object to read, "
-				 "not bound to its creation's ready shadow",
-				 inc);
+				 "not bound to its creation's or session's ready "
+				 "shadow", inc);
 	    }
+	  } else if (lv && out.bound != lv->id) {
+	    return fmt::format("gw{} opened while {} has data written, bound to "
+			       "{} (D4)", inc, sname(lv->id), sname(out.bound));
 	  }
 	  w.took_nonce();
 	  if (lost) {
 	    return lose_join(g, in);
 	  }
 	  g.opens.push_back(LOpen{false, out.bound,
-				  unpublished ? sname(out.bound) : w.head_tok()});
+				  unpublished || lv ? sname(out.bound)
+						    : w.head_tok()});
 	  g.read_tok = w.head_tok();
 	  return std::nullopt;
 	}});
@@ -2645,6 +2781,16 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }
 	  w.took_nonce();
+	  /* D4:  the session with data written while there is one */
+	  if (const auto* lv = live_view(save)) {
+	    g.opens.push_back(LOpen{false, out.bound, sname(out.bound)});
+	    if (out.bound != lv->id) {
+	      return fmt::format("gw{}'s second read open binds {}, not the "
+				 "session {} (D4)", inc, sname(out.bound),
+				 sname(lv->id));
+	    }
+	    return std::nullopt;
+	  }
 	  g.opens.push_back(LOpen{false, out.bound, w.head_tok()});
 	  const auto* e = w.head.hdr->find(out.bound);
 	  if (!e || e->state != state::PUBLISHED) {
@@ -2691,6 +2837,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  w.took_nonce();
 	  apply_clones(w, fx, w.head_tok());   // its effects ran in the op
 	  attr_join(w, g, out.bound);
+	  if (cfg.attrs && out.construct) {
+	    oa::apply(w.oattrs, oa::Build{osid(w, out.bound)});	// a create's
+	  }
 	  if (lost) {
 	    return lose_join(g, in);
 	  }
@@ -2715,10 +2864,17 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.step = CONSTRUCT;
 	    g.step_cs = out.bound;
 	  } else if (shadow && w.base[s] != w.head_tok()) {
-	    /* a new open sees the current content (plan §6.5) */
-	    return fmt::format("gw{}'s new write open joins {}, built on {}, "
-			       "but the head is {}", inc, s, w.base[s],
-			       w.head_tok());
+	    /* a new open sees the current content (plan §6.5) -- or the
+	     * session with data written an S3 write carried (D6), which is
+	     * NFS's one view whatever S3 did since */
+	    const auto* e = w.head.hdr ? w.head.hdr->find(out.bound) : nullptr;
+	    const bool carried = !w.head.olh && e && e->shadow &&
+	      e->shadow->data_written;
+	    if (!carried) {
+	      return fmt::format("gw{}'s new write open joins {}, built on {}, "
+				 "but the head is {}", inc, s, w.base[s],
+				 w.head_tok());
+	    }
 	  }
 	  return std::nullopt;
 	}});
@@ -3034,6 +3190,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }
 	  if (lr < 0) {
 	    w.head = save;
+	    if (!o.writer && !FSIO_SKIP_CHECK(CLOSE_EINVAL_REREADS)) {
+	      reread_after_einval(w, g);
+	      return std::nullopt;
+	    }
 	    g.release_failed = 1;         // keeps its hint (H1)
 	    return std::nullopt;
 	  }
@@ -3176,6 +3336,9 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   if (g.zombie && w0.graced.count(g.inc)) {
     return;                  // the lease:  stopped, its ops timed out (§4.3)
+  }
+  if (owed_drain_actions(g, gi, acts)) {
+    return;
   }
   if (g.step == PUBLISH_HINT || g.step == PUBLISH_READ ||
       g.step == PUBLISH_WRITE || g.step == PUBLISH_GC) {
@@ -3641,6 +3804,9 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	    }
 	    g.step = NONE;
+	    if (!FSIO_SKIP_CHECK(MULTI_DRAIN_HEADER_READ)) {
+	      g.owe_reread = 1;		// §3.4:  the rest, from the header
+	    }
 	    return std::nullopt;
 	  }});
       break;
@@ -3972,6 +4138,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	  auto save = w.head;
 	  if (counted_leave(w.head, g, o.cs, false, w.dead_for(g), out, fx) < 0) {
 	    w.head = save;
+	    if (!FSIO_SKIP_CHECK(CLOSE_EINVAL_REREADS)) {
+	      reread_after_einval(w, g);
+	      return std::nullopt;
+	    }
 	    g.release_failed = 1;         // keeps its hint (H1)
 	    return std::nullopt;
 	  }
@@ -5769,11 +5939,26 @@ std::optional<std::string> check_end(const World& w)
 		       h.incarnation);
   }
   if (w.head.hdr || !w.head.opens.empty()) {
-    ceph::buffer::list bl;
+    /* which entries, and in what state:  enough to tell a drain never
+     * sent from an entry nothing settles */
+    std::string what;
+    if (w.head.hdr) {
+      for (const auto& e : w.head.hdr->chunk_sets) {
+	what += fmt::format(" {}:{}{}{}", sname(e.id), (int)e.state,
+			    e.drained ? " drained" : "",
+			    e.is_shadow() ? " shadow" : "");
+	if (auto o = w.drain_origin.find(e.id); o != w.drain_origin.end()) {
+	  what += fmt::format(" (by {})", o->second);
+	}
+      }
+      if (w.head.hdr->cur_shadow) {
+	what += fmt::format(" cur {}", sname(*w.head.hdr->cur_shadow));
+      }
+    }
     return fmt::format("FSIO state left at the end ({} entries, {} "
-		       "incarnation records)",
+		       "incarnation records:{})",
 		       w.head.hdr ? w.head.hdr->chunk_sets.size() : 0,
-		       w.head.opens.size());
+		       w.head.opens.size(), what);
   }
   std::set<std::string> left = w.storage;
   left.erase(w.head_tok());
@@ -6024,8 +6209,10 @@ struct Explorer {
 	a = pick(work);
       }
       path.push_back(acts[a].name);
+      const auto drained_before = drained_ids(w.head);
       auto v = acts[a].run(w);
       note_tags(w);
+      note_drains(w, drained_before, acts[a].name);
       if (dump) {
 	dump_state(w, acts[a].name);	// FSIO_MODEL_DUMP in a walk too
       }
@@ -6266,6 +6453,7 @@ struct Explorer {
       path.push_back(a.name);
       auto v = a.run(n);
       note_tags(n);
+      note_drains(n, drained_ids(w.head), a.name);
       if (dump && path.size() <= prefix.size()) {
 	dump_state(n, a.name);
       }
@@ -6489,6 +6677,8 @@ TEST(FSIOModel, Explore)
       {"LEAVE_KEEPS_CLOSING_WRITER",
        cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER},
       {"REBIND_TO_OWN_BINDING", cls_rgw_fsio_check::REBIND_TO_OWN_BINDING},
+      {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
+      {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},
