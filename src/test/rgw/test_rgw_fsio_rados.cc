@@ -934,6 +934,56 @@ TEST_F(FSIORados, HeldBindingMergesIntoTheView)
     << "a reader of the handle's left on the head";
 }
 
+/* §4.7 open question 4:  a binding change holds reads off.  A read that
+ * begins while a revalidate is parked inside its Quiesce waits for it,
+ * then reads the content the change bound:  never a binding half moved */
+TEST_F(FSIORados, ReadWaitsForABindingChange)
+{
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ("11", read(fh, 0, 2));
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
+
+  std::mutex m;
+  std::condition_variable cv;
+  bool parked = false, go = false;
+  std::atomic<bool> armed{true};
+  rados_fsio(fh)->on_quiesced([&] {
+    if (!armed.exchange(false)) {
+      return;
+    }
+    std::unique_lock l{m};
+    parked = true;
+    cv.notify_all();
+    cv.wait(l, [&] { return go; });
+  });
+  std::thread change([&] {
+    EXPECT_EQ(0, fh->revalidate(env->dpp.get(), 0));	// a new open
+  });
+  {
+    std::unique_lock l{m};
+    cv.wait(l, [&] { return parked; });
+  }
+  std::atomic<bool> done{false};
+  std::string got;
+  std::thread reader([&] {
+    got = read(fh, 0, 2);
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(done) << "a read ran inside a binding change";
+  {
+    std::lock_guard l{m};
+    go = true;
+  }
+  cv.notify_all();
+  change.join();
+  reader.join();
+  EXPECT_EQ("22", got) << "the content the change bound";
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+}
+
 /* the driver's step 4, element 2:  reads (FSIO design §2.7).  Each
  * object's bytes depend on their offset, so a misplaced read shows */
 static constexpr uint64_t MiB = 1 << 20;

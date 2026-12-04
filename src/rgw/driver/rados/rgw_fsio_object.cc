@@ -907,7 +907,7 @@ int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
 
 int RadosFSIOObject::hold(const DoutPrefixProvider* dpp, BindingId* id)
 {
-  drain_io();			// §4.5
+  Quiesce quiesced{this};			// §4.5
   if (!reading || reader_on_shadow || counted || info.versioned()) {
     return -ENOTSUP;
   }
@@ -925,7 +925,7 @@ int RadosFSIOObject::hold(const DoutPrefixProvider* dpp, BindingId* id)
 
 int RadosFSIOObject::merge(const DoutPrefixProvider* dpp, BindingId id)
 {
-  drain_io();			// §4.5
+  Quiesce quiesced{this};			// §4.5
   auto it = held.find(id);
   if (it == held.end()) {
     return -EBADF;
@@ -950,7 +950,7 @@ int RadosFSIOObject::merge(const DoutPrefixProvider* dpp, BindingId id)
 
 int RadosFSIOObject::release(const DoutPrefixProvider* dpp, BindingId id)
 {
-  drain_io();			// §4.5
+  Quiesce quiesced{this};			// §4.5
   auto it = held.find(id);
   if (it == held.end()) {
     return -EBADF;
@@ -1010,7 +1010,7 @@ int RadosFSIOObject::fstat_held(BindingId id, struct stat* st,
 int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
 			       uint32_t flags)
 {
-  drain_io();			// §4.5
+  Quiesce quiesced{this};			// §4.5
   if (!writing) {
     return -EBADF;
   }
@@ -1432,8 +1432,43 @@ int RadosFSIOObject::reserve(const DoutPrefixProvider* dpp, uint64_t index)
 
 void RadosFSIOObject::io_begin()
 {
-  std::lock_guard l{state_lock};
+  std::unique_lock l{state_lock};
+  const auto self = std::this_thread::get_id();
+  io_cond.wait(l, [this, self] {
+    return (quiesce_wanted == 0 && quiesce_depth == 0) ||
+      quiesce_owner == self;
+  });
   ++in_flight;
+}
+
+RadosFSIOObject::Quiesce::Quiesce(RadosFSIOObject* o) : o(o)
+{
+  std::unique_lock l{o->state_lock};
+  const auto self = std::this_thread::get_id();
+  if (o->quiesce_depth > 0 && o->quiesce_owner == self) {
+    ++o->quiesce_depth;
+    return;
+  }
+  ++o->quiesce_wanted;
+  o->io_cond.wait(l, [o] {
+    return o->quiesce_depth == 0 && o->in_flight == 0;
+  });
+  --o->quiesce_wanted;
+  o->quiesce_depth = 1;
+  o->quiesce_owner = self;
+  if (o->quiesce_hook) {
+    l.unlock();
+    o->quiesce_hook();		// test only
+  }
+}
+
+RadosFSIOObject::Quiesce::~Quiesce()
+{
+  std::lock_guard l{o->state_lock};
+  if (--o->quiesce_depth == 0) {
+    o->quiesce_owner = std::thread::id{};
+    o->io_cond.notify_all();
+  }
 }
 
 void RadosFSIOObject::io_end()
@@ -1442,12 +1477,6 @@ void RadosFSIOObject::io_end()
   if (--in_flight == 0) {
     io_cond.notify_all();
   }
-}
-
-void RadosFSIOObject::drain_io()
-{
-  std::unique_lock l{state_lock};
-  io_cond.wait(l, [this] { return in_flight == 0; });
 }
 
 void RadosFSIOObject::send_chunk(uint64_t index, const rgw_raw_obj& raw,
@@ -2138,6 +2167,10 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   if (constructed) {
     return 0;
   }
+  /* the shadow built moves the writer's binding and its readers' (rule
+   * 2);  the quiesce before construct_lock, the order a binding change
+   * holding it and calling here (ftruncate()) takes them in */
+  Quiesce quiesced{this};
   std::lock_guard cl{construct_lock};
   if (constructed) {
     return 0;			// another write of this handle's built it
@@ -2276,7 +2309,7 @@ int RadosFSIOObject::adopt_shadow(const DoutPrefixProvider* dpp,
 /* W12:  a read open after the handle's first */
 int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
 {
-  drain_io();			// §4.5:  a rebind moves what reads bind to
+  Quiesce quiesced{this};			// §4.5:  a rebind moves what reads bind to
   if (!reading) {
     if (!writing && kept) {
       bool live = false;
@@ -2456,7 +2489,7 @@ int RadosFSIOObject::follow_own_shadow(const DoutPrefixProvider* dpp)
 int RadosFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 				 const rgw_owner* writer)
 {
-  drain_io();			// §4.5:  a rebind moves what reads bind to
+  Quiesce quiesced{this};			// §4.5:  a rebind moves what reads bind to
   if (writing) {
     /* §3.5 item 6:  another write open, another identity:  recorded at
      * once, not sequenced (idempotent by its effect) */
@@ -2494,7 +2527,7 @@ int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
   }
   /* D4:  a writer that has not written moves to the creation, the view:
    * the creating join first, then its count on the removed content */
-  drain_io();			// §4.5
+  Quiesce quiesced{this};			// §4.5
   const auto old = wcs;
   writing = false;
   if (int r = open(dpp, true, writer); r < 0) {
@@ -2753,7 +2786,7 @@ RadosFSIOObject::~RadosFSIOObject()
 
 int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
 {
-  drain_io();			// §4.5
+  Quiesce quiesced{this};			// §4.5
   /* D3:  the held bindings' readers, given up with the handle */
   while (!held.empty()) {
     if (int r = release(dpp, held.begin()->first); r < 0) {
@@ -4098,7 +4131,7 @@ int RadosFSIOObject::leave_count(const DoutPrefixProvider* dpp,
 
 int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
 {
-  drain_io();			// §4.5:  the publish reads hwm
+  Quiesce quiesced{this};			// §4.5:  the publish reads hwm
   if (!writing) {
     return 0;
   }

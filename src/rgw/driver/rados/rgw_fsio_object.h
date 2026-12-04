@@ -193,6 +193,9 @@ public:
   }
   /* test only:  called between the link and fsio_publish (§3.1 step 4) */
   void after_link(fu2::unique_function<void()> f) { linked = std::move(f); }
+  /* test only:  called by each binding change once it holds its Quiesce
+   * (§4.7 open question 4) */
+  void on_quiesced(fu2::unique_function<void()> f) { quiesce_hook = std::move(f); }
   /* test only:  the instance its last placeholder was for */
   const std::string& placed_instance() const { return placed; }
   /* test only:  the next n publish calls (a head or instance write, a
@@ -515,7 +518,18 @@ private:
   /* §4.5:  a read or write in flight, which a session change waits for */
   void io_begin();
   void io_end();
-  void drain_io();
+  /* §4.5, §4.7 open question 4:  a binding change runs with no read or
+   * write in flight, and none admitted until it ends:  io_begin() waits
+   * while one is wanted or held, so a change cannot starve.  Re-entrant
+   * on its thread (merge() calls revalidate(), close() release()) */
+  class Quiesce {
+    RadosFSIOObject* o;
+  public:
+    explicit Quiesce(RadosFSIOObject* o);
+    ~Quiesce();
+    Quiesce(const Quiesce&) = delete;
+    Quiesce& operator=(const Quiesce&) = delete;
+  };
   /* §2.7:  the size report, its caller holding report_lock */
   int do_report_hint(const DoutPrefixProvider* dpp);
 
@@ -557,6 +571,7 @@ private:
   std::optional<std::pair<cls_rgw_fsio_intent, uint64_t>> linking;
   fu2::unique_function<void()> instance_written;	// test only
   fu2::unique_function<void()> linked;	// test only
+  fu2::unique_function<void()> quiesce_hook;	// test only
   std::string placed;		// test only:  placed_instance()
   std::string identity;		// the writer open's, as the join records it
   uint8_t create = 0;		// a create-open's cls_rgw_fsio::create_mode
@@ -600,6 +615,9 @@ private:
   mutable ceph::mutex state_lock = ceph::make_mutex("RadosFSIOObject::state");
   ceph::condition_variable io_cond;
   unsigned in_flight = 0;		// reads and writes in progress
+  unsigned quiesce_wanted = 0;		// Quiesce:  waiting to begin
+  unsigned quiesce_depth = 0;		//   held, by quiesce_owner
+  std::thread::id quiesce_owner;
   /* §4.5:  fsio_extend calls one at a time;  one size report at a time */
   ceph::mutex extend_lock = ceph::make_mutex("RadosFSIOObject::extend");
   ceph::mutex report_lock = ceph::make_mutex("RadosFSIOObject::report");
