@@ -1,0 +1,15 @@
+# CREATE_OVER_REMOVED_NAME:  D4 (2026-12-03), built 2026-12-04.  A new
+# open of a removed name with no session fails (rule 11);  with create it
+# begins a creation.  gw2's read open keeps the removed head
+# tracking-only (rule 8), and gw1's create there must begin a creation,
+# not return ENOENT as a create of a still-held removed name did:
+# rm f;  touch f failed while any gateway held f open.  Replayed with the
+# check skipped, it reproduces the violation.
+# skip: CREATE_OVER_REMOVED_NAME
+# env: FSIO_MODEL_CREATE=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+s3 put
+gw2 open-read
+s3 delete-read
+s3 delete
+gw1 open-write
+# => gw1's create of a removed name returned ENOENT (D4)

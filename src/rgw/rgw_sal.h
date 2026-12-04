@@ -1228,6 +1228,7 @@ class Object {
   /**
    * A handle exposing a posix-like, mutable i/o view on an Object
    */
+    struct FSIOCreateSpec;
     class FSIOObject {
     public:
       /* FSIODriver::open() flags */
@@ -1288,6 +1289,15 @@ class Object {
        * for a driver whose published object belongs to its writer */
       virtual int begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 			      const rgw_owner* writer = nullptr) = 0;
+      /* D4:  a create-open on a handle an earlier open made, of a name
+       * that is gone:  as begin_write(), its join a create (exclusive
+       * with excl), applying spec as a create-open does.  -ENOTSUP:  the
+       * driver creates only at its handle's first open */
+      virtual int begin_create(const DoutPrefixProvider* dpp, bool excl,
+			       const rgw_owner* writer,
+			       const FSIOCreateSpec* spec) {
+	return -ENOTSUP;
+      }
       /* a read open after the handle's first (FSIO design W12):  the
        * handle becomes a reader if it is not one -- of its own shadow if
        * it writes -- and, with no writer on it, its readers rebind to the

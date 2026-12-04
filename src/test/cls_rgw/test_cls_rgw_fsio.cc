@@ -3477,3 +3477,38 @@ TEST(cls_rgw_fsio, D6_unlinked_build_is_not_current)
   EXPECT_EQ(std::optional(go.bound), g.hdr->cur_shadow)
     << "after an S3 DELETE, the view (D6)";
 }
+
+/* D4:  a create of a removed name with no session begins a creation,
+ * while its readers keep the removed content (rule 8);  an exclusive
+ * create too, the name not existing;  then it is a creation under way */
+TEST(cls_rgw_fsio, D4_create_over_a_removed_name)
+{
+  auto h = head("C0");
+  const auto c0 = join_reader(h, GW1);
+  ASSERT_EQ(0, remove(h));
+  ASSERT_TRUE(h.tracking_only());
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW2, fsio::create_mode::EXCLUSIVE, w, fx));
+  EXPECT_TRUE(w.construct);
+  EXPECT_TRUE(h.hdr->created);
+  EXPECT_EQ(std::optional(w.bound), h.hdr->cur_shadow);
+  EXPECT_NE(c0, w.bound);
+  EXPECT_EQ(1u, h.bound(c0).readers) << "the reader keeps its content";
+  fsio::join_out x;
+  EXPECT_EQ(-EEXIST, create_join(h, GW3, fsio::create_mode::EXCLUSIVE, x,
+				 fx));
+}
+
+/* D3, open:  beside the deferred session an NFS unlink left, a create of
+ * the name still returns ENOENT */
+TEST(cls_rgw_fsio, D4_create_beside_an_unlinked_session)
+{
+  auto h = head("C0");
+  construct(h, GW1);
+  ASSERT_EQ(0, nfs_unlink(h));
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(-ENOENT, create_join(h, GW2, fsio::create_mode::UNCHECKED, w,
+				 fx));
+}

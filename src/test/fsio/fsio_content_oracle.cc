@@ -76,7 +76,7 @@ Binding& bind(State& s, HandleId h, ShadowId id)
  * the current content, which a writer that had not written moves to
  * (D1, D4);  every open of the handle follows it (fsio_rebind) */
 ShadowId join(State& s, HandleId h,
-	      const std::optional<std::string>& read = {})
+	      const std::optional<std::string>& read = {}, bool keep = false)
 {
   auto& hd = s.handles[h];
   if (hd.writing) {
@@ -92,7 +92,12 @@ ShadowId join(State& s, HandleId h,
   b.size.hi = std::max(b.size.hi, sh.reported.hi);
   /* every reader of the handle:  on published content, or on an
    * earlier shadow (a handle has one binding, follow_own_shadow()) */
+  /* G9 (D3):  a creation's readers of removed content keep it, in their
+   * own slot, until the name is published again */
   for (auto& [o, r] : hd.opens) {
+    if (keep && !r.writer) {
+      continue;
+    }
     if (r.snapshot || (r.shadow && *r.shadow != id)) {
       r.snapshot.reset();
       r.shadow = id;
@@ -245,7 +250,11 @@ bool apply_open(State& s, const Open& e)
    * write open reads what a read open would until its first write */
   if (e.writer && (!exists(s) || e.trunc ||
 		   s.handles[e.handle].writing)) {
-    const ShadowId id = join(s, e.handle);
+    const bool creation = !exists(s);
+    const ShadowId id = join(s, e.handle, std::nullopt, creation);
+    if (creation) {
+      s.handles[e.handle].removed = false;	// they are held (G9)
+    }
     s.handles[e.handle].opens[e.open] = OpenRec{true, std::nullopt, id};
     if (e.trunc) {
       truncate_in(s, e.handle, id, 0);

@@ -713,9 +713,13 @@ public:
 	if (r != 0 && !(r == -ENOENT && !had)) {
 	  expect_rc(s, r, 0);
 	}
-	co::apply(st[s.k], co::S3Delete{});
-	ao::apply(at[s.k], ao::S3Delete{tick()});
-	copy_ctime[s.k] = false;
+	/* a DELETE of a name with no S3 object changes nothing, the FSIO
+	 * head and a creation under way included */
+	if (had) {
+	  co::apply(st[s.k], co::S3Delete{});
+	  ao::apply(at[s.k], ao::S3Delete{tick()});
+	  copy_ctime[s.k] = false;
+	}
       } else if (s.op == "s3copyself") {
 	expect_rc(s, L.s3_copy_self(names[s.k]), 0);
 	co::apply(st[s.k], co::S3CopySelf{});

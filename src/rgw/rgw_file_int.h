@@ -248,6 +248,9 @@ namespace rgw {
         /* taken by a closer, under the handle's mtx, which close2()
          * releases before it takes it again:  the drain skips it */
         bool closing{false};
+        /* D3:  its slot:  the view, or the held slot (file::held).  Under
+         * the handle's mtx */
+        bool held{false};
 
         /* the file's global (stateless, NFSv3) open:  one per file,
          * allocated at its first V3 open and freed with the file, so the
@@ -345,6 +348,18 @@ namespace rgw {
       /* §3.9:  the view its last stat, lookup or change gave it, which an
        * attribute change is guarded on;  under the handle's mtx */
       rgw::sal::FSIOView fsio_view;
+      /* D3:  the held slot:  readers kept on removed content when a create
+       * made the name again (G9), through a held binding of fsio_hdl,
+       * until the name is published again (D2:  `moves`, set by a head
+       * view showing published content, the next READ merges them into
+       * the view) or their opens end.  At most one (D2 refined).  Its
+       * opens are not in read_opens.  Under mtx */
+      struct Held {
+	sal::Object::FSIOObject::BindingId binding{0};
+	uint32_t opens{0};
+	bool moves{false};
+      };
+      std::optional<Held> held;
       RGWWriteRequest* write_req;
 
       file() : write_req(nullptr) {}
@@ -888,6 +903,9 @@ namespace rgw {
 
     /* mtx must be held.  reuse:  a global record to establish in place
      * of allocating an Open */
+    /* §3.1 step 1, D4:  the name is gone at the head, removed by another
+     * client while the handle stayed cached;  an FSIO-served file only */
+    bool fsio_name_gone();
     int do_open(file::Open** /* out */, uint32_t posix_flags,
                 uint32_t rgw_openflags,
                 const struct rgw_open_args* args = nullptr,
@@ -997,6 +1015,9 @@ namespace rgw {
 	if (f->removed && (! view.content_tag.empty() || view.live)) {
 	  f->removed = false;
 	  f->view_changed = true;
+	}
+	if (f->held && ! view.content_tag.empty()) {
+	  f->held->moves = true;	// D2:  published again
 	}
 	f->content_base = view.content_tag;
 	f->fsio_view = view;

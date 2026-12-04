@@ -2531,6 +2531,27 @@ namespace rgw {
   } /* RGWFileHandle::open2(...) */
 
   /* mtx must be held */
+  bool RGWFileHandle::fsio_name_gone()
+  {
+    CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+    const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(fs->get_user()->user_id.tenant, bucket_name()), &b,
+	  null_yield) < 0) {
+      return false;
+    }
+    auto* fd = b->fsio();
+    if (! fd) {
+      return false;
+    }
+    struct stat st;
+    rgw::sal::FSIOView v;
+    const int r = fd->stat_view(&dp, rgw_obj_key(relative_object_name()), &st,
+                                nullptr, &v, 0);
+    return r == -ENOENT || r == -ENOTSUP;
+  }
+
   int RGWFileHandle::do_open(file::Open** out, uint32_t posix_flags,
                              uint32_t rgw_openflags,
                              const struct rgw_open_args* args,
@@ -2596,7 +2617,8 @@ namespace rgw {
        * names something that exists, or that another open created.
        * Tested before create_stat(), which would put this caller's
        * attributes on that file */
-      if ((createmode >= RGW_CREATEMODE_GUARDED) && ! creating()) {
+      if ((createmode >= RGW_CREATEMODE_GUARDED) && ! creating() &&
+	  ! (is_file() && fsio_name_gone())) {
 	return -EEXIST;
       }
 
@@ -2614,51 +2636,20 @@ namespace rgw {
     if (f->fsio_path) {
       std::string obj_name = relative_object_name();
       bool created = false;
-
-      if (! f->fsio_hdl) {
-        /* the file's first open:  choose_path() ran its request */
-        if (! fo || ! fo->sal_object) {
-          ldpp_dout_fmt(&dp, 0, "{} {}: an FSIO open with no request behind it",
-			__func__, obj_name);
-          return -EINVAL;
-        }
-
-        uint32_t hopen_flags = sal::Object::FSIOObject::OPEN_FLAG_NONE;
-        if ((rgw_openflags & RGW_OPEN_FLAG_CREATE) ||
-	    (createmode >= RGW_CREATEMODE_UNCHECKED)) {
-          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_CREATE;
-        }
-        if (posix_flags & O_TRUNC) {
-	  /* deliberately not implied by UNCHECKED:  that mode means "create
-	   * if absent, do not fail if present", and a client asking to
-	   * truncate says so with a size in the attributes.  Truncating here
-	   * would silently destroy an existing object on an ordinary
-	   * create-open */
-          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_TRUNC;
-        }
-        if ((posix_flags & O_EXCL) ||
-	    (createmode >= RGW_CREATEMODE_GUARDED)) {
-	  /* GUARDED and both EXCLUSIVE modes all fail on an existing object.
-	   * Distinguishing a replay from a genuine conflict is the caller's
-	   * job:  ganesha compares the verifier it stored in atime/mtime
-	   * against what getattr returns, so all this layer owes it is
-	   * -EEXIST and attributes that come back unchanged */
-          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_EXCL;
-        }
-        if (write_open) {
-          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_WRITE;
-        }
-        /* What a create should apply, handed to the driver rather than
-	 * written by us afterwards.  The driver builds the shadow away from
-	 * its name and links it into place only once complete, so there is no
-	 * window in which another opener adopts a half-built view and no
-	 * half-built shadow left behind if it fails.  encode_attrs() reads
-	 * handle state, which create_stat() populated above. */
-        ceph::buffer::list ux_key, ux_attrs;
-        rgw::sal::Attrs iattrs;
-        struct timespec cts[2];
-        sal::Object::FSIOCreateSpec spec;
-        rgw::sal::FSIOAttrSet cset;
+      /* What a create should apply, handed to the driver rather than
+       * written by us afterwards.  The driver builds the shadow away from
+       * its name and links it into place only once complete, so there is no
+       * window in which another opener adopts a half-built view and no
+       * half-built shadow left behind if it fails.  encode_attrs() reads
+       * handle state, which create_stat() populated above. */
+      ceph::buffer::list ux_key, ux_attrs;
+      rgw::sal::Attrs iattrs;
+      struct timespec cts[2];
+      sal::Object::FSIOCreateSpec spec;
+      rgw::sal::FSIOAttrSet cset;
+      /* the spec, as above, for the driver at key */
+      auto make_spec = [&] (rgw::sal::FSIODriver* fd, const rgw_obj_key& key)
+	-> sal::Object::FSIOCreateSpec* {
         sal::Object::FSIOCreateSpec* specp = nullptr;
         if (args && args->attr_mask) {
           encode_attrs(ux_key, ux_attrs);
@@ -2696,17 +2687,23 @@ namespace rgw {
           spec.set = &cset;
           specp = &spec;
         }
-        auto* fd = fo->sal_bucket->fsio();
         /* a create with no attributes of its own:  the handle's identity,
          * which a close used to write after it, with the name instead --
          * for a driver that takes changes in place (A.1, §7) */
         if (! specp && fd) {
           rgw::sal::FSIOView probe;
-          if (fd->setattrs(&dp, fo->sal_object->get_key(), {}, {}, nullptr,
+          if (fd->setattrs(&dp, key, {}, {}, nullptr,
                            probe, nullptr, nullptr, 0) == 0) {
-            cset.uid = state.owner_uid;
-            cset.gid = state.owner_gid;
-            if (state.unix_mode) {
+            /* the spec applies only if the driver creates:  a new file.
+             * A handle the lookup made for this create holds its
+             * identity;  a cached one holds a removed file's, and the new
+             * file takes a new handle's (owner 0, group 0, RGW_RWMODE) */
+            const bool fresh = creating();
+            cset.uid = fresh ? state.owner_uid : 0;
+            cset.gid = fresh ? state.owner_gid : 0;
+            if (! fresh) {
+              cset.mode = RGW_RWMODE | S_IFREG;
+            } else if (state.unix_mode) {
               cset.mode = state.unix_mode | S_IFREG;
             }
             spec.set = &cset;
@@ -2725,6 +2722,45 @@ namespace rgw {
             cset.atime = now;
           }
         }
+        return specp;
+      };
+
+      if (! f->fsio_hdl) {
+        /* the file's first open:  choose_path() ran its request */
+        if (! fo || ! fo->sal_object) {
+          ldpp_dout_fmt(&dp, 0, "{} {}: an FSIO open with no request behind it",
+			__func__, obj_name);
+          return -EINVAL;
+        }
+
+        uint32_t hopen_flags = sal::Object::FSIOObject::OPEN_FLAG_NONE;
+        if ((rgw_openflags & RGW_OPEN_FLAG_CREATE) ||
+	    (createmode >= RGW_CREATEMODE_UNCHECKED)) {
+          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_CREATE;
+        }
+        if (posix_flags & O_TRUNC) {
+	  /* deliberately not implied by UNCHECKED:  that mode means "create
+	   * if absent, do not fail if present", and a client asking to
+	   * truncate says so with a size in the attributes.  Truncating here
+	   * would silently destroy an existing object on an ordinary
+	   * create-open */
+          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_TRUNC;
+        }
+        if ((posix_flags & O_EXCL) ||
+	    (createmode >= RGW_CREATEMODE_GUARDED)) {
+	  /* GUARDED and both EXCLUSIVE modes all fail on an existing object.
+	   * Distinguishing a replay from a genuine conflict is the caller's
+	   * job:  ganesha compares the verifier it stored in atime/mtime
+	   * against what getattr returns, so all this layer owes it is
+	   * -EEXIST and attributes that come back unchanged */
+          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_EXCL;
+        }
+        if (write_open) {
+          hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_WRITE;
+        }
+        auto* fd = fo->sal_bucket->fsio();
+        sal::Object::FSIOCreateSpec* specp =
+	  make_spec(fd, fo->sal_object->get_key());
         const rgw_owner writer = fs->fsio_writer();
         auto f_result = fd ?
           fd->open(&dp, fo->sal_object->get_key(), hopen_flags, specp,
@@ -2766,6 +2802,57 @@ namespace rgw {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to revalidate for a read open "
 			"rc={}", __func__, obj_name, rc);
           return rc;
+        }
+      }
+
+      /* G9 (D3, D4):  a create of a name that is gone, on a handle whose
+       * readers hold the removed content:  they keep it in the held slot,
+       * and the create begins the new file, the view (rule 8) */
+      if (write_open && creates && f->fsio_hdl && ! created &&
+          ! f->held && f->sal_bucket && f->sal_object) {
+        auto* fd = f->sal_bucket->fsio();
+        struct stat hst;
+        rgw::sal::FSIOView v;
+        const int sr = fd ? fd->stat_view(&dp, f->sal_object->get_key(),
+                                          &hst, nullptr, &v, 0) : 0;
+        if (sr == -ENOENT || sr == -ENOTSUP) {
+          sal::Object::FSIOObject::BindingId b{0};
+          uint32_t moved = 0;
+          if (f->read_opens > 0) {
+            if (int rc = f->fsio_hdl->hold(&dp, &b); rc < 0) {
+              ldpp_dout_fmt(&dp, 0, "{} {}:  holding the removed content's "
+                            "readers:  {}", __func__, obj_name, rc);
+              return rc;
+            }
+            for (auto& o : f->opens) {
+              if (o.is_read_open() && ! o.held) {
+                o.held = true;
+                ++moved;
+              }
+            }
+            f->held = file::Held{b, moved, false};
+            f->read_opens -= moved;
+          }
+          f->removed = false;
+          const rgw_owner writer = fs->fsio_writer();
+          const bool excl = (posix_flags & O_EXCL) ||
+            (createmode >= RGW_CREATEMODE_GUARDED);
+          int rc = f->fsio_hdl->begin_create(
+            &dp, excl, &writer, make_spec(fd, f->sal_object->get_key()));
+          if (rc < 0) {
+            if (f->held) {		// the readers back in the view
+              for (auto& o : f->opens) {
+                o.held = false;
+              }
+              f->read_opens += f->held->opens;
+              (void) f->fsio_hdl->merge(&dp, f->held->binding);
+              f->held.reset();
+            }
+            ldpp_dout_fmt(&dp, 0, "{} {}:  a create of the removed name:  {}",
+                          __func__, obj_name, rc);
+            return rc;
+          }
+          created = true;
         }
       }
 
@@ -3415,6 +3502,8 @@ namespace rgw {
       std::shared_ptr<sal::Object::FSIOObject> hdl;
       uint64_t gen{0};
       bool legacy{false};
+      /* D3:  an open of the held slot reads its held binding */
+      std::optional<sal::Object::FSIOObject::BindingId> held;
       {
         unique_lock guard(mtx);
         auto f = get_if<file>(&variant_type);
@@ -3448,7 +3537,25 @@ namespace rgw {
            * however long readers keep reading */
           arm_stateless_timer();
         }
-        if (f->view_changed && f->fsio_hdl && (f->write_opens == 0)) {
+        if (open->held && f->held && f->held->moves && f->fsio_hdl) {
+          /* D2:  the name published again:  the held readers join the
+           * view.  Best effort:  a failure leaves their reads bound */
+          const auto b = f->held->binding;
+          for (auto& o : f->opens) {
+            o.held = false;
+          }
+          f->read_opens += f->held->opens;
+          f->held.reset();
+          CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+          const DoutPrefix dp(cct, dout_subsys, "rgw readv: ");
+          if (int r = f->fsio_hdl->merge(&dp, b); r < 0) {
+            ldpp_dout_fmt(&dp, 1, "{} {}:  merging the held readers:  {}",
+                          __func__, object_name(), r);
+          }
+        }
+        if (open->held && f->held) {
+          held = f->held->binding;
+        } else if (f->view_changed && f->fsio_hdl && (f->write_opens == 0)) {
           /* §4.7 rule 7:  a head read showed the published content
            * replaced, or another gateway's live session:  rebind or follow
            * before reading.  Best effort:  a failure reads what is bound */
@@ -3492,7 +3599,9 @@ namespace rgw {
         return -EBADF;
       }
 
-      int rc = hdl->preadv(iov, iov_cnt, offset, bytes_read, flags);
+      int rc = held ?
+        hdl->preadv_held(*held, iov, iov_cnt, offset, bytes_read, flags) :
+        hdl->preadv(iov, iov_cnt, offset, bytes_read, flags);
       if ((rc == -EBADF) && open->global) {
         lock_guard guard(mtx);
         if (open->gen != gen) {
@@ -3771,12 +3880,25 @@ namespace rgw {
        * returned, close when all opens returned */
       bool should_close{false};
 
-      if (read_open) {
+      if (read_open && open->held && f->held) {
+        /* D3:  the held slot's last open gives its binding up */
+        if (--(f->held->opens) == 0) {
+          if (f->fsio_hdl) {
+            if (int r = f->fsio_hdl->release(&dp, f->held->binding); r < 0) {
+              ldpp_dout_fmt(&dp, 1, "{} {}:  releasing the held readers:  {}",
+                            __func__, object_name(), r);
+            }
+          }
+          f->held.reset();
+        }
+      } else if (read_open) {
         (f->read_opens)--;
       }
+      open->held = false;	// the global record's next establish is the view's
       if (write_open) {
         (f->write_opens)--;
       }
+      const bool held_opens = f->held.has_value();
 
       int publish_rc{0};
 
@@ -3784,7 +3906,7 @@ namespace rgw {
         if (f->write_opens == 0) {
           if (f->fsio_hdl && ! deleted()) {
             write_unix_attrs();
-            if (f->read_opens > 0) {
+            if (f->read_opens > 0 || held_opens) {
               publish_rc = f->fsio_hdl->end_write(&dp, write_flags);
               if (!!publish_rc) {
                 ldpp_dout_fmt(&dp, 0, "{} {} failed to publish fsio handle ",
@@ -3801,14 +3923,14 @@ namespace rgw {
               publish_rc = write_finish(FLAG_LOCKED);
             }
           }
-          if (f->read_opens == 0) {
+          if (f->read_opens == 0 && ! held_opens) {
             /* last open is returned */
             should_close = true;
           }
         } /* write_opens == 0 */
       } else {
         /* read_open */
-        if (f->read_opens == 0) {
+        if (f->read_opens == 0 && ! held_opens) {
           /* there is no general action to take here? */
           if (f->write_opens == 0) {
             should_close = true;
@@ -3825,6 +3947,7 @@ namespace rgw {
           }
           /* reset fsio handles so re-opens see correct state */
           f->fsio_hdl.reset();
+          f->held.reset();		// D3:  closed with the handle
           f->removed = false;		// §4.7 rule 8:  its last open ended
           f->content_base.reset();
           f->sal_object.reset();

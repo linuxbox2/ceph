@@ -103,6 +103,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   CLOSE_EINVAL_REREADS,                // the gateway's reader close, §3.4 (model)
   UNLINK_HIDES_NAME,                   // fsio_replace_head, an NFS unlink (D6 amended)
   UNLINKED_BUILD_NOT_CURRENT,          // fsio_construct after an NFS unlink
+  CREATE_OVER_REMOVED_NAME,            // fsio_join, D4:  a create of a removed name
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

@@ -85,9 +85,10 @@ edition = "2021"
 //!   live     the live open2 checker (ceph_test_rgw_fsio_live, --live-bin):
 //!            random walks over librgw's file API and S3 through the SAL,
 //!            two working mounts and an observer in one process, checked
-//!            by the content oracle;  in four configurations:  one key,
+//!            by the content oracle;  in five configurations:  one key,
 //!            one key with S3 PUT/DELETE/self-copy, two keys, one key
-//!            starting absent with creates.  Needs what the cluster tier
+//!            starting absent with creates, and with creates and S3.
+//!            Needs what the cluster tier
 //!            does, and AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the
 //!            test user (testid);  under sudo, as it reads root's keyring.
 //!            A violation's vector replays with FSIO_LIVE_PREFIX;  the
@@ -551,6 +552,12 @@ fn skip_table() -> Vec<Check> {
          * vectors) */
         ("UNLINK_HIDES_NAME", unv, UNLINK_WW, true),
         ("UNLINKED_BUILD_NOT_CURRENT", unv, UNLINK_WW, true),
+        /* D4 (2026-12-04):  a create of a removed name begins a creation
+         * (kept as a vector) */
+        ("CREATE_OVER_REMOVED_NAME", unv,
+         &[("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "2"),
+           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
                 /* C8 (b):  a writer closing while its session continues */
         ("LEAVE_KEEPS_CLOSING_WRITER", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
         ("PUBLISH_DROPS_KEPT_READERS", unv, &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0")], true),
@@ -807,6 +814,10 @@ fn live() -> Vec<Run> {
         ("live-1k-2m-s3", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_S3", "1")]),
         ("live-2k-2m", &[("FSIO_LIVE_KEYS", "2")]),
         ("live-1k-2m-create", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_CREATE", "1")]),
+        /* G9 (D3, D4):  creates beside S3 removals;  last, so the seeds
+         * before it stay as they were */
+        ("live-1k-2m-create-s3", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_CREATE", "1"),
+                                   ("FSIO_LIVE_S3", "1")]),
     ];
     configs
         .iter()

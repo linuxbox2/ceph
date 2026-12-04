@@ -781,6 +781,7 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * whose header (3.) is created;  an S3 object fails an exclusive one
    * (§3.1, Z24) */
   bool creating = false;
+  bool recreating = false;		// over a removed name's tracking-only head
   if (in.absent && (!in.writer || in.create == create_mode::NONE)) {
     return -EINVAL;
   }
@@ -795,10 +796,28 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
      * created, which exists from its create:  any open joins it but an
      * exclusive create */
     if (!h.hdr || (!h.hdr->created && !live_session(h, *h.hdr))) {
-      return -ENOENT;
+      /* D4:  with create, a removed name with no session begins a
+       * creation, its readers keeping the removed content (rule 8);  not
+       * beside the deferred session an NFS unlink left (D3, open) */
+      const auto deferred_writer = [&] {
+	if (!h.hdr || !h.hdr->unlinked) {
+	  return false;
+	}
+	for (const auto& e : h.hdr->chunk_sets) {
+	  if (e.is_shadow() && h.bound(e.id).writers) {
+	    return true;
+	  }
+	}
+	return false;
+      };
+      if (!in.writer || in.create == create_mode::NONE || h.olh ||
+	  deferred_writer() || FSIO_SKIP_CHECK(CREATE_OVER_REMOVED_NAME)) {
+	return -ENOENT;
+      }
+      recreating = true;
     }
     /* a session with data written is the name's content (D6, G9) */
-    if (in.writer && in.create == create_mode::EXCLUSIVE) {
+    if (!recreating && in.writer && in.create == create_mode::EXCLUSIVE) {
       return -EEXIST;
     }
   } else if (!in.writer && h.olh && in.instance.empty() &&
@@ -834,6 +853,12 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     h.hdr->created = creating;
   }
   auto& hdr = *h.hdr;
+  if (recreating) {
+    hdr.cur_shadow.reset();
+    hdr.created = true;
+    hdr.unlinked = false;
+    h.lineage_tag.reset();	// a new generation:  a new tag below
+  }
   if (in.absent) {
     /* §3.1 step 0, 8i:  a create over a delete marker:  a creation under
      * way is joined, or refused if exclusive;  otherwise a new generation

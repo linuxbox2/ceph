@@ -474,6 +474,26 @@ TEST(ContentOracle, RemovalPinsReadersUntilARecreation)
   EXPECT_FALSE(admits(*e, "old"));
 }
 
+/* G9 (D3, D4):  a create of a removed name while the handle reads the
+ * removed content:  the readers keep it, the writer writes the new file;
+ * once it is published the readers move at their next READ (D2) */
+TEST(ContentOracle, ACreationBesideReadersOfARemovedName)
+{
+  Key k;
+  k.ok(S3Put{"AAAA"});
+  k.ok(ropen(A, 1));
+  k.ok(S3Delete{});
+  k.ok(Open{A, 2, true, true});		// a create
+  k.ok(Write{A, 0, "BB"});
+  EXPECT_TRUE(k.reads(A, 1, "AAAA"));
+  EXPECT_TRUE(k.reads(A, 2, "BB"));
+  k.ok(Close{A, 2});
+  EXPECT_EQ(s3_get(k.s), "BB");
+  EXPECT_TRUE(k.reads(A, 1, "AAAA"));		// not yet learned
+  k.ok(Getattr{A});
+  EXPECT_TRUE(k.reads(A, 1, "BB"));		// moved
+}
+
 /* D2 refined:  readers of removed content also move when a session with
  * data written becomes the view */
 TEST(ContentOracle, RemovedReadersFollowASessionThatBecomesTheView)

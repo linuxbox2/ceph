@@ -102,6 +102,9 @@ public:
    * later one with another identity replaces it (fsio_writer_identity) */
   int begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 		  const rgw_owner* writer = nullptr) override;
+  int begin_create(const DoutPrefixProvider* dpp, bool excl,
+		   const rgw_owner* writer,
+		   const Object::FSIOCreateSpec* spec) override;
   int revalidate(const DoutPrefixProvider* dpp, uint32_t flags) override;
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)

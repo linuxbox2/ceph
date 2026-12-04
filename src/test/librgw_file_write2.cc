@@ -1100,6 +1100,23 @@ static std::string s3_contents(const std::string& name,
   return s3_read(name, &data, bucket) == 0 ? data : std::string{};
 }
 
+/* an S3 DELETE by another client:  this gateway's handle stays cached */
+static int s3_delete(const std::string& name,
+		     const std::string& bucket = bucket_name)
+{
+  const DoutPrefix dp(g_ceph_context, dout_subsys, "write2 test: ");
+  auto* driver = rgw::g_rgwlib->get_driver();
+  std::unique_ptr<rgw::sal::Bucket> b;
+  if (int r = driver->load_bucket(&dp, rgw_bucket(std::string(), bucket), &b,
+				  null_yield); r < 0) {
+    return r;
+  }
+  auto obj = b->get_object(rgw_obj_key(name));
+  auto del = obj->get_delete_op();
+  del->params.bucket_owner = b->get_owner();
+  return del->delete_obj(&dp, null_yield, 0);
+}
+
 /* first differing offset, or npos.  Comparing multi-megabyte strings with
  * EXPECT_EQ prints both of them on failure, which is unreadable and slow. */
 static size_t first_difference(const std::string& a, const std::string& b)
@@ -3358,6 +3375,61 @@ TEST(OPEN2, UNLINK_WITH_READER_ONLY)
   ASSERT_EQ(o2h->close(r1), 0);
   ASSERT_FALSE(s3_exists("rdonly1"));
   ASSERT_FALSE(shadow_exists("rdonly1"));
+}
+
+TEST(OPEN2, CREATE_OVER_A_REMOVED_NAME_WITH_A_READER)
+{
+  /* G9 (D2, D3, D4):  another client removes the name while this
+   * gateway's handle holds a reader;  a create of the name on the same
+   * handle begins a new file, which its writer reads and writes, while the
+   * reader keeps reading the removed content (rule 8);  the creation
+   * publishes at its close */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("g9");
+  auto lfr = o2h->lookup("g9");
+  ASSERT_EQ(get<0>(lfr), 0);
+
+  std::string a4{"AAAA"};
+  auto ofw = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+  ASSERT_EQ(get<0>(ofw), 0);
+  auto w0 = get<1>(ofw);
+  ASSERT_EQ(get<0>(o2h->write(w0, a4, 0, a4.length())), 0);
+  ASSERT_EQ(o2h->close(w0), 0);
+  ASSERT_EQ(s3_contents("g9"), a4);
+
+  auto ofr = o2h->open(O_RDONLY, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(ofr), 0);
+  auto r1 = get<1>(ofr);
+  ASSERT_EQ(get<1>(o2h->read(r1, 0, a4.length())), a4);
+
+  ASSERT_EQ(s3_delete("g9"), 0);
+  ASSERT_FALSE(s3_exists("g9"));
+
+  auto ofc = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+  if (get<0>(ofc) != 0) {
+    ADD_FAILURE() << "a create of a removed name (D4):  " << get<0>(ofc);
+    o2h->close(r1);
+    return;
+  }
+  auto w1 = get<1>(ofc);
+  std::string b2{"BB"};
+  ASSERT_EQ(get<0>(o2h->write(w1, b2, 0, b2.length())), 0);
+
+  auto rd = o2h->read(r1, 0, a4.length());
+  ASSERT_EQ(get<0>(rd), 0);
+  EXPECT_EQ(get<1>(rd), a4) << "the reader keeps the removed content";
+  auto wr = o2h->read(w1, 0, a4.length());
+  ASSERT_EQ(get<0>(wr), 0);
+  EXPECT_EQ(get<1>(wr), b2) << "the writer reads the new file";
+
+  ASSERT_EQ(o2h->close(w1), 0);
+  EXPECT_EQ(s3_contents("g9"), b2) << "the creation published";
+  ASSERT_EQ(o2h->close(r1), 0);
 }
 
 TEST(OPEN2, STATELESS_IDLE_FINALIZE)

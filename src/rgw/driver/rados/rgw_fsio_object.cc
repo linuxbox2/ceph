@@ -2479,6 +2479,41 @@ int RadosFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
   return follow_own_shadow(dpp);
 }
 
+int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
+				  const rgw_owner* writer,
+				  const Object::FSIOCreateSpec* spec)
+{
+  if (writing && constructed) {
+    return begin_write(dpp, WRITE_FLAG_NONE, writer);
+  }
+  set_create(static_cast<uint8_t>(excl ? cls_rgw_fsio::create_mode::EXCLUSIVE
+				       : cls_rgw_fsio::create_mode::UNCHECKED),
+	     spec);
+  if (!writing) {
+    return begin_write(dpp, WRITE_FLAG_NONE, writer);
+  }
+  /* D4:  a writer that has not written moves to the creation, the view:
+   * the creating join first, then its count on the removed content */
+  drain_io();			// §4.5
+  const auto old = wcs;
+  writing = false;
+  if (int r = open(dpp, true, writer); r < 0) {
+    writing = true;
+    return r;
+  }
+  if (old != wcs) {
+    cls_rgw_fsio_leave_ret ret;
+    if (int r = leave(dpp, old, true, &ret); r < 0 && r != -EINVAL) {
+      return r;
+    } else if (r == 0 && ret.drained) {
+      if (int d = drain(dpp, *ret.drained); d < 0) {
+	return d;
+      }
+    }
+  }
+  return follow_own_shadow(dpp);
+}
+
 int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_id& id, bool writer,
 			   cls_rgw_fsio_leave_ret* ret,

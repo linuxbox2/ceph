@@ -2845,12 +2845,28 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  fsio::join_out out;
 	  cls_rgw_fsio_effects fx;
 	  auto save = w.head;
-	  const bool named = w.head.exists;  // an S3 object, or being created
+	  /* an S3 object, a creation under way, or a session with data
+	   * written (D6);  not a removed name's tracking-only head */
+	  const bool named = w.head_real() ||
+	    (w.head.hdr && (w.head.hdr->created || live_view(w.head)));
+	  /* D3, open:  the deferred session an NFS unlink left */
+	  bool beside_unlinked = false;
+	  if (w.head.hdr && w.head.hdr->unlinked) {
+	    for (const auto& e : w.head.hdr->chunk_sets) {
+	      beside_unlinked |= e.is_shadow() && w.head.bound(e.id).writers;
+	    }
+	  }
 	  if (int r = counted_join(w.head, g, in, out, fx); r < 0) {
 	    w.head = save;
 	    if (r == -EEXIST && !named) {
 	      return fmt::format("gw{}'s exclusive create of an absent name "
 				 "returned EEXIST", inc);
+	    }
+	    /* D4:  with create, a removed name begins a creation */
+	    if (r == -ENOENT && cfg.create && !named && !beside_unlinked &&
+		!w.head.olh) {
+	      return fmt::format("gw{}'s create of a removed name returned "
+				 "ENOENT (D4)", inc);
 	    }
 	    return std::nullopt;
 	  }
@@ -6746,6 +6762,7 @@ TEST(FSIOModel, Explore)
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},
       {"UNLINKED_BUILD_NOT_CURRENT", cls_rgw_fsio_check::UNLINKED_BUILD_NOT_CURRENT},
+      {"CREATE_OVER_REMOVED_NAME", cls_rgw_fsio_check::CREATE_OVER_REMOVED_NAME},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},
