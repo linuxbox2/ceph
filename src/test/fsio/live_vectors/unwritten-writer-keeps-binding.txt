@@ -1,0 +1,10 @@
+# a write open that has not written keeps its handle's one binding:  after
+# an S3 PUT, a read open on the same handle (mounts A and B share it)
+# reads what the writer joined, 5 bytes, not the PUT's 2;  the writer
+# moves only at its first write (§4.1, D4, W12)
+# found by live-1k-2m-s3, 2026-12-04
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1
+open B 0 1 w
+s3put 0 s1
+open A 0 2 r

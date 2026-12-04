@@ -591,10 +591,39 @@ public:
      * it wrote;  a shadow ended a Publish if it wrote, or was the current
      * creation, else a Discard -- the content oracle's own rule
      * (finish()). */
+    /* the attribute session of a write open not yet built:  the core's
+     * begins at the join (§4.1), the content oracle's shadow at the first
+     * write, which keys it (D4) */
+    static constexpr ao::SessionId PENDING = 0x80000000u;
+    static bool has_write_open(const co::State& c) {
+      auto h = c.handles.find(GW);
+      return h != c.handles.end() &&
+	std::any_of(h->second.opens.begin(), h->second.opens.end(),
+		    [](const auto& kv) { return kv.second.writer; });
+    }
+
     void follow(int k, const co::State& before,
 		std::optional<bool> data = std::nullopt) {
       const co::State& after = st[k];
       ao::State& a = at[k];
+      const auto gw = after.handles.find(GW);
+      const std::optional<co::ShadowId> writing =
+	gw != after.handles.end() ? gw->second.writing : std::nullopt;
+      if (has_write_open(after) && !writing) {
+	if (!a.sessions.contains(PENDING)) {
+	  ao::apply(a, ao::Join{PENDING, GW, true});
+	}
+      } else if (a.sessions.contains(PENDING)) {
+	if (writing && !before.shadows.contains(*writing)) {
+	  /* built:  the session is the new shadow's */
+	  auto nh = a.sessions.extract(PENDING);
+	  nh.key() = *writing;
+	  a.sessions.insert(std::move(nh));
+	} else {
+	  /* joined a session already built, or closed with nothing written */
+	  ao::apply(a, ao::Discard{PENDING});
+	}
+      }
       for (const auto& [id, sh] : after.shadows) {
 	if (!before.shadows.contains(id)) {
 	  if (sh.created) {
@@ -937,8 +966,11 @@ public:
      * the session's report */
     static bool live_data(const co::State& c) {
       if (auto h = c.handles.find(GW);
-	  h != c.handles.end() && (h->second.writing || h->second.kept)) {
-	return true;
+	  h != c.handles.end() &&
+	  (h->second.writing || h->second.kept ||
+	   std::any_of(h->second.opens.begin(), h->second.opens.end(),
+		       [](const auto& kv) { return kv.second.writer; }))) {
+	return true;			// a write open, written or not (§4.1)
       }
       for (const auto& [id, sh] : c.shadows) {
 	if (!sh.ended && sh.written) {

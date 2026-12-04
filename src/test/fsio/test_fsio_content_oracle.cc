@@ -110,6 +110,7 @@ TEST(ContentOracle, AnotherHandlesWritesAreAllowedNotRequired)
   Key k;
   k.ok(S3Put{"abcd"});
   k.ok(wopen(A, 1));
+  k.ok(Write{A, 0, "a"});		// built:  the session both share
   k.ok(wopen(B, 1));
   k.ok(Write{B, 2, "XYZ"});		// extends to 5
   auto e = read(k.s, A, 1);
@@ -129,6 +130,7 @@ TEST(ContentOracle, ASiblingsTruncateLetsZerosAndAShorterLengthThrough)
   Key k;
   k.ok(S3Put{"abcdef"});
   k.ok(wopen(A, 1));
+  k.ok(Write{A, 0, "a"});		// built:  the session both share
   k.ok(wopen(B, 1));
   k.ok(Truncate{B, 2});
   EXPECT_TRUE(k.reads(A, 1, "abcdef"));
@@ -187,46 +189,142 @@ TEST(ContentOracle, ALookupSeesAWritersSizeAtItsLeave)
   EXPECT_EQ(k.size(OBS), (Range{6, 6}));
 }
 
-TEST(ContentOracle, AnS3WriteEndsTheGenerationAndTheLastPublishWins)
+/* D6:  an S3 write does not end a session with data written, NFS's one
+ * mutable view:  a new open joins it, and its publish replaces the S3
+ * write, last writer wins */
+TEST(ContentOracle, AnS3WriteDoesNotEndASessionWithDataWritten)
 {
   Key k;
   k.ok(S3Put{"one"});
   k.ok(wopen(A, 1));
   k.ok(Write{A, 0, "AAA"});
   k.ok(S3Put{"two"});
-  k.ok(wopen(B, 1));			// the new generation's shadow
-  EXPECT_TRUE(k.reads(B, 1, "two"));
-  EXPECT_FALSE(k.reads(B, 1, "AAA"));
+  EXPECT_EQ(s3_get(k.s), "two");
+  k.ok(wopen(B, 1));			// the session, not the new content
+  EXPECT_TRUE(k.reads(B, 1, "AAA"));
+  EXPECT_FALSE(k.reads(B, 1, "two"));
   k.ok(Write{B, 0, "B"});
   k.ok(Close{B, 1});
-  EXPECT_EQ(s3_get(k.s), "Bwo");
-  k.ok(Close{A, 1});			// the deferred one, last
-  EXPECT_EQ(s3_get(k.s), "AAA");
+  EXPECT_EQ(s3_get(k.s), "two");	// A still writes
+  k.ok(Close{A, 1});
+  EXPECT_EQ(s3_get(k.s), "BAA");
 }
 
-TEST(ContentOracle, ADeletedKeysWriterStillPublishes)
+/* D1, D4:  a writer that has not written moves:  its first write builds
+ * from the content then current (live-1k-2m-s3, 2026-12-03) */
+TEST(ContentOracle, AnUnwrittenWriterMovesToTheCurrentContent)
+{
+  Key k;
+  k.ok(S3Put{"abcd"});
+  k.ok(wopen(A, 1));
+  EXPECT_TRUE(k.reads(A, 1, "abcd"));	// what a reader would read
+  k.ok(S3Put{"s4"});
+  k.ok(Write{A, 2, "wxy"});
+  EXPECT_TRUE(k.reads(A, 1, "s4wxy"));
+  EXPECT_FALSE(k.reads(A, 1, "abwxy"));
+  k.ok(Close{A, 1});
+  EXPECT_EQ(s3_get(k.s), "s4wxy");
+}
+
+/* rule 13:  a write open that has not written reports what it reads,
+ * not the head, until its first write moves it (D4;  live-1k-2m-s3,
+ * 2026-12-04) */
+TEST(ContentOracle, AnUnwrittenWritersGetattrIsWhatItReads)
+{
+  Key k;
+  k.ok(S3Put{"abcd"});
+  k.ok(wopen(A, 1));
+  k.ok(S3Put{"s4"});
+  EXPECT_EQ(k.size(A), (Range{4, 4}));
+  EXPECT_EQ(k.size(OBS), (Range{2, 2}));
+  k.ok(Write{A, 2, "x"});
+  EXPECT_EQ(k.size(A), (Range{3, 3}));
+}
+
+/* W12:  a read open on a handle with a writer does not move the handle,
+ * a write open that has not written included (live-1k-2m-s3,
+ * 2026-12-04) */
+TEST(ContentOracle, AReadOpenBesideAnUnwrittenWriterSharesItsBinding)
+{
+  Key k;
+  k.ok(S3Put{"abcde"});
+  k.ok(wopen(A, 1));
+  k.ok(S3Put{"s1"});
+  k.ok(ropen(A, 2));
+  EXPECT_TRUE(k.reads(A, 2, "abcde"));
+  EXPECT_EQ(k.size(A), (Range{5, 5}));
+  k.ok(Getattr{A});			// rule 7:  a writing gateway's
+  EXPECT_TRUE(k.reads(A, 2, "abcde"));	// readers stay
+  k.ok(wopen(A, 3));			// a second write open too
+  EXPECT_TRUE(k.reads(A, 3, "abcde"));
+  EXPECT_EQ(k.size(A), (Range{5, 5}));
+  k.ok(Write{A, 0, "X"});		// the first write moves both
+  EXPECT_TRUE(k.reads(A, 2, "X1"));
+}
+
+/* D4:  a new read open joins the session with data written */
+TEST(ContentOracle, ANewReadOpenJoinsASessionWithDataWritten)
+{
+  Key k;
+  k.ok(S3Put{"abc"});
+  k.ok(wopen(A, 1));
+  k.ok(Write{A, 0, "X"});
+  k.ok(ropen(B, 1));
+  EXPECT_TRUE(k.reads(B, 1, "Xbc"));
+  EXPECT_FALSE(k.reads(B, 1, "abc"));
+}
+
+/* D6, G9:  nor does a DELETE:  the session is the removed name's content,
+ * which a new open joins */
+TEST(ContentOracle, ADeleteDoesNotEndASessionWithDataWritten)
 {
   Key k;
   k.ok(S3Put{"x"});
   k.ok(wopen(A, 1));
   k.ok(Write{A, 1, "y"});
   k.ok(S3Delete{});
-  EXPECT_FALSE(exists(k.s));
-  EXPECT_FALSE(apply(k.s, ropen(B, 1)));
+  EXPECT_FALSE(s3_get(k.s));
+  EXPECT_TRUE(exists(k.s));
+  k.ok(ropen(B, 1));
+  EXPECT_TRUE(k.reads(B, 1, "xy"));
   k.ok(Close{A, 1});
   EXPECT_EQ(s3_get(k.s), "xy");
 }
 
+/* D6:  after a removal with no session, a writer's first write builds
+ * from what it read, and its session becomes the name's view */
+TEST(ContentOracle, AWriterAfterARemovalBuildsFromWhatItRead)
+{
+  Key k;
+  k.ok(S3Put{"x"});
+  k.ok(wopen(A, 1));
+  k.ok(S3Delete{});
+  EXPECT_FALSE(exists(k.s));
+  k.ok(Write{A, 1, "y"});
+  EXPECT_TRUE(k.reads(A, 1, "xy"));
+  EXPECT_TRUE(exists(k.s));
+  k.ok(ropen(B, 1));
+  EXPECT_TRUE(k.reads(B, 1, "xy"));
+  k.ok(Close{A, 1});
+  EXPECT_EQ(s3_get(k.s), "xy");
+}
+
+/* a copy onto itself ends the generation keeping the content;  a writer
+ * that has not written moves to it, a session with data written carries
+ * (D6) */
 TEST(ContentOracle, ASelfCopyEndsTheGenerationKeepingTheContent)
 {
   Key k;
   k.ok(S3Put{"abc"});
   k.ok(wopen(A, 1));
-  k.ok(Write{A, 0, "Z"});
   k.ok(S3CopySelf{});
   k.ok(wopen(B, 1));
-  EXPECT_TRUE(k.reads(B, 1, "abc"));	// not A's unpublished write
-  EXPECT_FALSE(k.reads(B, 1, "Zbc"));
+  EXPECT_TRUE(k.reads(B, 1, "abc"));
+  k.ok(Write{A, 0, "Z"});
+  EXPECT_TRUE(k.reads(A, 1, "Zbc"));
+  k.ok(S3CopySelf{});
+  k.ok(ropen(OBS, 1));
+  EXPECT_TRUE(k.reads(OBS, 1, "Zbc"));	// the session carried
 }
 
 TEST(ContentOracle, ATruncateWithNoOpenPublishes)
@@ -240,6 +338,7 @@ TEST(ContentOracle, ATruncateWithNoOpenPublishes)
   EXPECT_FALSE(k.s.handles.count(A));
   /* while another writes, it joins that session and leaves it */
   k.ok(wopen(B, 1));
+  k.ok(Write{B, 0, "a"});
   k.ok(Truncate{A, 1});
   EXPECT_EQ(s3_get(k.s), std::string("abc\0\0", 5));
   EXPECT_EQ(k.size(A), (Range{1, 1}));	// kept
@@ -302,18 +401,20 @@ TEST(ContentOracle, AReaderOfADeletedNameReportsWhatItReads)
   EXPECT_FALSE(getattr(k.s, A));	// the last open gone:  so is it
 }
 
-TEST(ContentOracle, ANewOpenOfADeletedNameFailsWhileItsSessionGoesOn)
+/* a removal with only an unwritten writer:  the name is gone for new
+ * opens (§3.1 step 1);  the writer's open goes on, and its first write
+ * makes the name again (D6) */
+TEST(ContentOracle, ANewOpenOfADeletedNameFailsWhileAWriterHasNotWritten)
 {
   Key k;
   k.ok(S3Put{"abc"});
   k.ok(wopen(B, 1));
-  k.ok(Write{B, 0, "X"});
   k.ok(S3Delete{});
   EXPECT_FALSE(apply(k.s, ropen(A, 2)));	// ENOENT
   EXPECT_FALSE(apply(k.s, wopen(B, 3)));	// on the writer's handle too
-  k.ok(Write{B, 1, "Y"});			// the open in progress goes on
+  k.ok(Write{B, 0, "X"});			// the open in progress goes on
   k.ok(Close{B, 1});
-  EXPECT_EQ(s3_get(k.s), "XYc");		// and publishes, last wins
+  EXPECT_EQ(s3_get(k.s), "Xbc");
 }
 
 TEST(ContentOracle, AGetattrMovesAReaderToReplacedContent)

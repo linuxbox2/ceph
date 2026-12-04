@@ -29,14 +29,24 @@ void allow(std::vector<std::string>& extra, uint64_t i, char c)
   }
 }
 
-/* a new generation's shadow:  the published content, or a creation's
+/* a session with data written:  NFS's one mutable view, which an S3
+ * write does not end (D6) */
+bool live(const State& s)
+{
+  return s.cur && s.shadows.at(*s.cur).written;
+}
+
+/* a new generation's shadow:  the published content;  after a removal
+ * with no session, the content the builder read (D6);  or a creation's
  * empty one */
-ShadowId build(State& s)
+ShadowId build(State& s, const std::optional<std::string>& read = {})
 {
   const ShadowId id = s.next_shadow++;
   Shadow sh;
   if (s.object) {
     sh.data = *s.object;
+  } else if (read) {
+    sh.data = *read;
   } else {
     sh.created = true;
   }
@@ -61,15 +71,18 @@ Binding& bind(State& s, HandleId h, ShadowId id)
   return b;
 }
 
-/* the handle's write session:  its own, the current generation's, or a
- * new one;  its readers on published content follow it (fsio_rebind) */
-ShadowId join(State& s, HandleId h)
+/* the handle's write session, at its first write (§4.1:  its shadow is
+ * built then):  its own, the current generation's, or a new one, from
+ * the current content, which a writer that had not written moves to
+ * (D1, D4);  every open of the handle follows it (fsio_rebind) */
+ShadowId join(State& s, HandleId h,
+	      const std::optional<std::string>& read = {})
 {
   auto& hd = s.handles[h];
   if (hd.writing) {
     return *hd.writing;
   }
-  const ShadowId id = s.cur ? *s.cur : build(s);
+  const ShadowId id = s.cur ? *s.cur : build(s, read);
   auto& sh = s.shadows.at(id);
   sh.writers.insert(h);
   hd.writing = id;
@@ -79,12 +92,37 @@ ShadowId join(State& s, HandleId h)
   /* every reader of the handle:  on published content, or on an
    * earlier shadow (a handle has one binding, follow_own_shadow()) */
   for (auto& [o, r] : hd.opens) {
-    if (!r.writer && (r.snapshot || (r.shadow && *r.shadow != id))) {
+    if (r.snapshot || (r.shadow && *r.shadow != id)) {
       r.snapshot.reset();
       r.shadow = id;
     }
   }
   return id;
+}
+
+bool has_writer(const Handle& hd)
+{
+  return std::any_of(hd.opens.begin(), hd.opens.end(),
+		     [](const auto& kv) { return kv.second.writer; });
+}
+
+/* what a write open that has not written reads:  its handle's content,
+ * after a removal what it opened (D6 builds from it) */
+std::optional<std::string> what_read(const Handle& hd)
+{
+  for (const auto& [o, r] : hd.opens) {
+    if (r.writer && r.snapshot) {
+      return r.snapshot;
+    }
+  }
+  return std::nullopt;
+}
+
+/* the handle's first write or truncate builds its session */
+ShadowId construct(State& s, HandleId h)
+{
+  auto& hd = s.handles[h];
+  return join(s, h, what_read(hd));
 }
 
 /* drop what a handle holding no opens no longer sees, but its kept
@@ -138,6 +176,9 @@ void finish(State& s, ShadowId id)
 void leave(State& s, HandleId h)
 {
   auto& hd = s.handles.at(h);
+  if (!hd.writing) {
+    return;				// never written:  no session (§4.1)
+  }
   const ShadowId id = *hd.writing;
   hd.writing.reset();
   auto& sh = s.shadows.at(id);
@@ -199,7 +240,10 @@ bool apply_open(State& s, const Open& e)
   if (!e.create && !exists(s)) {
     return false;
   }
-  if (e.writer) {
+  /* a creation's shadow is built at its join (§3.1 step 0);  any other
+   * write open reads what a read open would until its first write */
+  if (e.writer && (!exists(s) || e.trunc ||
+		   s.handles[e.handle].writing)) {
     const ShadowId id = join(s, e.handle);
     s.handles[e.handle].opens[e.open] = OpenRec{true, std::nullopt, id};
     if (e.trunc) {
@@ -209,21 +253,34 @@ bool apply_open(State& s, const Open& e)
   }
   auto& hd = s.handles[e.handle];
   OpenRec r;
+  r.writer = e.writer;
   if (hd.writing) {
     r.shadow = *hd.writing;
   } else if (hd.kept) {
     r.shadow = *hd.kept;
-  } else if (!s.object && s.cur) {
-    r.shadow = *s.cur;			// a creation:  its shadow (§3.1 step 1)
+  } else if (const auto w =
+	     std::find_if(hd.opens.begin(), hd.opens.end(),
+			  [](const auto& kv) { return kv.second.writer; });
+	     w != hd.opens.end()) {
+    /* W12:  a handle with a writer keeps its one binding:  a new open
+     * shares a write open's that has not written (§4.1) */
+    r.snapshot = w->second.snapshot;
+    r.shadow = w->second.shadow;
+  } else if (s.cur && (!s.object || live(s))) {
+    /* a creation's shadow (§3.1 step 1), or the session with data
+     * written, the one mutable view a new open joins (D4) */
+    r.shadow = *s.cur;
+    for (auto& [o, other] : hd.opens) {
+      other.snapshot.reset();
+      other.shadow = *s.cur;		// a handle has one binding
+    }
   } else if (s.object) {
     r.snapshot = *s.object;
     /* W12, R6:  a handle has one binding;  a read open with no writer on
      * it moves its readers to the published content */
     for (auto& [o, other] : hd.opens) {
-      if (!other.writer) {
-	other.snapshot = *s.object;
-	other.shadow.reset();
-      }
+      other.snapshot = *s.object;
+      other.shadow.reset();
     }
   } else {
     tidy(s, e.handle);
@@ -239,10 +296,10 @@ bool apply_open(State& s, const Open& e)
 bool apply_write(State& s, const Write& e)
 {
   auto it = s.handles.find(e.handle);
-  if (it == s.handles.end() || !it->second.writing) {
+  if (it == s.handles.end() || !has_writer(it->second)) {
     return false;
   }
-  const ShadowId id = *it->second.writing;
+  const ShadowId id = construct(s, e.handle);
   auto& sh = s.shadows.at(id);
   put(sh.data, e.off, e.bytes);
   sh.written = true;
@@ -274,9 +331,9 @@ bool apply_write(State& s, const Write& e)
 bool apply_truncate(State& s, const Truncate& e)
 {
   const bool writing = s.handles.count(e.handle) &&
-    s.handles.at(e.handle).writing;
+    has_writer(s.handles.at(e.handle));
   if (writing) {
-    truncate_in(s, e.handle, *s.handles.at(e.handle).writing, e.size);
+    truncate_in(s, e.handle, construct(s, e.handle), e.size);
     return true;
   }
   if (!s.cur && !s.object) {
@@ -292,7 +349,10 @@ bool apply_truncate(State& s, const Truncate& e)
 bool apply_getattr(State& s, const Getattr& e)
 {
   auto it = s.handles.find(e.handle);
-  if (it == s.handles.end() || it->second.writing) {
+  /* rule 7:  on a gateway that does not write;  a write open writes,
+   * written or not (rule 13) */
+  if (it == s.handles.end() || it->second.writing ||
+      has_writer(it->second)) {
     return true;
   }
   auto& hd = it->second;
@@ -384,7 +444,8 @@ std::string explain(const Expect& e, std::string_view got)
 
 bool exists(const State& s)
 {
-  return s.object || (s.cur && s.shadows.at(*s.cur).created);
+  return s.object ||
+    (s.cur && (s.shadows.at(*s.cur).created || live(s)));
 }
 
 bool apply(State& s, const Event& e)
@@ -394,13 +455,20 @@ bool apply(State& s, const Event& e)
     [&](const Write& w) { return apply_write(s, w); },
     [&](const Truncate& t) { return apply_truncate(s, t); },
     [&](const Close& c) { return apply_close(s, c); },
+    /* an S3 write ends the generation, but a session with data written
+     * carries into the next, the name's view (D6) */
     [&](const S3Put& p) {
       s.object = p.bytes;
-      s.cur.reset();
+      if (!live(s)) {
+	s.cur.reset();
+      }
       return true;
     },
     [&](const S3Delete&) {
       s.object.reset();
+      if (live(s)) {
+	return true;			// the session is the name (D6)
+      }
       s.cur.reset();
       for (auto& [h, hd] : s.handles) {
 	if (!hd.opens.empty()) {
@@ -413,7 +481,9 @@ bool apply(State& s, const Event& e)
       if (!s.object) {
 	return false;
       }
-      s.cur.reset();
+      if (!live(s)) {
+	s.cur.reset();
+      }
       return true;
     },
     [&](const Getattr& g) { return apply_getattr(s, g); },
@@ -447,6 +517,16 @@ std::optional<Range> getattr(const State& s, HandleId h)
     }
     if (hd.kept) {
       return hd.bindings.at(*hd.kept).size;
+    }
+    /* a write open that has not written:  what it reads, until its first
+     * write moves it (rule 13, D4) */
+    for (const auto& [o, r] : hd.opens) {
+      if (r.writer && r.snapshot) {
+	return Range{r.snapshot->size(), r.snapshot->size()};
+      }
+      if (r.writer && r.shadow) {
+	return hd.bindings.at(*r.shadow).size;
+      }
     }
     /* the name gone with the handle's readers still bound:  what they
      * read, as after an unlink (R6, as clarified 2026-12-02;  round 25

@@ -20,6 +20,16 @@
  * DELETE ends the generation, its writers keep their shadow, and its
  * publish still lands, last writer wins (§1).
  *
+ * The generations rules (2026-12-03):  a writer's shadow is built at its
+ * first write (§4.1);  until then it reads what a reader would, and at its
+ * build it joins the current session or builds from the content then
+ * current, a writer that had not written moving to it (D1, D4);  after a
+ * removal with no session it builds from what it read, and its session
+ * becomes the name's view (D6).  A session with data written is NFS's one
+ * mutable view:  an S3 write or DELETE does not end it, the name exists
+ * while it is live, and a new open joins it (D4, D6).  An NFS unlink, which
+ * hides the name, is not an event here:  the live checker does not unlink.
+ *
  * Between handles it states NFS's contract (decided 2026-12-02):  a
  * handle sees exactly its own writes and what its shadow held when it
  * bound;  another handle's writes since are allowed, not required, each
@@ -163,8 +173,9 @@ bool apply(State& s, const Event& e);
 
 /* an open's read of the whole file */
 std::optional<Expect> read(const State& s, HandleId h, OpenId o);
-/* the handle's GETATTR size:  a writing or kept handle's own view;  the
- * head's;  or, the name gone, its readers' content;  none:  ENOENT */
+/* the handle's GETATTR size:  a writing or kept handle's own view, a
+ * write open's that has not written being what it reads;  the head's;
+ * or, the name gone, its readers' content;  none:  ENOENT */
 std::optional<Range> getattr(const State& s, HandleId h);
 /* S3 GET */
 std::optional<std::string> s3_get(const State& s);

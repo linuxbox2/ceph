@@ -4622,10 +4622,32 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 	     ec != sys::errc::no_message_available) {
     return ceph::from_error_code(ec);
   }
+  /* D6, rule 11:  a removed name whose session has data written is that
+   * session, as a creation under way is:  a tracking-only head (no ID
+   * tag) whose current shadow has data written;  unversioned.  After an
+   * NFS unlink there is no current shadow (D6 amended) */
+  bool session_view = false;
+  if (hdr && !hdr->created && hdr->cur_shadow && !info.versioned()) {
+    for (const auto& e : hdr->chunk_sets) {
+      if (e.id == *hdr->cur_shadow && e.shadow && e.shadow->data_written) {
+	ceph::buffer::list tag;
+	sys::error_code tec;
+	store->get_neorados().execute(
+	  neorados::Object{raw.oid}, ioc,
+	  neorados::ReadOp{}.get_xattr(RGW_ATTR_ID_TAG, &tag), nullptr,
+	  ceph::async::use_blocked[tec]);
+	if (tec == sys::errc::no_message_available) {
+	  session_view = true;
+	} else if (tec && tec != sys::errc::no_such_file_or_directory) {
+	  return ceph::from_error_code(tec);
+	}
+      }
+    }
+  }
   /* a name being created exists from its create (§3.1, 2026-11-25):
    * its current shadow's hints, and the attributes on its attribute
    * clone (§2.4), role 'a' beside the head */
-  if (hdr && hdr->created) {
+  if (hdr && (hdr->created || session_view)) {
     /* §3.9 step 5:  its attributes are the head's fields, which
      * fsio_setattrs writes there, and it has no ID tag */
     boost::container::flat_map<std::string, ceph::buffer::list> x;
