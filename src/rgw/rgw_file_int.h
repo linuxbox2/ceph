@@ -330,9 +330,10 @@ namespace rgw {
        * (set_fsio_stat(), or GETATTR's re-read):  GETATTR re-reads past
        * rgw_nfs_attr_revalidate_secs, at once if never.  Under mtx */
       ceph::mono_time attrs_read{};
-      /* §4.7 rule 7:  a head read showed what a reader should rebind to or
-       * follow;  the next READ revalidates first.  Under mtx */
-      bool view_due{false};
+      /* §4.7 rule 7:  a head read showed the view changed since the
+       * readers' binding (what a reader should rebind to or follow);  the
+       * next READ revalidates first and clears it.  Under mtx */
+      bool view_changed{false};
       /* §4.7 rule 7:  the published content the handle's readers follow
        * from, the last head view's tail tag:  kept when fsio_view is
        * dropped for a change's re-read;  none until the first.  Under mtx */
@@ -988,7 +989,7 @@ namespace rgw {
 	const bool grew = f->fsio_view.valid && view.live &&
 	  (! f->fsio_view.live || view.live_size != f->fsio_view.live_size);
 	if (! f->removed && (replaced || grew)) {
-	  f->view_due = true;
+	  f->view_changed = true;
 	}
 	f->content_base = view.content_tag;
 	f->fsio_view = view;

@@ -3448,11 +3448,11 @@ namespace rgw {
            * however long readers keep reading */
           arm_stateless_timer();
         }
-        if (f->view_due && f->fsio_hdl && (f->write_opens == 0)) {
+        if (f->view_changed && f->fsio_hdl && (f->write_opens == 0)) {
           /* §4.7 rule 7:  a head read showed the published content
            * replaced, or another gateway's live session:  rebind or follow
            * before reading.  Best effort:  a failure reads what is bound */
-          f->view_due = false;
+          f->view_changed = false;
           CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
           const DoutPrefix dp(cct, dout_subsys, "rgw readv: ");
           if (int r = f->fsio_hdl->revalidate(&dp, 0); r < 0) {
