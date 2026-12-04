@@ -326,6 +326,20 @@ Shown shown(const State& s)
   return out;
 }
 
+Attrs live(const State& s, SessionId session)
+{
+  const auto i = s.sessions.find(session);
+  if (i == s.sessions.end()) {
+    throw std::invalid_argument("the live view of a session no writer joined");
+  }
+  const Session& se = i->second;
+  Attrs a = se.replaced ? se.view : s.head;
+  if (a.identity.has(Identity::MODE) && se.unpriv_written) {
+    a.identity.mode = clear_setid(a.identity.mode);
+  }
+  return a;
+}
+
 Published publish(const Log& log, size_t at)
 {
   if (!std::get_if<Publish>(&log.at(at))) {

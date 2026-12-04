@@ -179,6 +179,27 @@ void attrs_replace(attr_state& s, bool removal)
   }
 }
 
+attrs_published attrs_live(const attr_state& s, const cls_rgw_fsio_id& cs)
+{
+  const auto& sa = s.sessions.at(cs);
+  const auto& key = sa.parent_lineage_tag;
+  auto ra = key ? s.replaced.find(*key) : s.replaced.end();
+  attrs_published out;
+  out.replaced = fsio_content_replaced(s.lineage_tag, s.replaced, key);
+  auto& a = out.attrs;
+  if (!out.replaced) {
+    a = s.head;
+  } else if (ra != s.replaced.end() && ra->second.parent_attrs) {
+    a = *ra->second.parent_attrs;
+    apply(a, ra->second.changes, true);
+  }
+  a.tags = fsio_publish_tags(s.lineage_tag, s.head.tags, s.replaced, key);
+  if (a.identity.has(cls_rgw_fsio_identity::MODE) && sa.unpriv_written) {
+    a.identity.mode = clear_setid(a.identity.mode);
+  }
+  return out;
+}
+
 attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
 			      const std::string& publisher,
 			      ceph::real_time now,
@@ -186,13 +207,9 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
 {
   const auto sa = s.sessions.at(cs);
   const auto& key = sa.parent_lineage_tag;
-  auto ra = key ? s.replaced.find(*key) : s.replaced.end();
-  attrs_published out;
-  out.replaced = fsio_content_replaced(s.lineage_tag, s.replaced, key);
-
-  cls_rgw_fsio_attrs a;
+  attrs_published out = attrs_live(s, cs);
+  auto& a = out.attrs;
   if (!out.replaced) {
-    a = s.head;
     if (a.acl.owner.empty()) {
       a.acl = fsio_put_default_acl(publisher);
     } else if (a.acl.owner != publisher) {
@@ -205,24 +222,15 @@ attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
       a.acl = acl;
     }
   } else {
-    if (ra != s.replaced.end() && ra->second.parent_attrs) {
-      a = *ra->second.parent_attrs;
-      apply(a, ra->second.changes, true);
-    }
     a.acl = fsio_put_default_acl(publisher);
   }
   if (a.delete_at_temporary) {
     a.delete_at.reset();
     a.delete_at_temporary = false;
   }
-  a.tags = fsio_publish_tags(s.lineage_tag, s.head.tags, s.replaced, key);
   a.wtime = sa.last_write;
   a.publish_time = now;
   a.ctime = later_than(s.head.ctime, now);
-  if (a.identity.has(cls_rgw_fsio_identity::MODE) && sa.unpriv_written) {
-    a.identity.mode = clear_setid(a.identity.mode);
-  }
-  out.attrs = a;
 
   /* the publish replaces the head's content for every other session
    * whose parent it is */

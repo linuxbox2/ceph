@@ -1148,3 +1148,61 @@ std::list<cls_rgw_fsio_hint_list_ret> cls_rgw_fsio_hint_list_ret::generate_test_
   o.emplace_back();
   return o;
 }
+
+void cls_rgw_fsio_stat_op::dump(ceph::Formatter *f) const
+{
+  if (session) {
+    encode_json("session", *session, f);
+  }
+  encode_json("versioned", versioned, f);
+  encode_json("xattrs", xattrs, f);
+}
+
+std::list<cls_rgw_fsio_stat_op> cls_rgw_fsio_stat_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_stat_op> o;
+  cls_rgw_fsio_stat_op i;
+  i.session = cls_rgw_fsio_id{2, 7};
+  i.versioned = true;
+  i.xattrs = true;
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_stat_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("view", (int)view, f);
+  encode_json("hinted", hinted, f);
+  encode_json("size_hint", size_hint, f);
+  encode_json("mtime_hint", mtime_hint, f);
+  encode_json("data_written", data_written, f);
+  encode_json("live", live, f);
+  encode_json("head_mtime", head_mtime, f);
+  encode_json("id_tag", id_tag, f);
+  encode_json("tail_tag", tail_tag, f);
+  f->open_array_section("xattrs");
+  for (const auto& [k, v] : xattrs) {
+    f->dump_string("name", k);
+  }
+  f->close_section();
+}
+
+std::list<cls_rgw_fsio_stat_ret> cls_rgw_fsio_stat_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_stat_ret> o;
+  cls_rgw_fsio_stat_ret i;
+  i.view = 2;
+  i.hinted = true;
+  i.size_hint = 4096;
+  i.mtime_hint = ceph::real_clock::from_time_t(1000);
+  i.data_written = true;
+  i.live = true;
+  i.head_mtime = ceph::real_clock::from_time_t(900);
+  i.id_tag = "t1";
+  i.tail_tag = "tt1";
+  i.xattrs["user.rgw.x-amz-meta-color"].append("blue");
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}

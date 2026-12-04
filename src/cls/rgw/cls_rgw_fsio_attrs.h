@@ -345,6 +345,13 @@ struct attrs_published {
   cls_rgw_fsio_attrs attrs;
   bool replaced = false;
 };
+
+/* Z3:  a live session's attributes, what its publish would keep now:
+ * the head's on unreplaced content, else the parent object's
+ * (`parent_attrs`) with `changes` applied;  the publish's S3 tags and
+ * setid mask.  Not what only the publish sets:  the ACL it rewrites, its
+ * times */
+attrs_published attrs_live(const attr_state& s, const cls_rgw_fsio_id& cs);
 attrs_published attrs_publish(attr_state& s, const cls_rgw_fsio_id& cs,
 			      const std::string& publisher,
 			      ceph::real_time now,

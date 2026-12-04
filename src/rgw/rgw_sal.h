@@ -1330,6 +1330,15 @@ class Object {
       }
 
       virtual int fstat(struct stat* st, uint32_t flags) = 0;
+      /* the name's view as this handle's write session shows it (§4.7
+       * rule 13, Z3):  FSIODriver::stat_view()'s, with the session's live
+       * attributes and hints, which an S3 write replacing the head does
+       * not change;  -ENOTSUP when the handle has no write session
+       * constructed, FSIODriver::stat_view() then */
+      virtual int stat_view(const DoutPrefixProvider* dpp, struct stat* st,
+			    Attrs* attrs, FSIOView* view, uint32_t flags) {
+	return -ENOTSUP;
+      }
       virtual int fgetattr(const DoutPrefixProvider* dpp,
 			    const std::string& name, buffer::list& dest,
 			    uint32_t flags) = 0;

@@ -1285,13 +1285,64 @@ int rgw_fsio_open_hint_list(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+/* fsio_stat (§4.7 rules 13, 15;  Z3):  read only */
+int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
+		  ceph::buffer::list* out)
+{
+  cls_rgw_fsio_stat_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_head h;
+  loaded l;
+  if (int r = load_head(hctx, h, l); r < 0) {
+    return r;
+  }
+  fsio::stat_out s;
+  fsio::stat(h, fsio::stat_in{op.session, op.versioned}, s);
+  cls_rgw_fsio_stat_ret ret;
+  ret.view = static_cast<uint8_t>(s.view);
+  ret.hinted = s.hinted;
+  ret.size_hint = s.size_hint;
+  ret.mtime_hint = s.mtime_hint;
+  ret.data_written = s.data_written;
+  ret.live = s.live;
+  const bool fsio_view = s.view != fsio::stat_view_kind::NONE;
+  if (h.exists && (fsio_view || op.xattrs)) {
+    /* the head's xattrs, the FSIO records not among them */
+    for (auto& [k, v] : l.all) {
+      if (!k.starts_with(FSIO_PREFIX)) {
+	ret.xattrs[k] = v;
+      }
+    }
+  }
+  if (fsio_view) {
+    uint64_t size;
+    if (int r = cls_cxx_stat2(hctx, &size, &ret.head_mtime); r < 0) {
+      return r;
+    }
+    ret.id_tag = h.id_tag;
+    ret.tail_tag = h.tail_tag;
+    /* as the view's attributes would leave them */
+    for (auto& [k, v] : fsio::store_head_attrs(l.attrs, s.attrs)) {
+      if (v) {
+	ret.xattrs[k] = std::move(*v);
+      } else {
+	ret.xattrs.erase(k);
+      }
+    }
+  }
+  encode(ret, *out);
+  return 0;
+}
+
 } // anonymous namespace
 
 void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[24];
+  static cls_method_handle_t h[25];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1318,4 +1369,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 			  &h[21]);
   cls.register_cxx_method(fsio_construct, rgw_fsio_construct, &h[22]);
   cls.register_cxx_method(fsio_setattrs, rgw_fsio_setattrs, &h[23]);
+  cls.register_cxx_method(fsio_stat, rgw_fsio_stat, &h[24]);
 }

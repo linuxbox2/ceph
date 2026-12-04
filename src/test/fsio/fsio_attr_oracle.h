@@ -238,6 +238,12 @@ struct Published { Attrs attrs;  bool replaced = false; };
 /* one event applied;  a Publish's result through `published` */
 void apply(State& s, const Event& e, Published* published = nullptr);
 
+/* Z3 (2026-12-04):  an open session's attributes, what its publish would
+ * keep now:  the head's on unreplaced content, else the session's view;
+ * the setuid mask whenever unpriv_written.  Not what only the publish
+ * sets:  the ACL it rewrites, its times */
+Attrs live(const State& s, SessionId session);
+
 /* the times GETATTR shows from the head (§4.6 Times, §4.7 rule 15), with
  * no live session's report over them:  the last-write states (present,
  * `wtime`;  a new file never written, `mtime_set` alone;  never touched by

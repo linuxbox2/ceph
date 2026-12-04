@@ -265,4 +265,28 @@ namespace m = ::cls::rgw::method;
             });
   }};
 }
+/* §4.7 rules 13, 15;  Z3:  the view GETATTR shows, when it is FSIO's */
+[[nodiscard]] inline auto stat(const cls_rgw_fsio_stat_op& in,
+                               cls_rgw_fsio_stat_ret* ret,
+                               boost::system::error_code* ec = nullptr)
+{
+  buffer::list bl;
+  encode(in, bl);
+  return ClsReadOp{[bl = std::move(bl), ret, ec](ReadOp& op) {
+    op.exec(m::fsio_stat, bl,
+            [ret, ec](boost::system::error_code e, const buffer::list& out) {
+              if (!e && ret) {
+                try {
+                  auto it = out.cbegin();
+                  decode(*ret, it);
+                } catch (const ceph::buffer::error&) {
+                  e = make_error_code(boost::system::errc::bad_message);
+                }
+              }
+              if (ec) {
+                *ec = e;
+              }
+            });
+  }};
+}
 } // namespace neorados::cls::rgw_fsio

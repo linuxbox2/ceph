@@ -1255,3 +1255,54 @@ TEST_F(FsioHead, SetattrsStoresTheChangeAndEnforcesTheMtime)
   EXPECT_EQ(head_mtime + std::chrono::nanoseconds(1),
 	    ceph::real_clock::from_timespec(cur));
 }
+
+/* fsio_stat (§4.7 rule 15, D6 rule 11, Z3, 2026-12-04):  after an S3
+ * DELETE a live session survives, the name's view is the session, with
+ * the deleted object's attributes, which the DELETE took off the head */
+TEST_F(FsioHead, StatShowsARemovedNamesSessionWithItsParentsAttributes)
+{
+  std::string key;
+  const auto head = make_head(key);
+  {
+    buffer::list c;
+    c.append("blue");
+    ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-meta-color", c));
+  }
+  const auto j = join(head, 11, true);		// constructs as 12
+  ASSERT_TRUE(j.construct);
+  cls_rgw_fsio_runs_op rop;
+  rop.caller = GW1;
+  rop.cs = j.bound;
+  rop.runs = {{0, 0}};
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
+		    (cls_rgw_fsio_flags_ret*)nullptr));
+  {
+    ObjectWriteOperation op;
+    buffer::list out;
+    int rval = 0;
+    auto in = replace(fsio::replace_mode::DELETE, 1001);
+    in.expected_id_tag = "t0";
+    cls_rgw_fsio_replace_head(op, in, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate(head, &op, OPERATION_RETURNVEC));
+  }
+  ASSERT_EQ(-ENODATA, getxattr(head, "user.rgw.x-amz-meta-color"))
+    << "the DELETE took it off the head";
+  cls_rgw_fsio_stat_op sop;
+  buffer::list inbl, out;
+  encode(sop, inbl);
+  int rval = 0;
+  ObjectReadOperation op;
+  op.exec(cls::rgw::method::fsio_stat, inbl, &out, &rval);
+  ASSERT_EQ(0, ioctx.operate(head, &op, nullptr));
+  cls_rgw_fsio_stat_ret ret;
+  auto it = out.cbegin();
+  decode(ret, it);
+  EXPECT_EQ(static_cast<uint8_t>(fsio::stat_view_kind::SESSION), ret.view);
+  EXPECT_TRUE(ret.live);
+  EXPECT_TRUE(ret.id_tag.empty()) << "a tracking-only head";
+  ASSERT_TRUE(ret.xattrs.count("user.rgw.x-amz-meta-color"));
+  EXPECT_EQ("blue", ret.xattrs["user.rgw.x-amz-meta-color"].to_str());
+  for (const auto& [k, v] : ret.xattrs) {
+    EXPECT_FALSE(k.starts_with("user.rgw.fsio.")) << k;
+  }
+}

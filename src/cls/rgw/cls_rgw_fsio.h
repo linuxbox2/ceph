@@ -260,6 +260,37 @@ using expired_t = std::set<uint64_t>;
 attr_state attr_view(const cls_rgw_fsio_head& h);
 void attr_apply(cls_rgw_fsio_head& h, const attr_state& s);
 
+/* fsio_stat (§4.7 rules 13, 15;  Z3):  the view GETATTR shows of a name,
+ * when it is FSIO's rather than the S3 object's:  a creation under way;
+ * a removed name whose current session has data written (D6, rule 11);
+ * or the caller's own live session (`session`), whose content an S3
+ * write may have replaced.  Its attributes are the session's live ones
+ * (attrs_live()), a creation not yet written the head's.  NONE:  the S3
+ * object path's (an object, a versioned bucket's, none), with the
+ * current shadow's hints */
+enum class stat_view_kind : uint8_t { NONE, CREATION, SESSION };
+struct stat_in {
+  std::optional<cls_rgw_fsio_id> session;
+  bool versioned = false;
+};
+struct stat_out {
+  stat_view_kind view = stat_view_kind::NONE;
+  std::optional<cls_rgw_fsio_id> cs;
+  cls_rgw_fsio_attrs attrs;
+  /* the hints:  the view's session's, or over the S3 object the current
+   * shadow's, ready or publishing (§3.3, rule 15);  none, not hinted */
+  bool hinted = false;
+  uint64_t size_hint = 0;
+  ceph::real_time mtime_hint;
+  bool data_written = false;
+  bool live = false;			// data written and ready (§4.7 rules 7, 8)
+  /* how the attributes were chosen:  the session's content replaced, and
+   * whether a replaced-content record held its parent's */
+  bool replaced = false;
+  bool parent_record = false;
+};
+void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out);
+
 /* the sequenced calls (fsio_join, fsio_leave, fsio_rebind,
  * fsio_truncate) carry the handle's sequence number;  one not newer
  * than the handle's last_seq changes nothing and returns

@@ -1189,8 +1189,16 @@ namespace rgw {
 	struct stat hst;
 	memset(&hst, 0, sizeof(hst));
 	rgw::sal::FSIOView view;
-	r = fd ? fd->stat_view(&dp, rgw_obj_key(rgw_fh->relative_object_name()),
-			       &hst, nullptr, &view, 0) : -ENOTSUP;
+	/* §4.7 rule 13, Z3:  while the handle writes, its session's view,
+	 * which an S3 write replacing the head does not change;  as its
+	 * xattrs (fgetattrs()) */
+	r = (fd && live) ?
+	  live->stat_view(&dp, &hst, nullptr, &view, 0) : -ENOTSUP;
+	if (r == -ENOTSUP) {
+	  r = fd ? fd->stat_view(&dp,
+				 rgw_obj_key(rgw_fh->relative_object_name()),
+				 &hst, nullptr, &view, 0) : -ENOTSUP;
+	}
 	ldpp_dout_fmt(&dp, 10, "{} re-read {}:  {} size {} view {}",
 		      rgw_fh->object_name(), rgw_fh->relative_object_name(), r,
 		      hst.st_size, view.valid);

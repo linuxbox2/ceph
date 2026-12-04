@@ -144,6 +144,70 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
   return s;
 }
 
+void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
+{
+  out = stat_out{};
+  if (!h.exists || !h.hdr) {
+    return;
+  }
+  const auto& hdr = *h.hdr;
+  auto written = [&](const cls_rgw_fsio_id& id) {
+    const auto* e = hdr.find(id);
+    return e && e->is_shadow() && e->shadow->data_written;
+  };
+  /* the caller's own session:  the shadow its writer is bound to, which
+   * a creation's has from its join, `data_written` coming only with its
+   * first size report (fsio_hint, a truncate, the leave) */
+  auto shadow = [&](const cls_rgw_fsio_id& id) {
+    const auto* e = hdr.find(id);
+    return e && e->is_shadow();
+  };
+  if (hdr.created) {
+    out.view = stat_view_kind::CREATION;
+    out.cs = hdr.cur_shadow;
+  } else if (!in.versioned && h.tracking_only() && hdr.cur_shadow &&
+	     written(*hdr.cur_shadow)) {
+    out.view = stat_view_kind::SESSION;		// D6, rule 11
+    out.cs = hdr.cur_shadow;
+  } else if (!in.versioned && !h.olh && in.session &&
+	     shadow(*in.session)) {
+    out.view = stat_view_kind::SESSION;		// rule 13, Z3
+    out.cs = in.session;
+  }
+  /* the hints:  the view's session's;  over the S3 object, the current
+   * shadow's, ready or publishing (§3.3, rule 15) */
+  const auto* e = out.view != stat_view_kind::NONE ?
+    (out.cs ? hdr.find(*out.cs) : nullptr) :
+    (hdr.cur_shadow ? hdr.find(*hdr.cur_shadow) : nullptr);
+  if (e && e->is_shadow() &&
+      (out.view != stat_view_kind::NONE ||
+       e->state == cls_rgw_fsio_cs_state::READY ||
+       e->state == cls_rgw_fsio_cs_state::PUBLISHING)) {
+    out.hinted = true;
+    out.size_hint = e->shadow->size_hint;
+    out.mtime_hint = e->shadow->mtime_hint;
+    out.data_written = e->shadow->data_written;
+    out.live = e->shadow->data_written &&
+      e->state == cls_rgw_fsio_cs_state::READY;
+  }
+  if (out.view == stat_view_kind::NONE) {
+    return;
+  }
+  out.attrs = h.attrs;
+  out.attrs.tags = h.tags;
+  if (out.hinted) {
+    const auto v = attr_view(h);
+    if (auto i = v.sessions.find(*out.cs); i != v.sessions.end()) {
+      const auto l = attrs_live(v, *out.cs);
+      out.attrs = l.attrs;
+      out.replaced = l.replaced;
+      const auto& key = i->second.parent_lineage_tag;
+      auto r = key ? v.replaced.find(*key) : v.replaced.end();
+      out.parent_record = r != v.replaced.end() && r->second.parent_attrs;
+    }
+  }
+}
+
 void attr_apply(cls_rgw_fsio_head& h, const attr_state& s)
 {
   h.attrs = s.head;

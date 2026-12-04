@@ -524,3 +524,40 @@ TEST(FSIOAttrOracle, CreatedHeadHasNoOwnTime)
   EXPECT_FALSE(shown(s).mtime);
   EXPECT_FALSE(shown(s).atime);
 }
+
+/* --- Z3 (2026-12-04):  an open session's live attributes --- */
+
+/* after an S3 PUT replaced the content:  the session's view, the
+ * replaced object's, which its publish then keeps */
+TEST(FSIOAttrOracle, LiveAfterAPutIsThePublishs)
+{
+  auto log = begin();
+  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
+  State s;
+  for (const auto& e : log) {
+    apply(s, e);
+  }
+  const Attrs l = live(s, 1);
+  EXPECT_EQ(1000u, l.identity.uid);
+  EXPECT_EQ(2000u, s.head.identity.uid) << "the head is the PUT's";
+  auto p = publish_last(log);
+  EXPECT_EQ(p.attrs.identity, l.identity);
+  EXPECT_EQ(p.attrs.user_meta, l.user_meta);
+}
+
+/* unreplaced:  the head's, with the setid mask after an unprivileged
+ * write */
+TEST(FSIOAttrOracle, LiveUnreplacedIsTheHeadsMasked)
+{
+  Log log{S3Put{"alice", obj(1000, 1000, 04755, "t0", "alice"), 10},
+	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
+  State s;
+  for (const auto& e : log) {
+    apply(s, e);
+  }
+  const Attrs l = live(s, 1);
+  EXPECT_EQ(0755u, l.identity.mode & 07777);
+  auto p = publish_last(log);
+  EXPECT_EQ(p.attrs.identity.mode, l.identity.mode);
+}

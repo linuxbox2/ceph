@@ -1138,6 +1138,81 @@ struct cls_rgw_fsio_hint_list_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_list_ret)
 
+/* fsio_stat (§4.7 rules 13, 15;  Z3):  the view GETATTR shows of a name
+ * when it is FSIO's:  `view` NONE is the S3 object path's, with the
+ * current shadow's hints when `hinted`;  otherwise
+ * the head's xattrs as the view's attributes would leave them (the
+ * session's live attributes, Z3), the session's size and last write,
+ * and the head's RADOS mtime */
+struct cls_rgw_fsio_stat_op {
+  std::optional<cls_rgw_fsio_id> session;	// the caller's own
+  bool versioned = false;
+  bool xattrs = false;		// the head's xattrs over the S3 object too
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(session, bl);
+    encode(versioned, bl);
+    encode(xattrs, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(session, bl);
+    decode(versioned, bl);
+    decode(xattrs, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_stat_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_op)
+
+struct cls_rgw_fsio_stat_ret {
+  uint8_t view = 0;			// cls_rgw_fsio::stat_view_kind
+  bool hinted = false;
+  uint64_t size_hint = 0;
+  ceph::real_time mtime_hint;
+  bool data_written = false;
+  bool live = false;
+  ceph::real_time head_mtime;
+  std::string id_tag;			// the head's:  none on a tracking-only one
+  std::string tail_tag;
+  std::map<std::string, ceph::buffer::list> xattrs;	// no FSIO records
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(view, bl);
+    encode(hinted, bl);
+    encode(size_hint, bl);
+    encode(mtime_hint, bl);
+    encode(data_written, bl);
+    encode(live, bl);
+    encode(head_mtime, bl);
+    encode(id_tag, bl);
+    encode(tail_tag, bl);
+    encode(xattrs, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(view, bl);
+    decode(hinted, bl);
+    decode(size_hint, bl);
+    decode(mtime_hint, bl);
+    decode(data_written, bl);
+    decode(live, bl);
+    decode(head_mtime, bl);
+    decode(id_tag, bl);
+    decode(tail_tag, bl);
+    decode(xattrs, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_stat_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_ret)
+
 namespace cls::rgw::method {
 constexpr auto fsio_join = ClsMethod<RdWrTag, ClassId>("fsio_join");
 constexpr auto fsio_construct = ClsMethod<RdWrTag, ClassId>("fsio_construct");
@@ -1171,4 +1246,5 @@ constexpr auto fsio_open_hint_remove =
   ClsMethod<RdWrTag, ClassId>("fsio_open_hint_remove");
 constexpr auto fsio_open_hint_list =
   ClsMethod<RdTag, ClassId>("fsio_open_hint_list");
+constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
 }

@@ -984,6 +984,39 @@ public:
       return false;
     }
 
+    /* the gateway's built write session, which the attribute oracle
+     * follows */
+    std::optional<co::ShadowId> writing_session(int k) const {
+      auto h = st[k].handles.find(GW);
+      if (h == st[k].handles.end() || !h->second.writing ||
+	  !at[k].sessions.contains(*h->second.writing)) {
+	return std::nullopt;
+      }
+      return h->second.writing;
+    }
+
+    /* the attributes a view shows (§4.7 rules 13, 15;  Z3, 2026-12-04):
+     * while the gateway writes a built session, that session's live
+     * attributes, on every mount -- the mounts are one user's, so one
+     * handle (the user-salted key), as the content oracle's GW;  a name
+     * with no S3 object whose current session has data written (D6, rule
+     * 11), that session's;  else the head's */
+    ao::Attrs want_attrs(int k) const {
+      if (has_write_open(st[k])) {
+	if (auto w = writing_session(k)) {
+	  return ao::live(at[k], *w);
+	}
+      }
+      const auto& c = st[k];
+      if (!at[k].exists && c.cur && at[k].sessions.contains(*c.cur)) {
+	auto sh = c.shadows.find(*c.cur);
+	if (sh != c.shadows.end() && sh->second.written && !sh->second.ended) {
+	  return ao::live(at[k], *c.cur);
+	}
+      }
+      return at[k].head;
+    }
+
     /* GETATTR's times, against the head's view */
     void check_times(const std::string& who, int k, const struct stat& sb) {
       if (live_data(st[k]) || !co::exists(st[k])) {
@@ -1187,9 +1220,10 @@ public:
 				      RGW_GETATTR_FLAG_NONE);
 	    const std::string who = fmt::format("{} key {}", mount_name(m), k);
 	    check_size(who, co::getattr(st[k], GW), r, sb);
-	    check_identity(who, at[k].head.identity, sb);
+	    const ao::Attrs want = want_attrs(k);
+	    check_identity(who, want.identity, sb);
 	    if (co::exists(st[k])) {
-	      check_xattrs(who, L.mounts[m].fs, slot.fh, at[k].head);
+	      check_xattrs(who, L.mounts[m].fs, slot.fh, want);
 	    }
 	    check_times(who, k, sb);
 	    /* the head re-read (bound 0) marks the view;  the reads below
@@ -1235,8 +1269,9 @@ public:
 	  const std::string who = fmt::format("OBS key {}", k);
 	  try {
 	    check_size(who, co::getattr(st[k], GW), r, sb);
-	    check_identity(who, at[k].head.identity, sb);
-	    check_xattrs(who, obs.fs, fh, at[k].head);
+	    const ao::Attrs want = want_attrs(k);
+	    check_identity(who, want.identity, sb);
+	    check_xattrs(who, obs.fs, fh, want);
 	    check_times(who, k, sb);
 	  } catch (...) {
 	    rgw_fh_rele(obs.fs, fh, RGW_FH_RELE_FLAG_NONE);
@@ -1425,6 +1460,14 @@ int main(int argc, char** argv)
 				"0"};
   for (int i = 1; i < argc; ++i) {
     args.push_back(argv[i]);
+  }
+  /* FSIO_LIVE_LOG:  librgw's log at debug_rgw 10, for a replay */
+  std::string log_arg;
+  if (const char* l = std::getenv("FSIO_LIVE_LOG")) {
+    log_arg = fmt::format("--log-file={}", l);
+    for (const char* a : {log_arg.c_str(), "--debug-rgw=10", "--debug-ms=0"}) {
+      args.push_back(a);
+    }
   }
   librgw_t h = nullptr;
   if (int r = librgw_create(&h, int(args.size()),

@@ -3571,3 +3571,123 @@ TEST(cls_rgw_fsio, D6_unlink_of_a_name_not_held)
   ASSERT_EQ(0, remove(h));
   EXPECT_EQ(-ENOENT, nfs_unlink(h));
 }
+
+namespace {
+/* a head whose content has attributes NFS shows */
+cls_rgw_fsio_head head_with_attrs()
+{
+  auto h = head("C0");
+  h.attrs.identity = cls_rgw_fsio_identity{1000, 100, 0100640};
+  h.attrs.user_meta["user.rgw.x-amz-meta-color"] = "blue";
+  return h;
+}
+
+/* an S3 PUT replacing the head:  the supersede, then the PUT's own
+ * object, tag and attributes */
+int put_over(cls_rgw_fsio_head& h)
+{
+  const int r = supersede(h);
+  h.id_tag = "t1";
+  h.lineage_tag = "l1";
+  h.attrs = {};
+  h.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100666};
+  h.attrs.user_meta["user.rgw.x-amz-meta-color"] = "red";
+  return r;
+}
+} // anonymous namespace
+
+/* §4.7 rule 15, D6 rule 11, Z3 (2026-12-04):  after an S3 DELETE a live
+ * session survives, the name's view is that session, with the deleted
+ * object's attributes (`parent_attrs`) -- what its publish then writes */
+TEST(cls_rgw_fsio, stat_a_removed_names_session_shows_its_parents_attributes)
+{
+  auto h = head_with_attrs();
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, remove(h));
+  h.attrs = {};				// the DELETE left none on the head
+  fsio::stat_out out;
+  fsio::stat(h, {}, out);
+  EXPECT_EQ(fsio::stat_view_kind::SESSION, out.view);
+  EXPECT_EQ(std::optional(s1), out.cs);
+  EXPECT_TRUE(out.hinted);
+  EXPECT_EQ(1000u, out.attrs.identity.uid);
+  EXPECT_EQ(0100640u, out.attrs.identity.mode);
+  EXPECT_EQ("blue", out.attrs.user_meta["user.rgw.x-amz-meta-color"]);
+  leave_writer(h, GW1, s1);
+  ASSERT_EQ(0, publish(h, GW1, s1));
+  EXPECT_EQ(out.attrs.identity.uid, h.attrs.identity.uid);
+  EXPECT_EQ(out.attrs.identity.mode, h.attrs.identity.mode);
+  EXPECT_EQ(out.attrs.user_meta, h.attrs.user_meta) << "the publish agrees";
+}
+
+/* §4.7 rule 13, Z3:  the writer's own session after an S3 PUT replaced
+ * the head shows the parent's attributes, as its publish will;  the
+ * name's view is the PUT's object */
+TEST(cls_rgw_fsio, stat_own_session_after_a_put_shows_its_parents_attributes)
+{
+  auto h = head_with_attrs();
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, put_over(h));
+  fsio::stat_out none;
+  fsio::stat(h, {}, none);
+  EXPECT_EQ(fsio::stat_view_kind::NONE, none.view) << "the PUT's object";
+  fsio::stat_out out;
+  fsio::stat(h, {s1}, out);
+  ASSERT_EQ(fsio::stat_view_kind::SESSION, out.view);
+  EXPECT_EQ(1000u, out.attrs.identity.uid);
+  EXPECT_EQ("blue", out.attrs.user_meta["user.rgw.x-amz-meta-color"]);
+  leave_writer(h, GW1, s1);
+  ASSERT_EQ(0, publish(h, GW1, s1));
+  EXPECT_EQ(out.attrs.identity.uid, h.attrs.identity.uid);
+  EXPECT_EQ(out.attrs.user_meta, h.attrs.user_meta) << "the publish agrees";
+}
+
+/* rule 15:  the own session on unreplaced content shows the head's
+ * attributes;  without it, the S3 object with the current shadow's hints */
+TEST(cls_rgw_fsio, stat_unreplaced_session_shows_the_heads_attributes)
+{
+  auto h = head_with_attrs();
+  const auto s1 = construct(h, GW1);
+  h.attrs.user_meta["user.rgw.x-amz-meta-shape"] = "round";	// a setattr
+  fsio::stat_out out;
+  fsio::stat(h, {s1}, out);
+  ASSERT_EQ(fsio::stat_view_kind::SESSION, out.view);
+  EXPECT_EQ("round", out.attrs.user_meta["user.rgw.x-amz-meta-shape"]);
+  fsio::stat_out obj;
+  fsio::stat(h, {}, obj);
+  EXPECT_EQ(fsio::stat_view_kind::NONE, obj.view);
+  EXPECT_TRUE(obj.hinted) << "the current shadow's hints";
+  EXPECT_TRUE(obj.live);
+}
+
+/* §4.7 rule 13, Z3:  a creation under way that an S3 PUT replaces:  its
+ * writer's view is the creation's attributes, which its publish keeps
+ * (found by live-1k-2m-create-s3, 2026-12-04) */
+TEST(cls_rgw_fsio, stat_own_creation_after_a_put_shows_the_creations_attributes)
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, remove(h));
+  h.attrs = {};
+  fsio::join_out c;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW1, fsio::create_mode::EXCLUSIVE, c, fx));
+  const auto s1 = c.bound;
+  ASSERT_EQ(0, fsio::ready(h, GW1, s1, {{0, 0}}));
+  /* written, not yet reported:  a creation's data_written comes with its
+   * first size report */
+  ASSERT_FALSE(h.hdr->find(s1)->shadow->data_written);
+  h.attrs.user_meta["user.rgw.x-amz-meta-color"] = "v28";	// a setxattr
+  {
+    const auto v = fsio::attr_view(h);
+    ASSERT_TRUE(v.sessions.count(s1));
+    EXPECT_TRUE(v.sessions.at(s1).parent_lineage_tag)
+      << "the creation's session has a parent lineage tag";
+  }
+  ASSERT_EQ(0, put_over(h));
+  fsio::stat_out out;
+  fsio::stat(h, {s1}, out);
+  ASSERT_EQ(fsio::stat_view_kind::SESSION, out.view);
+  EXPECT_TRUE(out.replaced);
+  EXPECT_TRUE(out.parent_record) << "the supersede recorded the creation's";
+  EXPECT_EQ("v28", out.attrs.user_meta["user.rgw.x-amz-meta-color"]);
+}

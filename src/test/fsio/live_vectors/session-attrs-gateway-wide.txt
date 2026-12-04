@@ -1,0 +1,19 @@
+# §4.7 rule 13, Z3 (2026-12-04):  while the gateway writes a built
+# session, every mount shows its live attributes -- one user's mounts
+# share one handle.  Here A's truncate builds the session B's writer
+# holds, and a PUT replaces the head:  A shows the parent's shape
+# found by live-1k-2m-s3, 2026-12-04, the checker expecting the head
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1
+s3copyself 0
+setxattr B 0 shape v1
+setsize B 0 8
+setattr B 0 mode 06755 mtime 1200000275000000000
+s3put 0 s4
+open A 0 1 r
+close A 0 1
+open B 0 2 w
+open B 0 3 r
+setsize A 0 0
+setxattr B 0 shape v10
+s3put 0 s11

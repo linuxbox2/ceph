@@ -645,10 +645,13 @@ class RadosObject : public StoreObject {
     /* §3.1, §7:  the current shadow's hints over the published object;
      * -ENOTSUP for a name only the S3 op path resolves.  §4.6:  the
      * identity and times NFS shows, by the fields (cls_rgw_fsio::
-     * nfs_stat());  `view` the head's ID tag and RADOS mtime.
-     * RadosFSIODriver::stat_view()'s */
+     * nfs_stat());  `view` the head's ID tag and RADOS mtime.  `session`
+     * the caller's own write session, shown as its live view (§4.7 rule
+     * 13, Z3).  RadosFSIODriver::stat_view()'s */
     int stat_fsio_view(const DoutPrefixProvider* dpp, struct stat* st,
-		       Attrs* attrs, FSIOView* view, uint32_t flags);
+		       Attrs* attrs, FSIOView* view,
+		       const std::optional<cls_rgw_fsio_id>& session,
+		       uint32_t flags);
     /* §3.9:  an rgw_file attribute change on the unversioned head, in its
      * own head op between the index prepare and complete:  guarded on the
      * handle's ID tag (`*id_tag`, empty for a tracking-only head, which

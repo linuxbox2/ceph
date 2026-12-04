@@ -1117,6 +1117,48 @@ static int s3_delete(const std::string& name,
   return del->delete_obj(&dp, null_yield, 0);
 }
 
+/* an S3 PUT by another client, `data` with user metadata `meta` (name
+ * to value, as x-amz-meta-<name>):  the SAL atomic writer, as RGWPutObj's */
+static int s3_put(const std::string& name, const std::string& data,
+		  const std::map<std::string, std::string>& meta = {},
+		  const std::string& bucket = bucket_name)
+{
+  static int puts = 0;
+  const DoutPrefix dp(g_ceph_context, dout_subsys, "write2 test: ");
+  auto* driver = rgw::g_rgwlib->get_driver();
+  std::unique_ptr<rgw::sal::Bucket> b;
+  if (int r = driver->load_bucket(&dp, rgw_bucket(std::string(), bucket), &b,
+				  null_yield); r < 0) {
+    return r;
+  }
+  auto obj = b->get_object(rgw_obj_key(name));
+  ACLOwner owner;
+  owner.id = b->get_owner();
+  auto writer = driver->get_atomic_writer(
+    &dp, null_yield, obj.get(), owner, nullptr, 0,
+    fmt::format("write2-put-{}-{}", getpid(), ++puts));
+  if (int r = writer->prepare(null_yield); r < 0) {
+    return r;
+  }
+  ceph::buffer::list bl;
+  bl.append(data);
+  if (int r = writer->process(std::move(bl), 0); r < 0) {
+    return r;
+  }
+  if (int r = writer->process({}, data.length()); r < 0) {
+    return r;
+  }
+  rgw::sal::Attrs attrs;
+  for (const auto& [k, v] : meta) {
+    attrs[RGW_ATTR_META_PREFIX + k].append(v.c_str(), v.length() + 1);
+  }
+  ceph::real_time mtime;
+  const req_context rctx{&dp, null_yield, nullptr};
+  return writer->complete(data.length(), "", &mtime, ceph::real_time(), attrs,
+			  std::nullopt, ceph::real_time(), nullptr, nullptr,
+			  nullptr, nullptr, nullptr, rctx, rgw::sal::FLAG_LOG_OP);
+}
+
 /* first differing offset, or npos.  Comparing multi-megabyte strings with
  * EXPECT_EQ prints both of them on failure, which is unreadable and slow. */
 static size_t first_difference(const std::string& a, const std::string& b)
@@ -4110,6 +4152,88 @@ TEST(OPEN2, CREATE_AFTER_UNLINK_BESIDE_A_WRITER)
 
   (void) rgw_fh_rele(fs, fb, RGW_FH_RELE_FLAG_NONE);
   (void) rgw_fh_rele(fs, fa, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, SESSION_ATTRS_SURVIVE_AN_S3_DELETE)
+{
+  /* §4.7 rule 15, D6 rule 11, Z3 (2026-12-04):  after an S3 DELETE a
+   * write session survives, the name's view is the session, with the
+   * deleted object's attributes -- what its publish then writes:  an
+   * NFS xattr reads back */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("zdel");
+  ASSERT_EQ(get<0>(o2h->lookup("zdel")), 0);
+  auto c = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+  ASSERT_EQ(get<0>(c), 0);
+  std::string a4{"AAAA"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(c), a4, 0, a4.length())), 0);
+  ASSERT_EQ(o2h->close(get<1>(c)), 0);
+  ASSERT_EQ(o2h->setxattr("color", "blue"), 0);
+
+  auto w = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(w), 0);
+  std::string b2{"BB"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(w), b2, 0, b2.length())), 0);
+  ASSERT_EQ(s3_delete("zdel"), 0);
+  ASSERT_FALSE(s3_exists("zdel"));
+
+  auto x = o2h->getxattr("color");
+  EXPECT_EQ(get<0>(x), 0);
+  EXPECT_EQ(get<1>(x), "blue") << "the session's attributes, the parent's";
+
+  ASSERT_EQ(o2h->close(get<1>(w)), 0);
+  EXPECT_EQ(s3_contents("zdel"), "BBAA") << "the session published";
+  rgw::sal::Attrs attrs;
+  ASSERT_EQ(s3_attrs("zdel", &attrs), 0);
+  auto i = attrs.find(RGW_ATTR_META_PREFIX "color");
+  ASSERT_NE(i, attrs.end()) << "the publish wrote the parent's";
+  EXPECT_STREQ(i->second.c_str(), "blue");
+}
+
+TEST(OPEN2, SESSION_ATTRS_AT_THE_WRITER_AFTER_AN_S3_PUT)
+{
+  /* §4.7 rule 13, Z3 (2026-12-04):  while the gateway writes, its view is
+   * its session's, whose content an S3 PUT replaced:  the parent's
+   * attributes, as its publish will write them, not the PUT's */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("zput");
+  ASSERT_EQ(get<0>(o2h->lookup("zput")), 0);
+  auto c = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+  ASSERT_EQ(get<0>(c), 0);
+  std::string a4{"AAAA"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(c), a4, 0, a4.length())), 0);
+  ASSERT_EQ(o2h->close(get<1>(c)), 0);
+  ASSERT_EQ(o2h->setxattr("color", "blue"), 0);
+
+  auto w = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(w), 0);
+  std::string b2{"BB"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(w), b2, 0, b2.length())), 0);
+  ASSERT_EQ(s3_put("zput", "PUT!", {{"color", "red"}}), 0);
+  rgw::sal::Attrs put;
+  ASSERT_EQ(s3_attrs("zput", &put), 0);
+  ASSERT_STREQ(put[RGW_ATTR_META_PREFIX "color"].c_str(), "red")
+    << "the PUT's object";
+
+  auto x = o2h->getxattr("color");
+  EXPECT_EQ(get<0>(x), 0);
+  EXPECT_EQ(get<1>(x), "blue") << "the writer's session's, the parent's";
+
+  ASSERT_EQ(o2h->close(get<1>(w)), 0);
+  EXPECT_EQ(s3_contents("zput"), "BBAA") << "the session published last";
+  rgw::sal::Attrs attrs;
+  ASSERT_EQ(s3_attrs("zput", &attrs), 0);
+  auto i = attrs.find(RGW_ATTR_META_PREFIX "color");
+  ASSERT_NE(i, attrs.end());
+  EXPECT_STREQ(i->second.c_str(), "blue") << "the publish wrote the parent's";
 }
 
 TEST(OPEN2, UNLINK_OF_AN_UNPUBLISHED_CREATION)

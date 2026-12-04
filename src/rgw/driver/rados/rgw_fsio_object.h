@@ -118,6 +118,8 @@ public:
    * a writer its shadow's as it knows them, rebased first when a
    * sequenced call's reply was lost (§3.3) */
   int fstat(struct stat* st, uint32_t flags) override;
+  int stat_view(const DoutPrefixProvider* dpp, struct stat* st, Attrs* attrs,
+		FSIOView* view, uint32_t flags) override;
   /* D3:  held bindings, of published content, unversioned;  -ENOTSUP for
    * a reader on a shadow or in a versioned bucket */
   int hold(const DoutPrefixProvider* dpp, BindingId* id) override;

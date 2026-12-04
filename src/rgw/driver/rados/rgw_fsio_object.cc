@@ -851,6 +851,38 @@ rgw_raw_obj RadosFSIOObject::shadow_chunk(uint64_t ofs) const
 			     wcs);
 }
 
+namespace {
+/* a debug line's list of xattr names */
+std::string xattr_names(const std::map<std::string, ceph::buffer::list>& x)
+{
+  std::string n;
+  for (const auto& [k, v] : x) {
+    n += n.empty() ? k : "," + k;
+  }
+  return n;
+}
+} // anonymous namespace
+
+int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
+			       struct stat* st, Attrs* attrs, FSIOView* view,
+			       uint32_t flags)
+{
+  std::optional<cls_rgw_fsio_id> session;
+  {
+    std::lock_guard l{state_lock};
+    if (writing && constructed) {
+      session = wcs;
+    }
+  }
+  if (!session) {
+    return -ENOTSUP;
+  }
+  auto b = store->get_bucket(info);
+  auto obj = b->get_object(key);
+  return static_cast<RadosObject*>(obj.get())->stat_fsio_view(
+    dpp, st, attrs, view, session, flags);
+}
+
 int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
 {
   bool via_kept = false;
@@ -3153,14 +3185,43 @@ int RadosFSIOObject::fgetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
     if (int r = attr_clone(dpp, nullptr, nullptr, &x); r < 0) {
       return r;
     }
-  } else {
+  } else if (counted) {
     sys::error_code ec;
     store->get_neorados().execute(
-      neorados::Object{counted ? inst_oid : head_oid},
-      counted ? inst_ioc : head_ioc, neorados::ReadOp{}.get_xattrs(&x),
+      neorados::Object{inst_oid}, inst_ioc, neorados::ReadOp{}.get_xattrs(&x),
       nullptr, ceph::async::use_blocked[ec]);
     if (ec) {
       return ceph::from_error_code(ec);
+    }
+  } else {
+    /* the head's, or the view fsio_stat chooses:  the writer's own
+     * session's live attributes (§4.7 rule 13, Z3), a removed name's
+     * session's, a creation's (rule 15) */
+    cls_rgw_fsio_stat_op in;
+    {
+      std::lock_guard l{state_lock};
+      if (writing && constructed) {
+	in.session = wcs;
+      }
+    }
+    in.versioned = info.versioned();
+    in.xattrs = true;
+    cls_rgw_fsio_stat_ret ret;
+    sys::error_code ec;
+    neorados::ReadOp op;
+    op.exec(neorados::cls::rgw_fsio::stat(in, &ret));
+    store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				  std::move(op), nullptr,
+				  ceph::async::use_blocked[ec]);
+    if (ec) {
+      return ceph::from_error_code(ec);
+    }
+    ldpp_dout_fmt(dpp, 10, "fgetattrs {}:  session {} view {} xattrs {}",
+		  key.name,
+		  in.session ? in.session->to_str() : std::string("none"),
+		  int(ret.view), xattr_names(ret.xattrs));
+    for (auto& [k, v] : ret.xattrs) {
+      x[k] = std::move(v);
     }
   }
   attrs.clear();
@@ -4616,7 +4677,7 @@ int RadosFSIODriver::stat_view(const DoutPrefixProvider* dpp,
 {
   auto obj = bucket->get_object(key);
   return static_cast<RadosObject*>(obj.get())->stat_fsio_view(
-    dpp, st, attrs, view, flags);
+    dpp, st, attrs, view, std::nullopt, flags);
 }
 
 int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
@@ -4781,115 +4842,70 @@ int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
 
 int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 				struct stat* st, Attrs* attrs,
-				FSIOView* view, uint32_t flags)
+				FSIOView* view,
+				const std::optional<cls_rgw_fsio_id>& session,
+				uint32_t flags)
 {
   if (!bucket->have_fsio()) {
     return -ENOTSUP;
   }
-  /* the head by name, the OLH in a versioned bucket:  its FSIO header */
+  /* the head by name, the OLH in a versioned bucket:  fsio_stat chooses
+   * the view (§4.7 rules 13, 15;  Z3) */
   auto* rados = store->getRados();
   const auto& info = bucket->get_info();
   rgw_raw_obj raw;
   rados->obj_to_raw(info.placement_rule,
 		    rgw_obj(info.bucket, rgw_obj_key(get_key().name)), &raw);
-  std::optional<cls_rgw_fsio_hdr> hdr;
-  ceph::buffer::list bl;
+  cls_rgw_fsio_stat_op in;
+  in.session = session;
+  in.versioned = info.versioned();
+  cls_rgw_fsio_stat_ret ret;
   sys::error_code ec;
-  neorados::IOContext ioc;
   try {
-    ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
-			      ceph::async::use_blocked);
-    store->get_neorados().execute(
-      neorados::Object{raw.oid}, ioc,
-      neorados::ReadOp{}.get_xattr("user.rgw.fsio.hdr", &bl), nullptr,
-      ceph::async::use_blocked[ec]);
+    auto ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
+				   ceph::async::use_blocked);
+    neorados::ReadOp op;
+    op.exec(neorados::cls::rgw_fsio::stat(in, &ret));
+    store->get_neorados().execute(neorados::Object{raw.oid}, ioc,
+				  std::move(op), nullptr,
+				  ceph::async::use_blocked[ec]);
   } catch (const sys::system_error& e) {
     return ceph::from_error_code(e.code());
   }
-  if (!ec) {
-    try {
-      auto it = bl.cbegin();
-      decode(hdr.emplace(), it);
-    } catch (const ceph::buffer::error&) {
-      return -EIO;
-    }
-  } else if (ec != sys::errc::no_such_file_or_directory &&
-	     ec != sys::errc::no_message_available) {
+  if (ec && ec != sys::errc::no_such_file_or_directory) {
     return ceph::from_error_code(ec);
   }
-  /* D6, rule 11:  a removed name whose session has data written is that
-   * session, as a creation under way is:  a tracking-only head (no ID
-   * tag) whose current shadow has data written;  unversioned.  After an
-   * NFS unlink there is no current shadow (D6 amended) */
-  bool session_view = false;
-  if (hdr && !hdr->created && hdr->cur_shadow && !info.versioned()) {
-    for (const auto& e : hdr->chunk_sets) {
-      if (e.id == *hdr->cur_shadow && e.shadow && e.shadow->data_written) {
-	ceph::buffer::list tag;
-	sys::error_code tec;
-	store->get_neorados().execute(
-	  neorados::Object{raw.oid}, ioc,
-	  neorados::ReadOp{}.get_xattr(RGW_ATTR_ID_TAG, &tag), nullptr,
-	  ceph::async::use_blocked[tec]);
-	if (tec == sys::errc::no_message_available) {
-	  session_view = true;
-	} else if (tec && tec != sys::errc::no_such_file_or_directory) {
-	  return ceph::from_error_code(tec);
-	}
-      }
-    }
-  }
-  /* a name being created exists from its create (§3.1, 2026-11-25):
-   * its current shadow's hints, and the attributes on its attribute
-   * clone (§2.4), role 'a' beside the head */
-  if (hdr && (hdr->created || session_view)) {
-    /* §3.9 step 5:  its attributes are the head's fields, which
-     * fsio_setattrs writes there, and it has no ID tag */
-    boost::container::flat_map<std::string, ceph::buffer::list> x;
-    uint64_t head_size = 0;
-    ceph::real_time head_mtime;
-    sys::error_code aec;
-    store->get_neorados().execute(
-      neorados::Object{raw.oid}, ioc,
-      neorados::ReadOp{}.stat(&head_size, &head_mtime).get_xattrs(&x),
-      nullptr, ceph::async::use_blocked[aec]);
-    if (aec) {
-      return ceph::from_error_code(aec);
-    }
-    cls_rgw_fsio::xattrs_t xa;
-    for (auto& [k, v] : x) {
-      if (!k.starts_with("user.rgw.fsio.")) {
-	xa[k] = std::move(v);
-      }
-    }
+  ldpp_dout_fmt(dpp, 10, "fsio_stat {}:  session {} view {} hinted {} "
+		"xattrs {}", get_key().name,
+		session ? session->to_str() : std::string("none"),
+		ec ? -1 : int(ret.view), ret.hinted, xattr_names(ret.xattrs));
+  if (!ec && ret.view != static_cast<uint8_t>(
+	cls_rgw_fsio::stat_view_kind::NONE)) {
+    /* a creation under way (§3.1, 2026-11-25), a removed name's session
+     * (D6, rule 11), or the caller's own session:  the session's hints,
+     * and its live attributes (Z3) */
+    auto& xa = ret.xattrs;
     memset(st, 0, sizeof(*st));
     st->st_mode = S_IFREG;
     st->st_nlink = 1;
     uint8_t present = 0;
     cls_rgw_fsio::nfs_stat(cls_rgw_fsio::load_head_attrs(xa),
 			   xa.count(std::string(rgw::unix_fields::ATTR_TYPE)),
-			   head_mtime, st, &present);
-    for (const auto& e : hdr->chunk_sets) {
-      if (hdr->cur_shadow && e.id == *hdr->cur_shadow && e.shadow) {
-	st->st_size = e.shadow->size_hint;
-	/* the writer's last write, once there is one:  a new file never
-	 * written shows its explicit times (§4.6, A.4) */
-	if (e.shadow->data_written &&
-	    !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
-	  st->st_mtim = ceph::real_clock::to_timespec(e.shadow->mtime_hint);
-	}
-	/* §4.7 rules 7, 8:  a session with data written, which readers
-	 * follow and readers of removed content move to (D2) */
-	if (view && e.shadow->data_written &&
-	    e.state == cls_rgw_fsio_cs_state::READY) {
-	  view->live = true;
-	  view->live_size = e.shadow->size_hint;
-	}
-      }
+			   ret.head_mtime, st, &present);
+    st->st_size = ret.size_hint;
+    /* the writer's last write, once there is one:  a new file never
+     * written shows its explicit times (§4.6, A.4) */
+    if (ret.data_written && !ceph::real_clock::is_zero(ret.mtime_hint)) {
+      st->st_mtim = ceph::real_clock::to_timespec(ret.mtime_hint);
     }
     if (view) {
-      view->token.clear();
-      view->mtime = head_mtime;
+      /* §4.7 rules 7, 8:  a session with data written, which readers
+       * follow and readers of removed content move to (D2) */
+      view->live = ret.live;
+      view->live_size = ret.live ? ret.size_hint : 0;
+      view->token = ret.id_tag;
+      view->content_tag = ret.id_tag.empty() ? std::string{} : ret.tail_tag;
+      view->mtime = ret.head_mtime;
       view->valid = true;
       view->has_uid = present & cls_rgw_fsio_identity::UID;
       view->has_gid = present & cls_rgw_fsio_identity::GID;
@@ -4932,23 +4948,14 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
     }
   }
   /* §3.3:  a current shadow, ready or publishing:  its hints */
-  if (hdr && hdr->cur_shadow) {
-    for (const auto& e : hdr->chunk_sets) {
-      if (e.id != *hdr->cur_shadow || !e.shadow ||
-	  (e.state != cls_rgw_fsio_cs_state::READY &&
-	   e.state != cls_rgw_fsio_cs_state::PUBLISHING)) {
-	continue;
-      }
-      st->st_size = e.shadow->size_hint;
-      if (e.shadow->data_written &&
-	  !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
-	st->st_mtim = ceph::real_clock::to_timespec(e.shadow->mtime_hint);
-      }
-      if (view && e.shadow->data_written &&
-	  e.state == cls_rgw_fsio_cs_state::READY) {
-	view->live = true;
-	view->live_size = e.shadow->size_hint;
-      }
+  if (!ec && ret.hinted) {
+    st->st_size = ret.size_hint;
+    if (ret.data_written && !ceph::real_clock::is_zero(ret.mtime_hint)) {
+      st->st_mtim = ceph::real_clock::to_timespec(ret.mtime_hint);
+    }
+    if (view && ret.live) {
+      view->live = true;
+      view->live_size = ret.size_hint;
     }
   }
   if (attrs) {
