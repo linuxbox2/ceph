@@ -564,6 +564,9 @@ fn skip_table() -> Vec<Check> {
         /* §3.6 (2026-12-04):  the unlink marks the file's every earlier
          * generation (kept as a vector) */
         ("UNLINK_MARKS_GENERATIONS", unv, UNLINK_CREATE_WW, true),
+        /* §3.6:  an NFS unlink of a creation not yet published (kept as a
+         * vector) */
+        ("UNLINK_REMOVES_HELD_NAME", unv, UNLINK_CREATE_WW, true),
         /* D4 (2026-12-04):  a create of a removed name begins a creation
          * (kept as a vector) */
         ("CREATE_OVER_REMOVED_NAME", unv,

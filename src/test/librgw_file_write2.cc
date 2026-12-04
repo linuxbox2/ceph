@@ -4112,6 +4112,42 @@ TEST(OPEN2, CREATE_AFTER_UNLINK_BESIDE_A_WRITER)
   (void) rgw_fh_rele(fs, fa, RGW_FH_RELE_FLAG_NONE);
 }
 
+TEST(OPEN2, UNLINK_OF_AN_UNPUBLISHED_CREATION)
+{
+  /* §3.6 (2026-12-04):  another client's rm of a file created and still
+   * open, not yet published:  the rm succeeds and the name is gone;  the
+   * creation is the unlinked file's session and publishes at its close,
+   * an empty file when nothing was written (rule 4) */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  for (const bool wrote : {true, false}) {
+    const std::string name = wrote ? "rmcreate1" : "rmcreate0";
+    reset_object(name);
+    struct rgw_file_handle* fh{nullptr};
+    ASSERT_EQ(rgw_lookup(fs, bucket_fh, name.c_str(), &fh, nullptr, 0,
+			 RGW_LOOKUP_FLAG_CREATE), 0);
+    rgw_open_fd a{nullptr};
+    ASSERT_EQ(rgw_open2(fs, fh, &a, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE),
+	      0);
+    if (wrote) {
+      ASSERT_EQ(v3_write(a, "AAAA", 0), 0);
+    }
+    ASSERT_FALSE(s3_exists(name));
+    ASSERT_EQ(rgw_unlink(fs, bucket_fh, name.c_str(), RGW_UNLINK_FLAG_NONE),
+	      0) << name << ":  an rm of the unpublished creation";
+    struct rgw_file_handle* gone{nullptr};
+    EXPECT_EQ(rgw_lookup(fs, bucket_fh, name.c_str(), &gone, nullptr, 0,
+			 RGW_LOOKUP_FLAG_NONE), -ENOENT) << name;
+    ASSERT_EQ(rgw_close2(a, RGW_CLOSE_FLAG_NONE), 0);
+    ASSERT_EQ(rgw_release2(a, RGW_RELEASE_FLAG_NONE), 0);
+    EXPECT_EQ(s3_contents(name), wrote ? "AAAA" : "")
+      << name << ":  published at its close";
+    EXPECT_TRUE(s3_exists(name)) << name;
+    (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  }
+}
+
 TEST(OPEN2, GLOBAL_FD_SHARED_AND_STABLE)
 {
   if (! fsio_inspectable()) {

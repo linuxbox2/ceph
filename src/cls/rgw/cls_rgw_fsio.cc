@@ -1736,6 +1736,16 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   /* an NFS unlink is an S3 DELETE that also hides the name (below) */
   const bool removal = in.mode == replace_mode::DELETE ||
     in.mode == replace_mode::UNLINK;
+  /* §3.6 (2026-12-04):  an NFS unlink of a name with no S3 object
+   * removes only a name FSIO holds:  a creation under way, or a session
+   * D6 carried past a removal */
+  if (in.mode == replace_mode::UNLINK &&
+      (!h.exists || (h.tracking_only() &&
+		     (FSIO_SKIP_CHECK(UNLINK_REMOVES_HELD_NAME) ||
+		      !(h.hdr && (h.hdr->created ||
+				  live_session(h, *h.hdr))))))) {
+    return -ENOENT;
+  }
   if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
   }
@@ -1882,8 +1892,9 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   }
   const auto lineage = std::exchange(h.lineage_tag, std::nullopt);
   h.tags.clear();
-  if (h.hdr && in.mode == replace_mode::SUPERSEDE) {
-    h.hdr->created = false;
+  if (h.hdr && (in.mode == replace_mode::SUPERSEDE ||
+		in.mode == replace_mode::UNLINK)) {
+    h.hdr->created = false;	// an unlink:  the creation's name gone too
   }
   if (!h.hdr) {
     out.keep_tail = false;

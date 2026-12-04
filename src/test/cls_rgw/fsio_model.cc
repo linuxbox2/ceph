@@ -4334,6 +4334,39 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 			      "an S3 copy onto itself");
 	  }});
     }
+    /* §3.6 (2026-12-04):  an NFS unlink of a name FSIO holds with no S3
+     * object:  a creation under way, or a session D6 carried past a
+     * removal */
+    const bool held = cfg.unlink && !w0.head.olh && w0.head.exists &&
+      w0.head.tracking_only() && w0.head.hdr &&
+      (w0.head.hdr->created || [&] {
+	const auto* e = w0.head.hdr->cur_shadow ?
+	  w0.head.hdr->find(*w0.head.hdr->cur_shadow) : nullptr;
+	return e && e->shadow && e->shadow->data_written;
+      }());
+    if (held) {
+      acts.push_back({"nfs unlink-held",
+	  [](World& w) -> std::optional<std::string> {
+	    fsio::replace_in in;
+	    in.mode = fsio::replace_mode::UNLINK;
+	    in.r = fid_t{w.next_r++, 0};
+	    fsio::replace_out out;
+	    cls_rgw_fsio_effects fx;
+	    if (int r = m_replace_head(w.head, in, out, fx); r < 0) {
+	      return fmt::format("an NFS unlink of a name FSIO holds returned "
+				 "{}", r);
+	    }
+	    --w.s3_budget;
+	    apply_clones(w, fx, w.head_tok());
+	    w.unlinked = 1;
+	    for (auto& g : w.gws) {
+	      for (const auto& o : g.opens) {
+		g.pre_unlink |= o.writer;
+	      }
+	    }
+	    return std::nullopt;
+	  }});
+    }
     if (w0.head_real()) {
       acts.push_back({"s3 delete-read",
 	  [](World& w) -> std::optional<std::string> {
@@ -6778,6 +6811,7 @@ TEST(FSIOModel, Explore)
       {"UNLINKED_BUILD_NOT_CURRENT", cls_rgw_fsio_check::UNLINKED_BUILD_NOT_CURRENT},
       {"CREATE_OVER_REMOVED_NAME", cls_rgw_fsio_check::CREATE_OVER_REMOVED_NAME},
       {"UNLINK_MARKS_GENERATIONS", cls_rgw_fsio_check::UNLINK_MARKS_GENERATIONS},
+      {"UNLINK_REMOVES_HELD_NAME", cls_rgw_fsio_check::UNLINK_REMOVES_HELD_NAME},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},

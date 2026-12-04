@@ -3537,3 +3537,37 @@ TEST(cls_rgw_fsio, D6_unlinked_writer_builds_beside_a_recreation)
   EXPECT_NE(w.bound, co.bound) << "not the new file";
   EXPECT_EQ(std::optional(w.bound), h.hdr->cur_shadow) << "still the view";
 }
+
+/* §3.6 (2026-12-04):  an NFS unlink of a creation not yet published:
+ * the name gone, the creation's session the unlinked file's, deferred,
+ * publishing at its close;  a create beside it is a new file */
+TEST(cls_rgw_fsio, D6_unlink_of_a_creation)
+{
+  cls_rgw_fsio_head h;
+  fsio::join_out c;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW1, fsio::create_mode::UNCHECKED, c, fx));
+  const auto s1 = c.bound;
+  ASSERT_EQ(0, fsio::ready(h, GW1, s1, {{0, 0}}));
+  ASSERT_EQ(0, nfs_unlink(h));
+  EXPECT_FALSE(h.hdr->created);
+  EXPECT_FALSE(h.hdr->cur_shadow);
+  fsio::join_out r;
+  EXPECT_EQ(-ENOENT, fsio::join(h, {GW2, next_seq(), false, 1, 10, {}}, r,
+				fx)) << "the name gone";
+  fsio::join_out w;
+  ASSERT_EQ(0, create_join(h, GW3, fsio::create_mode::EXCLUSIVE, w, fx));
+  EXPECT_NE(s1, w.bound) << "a new file";
+  leave_writer(h, GW1, s1);
+  ASSERT_EQ(0, publish(h, GW1, s1)) << "the unlinked creation publishes";
+}
+
+/* §3.6:  an NFS unlink of a name FSIO does not hold (removed, no session)
+ * returns ENOENT, as rm of a missing name does */
+TEST(cls_rgw_fsio, D6_unlink_of_a_name_not_held)
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  ASSERT_EQ(0, remove(h));
+  EXPECT_EQ(-ENOENT, nfs_unlink(h));
+}

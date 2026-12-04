@@ -105,6 +105,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   UNLINKED_BUILD_NOT_CURRENT,          // fsio_construct after an NFS unlink
   CREATE_OVER_REMOVED_NAME,            // fsio_join, D4:  a create of a removed name
   UNLINK_MARKS_GENERATIONS,            // fsio_replace_head, an NFS unlink (§3.6)
+  UNLINK_REMOVES_HELD_NAME,            // fsio_replace_head, an NFS unlink of a creation
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

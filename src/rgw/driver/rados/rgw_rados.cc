@@ -7952,6 +7952,24 @@ fsio_retry:
     return r;
   }
 
+  if (!state->exists && params.fsio_unlink && !force &&
+      obj.key.instance.empty() && !target->get_bucket_info().versioned() &&
+      store->fsio_enabled(dpp, target->get_bucket_info(), y)) {
+    /* §3.6 (2026-12-04):  an NFS unlink of a name FSIO holds with no S3
+     * object -- a creation not yet published, or a session D6 carried
+     * past a removal -- runs FSIO's UNLINK on the head:  the session is
+     * the unlinked file's, deferred, and publishes at its close.  The
+     * core returns ENOENT where FSIO holds no such name */
+    librados::ObjectWriteOperation fop;
+    fop.assert_exists();
+    target->fsio_unlink = true;
+    target->fsio_replaced.reset();
+    const std::string none;
+    target->replace_head(dpp, fop, y, head_op::DELETE, &none);
+    r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(fop), y);
+    target->invalidate_state();
+    return r;
+  }
   if (!state->exists) {
     if (!force) {
       target->invalidate_state();
