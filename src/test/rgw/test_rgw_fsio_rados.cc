@@ -807,27 +807,60 @@ TEST_F(FSIORados, SecondWriterJoinsTheShadow)
 }
 
 /* a writer's construct after an S3 PUT builds its shadow from the new
- * content (§3.1, §4.1, the compound op's guard) */
+ * content (§3.1, §4.1, the compound op's guard);  a writer opened before
+ * the PUT, not yet built, moves to that shadow at its construct (D4).
+ * Neither is built before the PUT:  a built session carries over it
+ * (D6, SessionCarriesOverAPut) */
 TEST_F(FSIORados, GuardRetriesAfterAPut)
 {
   ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
   auto fh1 = open("obj", true);
   ASSERT_TRUE(fh1);
-  construct(fh1);
   ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
   auto fh2 = open("obj", true);
   ASSERT_TRUE(fh2);
   construct(fh2);
   const auto id = rados_fsio(fh2)->writing_to();
-  EXPECT_NE(rados_fsio(fh1)->writing_to(), id);
   for (const auto& c : chunks_of("obj")) {
     auto cl = bytes_of(clone_of(c, id));
     ASSERT_TRUE(cl) << clone_of(c, id).oid;
     EXPECT_EQ(*bytes_of(c), *cl) << clone_of(c, id).oid;
     EXPECT_EQ('2', (*cl)[0]);
   }
+  construct(fh1);
+  EXPECT_EQ(id, rados_fsio(fh1)->writing_to());
   ASSERT_EQ(0, fh2->close(env->dpp.get(), 0));
   ASSERT_EQ(0, fh1->close(env->dpp.get(), 0));
+}
+
+/* D6:  a session with data written carries over an S3 PUT, NFS's one
+ * mutable view:  a writer opened after the PUT joins it, its clones hold
+ * the content it was built from, and its publish replaces the PUT's */
+TEST_F(FSIORados, SessionCarriesOverAPut)
+{
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
+  auto fh1 = open("obj", true);
+  ASSERT_TRUE(fh1);
+  construct(fh1);
+  const auto id = rados_fsio(fh1)->writing_to();
+  const auto built_from = chunks_of("obj");	// the PUT's tail is named anew
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
+  auto fh2 = open("obj", true);
+  ASSERT_TRUE(fh2);
+  construct(fh2);
+  EXPECT_EQ(id, rados_fsio(fh2)->writing_to());
+  for (const auto& c : built_from) {
+    auto cl = bytes_of(clone_of(c, id));
+    ASSERT_TRUE(cl) << clone_of(c, id).oid;
+    EXPECT_EQ('1', (*cl)[0]) << clone_of(c, id).oid;
+  }
+  ASSERT_EQ(0, fh2->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, fh1->close(env->dpp.get(), 0));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ(9u << 20, now.size());
+  EXPECT_EQ(std::string::npos, now.find_first_not_of('1'))
+    << "the session's publish, not the PUT's";
 }
 
 /* the driver's step 4, element 2:  reads (FSIO design §2.7).  Each
