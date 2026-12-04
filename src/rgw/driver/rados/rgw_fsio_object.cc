@@ -905,6 +905,108 @@ int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
   return 0;
 }
 
+int RadosFSIOObject::hold(const DoutPrefixProvider* dpp, BindingId* id)
+{
+  drain_io();			// §4.5
+  if (!reading || reader_on_shadow || counted || info.versioned()) {
+    return -ENOTSUP;
+  }
+  const BindingId b = next_held++;
+  {
+    std::lock_guard l{state_lock};
+    held.emplace(b, Content{cs, rgeo, seg_oid, seg_tag, seg_moved, rmtime});
+  }
+  /* the view's reader joins again at the handle's next open
+   * (revalidate()), the held one still counted */
+  reading = false;
+  *id = b;
+  return 0;
+}
+
+int RadosFSIOObject::merge(const DoutPrefixProvider* dpp, BindingId id)
+{
+  drain_io();			// §4.5
+  auto it = held.find(id);
+  if (it == held.end()) {
+    return -EBADF;
+  }
+  if (!reading && !writing) {
+    /* the view has no reader:  the held one becomes it, then follows */
+    {
+      std::lock_guard l{state_lock};
+      cs = it->second.cs;
+      rgeo = it->second.geo;
+      seg_oid = it->second.seg_oid;
+      seg_tag = it->second.seg_tag;
+      seg_moved = it->second.seg_moved;
+      rmtime = it->second.mtime;
+      held.erase(it);
+    }
+    reading = true;
+    return revalidate(dpp, 0);
+  }
+  return release(dpp, id);		// the view's reader is the one kept
+}
+
+int RadosFSIOObject::release(const DoutPrefixProvider* dpp, BindingId id)
+{
+  drain_io();			// §4.5
+  auto it = held.find(id);
+  if (it == held.end()) {
+    return -EBADF;
+  }
+  const auto c = it->second.cs;
+  {
+    std::lock_guard l{state_lock};
+    held.erase(it);
+  }
+  cls_rgw_fsio_leave_ret ret;
+  if (int r = leave(dpp, c, false, &ret); r < 0 && r != -EINVAL) {
+    return r;
+  } else if (r == 0 && ret.drained) {
+    return drain(dpp, *ret.drained);
+  }
+  return 0;
+}
+
+int RadosFSIOObject::preadv_held(BindingId id, const struct iovec* iov,
+				 int iovcnt, uint64_t ofs,
+				 uint64_t* bytes_read, uint32_t flags)
+{
+  *bytes_read = 0;
+  io_begin();
+  struct End { RadosFSIOObject* o; ~End() { o->io_end(); } } end_io{this};
+  Content* hc = nullptr;
+  {
+    std::lock_guard l{state_lock};
+    auto it = held.find(id);
+    if (it == held.end()) {
+      return -EBADF;
+    }
+    hc = &it->second;
+  }
+  return read_from(&*ndp, iov, iovcnt, ofs, bytes_read, false, hc->geo,
+		   hc->geo.size(), hc);
+}
+
+int RadosFSIOObject::fstat_held(BindingId id, struct stat* st,
+				uint32_t flags)
+{
+  std::lock_guard l{state_lock};
+  auto it = held.find(id);
+  if (it == held.end()) {
+    return -EBADF;
+  }
+  *st = {};
+  st->st_mode = S_IFREG;
+  st->st_nlink = 1;
+  st->st_size = it->second.geo.size();
+  st->st_mtim = ceph::real_clock::to_timespec(it->second.mtime);
+  st->st_blksize = 4096;
+  st->st_blocks = (st->st_size + 511) / 512;
+  return 0;
+}
+
 int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
 			       uint32_t flags)
 {
@@ -1026,10 +1128,13 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   return 0;
 }
 
-int RadosFSIOObject::find_moved_segment(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::find_moved_segment(const DoutPrefixProvider* dpp,
+					Content* hc)
 {
   const auto& marker = info.bucket.marker;
-  if (counted) {
+  const std::string& so = hc ? hc->seg_oid : seg_oid;
+  auto& smoved = hc ? hc->seg_moved : seg_moved;
+  if (counted && !hc) {
     /* §4.1 step 1, as construction:  a rewrite deferred it to the sibling */
     cls_rgw_fsio_replaced rec;
     if (int r = find_deferred(dpp, &rec); r < 0) {
@@ -1042,7 +1147,7 @@ int RadosFSIOObject::find_moved_segment(const DoutPrefixProvider* dpp)
   /* §2.3:  an overwrite or a removal made the generation's leaf clone;
    * the published read's binding:  a reader's, or a writer's not yet
    * constructed (§4.1:  it reads what it joined) */
-  const auto& bound = reading ? cs : wcs;
+  const auto& bound = hc ? hc->cs : reading ? cs : wcs;
   cls_rgw_fsio_hdr hdr;
   if (int r = read_header(dpp, &hdr); r < 0) {
     return r;
@@ -1051,32 +1156,36 @@ int RadosFSIOObject::find_moved_segment(const DoutPrefixProvider* dpp)
     if (e.id == bound && e.manifest_at == cls_rgw_fsio_manifest_at::CLONE &&
 	e.clone) {
       std::lock_guard l{state_lock};
-      seg_moved = cls_rgw_fsio_clone_name(marker, 'G', *e.clone, seg_oid);
+      smoved = cls_rgw_fsio_clone_name(marker, 'G', *e.clone, so);
       return 0;
     }
   }
   ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the head segment of {} moved from {}, "
-		"but its chunk set names no clone", bound.to_str(), seg_oid);
+		"but its chunk set names no clone", bound.to_str(), so);
   return -EIO;
 }
 
 int RadosFSIOObject::read_piece(const DoutPrefixProvider* dpp,
 				const FSIOChunk& c, bool shadow, uint64_t off,
-				uint64_t len, ceph::buffer::list* bl)
+				uint64_t len, ceph::buffer::list* bl,
+				Content* hc)
 {
+  const std::string& so = hc ? hc->seg_oid : seg_oid;
+  const ceph::buffer::list& stag = hc ? hc->seg_tag : seg_tag;
+  const auto& smoved = hc ? hc->seg_moved : seg_moved;
   rgw_raw_obj raw = FSIOGeometry::named(
     c, info.bucket.marker,
     shadow ? std::optional<cls_rgw_fsio_id>{wcs} : std::nullopt);
-  const bool segment = !shadow && c.index == 0 && raw.oid == seg_oid;
+  const bool segment = !shadow && c.index == 0 && raw.oid == so;
   for (int t = 0; t < 2; ++t) {
     std::optional<std::string> moved;
     {
       std::lock_guard l{state_lock};
-      moved = seg_moved;
+      moved = smoved;
     }
     if (segment && moved) {
       raw.oid = *moved;
-      raw.loc = seg_oid;
+      raw.loc = so;
     }
     neorados::IOContext ioc;
     if (int r = ioc_for(dpp, raw, &ioc); r < 0) {
@@ -1085,8 +1194,8 @@ int RadosFSIOObject::read_piece(const DoutPrefixProvider* dpp,
     neorados::ReadOp op;
     /* the tail tag, which only a content write moves:  an attribute
      * change sets a new ID tag, and no clone holds the segment then */
-    if (segment && !moved && seg_tag.length()) {
-      op.cmpxattr(RGW_ATTR_TAIL_TAG, neorados::cmp_op::eq, seg_tag);
+    if (segment && !moved && stag.length()) {
+      op.cmpxattr(RGW_ATTR_TAIL_TAG, neorados::cmp_op::eq, stag);
     }
     op.read(off, len, bl);
     sys::error_code ec;
@@ -1095,12 +1204,12 @@ int RadosFSIOObject::read_piece(const DoutPrefixProvider* dpp,
 				  ceph::async::use_blocked[ec]);
     int r = ceph::from_error_code(ec);
     if (segment && !moved && (r == -ECANCELED || r == -ENOENT)) {
-      if (int m = find_moved_segment(dpp); m < 0) {
+      if (int m = find_moved_segment(dpp, hc); m < 0) {
 	return m;
       }
       std::lock_guard l{state_lock};
       ldpp_dout_fmt(dpp, 1, "FSIO:  the head segment of {} moved to {} ({})",
-		    seg_oid, *seg_moved, cpp_strerror(-r));
+		    so, *smoved, cpp_strerror(-r));
       bl->clear();
       continue;
     }
@@ -1137,6 +1246,17 @@ int RadosFSIOObject::preadv(const struct iovec* iov, int iovcnt, uint64_t ofs,
     std::lock_guard l{state_lock};
     end = shadow ? std::max(wsize, hwm) : g.size();
   }
+  return read_from(dpp, iov, iovcnt, ofs, bytes_read, shadow, g, end,
+		   nullptr);
+}
+
+int RadosFSIOObject::read_from(const DoutPrefixProvider* dpp,
+			       const struct iovec* iov, int iovcnt,
+			       uint64_t ofs, uint64_t* bytes_read, bool shadow,
+			       const FSIOGeometry& g, uint64_t end,
+			       Content* hc)
+{
+  const std::string& so = hc ? hc->seg_oid : seg_oid;
   uint64_t total = 0;
   for (int i = 0; i < iovcnt; ++i) {
     total += iov[i].iov_len;
@@ -1185,7 +1305,7 @@ int RadosFSIOObject::preadv(const struct iovec* iov, int iovcnt, uint64_t ofs,
     const rgw_raw_obj raw = FSIOGeometry::named(
       p.c, info.bucket.marker,
       shadow ? std::optional<cls_rgw_fsio_id>{wcs} : std::nullopt);
-    if (!shadow && p.c.index == 0 && raw.oid == seg_oid) {
+    if (!shadow && p.c.index == 0 && raw.oid == so) {
       in_turn.push_back(&p);
       continue;
     }
@@ -1204,7 +1324,8 @@ int RadosFSIOObject::preadv(const struct iovec* iov, int iovcnt, uint64_t ofs,
       });
   }
   for (auto* p : in_turn) {
-    p->r = read_piece(dpp, p->c, shadow, p->pos - p->c.ofs, p->len, &p->bl);
+    p->r = read_piece(dpp, p->c, shadow, p->pos - p->c.ofs, p->len, &p->bl,
+		      hc);
   }
   b->wait();
   for (auto& p : pieces) {
@@ -2598,6 +2719,12 @@ RadosFSIOObject::~RadosFSIOObject()
 int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
 {
   drain_io();			// §4.5
+  /* D3:  the held bindings' readers, given up with the handle */
+  while (!held.empty()) {
+    if (int r = release(dpp, held.begin()->first); r < 0) {
+      return r;
+    }
+  }
   int uncompleted = 0;
   if (writing) {
     const uint32_t wflags = (flags & CLOSE_FLAG_DISCARD) ? WRITE_FLAG_DISCARD

@@ -115,6 +115,14 @@ public:
    * a writer its shadow's as it knows them, rebased first when a
    * sequenced call's reply was lost (§3.3) */
   int fstat(struct stat* st, uint32_t flags) override;
+  /* D3:  held bindings, of published content, unversioned;  -ENOTSUP for
+   * a reader on a shadow or in a versioned bucket */
+  int hold(const DoutPrefixProvider* dpp, BindingId* id) override;
+  int merge(const DoutPrefixProvider* dpp, BindingId id) override;
+  int release(const DoutPrefixProvider* dpp, BindingId id) override;
+  int preadv_held(BindingId id, const struct iovec* iov, int iovcnt,
+		  uint64_t ofs, uint64_t* bytes_read, uint32_t flags) override;
+  int fstat_held(BindingId id, struct stat* st, uint32_t flags) override;
   /* §3.3:  the chunks first, each with the chunk write fence's check,
    * then fsio_truncate */
   int ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
@@ -309,9 +317,24 @@ private:
   /* len bytes at off in chunk c of the content (no id) or the shadow;  the
    * inline head segment of the bound content guarded by its ID tag, and
    * read from where an overwrite or a rewrite moved it once it fails */
+  /* D3:  published content a held binding's readers keep:  its chunk
+   * set, geometry, head segment and where it moved, and its mtime */
+  struct Content {
+    cls_rgw_fsio_id cs;
+    FSIOGeometry geo;
+    std::string seg_oid;
+    ceph::buffer::list seg_tag;
+    std::optional<std::string> seg_moved;
+    ceph::real_time mtime;
+  };
+  /* the read of iov at ofs from the shadow or published content g, short
+   * at end;  a held binding's content, or the view's (null) */
+  int read_from(const DoutPrefixProvider* dpp, const struct iovec* iov,
+		int iovcnt, uint64_t ofs, uint64_t* bytes_read, bool shadow,
+		const FSIOGeometry& g, uint64_t end, Content* held);
   int read_piece(const DoutPrefixProvider* dpp, const FSIOChunk& c,
 		 bool shadow, uint64_t off, uint64_t len,
-		 ceph::buffer::list* bl);
+		 ceph::buffer::list* bl, Content* held = nullptr);
   /* §3.4 steps 2-3:  a drained chunk set's GC entry, then fsio_forget,
    * and the same for any holder that hands back, then for every other
    * drained chunk set the header shows */
@@ -437,8 +460,10 @@ private:
 		fu2::function_view<void(neorados::WriteOp&)> build);
 
   /* §2.3, §2.5:  where the bound content's head segment went:  the
-   * generation's leaf clone f(head, r), or the deferred sibling */
-  int find_moved_segment(const DoutPrefixProvider* dpp);
+   * generation's leaf clone f(head, r), or the deferred sibling;  a held
+   * binding's, or the view's (null) */
+  int find_moved_segment(const DoutPrefixProvider* dpp,
+			 Content* held = nullptr);
 
   /* §2.7:  this handle's presence hint on the head or the instance head */
   int presence_hint(const DoutPrefixProvider* dpp, bool add, bool on_instance);
@@ -548,6 +573,9 @@ private:
   bool reading = false;
   bool writing = false;
   bool reader_on_shadow = false;	// its reader followed its shadow (rebind)
+  /* D3:  its held bindings, each one reader on its content */
+  std::map<BindingId, Content> held;
+  BindingId next_held = 1;
   /* §4.1, C8 (b):  a write closed while the session continued:  the
    * shadow its reader count is kept on, which it serves until the publish */
   std::optional<cls_rgw_fsio_id> kept;

@@ -1333,6 +1333,39 @@ class Object {
       virtual int fremovexattr(const DoutPrefixProvider* dpp,
 				const std::string& name, uint32_t flags) = 0;
 
+      /* D3 (2026-12-04):  the handle's bindings.  VIEW is the mutable
+       * view's readers, which move with the handle (revalidate(), §4.7
+       * rules 2 and 7);  a held binding keeps readers on content the view
+       * has left, until they move or end.  At most one writer binding,
+       * always on the view.  A driver holding one binding returns
+       * -ENOTSUP from these */
+      using BindingId = uint32_t;
+      static constexpr BindingId VIEW = 0;
+      /* the view binding's readers, as they stand, become a held binding:
+       * the view's moves no longer take them */
+      virtual int hold(const DoutPrefixProvider* dpp, BindingId* held) {
+	return -ENOTSUP;
+      }
+      /* a held binding's readers move to the view binding, and the held
+       * binding ends */
+      virtual int merge(const DoutPrefixProvider* dpp, BindingId held) {
+	return -ENOTSUP;
+      }
+      /* a held binding's last reader ended:  it is given up */
+      virtual int release(const DoutPrefixProvider* dpp, BindingId held) {
+	return -ENOTSUP;
+      }
+      /* preadv() and fstat() of a held binding */
+      virtual int preadv_held(BindingId held, const struct iovec* iov,
+			      int iovcnt, uint64_t ofs, uint64_t* bytes_read,
+			      uint32_t flags) {
+	return -ENOTSUP;
+      }
+      virtual int fstat_held(BindingId held, struct stat* st,
+			     uint32_t flags) {
+	return -ENOTSUP;
+      }
+
       /* what this handle's i/o fd is currently bound to */
       enum class Binding : uint8_t {
         PUBLISHED,        /* no shadow exists;  bound to published object */

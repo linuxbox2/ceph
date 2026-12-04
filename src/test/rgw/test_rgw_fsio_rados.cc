@@ -863,6 +863,77 @@ TEST_F(FSIORados, SessionCarriesOverAPut)
     << "the session's publish, not the PUT's";
 }
 
+/* D3:  a held binding's read of the whole of len bytes at ofs */
+static std::string read_held(
+  const std::unique_ptr<rgw::sal::Object::FSIOObject>& fh,
+  rgw::sal::Object::FSIOObject::BindingId b, uint64_t ofs, size_t len)
+{
+  std::string out(len, '\xee');
+  struct iovec iov{out.data(), len};
+  uint64_t n = 0;
+  EXPECT_EQ(0, fh->preadv_held(b, &iov, 1, ofs, &n, 0));
+  out.resize(n);
+  return out;
+}
+
+/* D3 (2026-12-04):  a held binding keeps its readers on the content the
+ * view left:  after an overwrite the view moves at the handle's next open,
+ * the held binding reads the old content, head segment and tail;  its
+ * release gives its reader up, leaving the head none of the handle's */
+TEST_F(FSIORados, HeldBindingKeepsItsContent)
+{
+  using F = rgw::sal::Object::FSIOObject;
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh);
+  const auto h = rados_fsio(fh)->handle();
+  F::BindingId b = F::VIEW;
+  ASSERT_EQ(0, fh->hold(env->dpp.get(), &b));
+  EXPECT_NE(F::VIEW, b);
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
+  ASSERT_EQ(0, fh->revalidate(env->dpp.get(), 0));	// a new open
+  EXPECT_EQ("22", read(fh, 0, 2));
+  EXPECT_EQ("11", read_held(fh, b, 0, 2)) << "the head segment, moved";
+  EXPECT_EQ("11", read_held(fh, b, 5 << 20, 2)) << "a tail chunk";
+  struct stat st{};
+  ASSERT_EQ(0, fh->fstat_held(b, &st, 0));
+  EXPECT_EQ(9 << 20, st.st_size);
+  ASSERT_EQ(0, fh->release(env->dpp.get(), b));
+  uint64_t n = 0;
+  char c;
+  struct iovec iov{&c, 1};
+  EXPECT_EQ(-EBADF, fh->preadv_held(b, &iov, 1, 0, &n, 0));
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+  EXPECT_FALSE(records_of(head_of("obj"), h.incarnation).opens)
+    << "a reader of the handle's left on the head";
+}
+
+/* D3, D2:  after a removal and a re-creation, the held readers merge into
+ * the view, which reads the new object;  the close leaves nothing */
+TEST_F(FSIORados, HeldBindingMergesIntoTheView)
+{
+  using F = rgw::sal::Object::FSIOObject;
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh);
+  const auto h = rados_fsio(fh)->handle();
+  F::BindingId b = F::VIEW;
+  ASSERT_EQ(0, fh->hold(env->dpp.get(), &b));
+  {
+    auto obj = bucket->get_object(rgw_obj_key("obj"));
+    auto d = obj->get_delete_op();
+    d->params.bucket_owner = bucket->get_owner();
+    ASSERT_EQ(0, d->delete_obj(env->dpp.get(), null_yield, 0));	// S3 DELETE
+  }
+  EXPECT_EQ("11", read_held(fh, b, 0, 2)) << "the removed content";
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
+  ASSERT_EQ(0, fh->merge(env->dpp.get(), b));
+  EXPECT_EQ("22", read(fh, 0, 2));
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+  EXPECT_FALSE(records_of(head_of("obj"), h.incarnation).opens)
+    << "a reader of the handle's left on the head";
+}
+
 /* the driver's step 4, element 2:  reads (FSIO design §2.7).  Each
  * object's bytes depend on their offset, so a misplaced read shows */
 static constexpr uint64_t MiB = 1 << 20;
