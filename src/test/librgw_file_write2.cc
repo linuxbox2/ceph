@@ -4154,6 +4154,31 @@ TEST(OPEN2, CREATE_AFTER_UNLINK_BESIDE_A_WRITER)
   (void) rgw_fh_rele(fs, fa, RGW_FH_RELE_FLAG_NONE);
 }
 
+TEST(OPEN2, CREATION_WITH_A_WRITE_STAYS_THE_VIEW_OVER_AN_S3_PUT)
+{
+  /* D6, §3.5 (2026-12-04):  a creation's first data write records
+   * data_written before it is acknowledged, so an S3 PUT that lands
+   * before any size report leaves the creation NFS's one mutable view,
+   * and its close publishes over the PUT */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("zcput");
+  ASSERT_EQ(get<0>(o2h->lookup("zcput")), 0);
+  auto c = o2h->open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+  ASSERT_EQ(get<0>(c), 0);
+  std::string a4{"AAAA"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(c), a4, 0, a4.length())), 0);
+  ASSERT_EQ(s3_put("zcput", "PUT!"), 0);
+  auto s = fsio_inspect("zcput");
+  ASSERT_TRUE(s);
+  EXPECT_NE(s->shadow, "none") << "the creation is still the view";
+  ASSERT_EQ(o2h->close(get<1>(c)), 0);
+  EXPECT_EQ(s3_contents("zcput"), a4) << "published over the PUT";
+}
+
 TEST(OPEN2, SESSION_ATTRS_SURVIVE_AN_S3_DELETE)
 {
   /* §4.7 rule 15, D6 rule 11, Z3 (2026-12-04):  after an S3 DELETE a

@@ -1886,6 +1886,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   constructed = st == cls_rgw_fsio_cs_state::CONSTRUCTING ||
     st == cls_rgw_fsio_cs_state::READY ||
     st == cls_rgw_fsio_cs_state::PUBLISHING;
+  first_written = false;
   if (!constructed) {
     std::optional<cls_rgw_fsio_id> drained;
     if (reading && cs != wcs) {
@@ -2193,10 +2194,68 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
+				  bool privileged)
+{
+  /* §3.5:  fsio_construct on the shadow the writer is bound to builds
+   * nothing:  it records the first write's flags, durable before the
+   * write is acknowledged, and returns the setid trial */
+  const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_join_wait");
+  const auto until = ceph::mono_clock::now() + wait;
+  auto backoff = std::chrono::milliseconds(50);
+  cls_rgw_fsio_construct_ret ret;
+  for (;;) {
+    cls_rgw_fsio_construct_op in;
+    in.caller = h;
+    in.seq = seq + 1;
+    in.cs = wcs;
+    in.marker = info.bucket.marker;
+    in.privileged = privileged;
+    ret = cls_rgw_fsio_construct_ret{};
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::construct(in, &ret));
+    int r = exec_head(head_oid, head_ioc, std::move(op));
+    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+      const auto now = ceph::mono_clock::now();
+      if (now >= until) {
+	return -EAGAIN;
+      }
+      std::this_thread::sleep_for(std::min<ceph::timespan>(backoff, until - now));
+      backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
+      continue;
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  the first write's fsio_construct of {} on "
+		    "{} by {}.{}:  {}", wcs.to_str(), head_oid, h.incarnation,
+		    h.handle, cpp_strerror(-r));
+      return r;
+    }
+    seq = in.seq;
+    break;
+  }
+  if (ret.construct || ret.bound != wcs) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the first write's fsio_construct of "
+		  "{} on {} bound {}", wcs.to_str(), head_oid,
+		  ret.bound.to_str());
+    return -EIO;
+  }
+  if (ret.drained) {
+    if (int d = drain(dpp, *ret.drained); d < 0) {
+      return d;
+    }
+  }
+  if (ret.setid) {
+    clear_due = true;
+  }
+  first_written = true;
+  return 0;
+}
+
 int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
 					bool privileged)
 {
-  if (constructed) {
+  if (constructed && first_written) {
     return 0;
   }
   /* the shadow built moves the writer's binding and its readers' (rule
@@ -2204,8 +2263,11 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
    * holding it and calling here (ftruncate()) takes them in */
   Quiesce quiesced{this};
   std::lock_guard cl{construct_lock};
-  if (constructed) {
+  if (constructed && first_written) {
     return 0;			// another write of this handle's built it
+  }
+  if (constructed) {
+    return first_write(dpp, privileged);
   }
   /* §4.1, W13:  a construction under way is waited for, as a join waits */
   const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
@@ -2318,6 +2380,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     others = ret.others;
   }
   constructed = true;
+  first_written = true;
   binding = Binding::SHADOW;
   return follow_own_shadow(dpp);
 }

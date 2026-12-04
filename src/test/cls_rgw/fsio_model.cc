@@ -204,10 +204,14 @@ struct LOpen {
   fid_t cs;
   std::string storage;
   std::string instance;          // versioned:  the version it bound through
+  /* §3.5:  its first data write's fsio_construct sent:  the build, or for
+   * a writer bound to a shadow already (a creation's, a built session's)
+   * the call that records the first write's flags alone */
+  uint8_t first = 0;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(writer, bl); encode(cs, bl); encode(storage, bl);
-    encode(instance, bl);
+    encode(instance, bl); encode(first, bl);
   }
 };
 
@@ -1301,6 +1305,9 @@ struct World {
   uint64_t ex_inc = EXPIRER;     // the expirer's incarnation;  each crash a new one
   int ex_crashes = 1;            // expirer crashes allowed
   std::map<std::string, int> acked;              // shadow -> writes acked
+  /* D6:  the shadows with an acknowledged data write (acked counts a
+   * create's acknowledgement too) */
+  std::set<std::string> data_acked;
   std::map<std::string, std::string> base;       // shadow -> token cloned from
   /* storage -> the data it holds, where that is another token's:  an
    * in-place rewrite moves a version's data to new storage unchanged
@@ -1389,7 +1396,8 @@ struct World {
     encode(del_tok, bl); encode(unlinked, bl);
     encode((uint8_t)ex, bl); encode(ex_to, bl);
     encode(ex_from, bl); encode(ex_inc, bl); encode(ex_crashes, bl);
-    encode(acked, bl); encode(base, bl); encode(recloned, bl);
+    encode(acked, bl); encode(data_acked, bl); encode(base, bl);
+    encode(recloned, bl);
     encode(same_data, bl);
     encode(trunc_size, bl); encode(ep_writes, bl);
     encode(published, bl);
@@ -1951,6 +1959,39 @@ bool is_null_inst(const std::string& i)
   return i.empty() || i == "null";
 }
 
+/* §3.5:  the first data write of a writer bound to a shadow already:
+ * fsio_construct records its flags and builds nothing.  `failed`:  the
+ * write fails to the client */
+std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
+				       bool privileged, bool& failed)
+{
+  failed = false;
+  if (o.first || FSIO_SKIP_CHECK(FIRST_WRITE_RECORDS_FLAGS)) {
+    return std::nullopt;
+  }
+  fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
+  in.privileged = privileged;
+  fsio::construct_out out;
+  cls_rgw_fsio_effects fx;
+  const auto save = w.head;
+  const auto old = w.head_tok();
+  if (counted_construct(w.head, g, in, out, fx) < 0) {
+    w.head = save;
+    failed = true;
+    return std::nullopt;
+  }
+  if (out.construct || out.bound != o.cs) {
+    return fmt::format("gw{}'s first write to {} built or moved:  {}",
+		       glabel(g), o.storage, sname(out.bound));
+  }
+  apply_clones(w, fx, old);
+  if (out.drained) {
+    send_drains(w, {*out.drained});
+  }
+  o.first = 1;
+  return std::nullopt;
+}
+
 /* §4.1:  a writer's first data write:  fsio_construct, then the build it
  * names, or the ready shadow it is rebound to;  ERR_FSIO_BUSY tried
  * again later;  a binding gone (an abandon after a supersede, §3.8) fails
@@ -2009,6 +2050,7 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	}
 	o.cs = out.bound;
 	o.storage = s;
+	o.first = 1;
 	if (out.construct && cfg.tags) {
 	  std::string parent = old;
 	  if (out.clone_from) {
@@ -2973,6 +3015,13 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto& g = w.gws[gi];
 	    g.did_io = 1;
 	    auto& o = g.opens[oi];
+	    bool failed;
+	    if (auto v = first_write(w, g, o, !up, failed)) {
+	      return v;
+	    }
+	    if (failed) {
+	      return std::nullopt;           // fails to the client
+	    }
 	    const auto* e = w.head.hdr ? w.head.hdr->find(o.cs) : nullptr;
 	    if (!e) {
 	      return std::nullopt;           // fails to the client
@@ -2987,6 +3036,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return fmt::format("write into published {}", o.storage);
 	    }
 	    ++w.acked[o.storage];
+	    w.data_acked.insert(o.storage);
 	    if (cfg.sizes) {
 	      /* §3.3:  writer k extends the file to 10k, in the shadow's
 	       * current truncate epoch, whatever epoch it has seen */
@@ -3996,6 +4046,13 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto& g = w.gws[gi];
 	    g.did_io = 1;
 	    auto& o = g.opens[oi];
+	    bool failed;
+	    if (auto v = first_write(w, g, o, true, failed)) {
+	      return v;
+	    }
+	    if (failed) {
+	      return std::nullopt;           // fails to the client
+	    }
 	    const auto* e = w.head.hdr ? w.head.hdr->find(o.cs) : nullptr;
 	    if (!e || w.fenced.count(o.storage)) {
 	      return std::nullopt;           // fails to the client
@@ -4007,6 +4064,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return fmt::format("write into published {}", o.storage);
 	    }
 	    ++w.acked[o.storage];
+	    w.data_acked.insert(o.storage);
 	    return std::nullopt;
 	  }});
     }
@@ -4269,9 +4327,20 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  in.r = fid_t{w.next_r++, 0};
 	  fsio::replace_out out;
 	  cls_rgw_fsio_effects fx;
+	  /* D6:  the view with an acknowledged write, a creation's included,
+	   * which the PUT must not end */
+	  std::optional<fid_t> written_view;
+	  if (w.head.hdr && w.head.hdr->cur_shadow && !w.head.olh &&
+	      w.data_acked.count(sname(*w.head.hdr->cur_shadow))) {
+	    written_view = w.head.hdr->cur_shadow;
+	  }
 	  /* a PUT of a name with no head object replaces nothing */
 	  if (w.head.exists) {
 	    m_replace_head(w.head, in, out, fx);
+	  }
+	  if (written_view && w.head.hdr->cur_shadow != written_view) {
+	    return fmt::format("an S3 PUT ended the view {}, which has an "
+			       "acknowledged write (D6)", sname(*written_view));
 	  }
 	  apply_clones(w, fx, old);
 	  if (!out.keep_tail && !old.empty()) {
@@ -4565,6 +4634,9 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	  w.fenced.insert(fs);
 	  w.storage.insert(ts);
 	  w.acked[ts] = w.acked[fs];
+	  if (w.data_acked.count(fs)) {
+	    w.data_acked.insert(ts);
+	  }
 	  w.base[ts] = w.base[fs];
 	  w.pms[ts] = w.pms[fs];
 	  if (auto p = w.parent_content.find(fs); p != w.parent_content.end()) {
@@ -5116,6 +5188,9 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    w.fenced.insert(fs);
 	    w.storage.insert(ts);
 	    w.acked[ts] = w.acked[fs];
+	    if (w.data_acked.count(fs)) {
+	      w.data_acked.insert(ts);
+	    }
 	    w.base[ts] = w.base[fs];
 	    w.pms[ts] = w.pms[fs];
 	    w.recloned[ts] = fs;
@@ -6812,6 +6887,7 @@ TEST(FSIOModel, Explore)
       {"CREATE_OVER_REMOVED_NAME", cls_rgw_fsio_check::CREATE_OVER_REMOVED_NAME},
       {"UNLINK_MARKS_GENERATIONS", cls_rgw_fsio_check::UNLINK_MARKS_GENERATIONS},
       {"UNLINK_REMOVES_HELD_NAME", cls_rgw_fsio_check::UNLINK_REMOVES_HELD_NAME},
+      {"FIRST_WRITE_RECORDS_FLAGS", cls_rgw_fsio_check::FIRST_WRITE_RECORDS_FLAGS},
       {"PUBLISH_DROPS_KEPT_READERS",
        cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS},
       {"RESUME_RESOLVES_CLAIM", cls_rgw_fsio_check::RESUME_RESOLVES_CLAIM},

@@ -602,6 +602,12 @@ private:
   /* §4.1:  its writer is bound to a shadow;  until then to the generation
    * it joined, read as its content */
   std::atomic<bool> constructed{false};
+  /* §3.5:  this writer's first data write recorded (data_written, an
+   * unprivileged one's unpriv_written), its fsio_construct sent:  a writer
+   * a creating join or a built session bound has its shadow already, and
+   * sends the call for the flags alone (first_write()) */
+  std::atomic<bool> first_written{false};
+  int first_write(const DoutPrefixProvider* dpp, bool privileged);
   /* §4.6:  the conditional setid clear is due at the next unprivileged
    * write:  the first write found a bit, or the handle was re-armed */
   std::atomic<bool> clear_due{false};
