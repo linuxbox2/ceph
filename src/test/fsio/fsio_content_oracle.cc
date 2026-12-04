@@ -86,6 +86,7 @@ ShadowId join(State& s, HandleId h,
   auto& sh = s.shadows.at(id);
   sh.writers.insert(h);
   hd.writing = id;
+  hd.removed = false;		// its readers follow the session (rule 2)
   auto& b = bind(s, h, id);
   /* a rejoin learns the head's size hint */
   b.size.hi = std::max(b.size.hi, sh.reported.hi);
@@ -275,6 +276,7 @@ bool apply_open(State& s, const Open& e)
       other.shadow = *s.cur;		// a handle has one binding
     }
   } else if (s.object) {
+    hd.removed = false;			// re-created:  the readers move (D2)
     r.snapshot = *s.object;
     /* W12, R6:  a handle has one binding;  a read open with no writer on
      * it moves its readers to the published content */
@@ -356,9 +358,13 @@ bool apply_getattr(State& s, const Getattr& e)
     return true;
   }
   auto& hd = it->second;
-  if (hd.removed) {
-    return true;			// §4.7 rule 8
+  /* §4.7 rule 8, D2:  after a removal the readers keep their content
+   * until the name is re-created or a session with data written is the
+   * view, which the gateway learns here */
+  if (hd.removed && !s.object && !fsio::oracle::content::live(s)) {
+    return true;
   }
+  hd.removed = false;
   const Shadow* live = nullptr;
   if (s.cur) {
     const auto& sh = s.shadows.at(*s.cur);

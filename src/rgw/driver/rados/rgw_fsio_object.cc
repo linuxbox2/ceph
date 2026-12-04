@@ -4683,6 +4683,13 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 	    !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
 	  st->st_mtim = ceph::real_clock::to_timespec(e.shadow->mtime_hint);
 	}
+	/* §4.7 rules 7, 8:  a session with data written, which readers
+	 * follow and readers of removed content move to (D2) */
+	if (view && e.shadow->data_written &&
+	    e.state == cls_rgw_fsio_cs_state::READY) {
+	  view->live = true;
+	  view->live_size = e.shadow->size_hint;
+	}
       }
     }
     if (view) {

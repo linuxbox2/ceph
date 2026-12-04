@@ -450,25 +450,44 @@ TEST(ContentOracle, AGetattrFollowsAnotherGatewaysLiveSession)
   EXPECT_TRUE(k.reads(A, 1, "abcdef"));
 }
 
-/* §4.7 rule 8:  after a removal a reader keeps its content until its
- * handle's last open ends, a re-creation by S3 notwithstanding */
-TEST(ContentOracle, RemovalPinsReadersUntilTheirLastOpen)
+/* §4.7 rule 8, D2:  after a removal a reader keeps its content until the
+ * name is re-created, when it moves to the new object at its next READ
+ * once the gateway learns of it */
+TEST(ContentOracle, RemovalPinsReadersUntilARecreation)
 {
   State s;
   ASSERT_TRUE(apply(s, S3Put{"old"}));
   ASSERT_TRUE(apply(s, Open{1, 1, false}));
   ASSERT_TRUE(apply(s, S3Delete{}));
   ASSERT_TRUE(apply(s, Getattr{1}));
-  ASSERT_TRUE(apply(s, S3Put{"new"}));
-  ASSERT_TRUE(apply(s, Getattr{1}));
   auto e = read(s, 1, 1);
   ASSERT_TRUE(e);
-  EXPECT_TRUE(admits(*e, "old"));
-  /* its last open ended:  the next open reads the new object */
-  ASSERT_TRUE(apply(s, Close{1, 1}));
-  ASSERT_TRUE(apply(s, Open{1, 2, false}));
-  e = read(s, 1, 2);
+  EXPECT_TRUE(admits(*e, "old"));		// pinned
+  ASSERT_TRUE(apply(s, S3Put{"new"}));
+  e = read(s, 1, 1);
   ASSERT_TRUE(e);
-  EXPECT_TRUE(admits(*e, "new"));
+  EXPECT_TRUE(admits(*e, "old"));		// not yet learned
+  ASSERT_TRUE(apply(s, Getattr{1}));
+  e = read(s, 1, 1);
+  ASSERT_TRUE(e);
+  EXPECT_TRUE(admits(*e, "new"));		// moved
+  EXPECT_FALSE(admits(*e, "old"));
+}
+
+/* D2 refined:  readers of removed content also move when a session with
+ * data written becomes the view */
+TEST(ContentOracle, RemovedReadersFollowASessionThatBecomesTheView)
+{
+  Key k;
+  k.ok(S3Put{"abc"});
+  k.ok(ropen(A, 1));
+  k.ok(wopen(B, 1));
+  k.ok(S3Delete{});
+  k.ok(Getattr{A});
+  EXPECT_TRUE(k.reads(A, 1, "abc"));		// pinned
+  k.ok(Write{B, 0, "X"});			// builds from what it read
+  k.ok(Truncate{B, 3});			// reported:  the head shows it
+  k.ok(Getattr{A});
+  EXPECT_TRUE(k.reads(A, 1, "Xbc"));		// followed
 }
 

@@ -991,6 +991,13 @@ namespace rgw {
 	if (! f->removed && (replaced || grew)) {
 	  f->view_changed = true;
 	}
+	/* §4.7 rule 8, D2:  the name re-created (published progress), or a
+	 * session with data written the view:  the removed content's
+	 * readers move at their next READ */
+	if (f->removed && (! view.content_tag.empty() || view.live)) {
+	  f->removed = false;
+	  f->view_changed = true;
+	}
 	f->content_base = view.content_tag;
 	f->fsio_view = view;
 	f->attrs_read = ceph::mono_clock::now();

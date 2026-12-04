@@ -41,9 +41,9 @@
  * checked by them.  A self-copy's ctime (round 24) is attribute stage
  * 2's, with set_copy_attrs():  unchecked from one until the next event
  * that writes ctime.  An S3 PUT re-creating a removed key while the
- * gateway still holds opens on the removed content is not a step:  what
- * old opens, new opens and a deferred session see there is not settled
- * (§4.7 rule 8 against rules 2 and 11, open question 2).
+ * gateway still holds opens on the removed content is a step since D2
+ * (2026-12-03, built 2026-12-04):  the readers move to the new object at
+ * their next READ once the gateway learns of it.
  *
  * Configuration, in the environment:
  *   FSIO_LIVE_WALKS    walks (20)          FSIO_LIVE_SEED    seed (1)
@@ -1356,12 +1356,7 @@ public:
 	  p.k = k;
 	  p.op = "s3put";
 	  p.bytes = fmt::format("s{}", steps % 100);
-	  /* not a re-creation the gateway's opens of the removed content
-	   * still see (the header) */
-	  if (auto h = st[k].handles.find(GW);
-	      h == st[k].handles.end() || !h->second.removed) {
-	    c.push_back({0.3, p});
-	  }
+	  c.push_back({0.3, p});
 	  Step d = p;
 	  d.op = "s3delete";
 	  d.bytes.clear();
