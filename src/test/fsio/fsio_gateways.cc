@@ -1,0 +1,406 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
+// vim: ts=8 sw=2 smarttab ft=cpp
+
+/* FSIO_RADOS_DESIGN.md §4.4, §4.6:  invalidations between two gateways.
+ * librgw is one instance per process, so the second gateway is a child
+ * process on the same vstart, driven over a pipe by one-line commands;
+ * the parent is the first, and runs the cases.  Each gateway re-reads
+ * cached attributes only past an hour, so what the other shows changes
+ * only by an invalidation.  Run by fsio_validate.rs's `gateways` step. */
+
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "include/function2.hpp"
+#include "include/rados/librgw.h"
+#include "include/rados/rgw_file.h"
+#include "rgw_lib.h"
+
+namespace {
+
+std::string uid, akey, skey;
+std::string bucket;
+librgw_t h = nullptr;
+
+/* the invalidate up-calls a mount received, by handle key */
+struct Upcalls {
+  std::mutex mtx;
+  std::map<std::pair<uint64_t, uint64_t>, int> seen;
+  static void cb(void* arg, struct rgw_fh_hk hk) {
+    auto* u = static_cast<Upcalls*>(arg);
+    std::lock_guard l{u->mtx};
+    ++u->seen[{hk.bucket, hk.object}];
+  }
+  int count(const rgw_file_handle* fh) {
+    std::lock_guard l{mtx};
+    auto i = seen.find({fh->fh_hk.bucket, fh->fh_hk.object});
+    return i == seen.end() ? 0 : i->second;
+  }
+};
+
+std::vector<const char*> librgw_args(const char* argv0)
+{
+  static std::vector<std::string> extra;
+  std::vector<const char*> a{argv0, "--rgw-nfs-attr-revalidate-secs", "3600"};
+  return a;
+}
+
+/* §4.4 (C):  this gateway's count of other FSIO gateways */
+int others()
+{
+  std::map<std::string, std::string> out;
+  if (rgw::g_rgwlib->get_driver()->driver_hint(
+	rgw::g_rgwlib, "fsio-presence", {}, &out) < 0) {
+    return -1;
+  }
+  return std::stoi(out["others"]);
+}
+
+/* F12:  "0", this gateway's watches as if lost;  "1", set again */
+int trust(const std::string& t)
+{
+  std::map<std::string, std::string> out;
+  return rgw::g_rgwlib->get_driver()->driver_hint(
+    rgw::g_rgwlib, "fsio-presence", {{"trust", t}}, &out);
+}
+
+bool eventually(fu2::function_view<bool()> f, int secs = 10)
+{
+  const auto until = std::chrono::steady_clock::now() +
+    std::chrono::seconds(secs);
+  while (std::chrono::steady_clock::now() < until) {
+    if (f()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return f();
+}
+
+/* --- the second gateway:  a command loop on its pipes --- */
+
+struct Child {
+  rgw_fs* fs = nullptr;
+  rgw_file_handle* bfh = nullptr;
+  Upcalls up;
+  std::map<std::string, rgw_file_handle*> fhs;
+  std::map<std::string, rgw_open_fd> fds;
+
+  std::string run(const std::string& line) {
+    std::istringstream in(line);
+    std::string cmd, name;
+    in >> cmd >> name;
+    if (cmd == "others") {
+      return std::to_string(others());
+    }
+    if (cmd == "trust") {
+      return std::to_string(trust(name));
+    }
+    if (cmd == "lookup") {
+      rgw_file_handle* fh = nullptr;
+      int r = rgw_lookup(fs, bfh, name.c_str(), &fh, nullptr, 0,
+			 RGW_LOOKUP_FLAG_NONE);
+      if (r == 0) {
+	fhs[name] = fh;
+      }
+      return std::to_string(r);
+    }
+    if (cmd == "getattr") {
+      struct stat st{};
+      int r = rgw_getattr(fs, fhs.at(name), &st, RGW_GETATTR_FLAG_NONE);
+      return fmt::format("{} {} {:o}", r, st.st_size, st.st_mode & 07777);
+    }
+    if (cmd == "upcalls") {
+      return std::to_string(up.count(name == "." ? bfh : fhs.at(name)));
+    }
+    if (cmd == "open") {
+      rgw_open_fd fd = nullptr;
+      int r = rgw_open2(fs, fhs.at(name), &fd, nullptr, O_RDONLY,
+			RGW_OPEN_FLAG_NONE);
+      if (r == 0) {
+	fds[name] = fd;
+      }
+      return std::to_string(r);
+    }
+    if (cmd == "read") {
+      char buf[64]{};
+      struct iovec iov{buf, sizeof(buf)};
+      uint64_t n = 0;
+      int r = rgw_readv(fds.at(name), &iov, 1, 0, &n, RGW_READ_FLAG_NONE);
+      return fmt::format("{} {}", r, std::string(buf, n));
+    }
+    if (cmd == "close") {
+      int r = rgw_close2(fds.at(name), RGW_CLOSE_FLAG_NONE);
+      rgw_release2(fds.at(name), RGW_RELEASE_FLAG_NONE);
+      fds.erase(name);
+      return std::to_string(r);
+    }
+    return "?";
+  }
+
+  int serve(int in, int out) {
+    if (int r = rgw_mount2(h, uid.c_str(), akey.c_str(), skey.c_str(), "/",
+			   &fs, RGW_MOUNT_FLAG_NONE); r < 0) {
+      return r;
+    }
+    rgw_register_invalidate(fs, &Upcalls::cb, &up,
+			    RGW_REG_INVALIDATE_FLAG_NONE);
+    if (int r = rgw_lookup(fs, fs->root_fh, bucket.c_str(), &bfh, nullptr, 0,
+			   RGW_LOOKUP_FLAG_NONE); r < 0) {
+      return r;
+    }
+    FILE* fin = fdopen(in, "r");
+    FILE* fout = fdopen(out, "w");
+    char line[256];
+    fputs("ready\n", fout);
+    fflush(fout);
+    while (fgets(line, sizeof(line), fin)) {
+      std::string l(line);
+      l.erase(l.find_last_not_of("\n") + 1);
+      if (l == "quit") {
+	break;
+      }
+      fputs((run(l) + "\n").c_str(), fout);
+      fflush(fout);
+    }
+    for (auto& [n, fh] : fhs) {
+      rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+    }
+    rgw_fh_rele(fs, bfh, RGW_FH_RELE_FLAG_NONE);
+    rgw_umount(fs, RGW_UMOUNT_FLAG_NONE);
+    return 0;
+  }
+};
+
+/* --- the first gateway:  the cases --- */
+
+FILE* to_child = nullptr;
+FILE* from_child = nullptr;
+rgw_fs* fs = nullptr;
+rgw_file_handle* bfh = nullptr;
+
+std::string ask(const std::string& cmd)
+{
+  fputs((cmd + "\n").c_str(), to_child);
+  fflush(to_child);
+  char line[256];
+  if (!fgets(line, sizeof(line), from_child)) {
+    return "EOF";
+  }
+  std::string l(line);
+  l.erase(l.find_last_not_of("\n") + 1);
+  return l;
+}
+
+/* a file written and published by this gateway */
+rgw_file_handle* write_file(const std::string& name, const std::string& data)
+{
+  rgw_file_handle* fh = nullptr;
+  if (rgw_lookup(fs, bfh, name.c_str(), &fh, nullptr, 0,
+		 RGW_LOOKUP_FLAG_CREATE) < 0) {
+    return nullptr;
+  }
+  rgw_open_args args{};
+  args.createmode = RGW_CREATEMODE_UNCHECKED;
+  rgw_open_fd fd = nullptr;
+  if (rgw_open2(fs, fh, &fd, &args, O_RDWR | O_TRUNC,
+		RGW_OPEN_FLAG_NONE) < 0) {
+    return nullptr;
+  }
+  struct iovec iov{const_cast<char*>(data.data()), data.size()};
+  uint64_t n = 0;
+  rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE);
+  rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  return fh;
+}
+
+} // anonymous namespace
+
+/* §4.4 (C):  each counts the other */
+TEST(FSIOGateways, PresenceCountsEachOther)
+{
+  EXPECT_TRUE(eventually([] { return others() >= 1; }));
+  EXPECT_TRUE(eventually([] { return ask("others") != "0"; }));
+}
+
+/* A.5:  a chmod on one gateway reaches the other's cached attributes and
+ * its up-call */
+TEST(FSIOGateways, SetattrReachesTheOther)
+{
+  auto* fh = write_file("gw-chmod", "one");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup gw-chmod"));
+  const auto before = ask("getattr gw-chmod");
+  struct stat st{};
+  st.st_mode = 0600;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE,
+			   RGW_SETATTR_FLAG_NONE));
+  EXPECT_TRUE(eventually([] { return ask("upcalls gw-chmod") != "0"; }))
+    << "no up-call";
+  EXPECT_TRUE(eventually([] { return ask("getattr gw-chmod") == "0 3 600"; }))
+    << "before " << before << ", after " << ask("getattr gw-chmod");
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* rule 7, §4.4:  a publish here moves the other gateway's reader to the
+ * new content at its next READ */
+TEST(FSIOGateways, PublishMovesTheOthersReader)
+{
+  auto* fh = write_file("gw-publish", "one");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup gw-publish"));
+  ASSERT_EQ("0", ask("open gw-publish"));
+  ASSERT_EQ("0 one", ask("read gw-publish"));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  fh = write_file("gw-publish", "two!");
+  ASSERT_NE(nullptr, fh);
+  EXPECT_TRUE(eventually([] { return ask("upcalls gw-publish") != "0"; }));
+  EXPECT_EQ("0 two!", ask("read gw-publish"));
+  EXPECT_EQ("0", ask("close gw-publish"));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* rule 11:  an unlink here:  the other's cached handle finds it gone */
+TEST(FSIOGateways, UnlinkReachesTheOther)
+{
+  auto* fh = write_file("gw-unlink", "one");
+  ASSERT_NE(nullptr, fh);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  ASSERT_EQ("0", ask("lookup gw-unlink"));
+  ASSERT_EQ("0 3 ", ask("getattr gw-unlink").substr(0, 4));
+  ASSERT_EQ(0, rgw_unlink(fs, bfh, "gw-unlink", RGW_UNLINK_FLAG_NONE));
+  EXPECT_TRUE(eventually([] { return ask("upcalls gw-unlink") != "0"; }));
+  EXPECT_NE('0', ask("getattr gw-unlink")[0]);
+}
+
+/* A.5:  a create here changes the bucket's entries there */
+TEST(FSIOGateways, CreateChangesTheOthersDirectory)
+{
+  const int before = std::stoi(ask("upcalls ."));
+  auto* fh = write_file("gw-create", "new");
+  ASSERT_NE(nullptr, fh);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  EXPECT_TRUE(eventually([before] {
+    return std::stoi(ask("upcalls .")) > before;
+  }));
+  (void) rgw_unlink(fs, bfh, "gw-create", RGW_UNLINK_FLAG_NONE);
+}
+
+/* F12, §4.6:  a change sent while the other's watches are lost does not
+ * reach it;  set again, it invalidates every handle it holds, so the
+ * change is seen and its up-call made */
+TEST(FSIOGateways, TrustRegainedInvalidatesEveryHandle)
+{
+  auto* fh = write_file("gw-trust", "one");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup gw-trust"));
+  ASSERT_EQ("0 3 ", ask("getattr gw-trust").substr(0, 4));
+  ASSERT_EQ("0", ask("trust 0"));
+  struct stat st{};
+  st.st_mode = 0600;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE,
+			   RGW_SETATTR_FLAG_NONE));
+  /* well past rgw_fsio_invalidate_window_ms:  a change delivered would
+   * have made its up-call by now */
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  EXPECT_EQ("0", ask("upcalls gw-trust")) << "the change was not dropped";
+  /* untrusted, its attributes are read from the head */
+  EXPECT_EQ("0 3 600", ask("getattr gw-trust"));
+  ASSERT_EQ("0", ask("trust 1"));
+  EXPECT_TRUE(eventually([] { return ask("upcalls gw-trust") != "0"; }))
+    << "no up-call when trusted again";
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+int main(int argc, char** argv)
+{
+  uid = getenv("FSIO_GATEWAYS_UID") ? getenv("FSIO_GATEWAYS_UID") : "testid";
+  akey = getenv("AWS_ACCESS_KEY_ID") ? getenv("AWS_ACCESS_KEY_ID") : "";
+  skey = getenv("AWS_SECRET_ACCESS_KEY") ? getenv("AWS_SECRET_ACCESS_KEY") : "";
+  if (akey.empty() || skey.empty()) {
+    std::cerr << "needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY\n";
+    return 2;
+  }
+  bucket = fmt::format("fsio-gw-{}", getpid());
+
+  int down[2], up[2];
+  if (pipe(down) < 0 || pipe(up) < 0) {
+    return 2;
+  }
+  /* the parent's bucket first, so the child finds it */
+  auto args = librgw_args(argv[0]);
+  ::testing::InitGoogleTest(&argc, argv);
+  for (int i = 1; i < argc; ++i) {
+    args.push_back(argv[i]);
+  }
+  const pid_t child = fork();
+  if (child == 0) {
+    close(down[1]);
+    close(up[0]);
+    /* wait for the parent's go:  its bucket exists */
+    char go;
+    if (read(down[0], &go, 1) != 1) {
+      _exit(2);
+    }
+    if (librgw_create(&h, int(args.size()), const_cast<char**>(args.data()))
+	< 0) {
+      _exit(2);
+    }
+    Child c;
+    const int r = c.serve(down[0], up[1]);
+    librgw_shutdown(h);
+    _exit(r < 0 ? 2 : 0);
+  }
+  close(down[0]);
+  close(up[1]);
+  if (librgw_create(&h, int(args.size()), const_cast<char**>(args.data()))
+      < 0) {
+    return 2;
+  }
+  int rc = 2;
+  if (rgw_mount2(h, uid.c_str(), akey.c_str(), skey.c_str(), "/", &fs,
+		 RGW_MOUNT_FLAG_NONE) == 0) {
+    struct stat st{};
+    st.st_mode = 0755;
+    rgw_file_handle* made = nullptr;
+    if (rgw_mkdir(fs, fs->root_fh, bucket.c_str(), &st, RGW_SETATTR_MODE,
+		  &made, RGW_MKDIR_FLAG_NONE) == 0) {
+      rgw_fh_rele(fs, made, RGW_FH_RELE_FLAG_NONE);
+    }
+    if (rgw_lookup(fs, fs->root_fh, bucket.c_str(), &bfh, nullptr, 0,
+		   RGW_LOOKUP_FLAG_NONE) == 0) {
+      to_child = fdopen(down[1], "w");
+      from_child = fdopen(up[0], "r");
+      fputc('g', to_child);
+      fflush(to_child);
+      char line[64];
+      if (fgets(line, sizeof(line), from_child) &&
+	  std::string(line) == "ready\n") {
+	rc = RUN_ALL_TESTS();
+      } else {
+	std::cerr << "the second gateway did not start\n";
+      }
+      fputs("quit\n", to_child);
+      fflush(to_child);
+      rgw_fh_rele(fs, bfh, RGW_FH_RELE_FLAG_NONE);
+    }
+    rgw_umount(fs, RGW_UMOUNT_FLAG_NONE);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  librgw_shutdown(h);
+  return rc;
+}

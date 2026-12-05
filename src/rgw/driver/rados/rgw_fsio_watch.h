@@ -19,14 +19,16 @@
 
 class DoutPrefixProvider;
 
+namespace rgw::fsio {
+
 /* FSIO_RADOS_DESIGN.md §4.3:  this gateway's watches on the zone's FSIO
  * liveness objects, through its neorados client, whose global id is the
  * incarnation.  Nothing notifies the objects;  they exist to be watched,
  * and an incarnation is live while it watches any of them.  Made shared,
  * since its asynchronous handlers hold it. */
-class RGWFSIOWatch : public std::enable_shared_from_this<RGWFSIOWatch> {
+class Watch : public std::enable_shared_from_this<Watch> {
 public:
-  explicit RGWFSIOWatch(neorados::RADOS& rados) : rados(rados) {}
+  explicit Watch(neorados::RADOS& rados) : rados(rados) {}
 
   /* creates the n objects if absent (never written:  an exclusive create,
    * EEXIST counted done) and watches each;  0 when at least one watch is
@@ -46,7 +48,7 @@ private:
   /* a watch's callback:  acks a notify, though none is expected;  on an
    * error, unwatches and watches again */
   struct Callback {
-    std::shared_ptr<RGWFSIOWatch> w;
+    std::shared_ptr<Watch> w;
     int i;
     void operator()(boost::system::error_code ec, uint64_t notify_id,
 		    uint64_t cookie, uint64_t notifier_id,
@@ -62,3 +64,5 @@ private:
   std::vector<uint64_t> cookies;	// 0:  not registered
   bool stopping = false;
 };
+
+} // namespace rgw::fsio

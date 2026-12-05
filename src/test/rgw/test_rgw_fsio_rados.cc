@@ -633,13 +633,14 @@ TEST_F(FSIORados, IncarnationIsTheOriginAndAWatcher)
     std::vector<neorados::ObjWatcher> watchers;
     neorados::ReadOp op;
     op.list_watchers(&watchers, nullptr);
-    neo.execute(neorados::Object{RGWFSIOWatch::oid(i)}, cioc, std::move(op),
+    neo.execute(neorados::Object{rgw::fsio::Watch::oid(i)}, cioc,
+		std::move(op),
 		nullptr, ceph::async::use_blocked);
     ASSERT_TRUE(std::any_of(watchers.begin(), watchers.end(),
 			    [inc](const auto& w) {
 			      return w.watcher_id == static_cast<int64_t>(inc);
 			    }))
-      << RGWFSIOWatch::oid(i) << " has no watcher client." << inc;
+      << rgw::fsio::Watch::oid(i) << " has no watcher client." << inc;
   }
   ASSERT_TRUE(rados->fsio_watch->since_confirmed());
 

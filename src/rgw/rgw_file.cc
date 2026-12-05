@@ -1165,19 +1165,23 @@ namespace rgw {
        * clarified 2026-12-02);  otherwise the head */
       const std::shared_ptr<rgw::sal::Object::FSIOObject> live = f->fsio_hdl;
       bool writes, expired;
+      uint64_t seq;
       {
 	lock_guard guard(rgw_fh->mtx);
 	writes = f->write_opens > 0;
 	/* never read from the head (a handle a lookup made without a
-	 * view):  due now */
-	expired = ceph::mono_clock::now() - f->attrs_read >=
+	 * view):  due now;  and while cached attributes are untrusted
+	 * (F12) */
+	expired = ! fsio_trusted ||
+	  ceph::mono_clock::now() - f->attrs_read >=
 	  cct->_conf.get_val<std::chrono::seconds>(
 	    "rgw_nfs_attr_revalidate_secs");
+	seq = f->inval_seq;
       }
       bool missing = false;
       ldout_fmt(cct, 10, "rgw getattr: {} due {} live {}",
 		rgw_fh->object_name(), expired, !!live);
-      if (expired) {
+      for (int pass = 0; expired; ++pass) {
 	/* the cached attributes are past their bound (§4.6 Freshness):
 	 * the head */
 	const DoutPrefix dp(cct, dout_subsys, "rgw getattr: ");
@@ -1204,6 +1208,12 @@ namespace rgw {
 		      hst.st_size, view.valid);
 	if (r == 0) {
 	  lock_guard guard(rgw_fh->mtx);
+	  /* A.5:  an invalidation since the read began:  it may be older
+	   * than the change, so read again */
+	  if (f->inval_seq != seq && pass < 3) {
+	    seq = f->inval_seq;
+	    continue;
+	  }
 	  if (view.valid) {
 	    rgw_fh->set_fsio_stat(hst, view);
 	    f->fsio_view = view;
@@ -1231,6 +1241,7 @@ namespace rgw {
 	} else {
 	  return r;
 	}
+	break;
       }
       if (! (live && (writes || missing))) {
 	return rgw_fh->stat(st, RGWFileHandle::FLAG_STAT_HEAD);
@@ -4145,6 +4156,88 @@ namespace rgw {
     }
   }
 
+  void RGWFileHandle::fsio_changed(
+    const std::optional<cls_rgw_fsio_view_token>& token)
+  {
+    using kind = cls_rgw_fsio_view_token::kind;
+    lock_guard guard(mtx);
+    if (auto* f = std::get_if<file>(&variant_type)) {
+      f->attrs_read = {};		// GETATTR re-reads the head
+      ++f->inval_seq;
+      if (! token) {
+	f->view_changed = true;		// "changed"
+      } else if (token->k == kind::published) {
+	if (! f->content_base || *f->content_base != token->tail_tag) {
+	  f->view_changed = true;
+	}
+      } else if (token->k == kind::session) {
+	f->view_changed = true;
+      }
+      return;
+    }
+    /* a directory's entries:  a forced, monotone advance, its clients'
+     * next GETATTR seeing a changed directory (A.5) */
+    const auto now = real_clock::now();
+    if (real_clock::from_timespec(state.mtime) < now) {
+      set_times(now);
+    }
+  }
+
+  void RGWLibFS::fsio_changed(const rgw_fsio_change& c)
+  {
+    if (c.key_version != rgw::fh_key_version) {
+      return;				// a key no handle here has
+    }
+    RGWFileHandle* fh = lookup_handle(rgw_fh_hk{c.bucket_hash,
+						c.object_hash});
+    if (! fh) {
+      return;				// not held by this mount
+    }
+    fh->fsio_changed(c.token);
+    fh->invalidate();			// the up-call, off the watch thread
+    if (fh != &root_fh) {
+      unref(fh);
+    }
+  }
+
+  void RGWLibFS::fsio_entries_changed(RGWFileHandle* dir)
+  {
+    if (dir->is_root()) {
+      return;				// "/" lists buckets:  not an object
+    }
+    const DoutPrefix dp(cct, dout_subsys, "rgw entries changed: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(user->get_tenant(), dir->bucket_name()), &b,
+	  null_yield) < 0) {
+      return;
+    }
+    if (auto* fd = b->fsio()) {
+      fd->entries_changed(&dp, dir->is_bucket() ? std::string{} :
+			  dir->full_object_name(true /* omit_bucket */));
+    }
+  }
+
+  void RGWLibFS::fsio_trust(bool t)
+  {
+    const bool was = fsio_trusted.exchange(t);
+    /* changes missed while untrusted:  ganesha cached through them */
+    if (!t || was) {
+      return;
+    }
+    std::vector<RGWFileHandle*> held;
+    fh_cache.for_each([this, &held](RGWFileHandle* fh) {
+      if (fh_lru.ref(fh, cohort::lru::FLAG_NONE)) {
+	held.push_back(fh);
+      }
+    }, RGWFileHandle::FHCache::FLAG_LOCK);
+    for (auto* fh : held) {
+      fh->fsio_changed(std::nullopt);
+      fh->invalidate();
+      unref(fh);
+    }
+  }
+
   void RGWFileHandle::invalidate() {
     RGWLibFS *fs = get_fs();
     if (fs->invalidate_cb) {
@@ -4557,8 +4650,10 @@ int rgw_create(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   MkObjResult fhr = fs->create(parent, name, st, mask, flags);
   RGWFileHandle *nfh = get<0>(fhr); // nullptr if !success
 
-  if (nfh)
+  if (nfh) {
     *fh = nfh->get_fh();
+    fs->fsio_entries_changed(parent);
+  }
 
   return get<1>(fhr);
 } /* rgw_create */
@@ -4586,8 +4681,10 @@ int rgw_symlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   MkObjResult fhr = fs->symlink(parent, name, link_path, st, mask, flags);
   RGWFileHandle *nfh = get<0>(fhr); // nullptr if !success
 
-  if (nfh)
+  if (nfh) {
     *fh = nfh->get_fh();
+    fs->fsio_entries_changed(parent);
+  }
 
   return get<1>(fhr);
 } /* rgw_symlink */
@@ -4613,8 +4710,10 @@ int rgw_mkdir(struct rgw_fs *rgw_fs,
   MkObjResult fhr = fs->mkdir(parent, name, st, mask, flags);
   RGWFileHandle *nfh = get<0>(fhr); // nullptr if !success
 
-  if (nfh)
+  if (nfh) {
     *fh = nfh->get_fh();
+    fs->fsio_entries_changed(parent);
+  }
 
   return get<1>(fhr);
 } /* rgw_mkdir */
@@ -4639,7 +4738,14 @@ int rgw_rename(struct rgw_fs *rgw_fs,
     return -EINVAL;
   }
 
-  return fs->rename(src_fh, dst_fh, src_name, dst_name, flags);
+  int rc = fs->rename(src_fh, dst_fh, src_name, dst_name, flags);
+  if (rc == 0) {
+    fs->fsio_entries_changed(src_fh);
+    if (dst_fh != src_fh) {
+      fs->fsio_entries_changed(dst_fh);
+    }
+  }
+  return rc;
 }
 
 /*
@@ -4655,7 +4761,11 @@ int rgw_unlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
     return -EINVAL;
   }
 
-  return fs->unlink(parent, name);
+  int rc = fs->unlink(parent, name);
+  if (rc == 0) {
+    fs->fsio_entries_changed(parent);
+  }
+  return rc;
 }
 
 int rgw_unlink2(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
@@ -4669,7 +4779,11 @@ int rgw_unlink2(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
     return -EINVAL;
   }
 
-  return fs->unlink(parent, name, RGWFileHandle::FLAG_NONE, ctx);
+  int rc = fs->unlink(parent, name, RGWFileHandle::FLAG_NONE, ctx);
+  if (rc == 0) {
+    fs->fsio_entries_changed(parent);
+  }
+  return rc;
 }
 
 /*
@@ -5030,6 +5144,13 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     (args && args->createmode != RGW_CREATEMODE_NONE);
   if (rc == -ENOENT && ! creates) {
     return -ESTALE;
+  }
+  /* §4.4, A.5:  a create by open changes its directory's entries, as
+   * rgw_create() does;  an unchecked one of an existing name sends one
+   * needlessly */
+  if (rc == 0 && creates && rgw_fh->get_parent()) {
+    static_cast<RGWLibFS*>(rgw_fs->fs_private)->fsio_entries_changed(
+      rgw_fh->get_parent());
   }
   return rc;
 }

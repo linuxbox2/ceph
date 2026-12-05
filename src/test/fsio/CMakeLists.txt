@@ -33,3 +33,20 @@ target_link_libraries(ceph_test_rgw_fsio_live
   ${EXTRALIBS}
   ${ALLOC_LIBS})
 install(TARGETS ceph_test_rgw_fsio_live DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# ceph_test_rgw_fsio_gateways:  invalidations between two gateways, a
+# child process the second (FSIO design 4.4);  run by fsio_validate.rs
+add_executable(ceph_test_rgw_fsio_gateways
+  fsio_gateways.cc)
+target_include_directories(ceph_test_rgw_fsio_gateways
+  PUBLIC "${LUA_INCLUDE_DIR}"
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw"
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados")
+target_link_libraries(ceph_test_rgw_fsio_gateways
+  rgw
+  librados
+  ceph-common
+  GTest::GTest
+  ${EXTRALIBS}
+  ${ALLOC_LIBS})
+install(TARGETS ceph_test_rgw_fsio_gateways DESTINATION ${CMAKE_INSTALL_BINDIR})

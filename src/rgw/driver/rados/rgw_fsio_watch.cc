@@ -17,8 +17,10 @@
 
 namespace sys = boost::system;
 
-int RGWFSIOWatch::start(const DoutPrefixProvider* dpp,
-			const rgw_pool& control_pool, int n)
+namespace rgw::fsio {
+
+int Watch::start(const DoutPrefixProvider* dpp,
+		 const rgw_pool& control_pool, int n)
 {
   try {
     ioc = rgw::init_iocontext(dpp, rados, control_pool, rgw::create,
@@ -66,7 +68,7 @@ int RGWFSIOWatch::start(const DoutPrefixProvider* dpp,
   return registered ? 0 : -EIO;
 }
 
-void RGWFSIOWatch::stop()
+void Watch::stop()
 {
   std::vector<uint64_t> registered;
   {
@@ -86,7 +88,7 @@ void RGWFSIOWatch::stop()
   rados.flush_watch(ceph::async::use_blocked);
 }
 
-std::optional<ceph::timespan> RGWFSIOWatch::since_confirmed()
+std::optional<ceph::timespan> Watch::since_confirmed()
 {
   std::lock_guard l{mtx};
   std::optional<ceph::timespan> best;
@@ -101,10 +103,10 @@ std::optional<ceph::timespan> RGWFSIOWatch::since_confirmed()
   return best;
 }
 
-void RGWFSIOWatch::Callback::operator()(sys::error_code ec,
-					uint64_t notify_id, uint64_t cookie,
-					uint64_t notifier_id,
-					ceph::buffer::list&& bl)
+void Watch::Callback::operator()(sys::error_code ec,
+			       uint64_t notify_id, uint64_t cookie,
+			       uint64_t notifier_id,
+			       ceph::buffer::list&& bl)
 {
   if (!ec) {
     w->rados.notify_ack(neorados::Object{oid(i)}, w->ioc, notify_id, cookie,
@@ -123,7 +125,7 @@ void RGWFSIOWatch::Callback::operator()(sys::error_code ec,
 		   [w = w, i = i](sys::error_code) { w->watch(i); });
 }
 
-void RGWFSIOWatch::watch(int i)
+void Watch::watch(int i)
 {
   {
     std::lock_guard l{mtx};
@@ -149,7 +151,7 @@ void RGWFSIOWatch::watch(int i)
 	      });
 }
 
-void RGWFSIOWatch::retry(int i)
+void Watch::retry(int i)
 {
   if (stopping) {
     return;
@@ -162,3 +164,5 @@ void RGWFSIOWatch::retry(int i)
     }
   });
 }
+
+} // namespace rgw::fsio

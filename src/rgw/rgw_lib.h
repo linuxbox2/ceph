@@ -23,11 +23,13 @@ namespace rgw {
     boost::intrusive_ptr<CephContext> cct;
     AppMain main;
     RGWLibFrontend* fe;
+    /* FSIO design §4.4:  other gateways' changes, to every mount */
+    class FSIOReceiver;
+    std::unique_ptr<FSIOReceiver> fsio_receiver;
 
   public:
-    RGWLib() : main(this), fe(nullptr)
-      {}
-    ~RGWLib() {}
+    RGWLib();
+    ~RGWLib();
 
     rgw::sal::Driver* get_driver() { return main.get_driver(); }
 

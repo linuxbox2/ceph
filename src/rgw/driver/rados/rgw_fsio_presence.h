@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -18,9 +19,12 @@
 #include <thread>
 
 #include "services/svc_notify.h"
+#include "rgw_fsio_notify.h"
 
-class RGWFSIOPresence : public RGWSI_Notify::FSIOCB,
-			public DoutPrefixProvider {
+namespace rgw::fsio {
+
+class Presence : public RGWSI_Notify::FSIOCB,
+		 public DoutPrefixProvider {
 public:
   /* the transport the protocol uses, RGWSI_Notify's, or a test's */
   struct Transport {
@@ -34,9 +38,9 @@ public:
   };
 
   /* `counted`:  this process serves NFS, an FSIO gateway */
-  RGWFSIOPresence(CephContext* cct, Transport& transport,
-		  uint64_t incarnation, bool counted);
-  ~RGWFSIOPresence() override;
+  Presence(CephContext* cct, Transport& transport,
+	   uint64_t incarnation, bool counted);
+  ~Presence() override;
 
   void start();
   void stop();
@@ -52,8 +56,15 @@ public:
 		   uint64_t notifier_id, ceph::buffer::list& reply) override;
   void set_enabled(bool status) override;
 
+  /* §4.4:  where other gateways' changes go, and whether cached
+   * attributes may be trusted (F12) */
+  void set_receiver(Receiver* r);
+
   /* for a test:  one pass of the worker's loop, its sends and refresh */
   void run_once();
+  /* for a test:  other gateways' changes dropped, as a lost watch would
+   * not deliver them */
+  void set_drop_changes(bool d) { drop_changes = d; }
 
   CephContext* get_cct() const override { return cct; }
   unsigned get_subsys() const override;
@@ -72,8 +83,12 @@ private:
   bool want_present = false;
   bool acked = false;
   std::map<uint64_t, uint64_t> gateways;	// incarnation -> client id
+  std::atomic<Receiver*> receiver{nullptr};
+  std::atomic<bool> drop_changes{false};
   std::thread worker;
 
   void send_present();
   void refresh();
 };
+
+} // namespace rgw::fsio

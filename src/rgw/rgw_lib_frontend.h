@@ -5,6 +5,8 @@
 
 #include <boost/container/flat_map.hpp>
 
+#include "include/function2.hpp"
+
 #include "rgw_lib.h"
 #include "rgw_file_int.h"
 
@@ -54,6 +56,21 @@ namespace rgw {
       lock_guard guard(mtx);
       mounted_fs.insert(FSMAP::value_type(fs, fs));
       ++gen;
+    }
+
+    /* each mounted fs, held while `f` runs, the process lock not held */
+    void for_each_fs(fu2::function_view<void(RGWLibFS*)> f) {
+      std::vector<RGWLibFS*> held;
+      {
+	lock_guard guard(mtx);
+	for (const auto& fs : mounted_fs) {
+	  held.push_back(fs.second->ref());
+	}
+      }
+      for (auto* fs : held) {
+	f(fs);
+	intrusive_ptr_release(fs);
+      }
     }
 
     void unregister_fs(RGWLibFS* fs) {

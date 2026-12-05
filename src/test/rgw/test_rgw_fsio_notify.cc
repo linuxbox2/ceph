@@ -12,7 +12,7 @@
 #include "common/versioned_variant.h"
 #include "global/global_context.h"
 #include "rgw_cache.h"
-#include "driver/rados/rgw_fsio_notify.h"
+#include "rgw_fsio_notify.h"
 #include "driver/rados/rgw_fsio_presence.h"
 #include "rgw_fh_key.h"
 
@@ -35,8 +35,8 @@ rgw_fsio_notify changes_message()
   c.bucket_hash = 11;
   c.object_hash = 22;
   c.key_version = 3;
-  rgw_fsio_view_token t;
-  t.k = rgw_fsio_view_token::kind::session;
+  cls_rgw_fsio_view_token t;
+  t.k = cls_rgw_fsio_view_token::kind::session;
   t.shadow = cls_rgw_fsio_id{10, 7};
   c.token = t;
   n.changes.push_back(c);
@@ -96,9 +96,9 @@ namespace {
 
 /* RADOS's notify:  every watcher, the sender included, gets the message,
  * and its reply comes back as an ack */
-struct Bus : RGWFSIOPresence::Transport {
+struct Bus : rgw::fsio::Presence::Transport {
   struct Peer {
-    RGWFSIOPresence* p;
+    rgw::fsio::Presence* p;
     uint64_t client;
     bool watching = true;
   };
@@ -139,9 +139,9 @@ struct Bus : RGWFSIOPresence::Transport {
 TEST(FSIOPresence, CountsOtherFSIOGateways)
 {
   Bus bus;
-  RGWFSIOPresence a(g_ceph_context, bus, 1001, true);
-  RGWFSIOPresence b(g_ceph_context, bus, 1002, true);
-  RGWFSIOPresence s3(g_ceph_context, bus, 1003, false);
+  rgw::fsio::Presence a(g_ceph_context, bus, 1001, true);
+  rgw::fsio::Presence b(g_ceph_context, bus, 1002, true);
+  rgw::fsio::Presence s3(g_ceph_context, bus, 1003, false);
   bus.peers = {{&a, 501}, {&b, 502}, {&s3, 503}};
   bus.client_by_incarnation = {{1001, 501}, {1002, 502}, {1003, 503}};
 

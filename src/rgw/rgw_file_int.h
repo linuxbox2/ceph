@@ -33,6 +33,7 @@
 #include <boost/optional.hpp>
 #include "xxhash.h"
 #include "rgw_fh_key.h"
+#include "rgw_fsio_notify.h"
 #include "include/buffer.h"
 #include "common/cohort_lru.h"
 #include "common/ceph_timer.h"
@@ -318,6 +319,10 @@ namespace rgw {
        * (set_fsio_stat(), or GETATTR's re-read):  GETATTR re-reads past
        * rgw_nfs_attr_revalidate_secs, at once if never.  Under mtx */
       ceph::mono_time attrs_read{};
+      /* §4.6, A.5:  bumped by every invalidation, so a head read in
+       * flight when one arrives installs nothing and reads again.  Under
+       * mtx */
+      uint64_t inval_seq{0};
       /* §4.7 rule 7:  a head read showed the view changed since the
        * readers' binding (what a reader should rebind to or follow);  the
        * next READ revalidates first and clears it.  Under mtx */
@@ -466,6 +471,12 @@ namespace rgw {
         flags |= RGWFileHandle::FLAG_ROOT | RGWFileHandle::FLAG_MOUNT;
       }
     }
+
+    /* §4.4:  another gateway's change to this object:  cached attributes
+     * dropped, and its readers' view due when the change's token differs
+     * from what they read (a removal leaves them their content, rule 8);
+     * a directory's entries:  its times advanced now (A.5) */
+    void fsio_changed(const std::optional<cls_rgw_fsio_view_token>& token);
 
     /* §3, the key's version 3:  a bucket mount's root is its bucket, keyed
      * by the bucket's full name, which needs the tenant the mount's user
@@ -1497,6 +1508,19 @@ namespace rgw {
       }
       return ret;
     } /* authorize */
+
+    /* §4.4:  another gateway's change, from the receiver's thread:  the
+     * handle the record's key names, if this mount holds it, invalidated
+     * and its up-call made */
+    void fsio_changed(const rgw_fsio_change& c);
+    /* F12, §4.6:  cached attributes untrusted from a lost watch until this
+     * gateway's *present* is acked;  trusted again, every handle is
+     * invalidated, the changes sent meanwhile being lost */
+    void fsio_trust(bool t);
+    std::atomic<bool> fsio_trusted{true};
+    /* §4.4, A.5:  an NFS create, remove or rename changed `dir`'s
+     * entries:  the other gateways' cached listings of it dropped */
+    void fsio_entries_changed(RGWFileHandle* dir);
 
     /* §3:  after authorize(), a bucket mount's root takes its v3 key */
     void key_root() {

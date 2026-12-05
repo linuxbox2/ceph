@@ -7,28 +7,6 @@
 #include "common/versioned_variant.h"
 #include "rgw_cache.h"
 
-void rgw_fsio_view_token::dump(ceph::Formatter* f) const
-{
-  f->dump_unsigned("kind", static_cast<unsigned>(k));
-  f->dump_string("tail_tag", tail_tag);
-  f->dump_string("shadow", shadow.to_str());
-}
-
-std::list<rgw_fsio_view_token> rgw_fsio_view_token::generate_test_instances()
-{
-  std::list<rgw_fsio_view_token> o;
-  o.emplace_back();
-  rgw_fsio_view_token p;
-  p.k = kind::published;
-  p.tail_tag = "tail.1";
-  o.push_back(p);
-  rgw_fsio_view_token s;
-  s.k = kind::session;
-  s.shadow = cls_rgw_fsio_id{10, 7};
-  o.push_back(s);
-  return o;
-}
-
 void rgw_fsio_change::dump(ceph::Formatter* f) const
 {
   f->dump_unsigned("bucket_hash", bucket_hash);
@@ -49,7 +27,7 @@ std::list<rgw_fsio_change> rgw_fsio_change::generate_test_instances()
   c.bucket_hash = 1;
   c.object_hash = 2;
   c.key_version = 3;
-  c.token = rgw_fsio_view_token{};
+  c.token = cls_rgw_fsio_view_token{};
   o.push_back(c);
   return o;
 }

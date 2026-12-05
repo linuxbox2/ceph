@@ -32,6 +32,39 @@
  * carries the current one, and the gateway resends at that + 1 ns */
 #define CLS_RGW_ERR_FSIO_MTIME    2312
 
+/* §4.4:  the content a name shows:  the tail tag of published content,
+ * the shadow id of a live session that is the view, or none for a removed
+ * or unlinked name (rule 7);  an FSIO invalidation carries the one after
+ * its change */
+struct cls_rgw_fsio_view_token {
+  enum class kind : uint8_t { none = 0, published = 1, session = 2 };
+  kind k = kind::none;
+  std::string tail_tag;			// published
+  cls_rgw_fsio_id shadow;		// session
+
+  auto operator<=>(const cls_rgw_fsio_view_token&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(static_cast<uint8_t>(k), bl);
+    encode(tail_tag, bl);
+    encode(shadow, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    uint8_t v;
+    decode(v, bl);
+    k = static_cast<kind>(v);
+    decode(tail_tag, bl);
+    decode(shadow, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_view_token> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_view_token)
+
 /* chunk indexes, inclusive (§2.7, Z11) */
 struct cls_rgw_fsio_run {
   uint64_t first = 0;

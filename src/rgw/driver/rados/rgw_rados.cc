@@ -59,6 +59,7 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "rgw_fsio_geometry.h"
 #include "rgw_fsio_watch.h"
+#include "rgw_fh_key.h"
 #include "rgw_fsio_hints.h"
 
 #include "rgw_tools.h"
@@ -1140,8 +1141,10 @@ bool RGWIndexCompletionManager::handle_completion(completion_t cb, complete_op_d
 void RGWRados::finalize()
 {
   if (fsio_presence) {
+    fsio_notifier->stop();		// sends what is pending
     svc.notify->register_fsio_cb(nullptr);
     fsio_presence->stop();
+    fsio_notifier.reset();
     fsio_presence.reset();
     fsio_transport.reset();
   }
@@ -1569,7 +1572,7 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   /* FSIO design §4.3:  the incarnation watches the liveness objects before
    * the gateway serves anything */
   if (svc.zone->get_zonegroup().supports(rgw::zone_features::fsio)) {
-    fsio_watch = std::make_shared<RGWFSIOWatch>(driver->get_neorados());
+    fsio_watch = std::make_shared<rgw::fsio::Watch>(driver->get_neorados());
     ret = fsio_watch->start(dpp, svc.zone->get_zone_params().control_pool,
 			    cct->_conf->rgw_num_control_oids);
     if (ret < 0) {
@@ -3864,6 +3867,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   if (r < 0) {
     ldpp_dout(rctx.dpp, 0) << "ERROR: complete_atomic_modification returned r=" << r << dendl;
   }
+  target->fsio_notify();
 
   /**
    * For AEAD encryption (GCM), set bucket index sizes:
@@ -7767,6 +7771,24 @@ bool RGWRados::Object::fsio_keep_tail() const
   }
 }
 
+void RGWRados::Object::fsio_notify() const
+{
+  if (!fsio_replaced || fsio_replaced->rval < 0 ||
+      fsio_replaced->version_removal) {
+    return;
+  }
+  std::optional<cls_rgw_fsio_view_token> token;
+  try {
+    auto it = fsio_replaced->out.cbegin();
+    cls_rgw_fsio_replace_ret ret;
+    decode(ret, it);
+    token = std::move(ret.token);
+  } catch (const ceph::buffer::error&) {
+    /* no reply:  "changed" */
+  }
+  store->fsio_notify_change(bucket_info.bucket, obj.key.name, token);
+}
+
 void RGWRados::cls_obj_check_prefix_exist(ObjectOperation& op, const string& prefix, bool fail_if_exist)
 {
   cls_rgw_obj_check_attrs_prefix(op, prefix, fail_if_exist);
@@ -8121,6 +8143,9 @@ fsio_retry:
       dpp, r >= 0 && target->fsio_keep_tail(), y);
     if (ret < 0) {
       ldpp_dout(dpp, 0) << "ERROR: complete_atomic_modification returned ret=" << ret << dendl;
+    }
+    if (r >= 0) {
+      target->fsio_notify();
     }
     /* other than that, no need to propagate error */
   } else {
@@ -13613,7 +13638,7 @@ int RGWRados::get_target_shard_id(const rgw::bucket_index_normal_layout& layout,
 
 namespace {
 /* §4.4:  the *present* protocol's transport, the notify service */
-struct FSIONotifyTransport : RGWFSIOPresence::Transport {
+struct FSIONotifyTransport : rgw::fsio::Presence::Transport {
   RGWSI_Notify* notify;
   explicit FSIONotifyTransport(RGWSI_Notify* notify) : notify(notify) {}
   int send(const DoutPrefixProvider* dpp, const std::string& key,
@@ -13635,13 +13660,37 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
     return 0;
   }
   fsio_transport = std::make_unique<FSIONotifyTransport>(svc.notify);
-  fsio_presence = std::make_unique<RGWFSIOPresence>(
+  fsio_presence = std::make_unique<rgw::fsio::Presence>(
     cct, *fsio_transport, fsio_incarnation(), counted);
   fsio_presence->start();
+  fsio_notifier = std::make_unique<rgw::fsio::Notifier>(
+    cct, *fsio_transport, *fsio_presence, fsio_incarnation());
+  fsio_notifier->start();
+  fsio_presence->set_receiver(fsio_receiver.load());
   svc.notify->register_fsio_cb(fsio_presence.get());
   ldpp_dout_fmt(dpp, 5, "FSIO:  the present protocol started, {}",
 		counted ? "an NFS gateway" : "S3 only");
   return 0;
+}
+
+void RGWRados::fsio_set_receiver(rgw::fsio::Receiver* r)
+{
+  fsio_receiver.store(r);
+  if (fsio_presence) {
+    fsio_presence->set_receiver(r);
+  }
+}
+
+void RGWRados::fsio_notify_change(
+  const rgw_bucket& bucket, std::string_view key,
+  const std::optional<cls_rgw_fsio_view_token>& token)
+{
+  if (!fsio_notifier) {
+    return;
+  }
+  const auto b = bucket.get_namespaced_name();
+  fsio_notifier->add(key.empty() ? rgw::fh_hk_bucket(b) :
+		     rgw::fh_hk_object(b, key), token);
 }
 
 uint64_t RGWRados::fsio_incarnation()

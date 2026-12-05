@@ -517,6 +517,7 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.last_run = cout.last_run;
     ret.drained = cout.drained;
     ret.setid = cout.setid;
+    ret.view_switched = cout.view_switched;
     return r;
   });
   if (r < 0) {
@@ -572,6 +573,7 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   if ((r = store_head(hctx, l, h)) < 0) {
     return r;
   }
+  encode(cls_rgw_fsio_setattrs_ret{op.mtime, fsio::view_token(h)}, *out);
   /* step 6:  the new ID tag, and every peer zone refetches */
   if (!h.id_tag.empty()) {
     ceph::buffer::list bl;
@@ -1117,6 +1119,15 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   cls_rgw_fsio_replace_ret ret{rout.keep_tail, rout.born_drained, rout.drained};
+  /* §4.4:  a supersede's or a publish's new tail tag is the head write's,
+   * later in the op:  a published view carries no token, "changed" */
+  ret.token = fsio::view_token(h);
+  if ((in_core.mode == fsio::replace_mode::SUPERSEDE ||
+       in_core.mode == fsio::replace_mode::PUBLISH) &&
+      ret.token &&
+      ret.token->k == cls_rgw_fsio_view_token::kind::published) {
+    ret.token.reset();
+  }
   /* the clones first;  apply() would also remove a head with nothing
    * left, which the replacement below decides itself */
   auto clones = fx;

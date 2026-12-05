@@ -54,6 +54,8 @@ edition = "2021"
 //!                  size and mode, against RGW PUT and GET;  a small file's
 //!                  session by phase, with WITH_RGW_FSIO_PHASES  (RADOS)
 //!   write2-rados   write2, and nfsns with every group flag    (RADOS)
+//!   gateways       invalidations between two gateways, the second a
+//!                  child process (FSIO design 4.4)            (RADOS)
 //!   cluster-tier   the model's cluster tier, the origin check off (RADOS)
 //!   live           the live open2 checker's tier:  random walks over
 //!                  librgw and S3 in one process, checked by the content
@@ -64,7 +66,7 @@ edition = "2021"
 //!                  nsfs copy, whose 2,048 synced creates would
 //!                  dominate the run                           (nsfs)
 //! Presets:
-//!   driver   cls librgw-rados clone-to harness bench write2-rados
+//!   driver   cls librgw-rados clone-to harness bench write2-rados gateways
 //!   core     cls cluster-tier model
 //!   full     every step
 //!
@@ -142,9 +144,9 @@ const AWS_KEY: &str = "0555b35654ad1656d804";
 const AWS_SECRET: &str = "h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==";
 
 const STEPS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "cluster-tier", "live", "model", "nsfs-librgw"];
+                         "gateways", "cluster-tier", "live", "model", "nsfs-librgw"];
 const RADOS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "cluster-tier", "live"];
+                         "gateways", "cluster-tier", "live"];
 
 /// --pool:  the data pool kinds the RADOS steps run on (plan 9h)
 #[derive(Clone, Copy, PartialEq)]
@@ -220,7 +222,7 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         "model" => 1800,
         "cluster-tier" | "live" => 1200,
         "bench" => 900,
-        "nsfs-librgw" | "write2-rados" => 300,
+        "nsfs-librgw" | "write2-rados" | "gateways" => 300,
         "rados-stop" | "rados-chown" => 120,
         _ => 180,
     })
@@ -277,6 +279,7 @@ fn main() {
                 "live" => &["rgw", "ceph_test_rgw_fsio_live"][..],
                 "nsfs-librgw" | "write2-rados" =>
                     &["rgw", "ceph_test_librgw_file_write2", "ceph_test_librgw_file_nfsns"][..],
+                "gateways" => &["rgw", "ceph_test_rgw_fsio_gateways"][..],
                 _ => &[][..],
             });
         }
@@ -456,6 +459,14 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                             "{keys} bin/ceph_test_librgw_file_nfsns --create --userid testid \
                              --hier1 --dirs1 --marker1 --setattr --rename --readf --writef \"-c {conf}\"")),
                     ]
+                }
+                /* FSIO design 4.4:  invalidations between two gateways, the
+                 * second a child process of the test */
+                "gateways" => {
+                    let keys = format!("env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} \
+                                        AWS_SECRET_ACCESS_KEY='{AWS_SECRET}'{dbg}");
+                    vec![sh("gateways", "invalidations between two gateways", format!(
+                        "{keys} bin/ceph_test_rgw_fsio_gateways"))]
                 }
                 "bench" => {
                     let extra = std::cell::RefCell::new(Vec::new());
@@ -837,7 +848,7 @@ fn pool_names(pool: Pool, step: &str) -> Option<&'static str> {
     match step {
         "cls" => Some(r"^zone\.4125\.1[_~]"),
         "cluster-tier" => Some(r"^fsiom\."),
-        "librgw-rados" | "harness" | "bench" | "write2-rados" | "live" => Some("."),
+        "librgw-rados" | "harness" | "bench" | "write2-rados" | "gateways" | "live" => Some("."),
         _ => None,
     }
 }
@@ -1028,7 +1039,8 @@ fn parse_args() -> Opts {
             "--filter" => filter = Some(args.next().unwrap_or_else(|| die("--filter needs a pattern"))),
             "--timeout" => timeout = Some(args.next().and_then(|v| v.parse().ok())
                                           .unwrap_or_else(|| die("--timeout needs a number of seconds"))),
-            "driver" => steps.extend(["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados"]),
+            "driver" => steps.extend(["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
+                                      "gateways"]),
             "core" => steps.extend(["cls", "cluster-tier", "model"]),
             "full" => steps.extend(STEPS),
             "-h" | "--help" => {

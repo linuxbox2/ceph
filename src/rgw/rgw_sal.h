@@ -65,6 +65,8 @@ namespace rgw {
   namespace IAM { struct Policy; }
 }
 
+namespace rgw::fsio { class Receiver; }
+
 namespace rgw::restore {
   class Restore;
   struct RestoreEntry;
@@ -777,6 +779,11 @@ class Driver {
                             std::map<std::string, std::string>* out = nullptr) {
       return -ENOTSUP;
     }
+
+    /** FSIO_RADOS_DESIGN.md §4.4:  where other gateways' FSIO changes go,
+     *  a librgw process's receiver;  a driver with no notify has none to
+     *  deliver */
+    virtual void set_fsio_receiver(rgw::fsio::Receiver* r) {}
 }; // class Driver
 
 
@@ -1853,6 +1860,12 @@ public:
 		       const struct rgw_call_ctx* ctx, FSIOView& guard,
 		       struct stat* st_out, uint64_t* change_out,
 		       uint32_t flags) = 0;
+
+  /** §4.4, A.5:  librgw changed the entries of the directory `dir` names
+   *  (its key in the bucket;  empty, the bucket's own):  other gateways
+   *  drop their cached listings and negative entries */
+  virtual void entries_changed(const DoutPrefixProvider* dpp,
+			       const std::string& dir) {}
 };
 
 /**

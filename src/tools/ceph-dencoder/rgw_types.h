@@ -113,9 +113,9 @@ TYPE(cls_rgw_fsio_hint_list_op)
 TYPE(cls_rgw_fsio_hint_list_ret)
 TYPE(cls_rgw_fsio_stat_op)
 TYPE(cls_rgw_fsio_stat_ret)
+TYPE(cls_rgw_fsio_view_token)
 
 #include "rgw_fsio_notify.h"
-TYPE(rgw_fsio_view_token)
 TYPE(rgw_fsio_change)
 TYPE(rgw_fsio_notify)
 TYPE(rgw_fsio_present_ack)

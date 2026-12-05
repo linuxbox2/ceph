@@ -2931,6 +2931,24 @@ options:
   default: 3
   services:
   - rgw
+- name: rgw_fsio_invalidate_window_ms
+  type: uint
+  level: advanced
+  desc: How long a gateway holds FSIO invalidations to coalesce them
+  long_desc: A per-change FSIO invalidation joins the gateway's pending set,
+    keyed by object, and the set is sent this long after its first entry,
+    or at once when full (FSIO design 4.4).
+  default: 10
+  services:
+  - rgw
+- name: rgw_fsio_invalidate_batch_max
+  type: uint
+  level: advanced
+  desc: The most objects in one coalesced FSIO invalidation
+  long_desc: A pending set this full is sent at once (FSIO design 4.4).
+  default: 256
+  services:
+  - rgw
 - name: rgw_fsio_watchers_refresh_secs
   type: secs
   level: advanced

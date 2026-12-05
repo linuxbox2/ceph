@@ -225,6 +225,7 @@ struct cls_rgw_fsio_construct_ret {
   std::optional<cls_rgw_fsio_run> last_run;
   std::optional<cls_rgw_fsio_id> drained;   // for the caller to send (§3.4)
   bool setid = false;            // the conditional clear has a bit (§4.6)
+  bool view_switched = false;    // its session became the view (§4.4)
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -240,6 +241,7 @@ struct cls_rgw_fsio_construct_ret {
     encode(last_run, bl);
     encode(drained, bl);
     encode(setid, bl);
+    encode(view_switched, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -257,6 +259,7 @@ struct cls_rgw_fsio_construct_ret {
     decode(drained, bl);
     if (struct_v >= 2) {
       decode(setid, bl);
+      decode(view_switched, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -318,15 +321,19 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_setattrs_op)
  * (a failed write returns its output, PrimaryLogPG.cc:4486-4488) */
 struct cls_rgw_fsio_setattrs_ret {
   ceph::real_time mtime;
+  /* on success, the view after it, for the invalidation (§4.4) */
+  std::optional<cls_rgw_fsio_view_token> token;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(mtime, bl);
+    encode(token, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(mtime, bl);
+    decode(token, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1036,12 +1043,17 @@ struct cls_rgw_fsio_replace_ret {
   bool keep_tail = false;        // else the caller collects the replaced chain
   bool born_drained = false;     // publish:  the replaced content named only by the hint
   std::optional<cls_rgw_fsio_id> drained;
+  /* the view after it, for the invalidation (§4.4):  a session still the
+   * view, or none for a removal;  a supersede or a publish leaving the new
+   * object the view carries none here, its tail tag being the writer's */
+  std::optional<cls_rgw_fsio_view_token> token;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(keep_tail, bl);
     encode(born_drained, bl);
     encode(drained, bl);
+    encode(token, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1049,6 +1061,7 @@ struct cls_rgw_fsio_replace_ret {
     decode(keep_tail, bl);
     decode(born_drained, bl);
     decode(drained, bl);
+    decode(token, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

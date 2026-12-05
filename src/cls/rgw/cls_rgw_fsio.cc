@@ -471,6 +471,26 @@ cls_rgw_fsio_gen record_of_head(const cls_rgw_fsio_head& h)
 
 } // anonymous namespace
 
+std::optional<cls_rgw_fsio_view_token> view_token(const cls_rgw_fsio_head& h)
+{
+  using kind = cls_rgw_fsio_view_token::kind;
+  if (h.olh || (h.hdr && !is_null(h.hdr->cur_instance))) {
+    return std::nullopt;
+  }
+  stat_out s;
+  stat(h, stat_in{}, s);
+  cls_rgw_fsio_view_token t;
+  if (s.view != stat_view_kind::NONE && s.cs) {
+    t.k = kind::session;
+    t.shadow = *s.cs;
+  } else if (h.exists && !h.tracking_only()) {
+    t.k = kind::published;
+    t.tail_tag = h.tail_tag;
+  }
+  return t;
+}
+
+
 namespace {
 
 /* §3, Z22:  a sequenced call not newer than the handle's last applied one
@@ -557,9 +577,13 @@ int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
     out.already_applied = true;
     return 0;
   }
+  const auto before = view_token(h);
   int r = construct_once(h, in, out, fx);
   if (r == 0) {
     applied(h, in.caller, in.seq);
+    const auto after = view_token(h);
+    out.view_switched = after &&
+      after->k == cls_rgw_fsio_view_token::kind::session && after != before;
   }
   return r;
 }

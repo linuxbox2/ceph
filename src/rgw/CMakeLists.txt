@@ -62,6 +62,7 @@ set(librgw_common_srcs
   rgw_bucket.cc
   rgw_bucket_layout.cc
   rgw_cache.cc
+  rgw_fsio_notify.cc
   rgw_cksum.cc
   rgw_cksum_pipe.cc
   rgw_common.cc
@@ -235,8 +236,8 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_lc_tier.cc
   driver/rados/rgw_log_backing.cc
   driver/rados/rgw_fsio_watch.cc
-  driver/rados/rgw_fsio_notify.cc
   driver/rados/rgw_fsio_presence.cc
+  driver/rados/rgw_fsio_notifier.cc
   driver/rados/rgw_fsio_geometry.cc
   driver/rados/rgw_fsio_object.cc
   driver/rados/rgw_metadata.cc

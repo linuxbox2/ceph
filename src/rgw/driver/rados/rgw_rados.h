@@ -47,6 +47,7 @@
 #include "rgw_tools.h"
 #include "rgw_restore.h"
 #include "rgw_fsio_presence.h"
+#include "rgw_fsio_notifier.h"
 
 struct D3nDataCache;
 struct RGWLCCloudTierCtx;
@@ -344,7 +345,7 @@ struct BILogNopHandler {
   int flush() { return 0; }
 };
 
-class RGWFSIOWatch;
+namespace rgw::fsio { class Watch; }
 
 /* FSIO_RADOS_DESIGN.md §3.5:  an FSIO publish's head write:  the publisher
  * and the shadow it froze;  tags, for a tracking-only head, the content's
@@ -861,6 +862,9 @@ public:
                       const std::string* delete_id_tag = nullptr);
     /* the reply's keep_tail;  false without one */
     bool fsio_keep_tail() const;
+    /* §4.4, Q10:  after the head op, its change to the other gateways,
+     * with the reply's view token */
+    void fsio_notify() const;
 
   public:
     Object(RGWRados *_store, const RGWBucketInfo& _bucket_info, RGWObjectCtx& _ctx, const rgw_obj& _obj) : store(_store), bucket_info(_bucket_info),
@@ -1966,12 +1970,21 @@ public:
   uint64_t fsio_incarnation();
   /* its watches on the zone's FSIO liveness objects, when the zonegroup
    * has the fsio feature */
-  std::shared_ptr<RGWFSIOWatch> fsio_watch;
+  std::shared_ptr<rgw::fsio::Watch> fsio_watch;
   /* §4.4 (C):  the *present* protocol over the notify service, when the
    * zonegroup has the fsio feature;  `counted` for an NFS gateway */
-  std::unique_ptr<RGWFSIOPresence::Transport> fsio_transport;
-  std::unique_ptr<RGWFSIOPresence> fsio_presence;
+  std::unique_ptr<rgw::fsio::Presence::Transport> fsio_transport;
+  std::unique_ptr<rgw::fsio::Presence> fsio_presence;
+  std::unique_ptr<rgw::fsio::Notifier> fsio_notifier;
+  /* §4.4:  a librgw process's receiver, kept until the present protocol
+   * starts */
+  std::atomic<rgw::fsio::Receiver*> fsio_receiver{nullptr};
+  void fsio_set_receiver(rgw::fsio::Receiver* r);
   int fsio_presence_start(const DoutPrefixProvider* dpp, bool counted);
+  /* §4.4:  a change to the object `key` names in `bucket` (empty:  the
+   * bucket's own directory), its view after it, to the other gateways */
+  void fsio_notify_change(const rgw_bucket& bucket, std::string_view key,
+			  const std::optional<cls_rgw_fsio_view_token>& token);
   /* §2.2, Z4:  each FSIO view of an object a handle of its own */
   std::atomic<uint64_t> fsio_next_handle{1};
   std::optional<bool> gc_manifest_for_test;

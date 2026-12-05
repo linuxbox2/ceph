@@ -2248,8 +2248,22 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
   if (ret.setid) {
     clear_due = true;
   }
+  if (ret.view_switched) {
+    notify_view_switched(ret.bound);
+  }
   first_written = true;
   return 0;
+}
+
+/* §4.4 (2026-12-04):  a first write whose construct made its session the
+ * name's view, in place of the published content or a removal, reaches
+ * the other gateways, coalesced */
+void RadosFSIOObject::notify_view_switched(const cls_rgw_fsio_id& session)
+{
+  cls_rgw_fsio_view_token t;
+  t.k = cls_rgw_fsio_view_token::kind::session;
+  t.shadow = session;
+  store->getRados()->fsio_notify_change(info.bucket, key.name, t);
 }
 
 int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
@@ -2345,6 +2359,9 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
    * one when this one is privileged (pwritev()) */
   if (ret.setid) {
     clear_due = true;
+  }
+  if (ret.view_switched) {
+    notify_view_switched(ret.bound);
   }
   if (ret.construct) {
     if (src.manifest.length()) {
@@ -3702,6 +3719,14 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
       return r;
     });
   }
+  if (w == 0 && created_head) {
+    /* §4.4, A.5:  a file's first publish lists it:  its directory's
+     * entries changed, for the other gateways */
+    const auto slash = key.name.rfind('/');
+    store->getRados()->fsio_notify_change(
+      info.bucket, slash == std::string::npos ? std::string_view{} :
+      std::string_view{key.name}.substr(0, slash), std::nullopt);
+  }
   if (w == 0 && lose_reply) {
     w = -ETIMEDOUT;		// test:  applied, its reply lost
   }
@@ -4590,11 +4615,34 @@ Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
  * an open hint names the name in the head's hint shard, else "0".  An
  * instance head's own counts and hints are not shown.  -ENOTSUP where the
  * bucket's gate declines:  it has no FSIO state to show */
+void RadosStore::set_fsio_receiver(rgw::fsio::Receiver* r)
+{
+  getRados()->fsio_set_receiver(r);
+}
+
 int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
 			    const std::string& hint,
 			    const std::map<std::string, std::string>& params,
 			    std::map<std::string, std::string>* out)
 {
+  /* §4.4 (C):  the present protocol's count and F12's acked, for the
+   * two-gateway test */
+  if (hint == "fsio-presence") {
+    auto* rados = getRados();
+    if (!out || !rados->fsio_presence) {
+      return -ENOENT;
+    }
+    /* trust=0:  as if its watches were lost (F12);  trust=1:  set again,
+     * its *present* sent */
+    if (const auto t = params.find("trust"); t != params.end()) {
+      const bool lost = t->second == "0";
+      rados->fsio_presence->set_drop_changes(lost);
+      rados->fsio_presence->set_enabled(!lost);
+    }
+    (*out)["others"] = std::to_string(rados->fsio_presence->others());
+    (*out)["acked"] = rados->fsio_presence->present_acked() ? "1" : "0";
+    return 0;
+  }
   if (hint != "fsio-inspect") {
     return -ENOTSUP;
   }
@@ -4790,6 +4838,14 @@ int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+/* §4.4, A.5:  librgw's entry changes, a directory's key or the bucket's
+ * own (empty);  no view token, "changed" */
+void RadosFSIODriver::entries_changed(const DoutPrefixProvider* dpp,
+				      const std::string& dir)
+{
+  store->getRados()->fsio_notify_change(bucket->get_key(), dir, std::nullopt);
+}
+
 int RadosObject::fsio_setattrs_head(const DoutPrefixProvider* dpp,
 				    const cls_rgw_fsio_change& change,
 				    bool creation, std::string* id_tag,
@@ -4845,6 +4901,7 @@ int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
     dpp->get_cct()->_conf.get_val<std::chrono::seconds>("rgw_fsio_join_wait");
   uint64_t ver = 0;
   int r;
+  std::optional<cls_rgw_fsio_view_token> token;
   for (;;) {
     cls_rgw_fsio_setattrs_ret ret;
     sys::error_code ec, cec;
@@ -4858,6 +4915,7 @@ int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
       in.mtime = ret.mtime + std::chrono::nanoseconds(1);
       continue;
     }
+    token = std::move(ret.token);
     break;
   }
   if (r < 0) {
@@ -4871,6 +4929,10 @@ int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
   }
   *id_tag = in.id_tag;
   *mtime = in.mtime;
+  /* §4.4, A.5:  every fsio_setattrs reaches the other gateways;  its token
+   * the view after it, unchanged by an attribute change, so their readers
+   * stay as they are */
+  rados->fsio_notify_change(info.bucket, name, token);
   if (tracking_only) {
     return 0;
   }

@@ -36,6 +36,7 @@
 #endif
 
 #include "common/likely.h"
+#include "include/function2.hpp"
 
 #ifndef CACHE_LINE_SIZE
 #define CACHE_LINE_SIZE 64 /* XXX arch-specific define */
@@ -567,6 +568,22 @@ namespace cohort {
 	if (flags & FLAG_LOCK)
 	  p.lock.unlock();
       } /* remove */
+
+      /* call `f` on each element, under its partition's lock when
+       * FLAG_LOCK;  `f` must not take a partition lock */
+      void for_each(fu2::function_view<void(T*)> f,
+		    uint32_t flags = FLAG_NONE) {
+	for (int t_ix = 0; t_ix < n_part; ++t_ix) {
+	  Partition& p = part[t_ix];
+	  if (flags & FLAG_LOCK) /* LOCKED */
+	    p.lock.lock();
+	  for (auto& v : p.tr) {
+	    f(&v);
+	  }
+	  if (flags & FLAG_LOCK) /* we locked it, !LOCKED */
+	    p.lock.unlock();
+	}
+      } /* for_each */
 
       void drain(std::function<void(T*)> uref,
 		 uint32_t flags = FLAG_NONE) {

@@ -143,6 +143,8 @@ class RadosStore : public StoreDriver {
     int driver_hint(const DoutPrefixProvider* dpp, const std::string& hint,
 		    const std::map<std::string, std::string>& params,
 		    std::map<std::string, std::string>* out = nullptr) override;
+    /* §4.4:  to the present protocol's consumer (rgw_fsio_object.cc) */
+    void set_fsio_receiver(rgw::fsio::Receiver* r) override;
     virtual const std::string get_name() const override {
       return "rados";
     }

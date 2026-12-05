@@ -31,6 +31,29 @@ void cls_rgw_fsio_run::dump(ceph::Formatter *f) const
   encode_json("last", last, f);
 }
 
+void cls_rgw_fsio_view_token::dump(ceph::Formatter *f) const
+{
+  encode_json("kind", static_cast<unsigned>(k), f);
+  encode_json("tail_tag", tail_tag, f);
+  encode_json("shadow", shadow.to_str(), f);
+}
+
+std::list<cls_rgw_fsio_view_token>
+cls_rgw_fsio_view_token::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_view_token> o;
+  o.emplace_back();
+  cls_rgw_fsio_view_token p;
+  p.k = kind::published;
+  p.tail_tag = "tail.1";
+  o.push_back(p);
+  cls_rgw_fsio_view_token s;
+  s.k = kind::session;
+  s.shadow = cls_rgw_fsio_id{10, 7};
+  o.push_back(s);
+  return o;
+}
+
 std::list<cls_rgw_fsio_run> cls_rgw_fsio_run::generate_test_instances()
 {
   std::list<cls_rgw_fsio_run> o;

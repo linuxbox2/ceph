@@ -294,6 +294,12 @@ struct stat_out {
 };
 void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out);
 
+/* §4.4:  the view an FSIO invalidation carries:  a session that is the
+ * view (rule 15, D6), else the published content's tail tag, else none,
+ * a removed name;  nullopt in a versioned bucket, whose view is the OLH's
+ * current instance (not yet carried:  "changed") */
+std::optional<cls_rgw_fsio_view_token> view_token(const cls_rgw_fsio_head& h);
+
 /* the sequenced calls (fsio_join, fsio_leave, fsio_rebind,
  * fsio_truncate) carry the handle's sequence number;  one not newer
  * than the handle's last_seq changes nothing and returns
@@ -372,6 +378,9 @@ struct construct_out {
   /* §4.6:  the head's mode has a bit the conditional clear clears, so
    * an unprivileged writer sends it only then */
   bool setid = false;
+  /* §4.4 (2026-12-04):  the construct made its session the name's view
+   * in place of another, the gateway's to send */
+  bool view_switched = false;
 };
 int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
 	      cls_rgw_fsio_effects& fx);

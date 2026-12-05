@@ -15,7 +15,7 @@
 
 #include "rgw_zone.h"
 #include "rgw_zone_features.h"
-#include "driver/rados/rgw_fsio_notify.h"
+#include "rgw_fsio_notify.h"
 
 #include <shared_mutex> // for std::shared_lock
 

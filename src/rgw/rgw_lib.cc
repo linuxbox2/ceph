@@ -42,6 +42,10 @@
 #include "rgw_perf_counters.h"
 #include "rgw_signal.h"
 #include "rgw_main.h"
+#include "rgw_fsio_notify.h"
+#include "common/Thread.h"
+#include <variant>
+#include <deque>
 
 #include <errno.h>
 #include <thread>
@@ -473,6 +477,78 @@ namespace rgw {
     this->fe = fe;
   }
 
+  /* FSIO_RADOS_DESIGN.md §4.4:  the driver calls it from its watch, so
+   * it only queues;  its thread hands each message to every mount, whose
+   * handles it names are invalidated and their up-calls made (R5) */
+  class RGWLib::FSIOReceiver : public rgw::fsio::Receiver {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stopping = false;
+    std::deque<std::variant<rgw_fsio_notify, bool>> work;
+    std::thread worker;
+
+    void push(std::variant<rgw_fsio_notify, bool>&& w) {
+      {
+	std::lock_guard l{mtx};
+	if (stopping) {
+	  return;
+	}
+	work.push_back(std::move(w));
+      }
+      cv.notify_one();
+    }
+
+  public:
+    void changes(const rgw_fsio_notify& n) override {
+      push(n);
+    }
+    void trusted(bool t) override {
+      push(t);
+    }
+
+    void start() {
+      worker = make_named_thread("fsio_receiver", [this] {
+	std::unique_lock l{mtx};
+	for (;;) {
+	  cv.wait(l, [this] { return stopping || !work.empty(); });
+	  if (stopping) {
+	    return;
+	  }
+	  auto w = std::move(work.front());
+	  work.pop_front();
+	  l.unlock();
+	  auto* fe = g_rgwlib->get_fe();
+	  if (fe) {
+	    fe->get_process()->for_each_fs([&w](RGWLibFS* fs) {
+	      if (auto* n = std::get_if<rgw_fsio_notify>(&w)) {
+		for (const auto& c : n->changes) {
+		  fs->fsio_changed(c);
+		}
+	      } else {
+		fs->fsio_trust(std::get<bool>(w));
+	      }
+	    });
+	  }
+	  l.lock();
+	}
+      });
+    }
+
+    void stop() {
+      {
+	std::lock_guard l{mtx};
+	stopping = true;
+      }
+      cv.notify_all();
+      if (worker.joinable()) {
+	worker.join();
+      }
+    }
+  };
+
+  RGWLib::RGWLib() : main(this), fe(nullptr) {}
+  RGWLib::~RGWLib() {}
+
   int RGWLib::init(rgw::ProtocolType protocol_type)
   {
     vector<const char*> args;
@@ -562,15 +638,26 @@ namespace rgw {
 #endif
 #ifdef WITH_RADOSGW_RADOS
     main.init_dedup();
+    fsio_receiver = std::make_unique<FSIOReceiver>();
+    fsio_receiver->start();
+    get_driver()->set_fsio_receiver(fsio_receiver.get());
     main.init_fsio();
 #endif
 
     return 0;
   } /* RGWLib::init() */
 
+
   int RGWLib::stop()
   {
     derr << "shutting down" << dendl;
+
+    /* no more changes delivered;  the receiver itself outlives the
+     * driver's watch, which may still be calling it */
+    if (fsio_receiver) {
+      get_driver()->set_fsio_receiver(nullptr);
+      fsio_receiver->stop();
+    }
 
     const auto finalize_async_signals = []() {
       unregister_async_signal_handler(SIGUSR1, rgw::signal::handle_sigterm);

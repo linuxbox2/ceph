@@ -2863,6 +2863,75 @@ int construct_call(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc,
 
 } // anonymous namespace
 
+/* §4.4 (2026-12-04):  the view an invalidation carries -- the published
+ * content's tail tag, a live session's shadow, none for a removed name --
+ * and a first write's construct reporting that its session became the
+ * view in place of another, never when it already was */
+TEST(cls_rgw_fsio_construct, view_token_and_view_switched)
+{
+  using kind = cls_rgw_fsio_view_token::kind;
+  auto h = head("C0");
+  h.tail_tag = "tail0";
+  auto t = fsio::view_token(h);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(kind::published, t->k);
+  EXPECT_EQ("tail0", t->tail_tag);
+
+  /* the first writer's first write:  its session becomes the view */
+  const auto p = join_writer(h, GW1);
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+  EXPECT_TRUE(co.view_switched);
+  if (co.construct) {
+    ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {}));
+  }
+  t = fsio::view_token(h);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(kind::session, t->k);
+  EXPECT_EQ(co.bound, t->shadow);
+
+  /* a second writer's first write joins that session:  no switch */
+  const auto q = join_writer(h, GW2);
+  fsio::construct_out co2;
+  ASSERT_EQ(0, construct_call(h, GW2, q, co2, fx));
+  EXPECT_EQ(co.bound, co2.bound);
+  EXPECT_FALSE(co2.view_switched);
+
+  /* an S3 DELETE does not end it (D6):  still the session */
+  ASSERT_EQ(0, remove(h));
+  t = fsio::view_token(h);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(kind::session, t->k);
+
+  /* a removal with no session:  none */
+  auto g = head("C0");
+  join_reader(g, GW1);
+  ASSERT_EQ(0, remove(g));
+  t = fsio::view_token(g);
+  ASSERT_TRUE(t);
+  EXPECT_EQ(kind::none, t->k);
+}
+
+/* a creation's view is its session from the create on:  its first write
+ * switches nothing */
+TEST(cls_rgw_fsio_construct, creation_first_write_switches_nothing)
+{
+  cls_rgw_fsio_head h;
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW1, fsio::create_mode::UNCHECKED, out, fx));
+  const auto before = fsio::view_token(h);
+  ASSERT_TRUE(before);
+  EXPECT_EQ(cls_rgw_fsio_view_token::kind::session, before->k);
+  if (!out.construct) {
+    fsio::construct_out co;
+    ASSERT_EQ(0, construct_call(h, GW1, out.bound, co, fx));
+    EXPECT_FALSE(co.view_switched);
+  }
+  EXPECT_EQ(before, fsio::view_token(h));
+}
+
 /* §4.1 step 1:  a writer's join draws nothing;  its first data write's
  * fsio_construct builds the current shadow from the head, its parent
  * lineage tag the head's */
