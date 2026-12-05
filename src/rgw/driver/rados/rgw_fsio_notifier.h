@@ -7,7 +7,13 @@
  * rgw_fsio_invalidate_window_ms after its first entry, or at once when it
  * holds rgw_fsio_invalidate_batch_max, and at shutdown.  Nothing is added
  * while the gateway counts no other FSIO gateway.  Relaxed:  sent once
- * from the notifier's own thread, fire-and-forget. */
+ * from the notifier's own thread, fire-and-forget.  A barrier sends what
+ * is pending as a barrier event, which every receiver acks only once it
+ * has applied everything this gateway sent before it:  so the barrier
+ * returns when every change added before it has been applied by every
+ * live FSIO gateway (or its notify timed out, §4.3).  Sends are
+ * serialized, and a batch is taken only under the send lock, so a
+ * barrier event follows every batch taken before it. */
 
 #pragma once
 
@@ -42,6 +48,10 @@ public:
   /* for a test:  send what is pending now */
   void flush();
 
+  /* the barrier (§4.4):  what is pending, sent as a barrier event;
+   * returns once it is acked, the stream flushed to every receiver */
+  int barrier(const DoutPrefixProvider* dpp);
+
   CephContext* get_cct() const override { return cct; }
   unsigned get_subsys() const override;
   std::ostream& gen_prefix(std::ostream& out) const override;
@@ -54,15 +64,20 @@ private:
   const std::string key;		// the control object it sends through
 
   using object = std::pair<uint64_t, uint64_t>;
+  std::mutex send_mtx;			// held from a batch's take to its send
   std::mutex mtx;
   std::condition_variable cv;
   bool stopping = false;
   std::map<object, std::optional<cls_rgw_fsio_view_token>> pending;
+  /* a change added since a barrier last took the stream:  clean, a
+   * barrier has nothing to flush and returns at once */
+  bool dirty = false;
   std::chrono::steady_clock::time_point first;
   std::thread worker;
 
   size_t batch_max() const;
-  void send(std::map<object, std::optional<cls_rgw_fsio_view_token>>&& set);
+  int send(std::map<object, std::optional<cls_rgw_fsio_view_token>>&& set,
+	   bool barrier);
 };
 
 } // namespace rgw::fsio

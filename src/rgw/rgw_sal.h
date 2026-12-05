@@ -784,6 +784,11 @@ class Driver {
      *  a librgw process's receiver;  a driver with no notify has none to
      *  deliver */
     virtual void set_fsio_receiver(rgw::fsio::Receiver* r) {}
+    /** FSIO_RADOS_DESIGN.md §4.4:  a barrier:  returns once every FSIO
+     *  change this process made before it has been applied by every live
+     *  FSIO gateway;  a librgw call through a reliable export ends with
+     *  it.  A driver with no notify has nothing to wait for */
+    virtual int fsio_barrier(const DoutPrefixProvider* dpp) { return 0; }
 }; // class Driver
 
 

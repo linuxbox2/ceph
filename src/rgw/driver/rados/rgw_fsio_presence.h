@@ -53,7 +53,8 @@ public:
 
   /* FSIOCB */
   void handle_fsio(const DoutPrefixProvider* dpp, const rgw_fsio_notify& n,
-		   uint64_t notifier_id, ceph::buffer::list& reply) override;
+		   uint64_t notifier_id, ceph::buffer::list& reply,
+		   Ack& ack) override;
   void set_enabled(bool status) override;
 
   /* §4.4:  where other gateways' changes go, and whether cached

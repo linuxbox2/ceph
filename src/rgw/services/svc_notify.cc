@@ -4,6 +4,7 @@
 #include "include/random.h"
 #include "include/container_ios.h"
 #include "include/Context.h"
+#include "common/async/blocked_completion.h"
 #include "common/async/spawn_throttle.h"
 #include "common/errno.h"
 #include "common/error_code.h"
@@ -77,9 +78,15 @@ public:
     }
 
     bufferlist reply_bl; // empty, but for FSIO's *present* (FSIO design 4.4)
-    svc->watch_cb(this, notify_id, cookie, notifier_id, bl, reply_bl);
-
-    obj.notify_ack(notify_id, cookie, reply_bl);
+    /* FSIO's barrier event is acked by its consumer, later (4.4) */
+    fu2::unique_function<void(bufferlist&&)> ack =
+      [o = obj, notify_id, cookie](bufferlist&& r) mutable {
+	o.notify_ack(notify_id, cookie, r);
+      };
+    svc->watch_cb(this, notify_id, cookie, notifier_id, bl, reply_bl, ack);
+    if (ack) {
+      ack(std::move(reply_bl));
+    }
   }
   void handle_error(uint64_t cookie, int err) override {
     ldpp_dout(this, -1) << "RGWWatcher::handle_error cookie " << cookie
@@ -257,6 +264,15 @@ int RGWSI_Notify::do_start(optional_yield y, const DoutPrefixProvider *dpp)
   max_notify_retries = cct->_conf.get_val<uint64_t>("rgw_max_notify_retries");
 
   control_pool = zone_svc->get_zone_params().control_pool;
+  if (rados_neo && fsio_enabled()) {
+    try {
+      control_ioc = rgw::init_iocontext(dpp, *rados_neo, control_pool,
+					ceph::async::use_blocked);
+    } catch (const boost::system::system_error& e) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no ioctx for the control pool "
+		    "{}:  {}", control_pool.to_str(), e.what());
+    }
+  }
 
   /* constructed always;  the watches only for a consumer */
   if (!have_cache && !fsio_enabled()) {
@@ -367,7 +383,8 @@ int RGWSI_Notify::watch_cb(const DoutPrefixProvider *dpp,
                            uint64_t cookie,
                            uint64_t notifier_id,
                            bufferlist& bl,
-                           bufferlist& reply)
+                           bufferlist& reply,
+                           fu2::unique_function<void(bufferlist&&)>& ack)
 {
   if (rgw::fsio::is_fsio_message(bl)) {
     rgw_fsio_notify n;
@@ -380,7 +397,7 @@ int RGWSI_Notify::watch_cb(const DoutPrefixProvider *dpp,
     }
     std::shared_lock l{watchers_lock};
     if (fsio_cb) {
-      fsio_cb->handle_fsio(dpp, n, notifier_id, reply);
+      fsio_cb->handle_fsio(dpp, n, notifier_id, reply, ack);
     }
     return 0;
   }
@@ -596,11 +613,18 @@ int RGWSI_Notify::list_watchers(const DoutPrefixProvider *dpp,
   if (num_watchers <= 0) {
     return 0;
   }
+  if (!control_ioc) {
+    return -EIO;
+  }
   auto obj = pick_control_obj(key);
-  std::list<obj_watch_t> watchers;
-  int r = obj.ioctx.list_watchers(obj.obj.oid, &watchers);
-  if (r < 0) {
-    return r;
+  std::vector<neorados::ObjWatcher> watchers;
+  neorados::ReadOp op;
+  op.list_watchers(&watchers, nullptr);
+  boost::system::error_code ec;
+  rados_neo->execute(neorados::Object{obj.obj.oid}, *control_ioc,
+		     std::move(op), nullptr, ceph::async::use_blocked[ec]);
+  if (ec) {
+    return ceph::from_error_code(ec);
   }
   for (const auto& w : watchers) {
     ids->push_back(w.watcher_id);

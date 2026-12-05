@@ -4746,6 +4746,17 @@ Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
   return FSIOResult{0, std::move(hdl)};
 }
 
+void RadosStore::set_fsio_receiver(rgw::fsio::Receiver* r)
+{
+  getRados()->fsio_set_receiver(r);
+}
+
+int RadosStore::fsio_barrier(const DoutPrefixProvider* dpp)
+{
+  auto* rados = getRados();
+  return rados->fsio_notifier ? rados->fsio_notifier->barrier(dpp) : 0;
+}
+
 /* "fsio-inspect", {bucket, name}:  the name's FSIO state on its head (the
  * OLH in a versioned bucket), for tests.  out["shadow"] is the current
  * shadow's state, "none", "constructing", "ready" or "publishing";
@@ -4753,11 +4764,6 @@ Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
  * an open hint names the name in the head's hint shard, else "0".  An
  * instance head's own counts and hints are not shown.  -ENOTSUP where the
  * bucket's gate declines:  it has no FSIO state to show */
-void RadosStore::set_fsio_receiver(rgw::fsio::Receiver* r)
-{
-  getRados()->fsio_set_receiver(r);
-}
-
 int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
 			    const std::string& hint,
 			    const std::map<std::string, std::string>& params,

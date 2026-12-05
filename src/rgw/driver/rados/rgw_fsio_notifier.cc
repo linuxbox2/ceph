@@ -56,10 +56,19 @@ void Notifier::start()
       cv.wait_until(l, first + window, [this] {
 	return stopping || pending.size() >= batch_max();
       });
-      auto set = std::move(pending);
-      pending.clear();
       l.unlock();
-      send(std::move(set));
+      {
+	std::lock_guard sl{send_mtx};
+	std::map<object, std::optional<cls_rgw_fsio_view_token>> set;
+	{
+	  std::lock_guard g{mtx};
+	  set = std::move(pending);
+	  pending.clear();
+	}
+	if (!set.empty()) {
+	  send(std::move(set), false);
+	}
+      }
       l.lock();
     }
   });
@@ -94,12 +103,14 @@ void Notifier::add(const rgw_fh_hk& hk,
       first = std::chrono::steady_clock::now();
     }
     pending[{hk.bucket, hk.object}] = token;
+    dirty = true;
   }
   cv.notify_all();			// the first, or a full set
 }
 
 void Notifier::flush()
 {
+  std::lock_guard sl{send_mtx};
   std::map<object, std::optional<cls_rgw_fsio_view_token>> set;
   {
     std::lock_guard l{mtx};
@@ -107,15 +118,40 @@ void Notifier::flush()
     pending.clear();
   }
   if (!set.empty()) {
-    send(std::move(set));
+    send(std::move(set), false);
   }
 }
 
-void Notifier::send(
-  std::map<object, std::optional<cls_rgw_fsio_view_token>>&& set)
+int Notifier::barrier(const DoutPrefixProvider* dpp)
+{
+  /* §4.4 (C):  alone, nobody to wait for */
+  if (presence.others() == 0) {
+    return 0;
+  }
+  /* behind any batch or barrier event in flight:  a barrier finding the
+   * stream clean has waited for the one that carried its changes */
+  std::lock_guard sl{send_mtx};
+  std::map<object, std::optional<cls_rgw_fsio_view_token>> set;
+  {
+    std::lock_guard l{mtx};
+    if (!dirty) {
+      return 0;
+    }
+    dirty = false;
+    set = std::move(pending);
+    pending.clear();
+  }
+  /* its changes, or the event alone when a batch already carried them */
+  return send(std::move(set), true);
+}
+
+int Notifier::send(
+  std::map<object, std::optional<cls_rgw_fsio_view_token>>&& set,
+  bool barrier)
 {
   rgw_fsio_notify n;
   n.origin = incarnation;
+  n.reliable = barrier;
   n.changes.reserve(set.size());
   for (auto& [o, t] : set) {
     rgw_fsio_change c;
@@ -125,14 +161,18 @@ void Notifier::send(
     c.token = std::move(t);
     n.changes.push_back(std::move(c));
   }
-  /* (D):  sent once, not retried */
+  /* (D):  sent once, not retried;  a barrier event's notify returns once
+   * every watcher acked it, or timed out (§4.3) */
   int r = transport.send(this, key, n, nullptr);
   if (r < 0) {
-    ldpp_dout_fmt(this, 1, "a batch of {} changes was not sent:  {}",
-		  n.changes.size(), cpp_strerror(-r));
-    return;
+    ldpp_dout_fmt(this, 1, "a {} of {} changes was not sent:  {}",
+		  barrier ? "barrier" : "batch", n.changes.size(),
+		  cpp_strerror(-r));
+    return r;
   }
-  ldpp_dout_fmt(this, 20, "sent {} changes", n.changes.size());
+  ldpp_dout_fmt(this, 20, "sent {} changes{}", n.changes.size(),
+		barrier ? ", a barrier" : "");
+  return 0;
 }
 
 } // namespace rgw::fsio

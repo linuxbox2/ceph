@@ -6,7 +6,9 @@
  * process on the same vstart, driven over a pipe by one-line commands;
  * the parent is the first, and runs the cases.  Each gateway re-reads
  * cached attributes only past an hour, so what the other shows changes
- * only by an invalidation.  Run by fsio_validate.rs's `gateways` step. */
+ * only by an invalidation.  Run by fsio_validate.rs's `gateways` step,
+ * once relaxed and once with FSIO_GATEWAYS_DELIVERY=reliable, every mount
+ * then reliable (rgw_mount3), and the reliable cases run. */
 
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -33,6 +35,9 @@ namespace {
 std::string uid, akey, skey;
 std::string bucket;
 librgw_t h = nullptr;
+/* §4.4:  every mount's delivery mode */
+rgw_mount_args margs{RGW_FSIO_DELIVERY_RELAXED};
+bool reliable() { return margs.fsio_delivery == RGW_FSIO_DELIVERY_RELIABLE; }
 
 /* the invalidate up-calls a mount received, by handle key */
 struct Upcalls {
@@ -155,8 +160,8 @@ struct Child {
   }
 
   int serve(int in, int out) {
-    if (int r = rgw_mount2(h, uid.c_str(), akey.c_str(), skey.c_str(), "/",
-			   &fs, RGW_MOUNT_FLAG_NONE); r < 0) {
+    if (int r = rgw_mount3(h, uid.c_str(), akey.c_str(), skey.c_str(), "/",
+			   &margs, &fs, RGW_MOUNT_FLAG_NONE); r < 0) {
       return r;
     }
     rgw_register_invalidate(fs, &Upcalls::cb, &up,
@@ -358,6 +363,72 @@ TEST(FSIOGateways, TrustRegainedInvalidatesEveryHandle)
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* §4.4, reliable delivery:  a change through a reliable export returns
+ * once every live FSIO gateway has applied it:  the other's up-call has
+ * run by then, with no waiting here */
+TEST(FSIOGateways, ReliableChangesAreAppliedOnReturn)
+{
+  if (!reliable()) {
+    GTEST_SKIP() << "relaxed mounts";
+  }
+  auto* fh = write_file("gw-reliable", "one");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup gw-reliable"));
+  ASSERT_EQ("0 3 ", ask("getattr gw-reliable").substr(0, 4));
+
+  /* a setattr */
+  struct stat st{};
+  st.st_mode = 0600;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE,
+			   RGW_SETATTR_FLAG_NONE));
+  EXPECT_EQ("1", ask("upcalls gw-reliable")) << "setattr returned first";
+  EXPECT_EQ("0 3 600", ask("getattr gw-reliable"));
+
+  /* a first write that makes its session the view */
+  ASSERT_EQ("0", ask("open gw-reliable"));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  std::string two{"TWO"};
+  struct iovec iov{two.data(), two.size()};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  EXPECT_EQ("2", ask("upcalls gw-reliable")) << "the write returned first";
+  EXPECT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  EXPECT_EQ("0 TWO", ask("read gw-reliable"));
+  EXPECT_EQ("0", ask("close gw-reliable"));
+
+  /* an unlink */
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  const int before = std::stoi(ask("upcalls gw-reliable"));
+  ASSERT_EQ(0, rgw_unlink(fs, bfh, "gw-reliable", RGW_UNLINK_FLAG_NONE));
+  EXPECT_GT(std::stoi(ask("upcalls gw-reliable")), before)
+    << "the unlink returned first";
+  EXPECT_NE('0', ask("getattr gw-reliable")[0]);
+}
+
+/* §7:  one delivery mode per bucket in a process, "/" counting as every
+ * bucket */
+TEST(FSIOGateways, AMountInTheOtherModeIsRefused)
+{
+  rgw_mount_args other{reliable() ? uint32_t(RGW_FSIO_DELIVERY_RELAXED)
+				  : uint32_t(RGW_FSIO_DELIVERY_RELIABLE)};
+  rgw_fs* f = nullptr;
+  EXPECT_EQ(-EINVAL, rgw_mount3(h, uid.c_str(), akey.c_str(), skey.c_str(),
+				bucket.c_str(), &other, &f,
+				RGW_MOUNT_FLAG_NONE)) << "beside a / mount";
+  EXPECT_EQ(-EINVAL, rgw_mount3(h, uid.c_str(), akey.c_str(), skey.c_str(),
+				"/", &other, &f, RGW_MOUNT_FLAG_NONE));
+  ASSERT_EQ(0, rgw_mount3(h, uid.c_str(), akey.c_str(), skey.c_str(),
+			  bucket.c_str(), &margs, &f, RGW_MOUNT_FLAG_NONE))
+    << "the same mode";
+  EXPECT_EQ(0, rgw_umount(f, RGW_UMOUNT_FLAG_NONE));
+  rgw_mount_args bad{7};
+  EXPECT_EQ(-EINVAL, rgw_mount3(h, uid.c_str(), akey.c_str(), skey.c_str(),
+				bucket.c_str(), &bad, &f,
+				RGW_MOUNT_FLAG_NONE)) << "an unknown mode";
+}
+
 int main(int argc, char** argv)
 {
   uid = getenv("FSIO_GATEWAYS_UID") ? getenv("FSIO_GATEWAYS_UID") : "testid";
@@ -368,6 +439,10 @@ int main(int argc, char** argv)
     return 2;
   }
   bucket = fmt::format("fsio-gw-{}", getpid());
+  if (const char* d = getenv("FSIO_GATEWAYS_DELIVERY");
+      d && std::string_view(d) == "reliable") {
+    margs.fsio_delivery = RGW_FSIO_DELIVERY_RELIABLE;
+  }
 
   int down[2], up[2];
   if (pipe(down) < 0 || pipe(up) < 0) {
@@ -404,8 +479,8 @@ int main(int argc, char** argv)
     return 2;
   }
   int rc = 2;
-  if (rgw_mount2(h, uid.c_str(), akey.c_str(), skey.c_str(), "/", &fs,
-		 RGW_MOUNT_FLAG_NONE) == 0) {
+  if (rgw_mount3(h, uid.c_str(), akey.c_str(), skey.c_str(), "/", &margs,
+		 &fs, RGW_MOUNT_FLAG_NONE) == 0) {
     struct stat st{};
     st.st_mode = 0755;
     rgw_file_handle* made = nullptr;

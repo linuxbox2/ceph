@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/Finisher.h"
+#include "include/function2.hpp"
 #include "driver/rados/rgw_service.h"
 #include "driver/rados/rgw_tools.h"
 
@@ -26,6 +27,8 @@ public:
 private:
   RGWSI_Zone *zone_svc{nullptr};
   librados::Rados *rados{nullptr};
+  neorados::RADOS *rados_neo{nullptr};
+  std::optional<neorados::IOContext> control_ioc;	// FSIO's reads of it
   Finisher finisher;
 
   ceph::shared_mutex watchers_lock = ceph::make_shared_mutex("watchers_lock");
@@ -60,9 +63,11 @@ private:
 
   void init(RGWSI_Zone *_zone_svc,
             librados::Rados* rados_,
+            neorados::RADOS* rados_neo_,
             bool have_cache_) {
     zone_svc = _zone_svc;
     rados = rados_;
+    rados_neo = rados_neo_;
     have_cache = have_cache_;
   }
   int do_start(optional_yield, const DoutPrefixProvider *dpp) override;
@@ -73,12 +78,15 @@ private:
   void add_watcher(int i);
   void remove_watcher(int i);
 
+  /* `ack` answers the notify with `reply`;  FSIO's consumer may take it
+   * to answer later, a barrier event's (FSIO design 4.4) */
   int watch_cb(const DoutPrefixProvider *dpp,
                uint64_t notify_id,
                uint64_t cookie,
                uint64_t notifier_id,
                bufferlist& bl,
-               bufferlist& reply);
+               bufferlist& reply,
+               fu2::unique_function<void(bufferlist&&)>& ack);
   void _set_enabled(bool status);
   void set_enabled(bool status);
 
@@ -103,14 +111,16 @@ public:
   };
 
   /* FSIO's consumer (FSIO design 4.4):  a message of its own, decoded;
-   * `reply` is the ack's payload */
+   * `reply` is the ack's payload.  It may take `ack` to answer later,
+   * as for a barrier event;  left, the notify is acked on return */
   class FSIOCB {
     public:
+      using Ack = fu2::unique_function<void(bufferlist&&)>;
       virtual ~FSIOCB() {}
       virtual void handle_fsio(const DoutPrefixProvider *dpp,
                                const rgw_fsio_notify& n,
                                uint64_t notifier_id,
-                               bufferlist& reply) = 0;
+                               bufferlist& reply, Ack& ack) = 0;
       virtual void set_enabled(bool status) = 0;
   };
 

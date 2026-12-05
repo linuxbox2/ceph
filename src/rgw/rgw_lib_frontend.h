@@ -52,10 +52,21 @@ namespace rgw {
       cv.notify_all();
     }
 
-    void register_fs(RGWLibFS* fs) {
+    /* §7, the conflicting-exports rule, per process:  every mount of a
+     * bucket has one delivery mode, "/" counting as every bucket */
+    int register_fs(RGWLibFS* fs) {
       lock_guard guard(mtx);
+      const auto b = fs->served_bucket();
+      for (const auto& [k, other] : mounted_fs) {
+	const auto ob = other->served_bucket();
+	if ((b.empty() || ob.empty() || b == ob) &&
+	    other->fsio_delivery != fs->fsio_delivery) {
+	  return -EINVAL;
+	}
+      }
       mounted_fs.insert(FSMAP::value_type(fs, fs));
       ++gen;
+      return 0;
     }
 
     /* each mounted fs, held while `f` runs, the process lock not held */

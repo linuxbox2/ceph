@@ -5,7 +5,12 @@
  * envelope, and the *present* protocol's count, over a transport that
  * delivers to every gateway as RADOS's notify does */
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <map>
+#include <mutex>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -14,6 +19,7 @@
 #include "rgw_cache.h"
 #include "rgw_fsio_notify.h"
 #include "driver/rados/rgw_fsio_presence.h"
+#include "driver/rados/rgw_fsio_notifier.h"
 #include "rgw_fh_key.h"
 
 namespace {
@@ -95,7 +101,9 @@ TEST(FSIONotify, CacheMessageIsNotFSIOs)
 namespace {
 
 /* RADOS's notify:  every watcher, the sender included, gets the message,
- * and its reply comes back as an ack */
+ * and its reply comes back as an ack;  a consumer that takes the ack
+ * answers later, and the notify waits for it, as RADOS's does, up to a
+ * timeout */
 struct Bus : rgw::fsio::Presence::Transport {
   struct Peer {
     rgw::fsio::Presence* p;
@@ -112,11 +120,32 @@ struct Bus : rgw::fsio::Presence::Transport {
 	continue;
       }
       ceph::buffer::list reply;
-      q.p->handle_fsio(dpp, n, from_of(n), reply);
-      acks->push_back({q.client, 1, std::move(reply)});
+      auto done = std::make_shared<Done>();
+      RGWSI_Notify::FSIOCB::Ack ack = [done](ceph::buffer::list&&) {
+	std::lock_guard l{done->m};
+	done->acked = true;
+	done->cv.notify_all();
+      };
+      q.p->handle_fsio(dpp, n, from_of(n), reply, ack);
+      if (ack) {
+	ack(std::move(reply));		// not taken:  acked on return
+      }
+      std::unique_lock l{done->m};
+      if (!done->cv.wait_for(l, std::chrono::seconds(5),
+			     [&] { return done->acked; })) {
+	continue;			// timed out
+      }
+      if (acks) {
+	acks->push_back({q.client, 1, std::move(reply)});
+      }
     }
     return 0;
   }
+  struct Done {
+    std::mutex m;
+    std::condition_variable cv;
+    bool acked = false;
+  };
   int watchers(const DoutPrefixProvider*, const std::string&,
 	       std::vector<uint64_t>* ids) override {
     for (const auto& q : peers) {
@@ -192,4 +221,120 @@ TEST(FSIOHandleKey, VersionThree)
   EXPECT_EQ(bk.bucket, ok.bucket);
   EXPECT_EQ(rgw::fh_key_hash("dir/file"), ok.object);
   EXPECT_NE(ok.object, rgw::fh_hk_object(tb, "dir/file").bucket);
+}
+
+namespace {
+
+/* a receiver that records what it is given, in order, and acks a barrier
+ * event at once unless told to hold it */
+struct Recorder : rgw::fsio::Receiver {
+  std::mutex m;
+  std::vector<rgw_fsio_notify> got;
+  std::vector<bool> had_ack;
+  bool hold = false;
+  Ack held;
+  void changes(const rgw_fsio_notify& n, Ack ack) override {
+    std::lock_guard l{m};
+    got.push_back(n);
+    had_ack.push_back(bool(ack));
+    if (ack && hold) {
+      held = std::move(ack);
+    } else if (ack) {
+      ack();
+    }
+  }
+  void trusted(bool) override {}
+};
+
+/* two NFS gateways, each counting the other */
+struct TwoGateways {
+  Bus bus;
+  rgw::fsio::Presence a{g_ceph_context, bus, 1001, true};
+  rgw::fsio::Presence b{g_ceph_context, bus, 1002, true};
+  Recorder rb;
+  rgw::fsio::Notifier na{g_ceph_context, bus, a, 1001};
+  TwoGateways() {
+    bus.peers = {{&a, 501}, {&b, 502}};
+    bus.client_by_incarnation = {{1001, 501}, {1002, 502}};
+    a.set_enabled(true);
+    a.run_once();
+    b.set_receiver(&rb);
+  }
+  static rgw_fh_hk key(const std::string& name) {
+    return rgw::fh_hk_object("b", name);
+  }
+};
+
+const DoutPrefix test_dp(g_ceph_context, ceph_subsys_rgw, "fsio notify test: ");
+
+} // anonymous namespace
+
+/* §4.4, 2026-12-05:  a batch is acked at once;  the barrier sends what is
+ * pending as a barrier event, whose ack the receiver holds until it has
+ * applied it and all before it;  a change a batch already carried gets
+ * the event alone;  a clean stream, nothing */
+TEST(FSIONotifier, BarrierFlushesAsABarrierEvent)
+{
+  TwoGateways g;
+  ASSERT_EQ(1u, g.a.others());
+  g.na.add(TwoGateways::key("x"), std::nullopt);
+  g.na.flush();
+  g.na.add(TwoGateways::key("y"), std::nullopt);
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  ASSERT_EQ(2u, g.rb.got.size());
+  EXPECT_FALSE(g.rb.got[0].reliable);
+  EXPECT_FALSE(g.rb.had_ack[0]) << "a batch is acked on receipt";
+  EXPECT_TRUE(g.rb.got[1].reliable);
+  EXPECT_TRUE(g.rb.had_ack[1]) << "a barrier event's ack is the receiver's";
+  EXPECT_EQ(1u, g.rb.got[1].changes.size());
+
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  EXPECT_EQ(2u, g.rb.got.size()) << "a clean stream sends nothing";
+
+  g.na.add(TwoGateways::key("z"), std::nullopt);
+  g.na.flush();
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  g.na.stop();
+  ASSERT_EQ(4u, g.rb.got.size());
+  EXPECT_TRUE(g.rb.got[3].reliable);
+  EXPECT_TRUE(g.rb.got[3].changes.empty())
+    << "the event alone, behind the batch that carried the change";
+}
+
+/* the barrier returns only once the receiver acks its event */
+TEST(FSIONotifier, BarrierWaitsForTheReceiver)
+{
+  TwoGateways g;
+  g.rb.hold = true;
+  g.na.add(TwoGateways::key("x"), std::nullopt);
+  std::atomic<bool> done{false};
+  std::thread t([&] {
+    EXPECT_EQ(0, g.na.barrier(&test_dp));
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(done) << "returned before the receiver applied it";
+  {
+    std::lock_guard l{g.rb.m};
+    ASSERT_TRUE(g.rb.held);
+    g.rb.held();
+  }
+  t.join();
+  EXPECT_TRUE(done);
+  g.na.stop();
+}
+
+/* alone, a barrier has nobody to wait for, and sends nothing */
+TEST(FSIONotifier, BarrierAloneReturns)
+{
+  Bus bus;
+  rgw::fsio::Presence a{g_ceph_context, bus, 1001, true};
+  bus.peers = {{&a, 501}};
+  bus.client_by_incarnation = {{1001, 501}};
+  a.set_enabled(true);
+  a.run_once();
+  ASSERT_EQ(0u, a.others());
+  rgw::fsio::Notifier na{g_ceph_context, bus, a, 1001};
+  EXPECT_EQ(0, na.barrier(&test_dp));
+  na.stop();
 }

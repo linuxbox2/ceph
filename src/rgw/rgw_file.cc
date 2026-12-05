@@ -4224,6 +4224,21 @@ namespace rgw {
     }
   }
 
+  /* §4.4:  a reliable export's changing call returns once every live
+   * FSIO gateway has applied what it changed;  a clean stream returns at
+   * once.  Best effort:  a failed send is logged, and the call's own
+   * result stands */
+  void RGWLibFS::fsio_barrier()
+  {
+    if (fsio_delivery != RGW_FSIO_DELIVERY_RELIABLE) {
+      return;
+    }
+    const DoutPrefix dp(cct, dout_subsys, "rgw fsio barrier: ");
+    if (int r = g_rgwlib->get_driver()->fsio_barrier(&dp); r < 0) {
+      ldpp_dout_fmt(&dp, 1, "the barrier:  {}", r);
+    }
+  }
+
   void RGWLibFS::fsio_entries_changed(RGWFileHandle* dir)
   {
     if (dir->is_root()) {
@@ -4512,40 +4527,27 @@ void rgwfile_version(int *major, int *minor, int *extra)
 		const char *sec_key, struct rgw_fs **rgw_fs,
 		uint32_t flags)
 {
-  int rc = 0;
-
-  /* stash access data for "mount" */
-  RGWLibFS* new_fs = new RGWLibFS(static_cast<CephContext*>(rgw), uid, acc_key,
-				  sec_key, "/");
-  ceph_assert(new_fs);
-
-  const DoutPrefix dp(g_rgwlib->get_driver()->ctx(), dout_subsys, "rgw mount: ");
-  rc = new_fs->authorize(&dp, g_rgwlib->get_driver());
-  if (rc != 0) {
-    delete new_fs;
-    return -EINVAL;
-  }
-  new_fs->key_root();
-
-  /* register fs for shared gc */
-  g_rgwlib->get_fe()->get_process()->register_fs(new_fs);
-
-  struct rgw_fs *fs = new_fs->get_fs();
-  fs->rgw = rgw;
-
-  /* XXX we no longer assume "/" is unique, but we aren't tracking the
-   * roots atm */
-
-  *rgw_fs = fs;
-
-  return 0;
+  return rgw_mount3(rgw, uid, acc_key, sec_key, "/", nullptr, rgw_fs, flags);
 }
 
 int rgw_mount2(librgw_t rgw, const char *uid, const char *acc_key,
                const char *sec_key, const char *root, struct rgw_fs **rgw_fs,
                uint32_t flags)
 {
+  return rgw_mount3(rgw, uid, acc_key, sec_key, root, nullptr, rgw_fs, flags);
+}
+
+int rgw_mount3(librgw_t rgw, const char *uid, const char *acc_key,
+               const char *sec_key, const char *root,
+               const struct rgw_mount_args *args, struct rgw_fs **rgw_fs,
+               uint32_t flags)
+{
   int rc = 0;
+
+  if (args && args->fsio_delivery != RGW_FSIO_DELIVERY_RELAXED &&
+      args->fsio_delivery != RGW_FSIO_DELIVERY_RELIABLE) {
+    return -EINVAL;
+  }
 
   /* An init that failed leaves no driver, and every path below needs
    * one.  Returning the error is what the caller can act on;  the
@@ -4572,16 +4574,25 @@ int rgw_mount2(librgw_t rgw, const char *uid, const char *acc_key,
 
   ceph_assert(new_fs); /* should we be using ceph_assert? */
 
-  const DoutPrefix dp(g_rgwlib->get_driver()->ctx(), dout_subsys, "rgw mount2: ");
+  const DoutPrefix dp(g_rgwlib->get_driver()->ctx(), dout_subsys, "rgw mount: ");
   rc = new_fs->authorize(&dp, g_rgwlib->get_driver());
   if (rc != 0) {
     delete new_fs;
     return -EINVAL;
   }
   new_fs->key_root();
+  if (args) {
+    new_fs->fsio_delivery = args->fsio_delivery;
+  }
 
-  /* register fs for shared gc */
-  g_rgwlib->get_fe()->get_process()->register_fs(new_fs);
+  /* register fs for shared gc;  §7, a conflicting export refused */
+  rc = g_rgwlib->get_fe()->get_process()->register_fs(new_fs);
+  if (rc < 0) {
+    ldpp_dout_fmt(&dp, 1, "a mount of {} in another delivery mode is live",
+		  root ? root : "/");
+    delete new_fs;
+    return rc;
+  }
 
   struct rgw_fs *fs = new_fs->get_fs();
   fs->rgw = rgw;
@@ -4677,6 +4688,7 @@ int rgw_create(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   if (nfh) {
     *fh = nfh->get_fh();
     fs->fsio_entries_changed(parent);
+    fs->fsio_barrier();
   }
 
   return get<1>(fhr);
@@ -4708,6 +4720,7 @@ int rgw_symlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   if (nfh) {
     *fh = nfh->get_fh();
     fs->fsio_entries_changed(parent);
+    fs->fsio_barrier();
   }
 
   return get<1>(fhr);
@@ -4737,6 +4750,7 @@ int rgw_mkdir(struct rgw_fs *rgw_fs,
   if (nfh) {
     *fh = nfh->get_fh();
     fs->fsio_entries_changed(parent);
+    fs->fsio_barrier();
   }
 
   return get<1>(fhr);
@@ -4768,6 +4782,7 @@ int rgw_rename(struct rgw_fs *rgw_fs,
     if (dst_fh != src_fh) {
       fs->fsio_entries_changed(dst_fh);
     }
+    fs->fsio_barrier();
   }
   return rc;
 }
@@ -4788,6 +4803,7 @@ int rgw_unlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   int rc = fs->unlink(parent, name);
   if (rc == 0) {
     fs->fsio_entries_changed(parent);
+    fs->fsio_barrier();
   }
   return rc;
 }
@@ -4806,6 +4822,7 @@ int rgw_unlink2(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   int rc = fs->unlink(parent, name, RGWFileHandle::FLAG_NONE, ctx);
   if (rc == 0) {
     fs->fsio_entries_changed(parent);
+    fs->fsio_barrier();
   }
   return rc;
 }
@@ -4881,7 +4898,9 @@ int rgw_unlink_version(struct rgw_fs *rgw_fs,
   RGWDeleteVersionRequest req(fs->get_context(), g_rgwlib->get_driver()->get_user(fs->get_user()->user_id),
 			      bucket->bucket_name(), oname, vid);
   int rc = g_rgwlib->get_fe()->execute_req(&req);
-  return rc ? rc : req.get_ret();
+  rc = rc ? rc : req.get_ret();
+  fs->fsio_barrier();
+  return rc;
 }
 
 /*
@@ -5046,7 +5065,9 @@ int rgw_setattr(struct rgw_fs *rgw_fs,
     return -EINVAL;
   }
 
-  return fs->setattr(rgw_fh, st, mask, flags);
+  int rc = fs->setattr(rgw_fh, st, mask, flags);
+  fs->fsio_barrier();
+  return rc;
 }
 
 /*
@@ -5065,7 +5086,9 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
     return -EISDIR;
   }
 
-  return rgw_fh->truncate(size);
+  int rc = rgw_fh->truncate(size);
+  rgw_fh->get_fs()->fsio_barrier();
+  return rc;
 }
 
 /*
@@ -5130,7 +5153,9 @@ int rgw_open(struct rgw_fs *rgw_fs,
 
   /* do_open() clears FLAG_CREATING on success, for open2 as well as this
    * path -- see the note there */
-  return rgw_fh->open_global(fsio_posix, fsio_flags, &fo);
+  int rc = rgw_fh->open_global(fsio_posix, fsio_flags, &fo);
+  rgw_fh->get_fs()->fsio_barrier();	// a create or truncate
+  return rc;
 }
 
 /*
@@ -5176,6 +5201,7 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     static_cast<RGWLibFS*>(rgw_fs->fs_private)->fsio_entries_changed(
       rgw_fh->get_parent());
   }
+  static_cast<RGWLibFS*>(rgw_fs->fs_private)->fsio_barrier();
   return rc;
 }
 
@@ -5203,8 +5229,9 @@ int rgw_close(struct rgw_fs *rgw_fs,
     rc = rgw_fh->close();
   }
 
+  auto fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
+  fs->fsio_barrier();			// a publish
   if (flags & RGW_CLOSE_FLAG_RELE) {
-    auto fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
     fs->unref(rgw_fh);
   }
 
@@ -5248,6 +5275,7 @@ int rgw_close2(rgw_open_fd open_fd, uint32_t flags)
   auto fs = rgw_fh.get_fs();
 
   int rc = rgw_fh.close2(open, flags);
+  fs->fsio_barrier();			// a publish
 
   if (flags & RGW_CLOSE_FLAG_RELE) {
     fs->unref(&rgw_fh);
@@ -5471,6 +5499,7 @@ int rgw_write(struct rgw_fs *rgw_fs,
     rc = rgw_fh->writev(open, &iov, 1, offset, &nwritten,
 			RGW_WRITE_FLAG_NONE);
     *bytes_written = nwritten;
+    rgw_fh->get_fs()->fsio_barrier();	// a first write's view switch
     return rc;
   }
 
@@ -5506,8 +5535,10 @@ int rgw_writev2(rgw_open_fd open_fd,
 
   /* open_fd is a live open token, so no implicit open is required;  a
    * finalized global one is opened again by writev() */
-  return rgw_fh->writev(open, iov, iov_cnt, offset, bytes_written, flags,
-			ctx);
+  int rc = rgw_fh->writev(open, iov, iov_cnt, offset, bytes_written, flags,
+			  ctx);
+  rgw_fh->get_fs()->fsio_barrier();	// a first write's view switch
+  return rc;
 }
 
 int rgw_writev(rgw_open_fd open_fd,
@@ -5592,7 +5623,9 @@ int rgw_setxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
     return -EINVAL;
   }
 
-  return fs->setxattrs(rgw_fh, attrs, flags);
+  int rc = fs->setxattrs(rgw_fh, attrs, flags);
+  fs->fsio_barrier();
+  return rc;
 }
 
 int rgw_rmxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
@@ -5605,7 +5638,9 @@ int rgw_rmxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
     return -EINVAL;
   }
 
-  return fs->rmxattrs(rgw_fh, attrs, flags);
+  int rc = fs->rmxattrs(rgw_fh, attrs, flags);
+  fs->fsio_barrier();
+  return rc;
 }
 
 } /* extern "C" */

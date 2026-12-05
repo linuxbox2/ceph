@@ -102,7 +102,7 @@ int RGWServices_Def::init(CephContext *cct,
 	      cls.get(), async_processor.get());
   if (notify) {
     notify->init(zone.get(), driver->getRados()->get_rados_handle(),
-                 have_cache);
+                 &driver->get_neorados(), have_cache);
   }
   zone->init(sysobj.get(), driver->getRados()->get_rados_handle(),
 	     sync_modules.get(), bucket_sync_sobj.get());

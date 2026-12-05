@@ -484,10 +484,17 @@ namespace rgw {
     std::mutex mtx;
     std::condition_variable cv;
     bool stopping = false;
-    std::deque<std::variant<rgw_fsio_notify, bool>> work;
+    /* in arrival order:  a barrier event's ack once it and all before it
+     * are applied (§4.4);  stopped, the rest are dropped unacked, and
+     * their senders time out on this gateway as on any that left */
+    struct Work {
+      std::variant<rgw_fsio_notify, bool> w;
+      Ack ack;
+    };
+    std::deque<Work> work;
     std::thread worker;
 
-    void push(std::variant<rgw_fsio_notify, bool>&& w) {
+    void push(Work&& w) {
       {
 	std::lock_guard l{mtx};
 	if (stopping) {
@@ -499,11 +506,11 @@ namespace rgw {
     }
 
   public:
-    void changes(const rgw_fsio_notify& n) override {
-      push(n);
+    void changes(const rgw_fsio_notify& n, Ack ack) override {
+      push(Work{n, std::move(ack)});
     }
     void trusted(bool t) override {
-      push(t);
+      push(Work{t, {}});
     }
 
     void start() {
@@ -520,14 +527,17 @@ namespace rgw {
 	  auto* fe = g_rgwlib->get_fe();
 	  if (fe) {
 	    fe->get_process()->for_each_fs([&w](RGWLibFS* fs) {
-	      if (auto* n = std::get_if<rgw_fsio_notify>(&w)) {
+	      if (auto* n = std::get_if<rgw_fsio_notify>(&w.w)) {
 		for (const auto& c : n->changes) {
 		  fs->fsio_changed(c);
 		}
 	      } else {
-		fs->fsio_trust(std::get<bool>(w));
+		fs->fsio_trust(std::get<bool>(w.w));
 	      }
 	    });
+	  }
+	  if (w.ack) {
+	    w.ack();			// applied, its up-calls made
 	  }
 	  l.lock();
 	}

@@ -159,6 +159,33 @@ int rgw_mount2(librgw_t rgw, const char *uid, const char *key,
                uint32_t flags);
 
 /*
+ attach rgw namespace, with the export's options
+
+ fsio_delivery:  how an FSIO change made through this mount reaches the
+ other FSIO gateways (FSIO design 4.4).  RELAXED, the default:  within
+ the coalescing window and a message's latency.  RELIABLE:  a changing
+ call returns only after every live FSIO gateway has applied it, its
+ cached view dropped and its up-call made.  Every mount of a bucket in
+ the process has one mode, "/" counting as every bucket:  a mount whose
+ mode differs from a live one's returns -EINVAL.
+
+ args may be NULL, for the defaults.  Later options extend
+ rgw_mount_args with a version bump.
+*/
+#define RGW_FSIO_DELIVERY_RELAXED   0
+#define RGW_FSIO_DELIVERY_RELIABLE  1
+
+struct rgw_mount_args
+{
+  uint32_t fsio_delivery;	/* RGW_FSIO_DELIVERY_* */
+};
+
+int rgw_mount3(librgw_t rgw, const char *uid, const char *key,
+               const char *secret, const char *root,
+               const struct rgw_mount_args *args, struct rgw_fs **rgw_fs,
+               uint32_t flags);
+
+/*
  register invalidate callbacks
 */
 #define RGW_REG_INVALIDATE_FLAG_NONE    0x0000

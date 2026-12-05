@@ -164,13 +164,20 @@ void Presence::refresh()
 void Presence::handle_fsio(const DoutPrefixProvider* dpp,
 			   const rgw_fsio_notify& n,
 			   uint64_t notifier_id,
-			   ceph::buffer::list& reply)
+			   ceph::buffer::list& reply, Ack& ack)
 {
   if (!n.present) {
     /* its own:  its own-view update applied them (§4.6) */
     if (n.origin != incarnation && !drop_changes) {
       if (auto* r = receiver.load()) {
-	r->changes(n);
+	/* a barrier event is acked once the receiver has applied it and
+	 * everything before it;  any other message at once */
+	Receiver::Ack done;
+	if (n.reliable) {
+	  done = [a = std::move(ack)]() mutable { a({}); };
+	  ack = nullptr;
+	}
+	r->changes(n, std::move(done));
       }
     }
     return;

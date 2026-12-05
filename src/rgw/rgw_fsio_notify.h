@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "include/buffer.h"
+#include "include/function2.hpp"
 #include "include/encoding.h"
 #include "cls/rgw/cls_rgw_fsio_types.h"
 
@@ -50,10 +51,13 @@ struct rgw_fsio_change {
 WRITE_CLASS_ENCODER(rgw_fsio_change)
 
 /* §4.4:  the changes one gateway sends in a window;  with none, a
- * *present*, counted when its sender is an FSIO gateway */
+ * *present*, counted when its sender is an FSIO gateway.  `reliable`
+ * makes it a barrier event:  its sender's barrier, which returns once
+ * every receiver has acked it, and a receiver acks it only after applying
+ * everything that reached it before, in order */
 struct rgw_fsio_notify {
   uint64_t origin = 0;			// the sender's incarnation
-  bool reliable = false;		// the sender waits for late acks
+  bool reliable = false;		// a barrier event (below)
   bool present = false;
   bool counted = false;			// present:  from an FSIO gateway
   std::vector<rgw_fsio_change> changes;
@@ -114,12 +118,16 @@ using notify_msg = std::variant<RGWCacheNotifyInfo, rgw_fsio_notify>;
  * up-calls are queued, never made on librados's watch finisher) */
 class Receiver {
 public:
+  /* a barrier event's ack, which the receiver owns */
+  using Ack = fu2::unique_function<void()>;
   virtual ~Receiver() = default;
-  /* another gateway's changes */
-  virtual void changes(const rgw_fsio_notify& n) = 0;
+  /* another gateway's changes, applied in the order they arrive;  a
+   * barrier event's `ack` is called once it and everything before it
+   * are applied, its up-calls made;  empty for any other message */
+  virtual void changes(const rgw_fsio_notify& n, Ack ack) = 0;
   /* whether cached attributes may be trusted:  not from a lost watch
-   * until this gateway's *present* is acked (F12);  becoming untrusted,
-   * every handle is invalidated, notifies sent meanwhile being lost (§4.6) */
+   * until this gateway's *present* is acked (F12);  trusted again, every
+   * handle is invalidated, the changes sent meanwhile being lost (§4.6) */
   virtual void trusted(bool t) = 0;
 };
 

@@ -1521,6 +1521,16 @@ namespace rgw {
     /* §4.4, A.5:  an NFS create, remove or rename changed `dir`'s
      * entries:  the other gateways' cached listings of it dropped */
     void fsio_entries_changed(RGWFileHandle* dir);
+    /* §4.4:  the export's delivery mode (rgw_mount3);  a reliable mount's
+     * changing call ends with the driver's barrier, so it returns once
+     * every live FSIO gateway has applied what it changed */
+    uint32_t fsio_delivery = RGW_FSIO_DELIVERY_RELAXED;
+    void fsio_barrier();
+    /* what the conflicting-exports rule compares (§7):  the bucket a
+     * mount serves, empty for "/" */
+    std::string served_bucket() const {
+      return root_fh.is_bucket() ? root_fh.bucket_name() : std::string{};
+    }
 
     /* §3:  after authorize(), a bucket mount's root takes its v3 key */
     void key_root() {

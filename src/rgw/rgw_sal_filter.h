@@ -528,6 +528,9 @@ public:
   void set_fsio_receiver(rgw::fsio::Receiver* r) override {
     next->set_fsio_receiver(r);
   }
+  int fsio_barrier(const DoutPrefixProvider* dpp) override {
+    return next->fsio_barrier(dpp);
+  }
 };
 
 class FilterUser : public User {

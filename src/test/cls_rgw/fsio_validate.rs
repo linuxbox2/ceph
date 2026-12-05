@@ -55,7 +55,8 @@ edition = "2021"
 //!                  session by phase, with WITH_RGW_FSIO_PHASES  (RADOS)
 //!   write2-rados   write2, and nfsns with every group flag    (RADOS)
 //!   gateways       invalidations between two gateways, the second a
-//!                  child process (FSIO design 4.4)            (RADOS)
+//!                  child process, relaxed then reliable mounts
+//!                  (FSIO design 4.4)                          (RADOS)
 //!   cluster-tier   the model's cluster tier, the origin check off (RADOS)
 //!   live           the live open2 checker's tier:  random walks over
 //!                  librgw and S3 in one process, checked by the content
@@ -465,8 +466,12 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                 "gateways" => {
                     let keys = format!("env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} \
                                         AWS_SECRET_ACCESS_KEY='{AWS_SECRET}'{dbg}");
-                    vec![sh("gateways", "invalidations between two gateways", format!(
-                        "{keys} bin/ceph_test_rgw_fsio_gateways"))]
+                    vec![
+                        sh("gateways", "invalidations between two gateways", format!(
+                            "{keys} bin/ceph_test_rgw_fsio_gateways")),
+                        sh("gateways", "the same, reliable mounts", format!(
+                            "{keys} FSIO_GATEWAYS_DELIVERY=reliable                              bin/ceph_test_rgw_fsio_gateways")),
+                    ]
                 }
                 "bench" => {
                     let extra = std::cell::RefCell::new(Vec::new());
