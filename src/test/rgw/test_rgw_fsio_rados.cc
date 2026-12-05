@@ -2189,6 +2189,37 @@ TEST_F(FSIORadosGCVersioned, VersionedReaderCloseDrainsWhileOff)
   count_drains(false);
 }
 
+/* §4.7 rule 6, versioned:  a write open before its first write follows
+ * the version an S3 PUT made:  counted on it first, then rejoined, its
+ * count on the old version removed;  its first write builds from the new
+ * version, and its publish is a version over it */
+TEST_F(FSIORadosGCVersioned, RejoinFollowsANewVersion)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1'), &i1));
+  auto fh = open("obj", true);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ("11", read(fh, 0, 2));
+  auto c1 = ocnt_of(instance_of("obj", i1));
+  ASSERT_TRUE(c1);
+  ASSERT_EQ(1u, c1->holders.size());
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2'), &i2));
+  ASSERT_TRUE(fh->before_first_write());
+  ASSERT_EQ(0, fh->revalidate(env->dpp.get(), 0));
+  EXPECT_EQ("22", read(fh, 0, 2)) << "the new version";
+  auto c2 = ocnt_of(instance_of("obj", i2));
+  ASSERT_TRUE(c2);
+  EXPECT_EQ(c1->holders, c2->holders) << "counted on the new version";
+  c1 = ocnt_of(instance_of("obj", i1));
+  EXPECT_TRUE(!c1 || c1->holders.empty()) << "its count on the old one removed";
+  ASSERT_EQ(0, write(fh, 0, {"XY"}));
+  EXPECT_EQ("XY22", read(fh, 0, 4)) << "built from the new version";
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("XY22", now.substr(0, 4));
+}
+
 /* §3, Z22:  a leave applied but its reply lost leaves nothing of the
  * handle's on the head, so its presence hint goes */
 TEST_F(FSIORados, ReaderCloseHeardTwiceDropsItsHint)

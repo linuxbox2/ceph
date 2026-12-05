@@ -108,9 +108,9 @@ public:
 		   const rgw_owner* writer,
 		   const Object::FSIOCreateSpec* spec) override;
   int revalidate(const DoutPrefixProvider* dpp, uint32_t flags) override;
-  /* §4.7 rule 6:  a writer before its first write, unversioned */
+  /* §4.7 rule 6:  a writer before its first write */
   bool before_first_write() const override {
-    return writing && !constructed && !info.versioned();
+    return writing && !constructed;
   }
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)

@@ -1781,9 +1781,6 @@ int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
     return -EINVAL;
   }
   auto& hdr = *h.hdr;
-  if (h.olh || !hdr.cur_instance.empty()) {
-    return -EOPNOTSUPP;			// versioned:  to follow
-  }
   auto* o = h.find(in.caller);
   if (!o) {
     return -EINVAL;
@@ -1815,7 +1812,7 @@ int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
     return -ENOENT;
   }
   const auto before = fi->second;
-  join_in jin{in.caller, 0, true, 0, 0, in.expired, {},
+  join_in jin{in.caller, 0, true, 0, 0, in.expired, in.instance,
 	      before.writer_identity};
   if (int r = join_once(h, jin, out, fx); r < 0) {
     return r;

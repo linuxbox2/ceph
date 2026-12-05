@@ -496,7 +496,8 @@ int rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
  * current shadow, else the published chunk set.  A writer on a shadow
  * other than the current one never moves (EINVAL), nor one of a file an
  * NFS unlink removed (§3.6);  a removed name with no session has
- * nothing to follow (ENOENT);  unversioned only (EOPNOTSUPP) */
+ * nothing to follow (ENOENT).  Versioned, `instance` is the version the
+ * OLH names, which the caller is counted on, as a join's */
 struct rejoin_in {
   cls_rgw_fsio_handle caller;
   uint64_t seq = 0;
@@ -504,6 +505,7 @@ struct rejoin_in {
   cls_rgw_fsio_id rcs;
   uint32_t readers = 0;
   expired_t expired;
+  std::string instance;
 };
 struct rejoin_out : join_out {
   std::optional<cls_rgw_fsio_id> drained;   // what the move emptied (§3.4)

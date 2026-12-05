@@ -2479,22 +2479,25 @@ TEST(cls_rgw_fsio_rebind, to_own_unconstructed_writers_content)
 /* §4.7 rule 6 (2026-12-05):  fsio_rejoin.  An unwritten writer's join,
  * bound to the published content with no shadow */
 cls_rgw_fsio_id unwritten_writer(cls_rgw_fsio_head& h,
-				 const cls_rgw_fsio_handle& inc)
+				 const cls_rgw_fsio_handle& inc,
+				 const std::string& instance = {})
 {
   fsio::join_out w;
   cls_rgw_fsio_effects fx;
-  EXPECT_EQ(0, fsio::join(h, {inc, next_seq(), true, 1, 10, {}}, w, fx));
+  EXPECT_EQ(0, fsio::join(h, {inc, next_seq(), true, 1, 10, {}, instance}, w,
+			  fx));
   EXPECT_FALSE(w.construct);
   return w.bound;
 }
 
 int rejoin(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc,
 	   const cls_rgw_fsio_id& cs, const cls_rgw_fsio_id& rcs,
-	   uint32_t readers, fsio::rejoin_out& out, uint64_t seq = 0)
+	   uint32_t readers, fsio::rejoin_out& out, uint64_t seq = 0,
+	   const std::string& instance = {})
 {
   cls_rgw_fsio_effects fx;
-  return fsio::rejoin(h, {inc, seq ? seq : next_seq(), cs, rcs, readers, {}},
-		      out, fx);
+  return fsio::rejoin(h, {inc, seq ? seq : next_seq(), cs, rcs, readers, {},
+			  instance}, out, fx);
 }
 
 /* a write open before its first write follows an S3 overwrite as a new
@@ -2573,14 +2576,42 @@ TEST(cls_rgw_fsio_rejoin, a_removed_name_keeps_it)
   EXPECT_EQ(1u, h.find(GW1)->chunk_sets[c0].writers);
 }
 
-/* versioned:  stage 3 */
-TEST(cls_rgw_fsio_rejoin, versioned_is_not_supported)
+/* versioned:  the OLH names a new version;  the writer and its reader
+ * move to it, as a join naming it binds (§4.1, step 4) */
+TEST(cls_rgw_fsio_rejoin, versioned_follows_a_new_version)
 {
-  auto h = head("C0");
-  h.olh = true;
-  const auto c0 = unwritten_writer(h, GW1);
+  auto h = olh();
+  const auto c1 = unwritten_writer(h, GW1, "I1");
+  ASSERT_EQ(c1, join_reader(h, GW1, "I1"));
   fsio::rejoin_out out;
-  EXPECT_EQ(-EOPNOTSUPP, rejoin(h, GW1, c0, c0, 0, out));
+  ASSERT_EQ(0, rejoin(h, GW1, c1, c1, 1, out, 0, "I2"));
+  EXPECT_NE(c1, out.bound);
+  EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, out.state);
+  const auto* e = h.hdr->find(out.bound);
+  ASSERT_TRUE(e);
+  EXPECT_EQ(std::optional<std::string>("I2"), e->instance);
+  EXPECT_EQ("I2", h.hdr->cur_instance);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[out.bound].writers);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[out.bound].readers);
+}
+
+/* versioned:  another writer's session on the new version is where a
+ * writer's join binds */
+TEST(cls_rgw_fsio_rejoin, versioned_follows_a_session_on_the_new_version)
+{
+  auto h = olh();
+  const auto c1 = unwritten_writer(h, GW1, "I1");
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}, "I2"},
+				  w, fx));
+  ASSERT_TRUE(w.construct);
+  ASSERT_EQ(0, fsio::ready(h, GW2, w.bound, {{0, 0}}));
+  fsio::rejoin_out out;
+  ASSERT_EQ(0, rejoin(h, GW1, c1, c1, 0, out, 0, "I2"));
+  EXPECT_EQ(w.bound, out.bound);
+  EXPECT_EQ(cls_rgw_fsio_cs_state::READY, out.state);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[w.bound].writers);
 }
 
 /* Z22:  a resend applies nothing again */

@@ -2419,14 +2419,29 @@ int RadosFSIOObject::adopt_shadow(const DoutPrefixProvider* dpp,
 }
 
 /* §4.7 rule 6 (2026-12-05):  what a writer's join binds now, if that is
- * not where it is:  the current shadow, else the published content.
- * Moved with fsio_rejoin, its reader with it;  never once it has
- * constructed, which construct_lock orders against its first write */
+ * not where it is:  the current shadow, else the published content --
+ * versioned, the version the OLH names.  Moved with fsio_rejoin, its
+ * reader with it;  never once it has constructed, which construct_lock
+ * orders against its first write.  Versioned, the handle is counted on
+ * the new version first and its count on the old one removed once it
+ * moved, so it is never bound to a version it is not counted on */
 int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 {
   std::lock_guard cl{construct_lock};
-  if (!writing || constructed || info.versioned()) {
+  if (!writing || constructed) {
     return 0;
+  }
+  Olh olh;
+  bool via_olh = false;
+  if (info.versioned()) {
+    if (int r = read_olh(dpp, &olh); r == 0) {
+      via_olh = true;
+      if (olh.removed) {
+	return 0;		// a delete marker:  nothing to follow
+      }
+    } else if (r != -ENOENT) {
+      return r;
+    }
   }
   {
     cls_rgw_fsio_hdr hdr;
@@ -2443,10 +2458,46 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 	current |= c.id == wcs && c.state == cls_rgw_fsio_cs_state::PUBLISHED;
       }
     }
+    if (via_olh && !is_null(olh.instance) && olh.instance != inst) {
+      current = false;		// the OLH names another version
+    }
     if (current && (!reading || cs == wcs)) {
       return 0;
     }
   }
+  /* the instance count it held before the move, once it took another */
+  struct Count {
+    std::string inst, oid;
+    neorados::IOContext ioc;
+    bool counted = false, hinted = false;
+    ceph::buffer::list tail_tag;
+    std::string gc_tag;
+  };
+  auto take = [this] {
+    return Count{std::exchange(inst, {}), std::exchange(inst_oid, {}),
+		 inst_ioc, std::exchange(counted, false),
+		 std::exchange(inst_hinted, false),
+		 std::exchange(counted_tail_tag, {}),
+		 std::exchange(counted_gc_tag, {})};
+  };
+  auto put = [this](Count&& c) {
+    inst = std::move(c.inst);
+    inst_oid = std::move(c.oid);
+    inst_ioc = std::move(c.ioc);
+    counted = c.counted;
+    inst_hinted = c.hinted;
+    counted_tail_tag = std::move(c.tail_tag);
+    counted_gc_tag = std::move(c.gc_tag);
+  };
+  std::optional<Count> old;
+  /* a failure after a new count:  that count off, the old one back */
+  auto restore = [&] {
+    if (old) {
+      uncount(dpp);
+      put(std::move(*old));
+      old.reset();
+    }
+  };
   const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_join_wait");
   const auto until = ceph::mono_clock::now() + wait;
@@ -2457,17 +2508,64 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
     Source src;
     FSIOGeometry g;
     neorados::WriteOp op;
-    if (int s = read_source(dpp, head_oid, head_ioc, &src); s == -ENOENT) {
-      return 0;				// no head:  nothing to follow
-    } else if (s < 0) {
-      return s;
+    std::string instance;
+    if (via_olh && t > 0) {
+      /* a relink since the last try:  follow it */
+      if (int r = read_olh(dpp, &olh); r < 0 || olh.removed) {
+	restore();
+	return r < 0 && r != -ENOENT ? r : 0;
+      }
     }
-    if (src.id_tag.length() || src.manifest.length()) {
+    if (via_olh && !is_null(olh.instance)) {
+      if (olh.instance != inst) {
+	/* counted on the new version first;  an intermediate one taken on
+	 * an earlier try comes off */
+	if (old) {
+	  uncount(dpp);
+	} else {
+	  old = take();
+	}
+	inst = olh.instance;
+	if (int c = count(dpp); c < 0) {
+	  restore();
+	  return c == -ENOENT ? 0 : c;	// the version gone:  it stays
+	}
+      }
+      if (int r = read_source(dpp, inst_oid, inst_ioc, &src); r < 0) {
+	restore();
+	return r;
+      }
       if (int e = make_geometry(dpp, src.manifest, &g); e < 0) {
+	restore();
 	return e;
       }
-      if (src.id_tag.length()) {
-	op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, src.id_tag);
+      op.cmpxattr(RGW_ATTR_OLH_ID_TAG, neorados::cmp_op::eq, olh.id_tag);
+      op.cmpxattr(RGW_ATTR_OLH_VER, neorados::cmp_op::eq, olh.ver);
+      instance = inst;
+    } else {
+      /* unversioned, or the null version (§2.5a), joined as a head is;
+       * a version it was counted on comes off once it moved */
+      if (via_olh && counted && !old) {
+	old = take();
+      }
+      if (int r = read_source(dpp, head_oid, head_ioc, &src); r == -ENOENT) {
+	restore();
+	return 0;			// no head:  nothing to follow
+      } else if (r < 0) {
+	restore();
+	return r;
+      }
+      if (src.id_tag.length() || src.manifest.length()) {
+	if (int e = make_geometry(dpp, src.manifest, &g); e < 0) {
+	  restore();
+	  return e;
+	}
+	if (src.id_tag.length()) {
+	  op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, src.id_tag);
+	}
+      }
+      if (via_olh) {
+	instance = "null";
       }
     }
     cls_rgw_fsio_rejoin_op in;
@@ -2476,18 +2574,20 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
     in.cs = wcs;
     in.rcs = cs;
     in.readers = reading ? 1 : 0;
+    in.instance = instance;
     cls_rgw_fsio_rejoin_ret ret;
     op.exec(neorados::cls::rgw_fsio::rejoin(in, &ret));
     int r = exec_head(head_oid, head_ioc, std::move(op));
     if (r == -ECANCELED) {
       ++t;
-      continue;			// an S3 write landed:  read again
+      continue;			// an S3 write or a relink landed:  read again
     }
     if (r == -CLS_RGW_ERR_FSIO_BUSY) {
       const auto now = ceph::mono_clock::now();
       if (now >= until) {
 	ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_rejoin on {} waited {}s:  EAGAIN",
 		      head_oid, wait.count());
+	restore();
 	return -EAGAIN;
       }
       phase_busy(std::min<ceph::timespan>(backoff, until - now));
@@ -2496,12 +2596,14 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
       continue;
     }
     if (r == -ENOENT) {
+      restore();
       return 0;			// a removed name:  it keeps what it joined
     }
     if (r < 0) {
       ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_rejoin of {} on {} by {}.{}:  {}",
 		    wcs.to_str(), head_oid, h.incarnation, h.handle,
 		    cpp_strerror(-r));
+      restore();
       return r;
     }
     seq = in.seq;
@@ -2537,10 +2639,22 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
       reader_on_shadow = false;
       binding = Binding::PUBLISHED;
     }
-    ldpp_dout_fmt(dpp, 10, "FSIO:  {} rejoined {}", head_oid,
-		  ret.bound.to_str());
+    ldpp_dout_fmt(dpp, 10, "FSIO:  {} rejoined {}{}", head_oid,
+		  ret.bound.to_str(), instance.empty() ? "" : " at " + instance);
+    if (old) {
+      /* moved:  the old version's count comes off now */
+      auto fresh = take();
+      put(std::move(*old));
+      old.reset();
+      if (int u = uncount(dpp); u < 0) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  removing the count on {} after a rejoin:  {}",
+		      inst, cpp_strerror(-u));
+      }
+      put(std::move(fresh));
+    }
     return ret.drained ? drain(dpp, *ret.drained) : 0;
   }
+  restore();
   return -EAGAIN;
 }
 

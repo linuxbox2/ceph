@@ -4321,6 +4321,52 @@ TEST(OPEN2, UNWRITTEN_WRITER_FOLLOWS_AN_S3_PUT)
   EXPECT_EQ(s3_contents("zrejoin"), "ccBBBB");
 }
 
+TEST(OPEN2, UNWRITTEN_WRITER_FOLLOWS_A_NEW_VERSION)
+{
+  /* §4.7 rule 6, versioned (2026-12-05):  as
+   * UNWRITTEN_WRITER_FOLLOWS_AN_S3_PUT, the PUT a new version:  the write
+   * open and its reader follow it, and the close publishes another.  A
+   * bucket of its own, versioned by rgw_set_versioning, so it runs on
+   * every driver that versions (VER_SETUP's is a filesystem driver's) */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  const std::string vb{"zvrejoin-" + std::to_string(::getpid())};
+  struct stat bst{};
+  bst.st_mode = 0755;
+  struct rgw_file_handle* vbfh{nullptr};
+  ASSERT_EQ(rgw_mkdir(fs, fs->root_fh, vb.c_str(), &bst, RGW_SETATTR_MODE,
+		      &vbfh, RGW_MKDIR_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_set_versioning(fs, vbfh, RGW_VERSIONING_ENABLED, 0), 0);
+  AttrRevalidate every;
+  std::unique_ptr<Open2Helper> o2h = std::make_unique<Open2Helper>(fs, vbfh);
+  const std::string name{"zvrejoin"};
+  ASSERT_EQ(s3_put(name, "AAAA", {}, vb), 0);
+  ASSERT_EQ(get<0>(o2h->lookup(name)), 0);
+  auto w = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(w), 0);
+  auto r = o2h->open(O_RDONLY, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(r), 0);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "AAAA");
+
+  ASSERT_EQ(s3_put(name, "BBBBBB", {}, vb), 0);
+  auto st = o2h->stat();
+  ASSERT_EQ(get<0>(st), 0);
+  EXPECT_EQ(get<1>(st).st_size, 6);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "BBBBBB")
+    << "the write open follows the new version before its first write";
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "BBBBBB");
+
+  std::string cc{"cc"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(w), cc, 0, cc.length())), 0);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "ccBBBB");
+  ASSERT_EQ(o2h->close(get<1>(w)), 0);
+  ASSERT_EQ(o2h->close(get<1>(r)), 0);
+  EXPECT_EQ(s3_contents(name, vb), "ccBBBB");
+  o2h.reset();
+  (void) rgw_fh_rele(fs, vbfh, RGW_FH_RELE_FLAG_NONE);
+}
+
 TEST(OPEN2, SESSION_ATTRS_SURVIVE_AN_S3_DELETE)
 {
   /* §4.7 rule 15, D6 rule 11, Z3 (2026-12-04):  after an S3 DELETE a

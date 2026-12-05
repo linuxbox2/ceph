@@ -890,6 +890,7 @@ void cls_rgw_fsio_rejoin_op::dump(ceph::Formatter *f) const
   encode_json("rcs", rcs, f);
   encode_json("readers", readers, f);
   encode_json("expired", expired, f);
+  encode_json("instance", instance, f);
 }
 
 std::list<cls_rgw_fsio_rejoin_op> cls_rgw_fsio_rejoin_op::generate_test_instances()
@@ -902,6 +903,7 @@ std::list<cls_rgw_fsio_rejoin_op> cls_rgw_fsio_rejoin_op::generate_test_instance
   i.rcs = cls_rgw_fsio_id{4, 7};
   i.readers = 1;
   i.expired = {5};
+  i.instance = "I2";
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

@@ -272,6 +272,8 @@ enum Step : uint8_t { NONE, CONSTRUCT, PUBLISH_WRITE, PUBLISH_GC, DRAIN_SEND,
   /* §3.4, S1 (a):  a writer that never constructed, the last of the
    * shadow its leave found:  released, then its publish with a claim */
   V_ADOPT_RELEASE,
+  /* §4.7 rule 6:  a versioned writer's rejoin, after its count */
+  V_REJOIN,
   /* a sequenced call's reply lost (§3, Z22):  the resend, then the reply
    * rebuilt from the head */
   LOST_LEAVE, LOST_JOIN, LOST_REBIND, LOST_TRUNC,
@@ -349,6 +351,7 @@ struct Gw {
   fid_t lost_to;                 // a lost fsio_rebind's target
   uint8_t did_lose_rebind = 0, did_lose_trunc = 0;
   uint8_t did_rejoin = 0;        // §4.7 rule 6:  its unwritten writer moved
+  uint8_t rejoining = 0;         // versioned:  V_COUNT is the rejoin's
   /* versioned */
   std::string pending;           // the instance an open in progress read
   bool pending_writer = false;
@@ -399,7 +402,7 @@ struct Gw {
     encode(resent, bl);            // seq:  equal to its records' last_seq
     encode(pre_unlink, bl);
     encode(owe_drains, bl); encode(owe_reread, bl);
-    encode(did_rejoin, bl);
+    encode(did_rejoin, bl); encode(rejoining, bl);
     encode(resend.has_value(), bl);
     if (resend) {
       resend->encode(bl);
@@ -3626,11 +3629,14 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 		}
 		g.owe_ih_hint.clear();
 	      }
-	      g.step = NONE;                 // the open fails
+	      g.step = NONE;                 // the open fails;  a rejoin stays
+	      g.rejoining = 0;
 	      return std::nullopt;
 	    }
 	    g.counted.insert(g.pending);
-	    g.step = V_JOIN;
+	    /* §4.7 rule 6:  counted on the new version first, then the
+	     * rejoin;  the old count comes off once no open names it */
+	    g.step = g.rejoining ? V_REJOIN : V_JOIN;
 	    return std::nullopt;
 	  }});
       break;
@@ -3763,6 +3769,80 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       break;
     case CONSTRUCT_LEAVE:
       construct_abandon_actions(g, gi, inc, acts);
+      break;
+    case V_REJOIN:
+      acts.push_back({fmt::format("gw{} rejoin {}", glabel(g), g.pending),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    g.step = NONE;
+	    g.rejoining = 0;
+	    if (w.olh_cur != g.pending) {
+	      g.did_rejoin = 0;		// the OLH guard:  read again
+	      return std::nullopt;
+	    }
+	    size_t oi = g.opens.size();
+	    for (size_t i = 0; i < g.opens.size(); ++i) {
+	      const auto& o = g.opens[i];
+	      if (o.writer && !o.first && !writes_shadow(w, o)) {
+		oi = i;
+		break;
+	      }
+	    }
+	    if (oi == g.opens.size()) {
+	      return std::nullopt;		// written meanwhile:  it stays
+	    }
+	    auto& o = g.opens[oi];
+	    uint32_t readers = 0;
+	    for (const auto& r : g.opens) {
+	      readers += !r.writer && r.cs == o.cs;
+	    }
+	    fsio::rejoin_in in{hd(g), 0, o.cs, o.cs, readers, w.dead_for(g),
+			       g.pending};
+	    fsio::rejoin_out out;
+	    cls_rgw_fsio_effects fx;
+	    const auto save = w.head;
+	    if (int r = counted_rejoin(w.head, g, in, out, fx); r < 0) {
+	      w.head = save;
+	      if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+		g.did_rejoin = 0;		// the gateway waits and tries again
+	      }
+	      return std::nullopt;
+	    }
+	    apply_remove_head(w, fx);
+	    const auto& h = *w.head.hdr;
+	    const auto* e = h.find(out.bound);
+	    const bool view = h.cur_shadow ? out.bound == *h.cur_shadow :
+	      (e && e->state == state::PUBLISHED &&
+	       (is_null_inst(g.pending) ? e->manifest_at == at::HEAD :
+		e->instance && *e->instance == g.pending));
+	    if (!view) {
+	      return fmt::format("gw{} rejoined {}, not the view a new open of "
+				 "{} joins", glabel(g), sname(out.bound),
+				 g.pending);
+	    }
+	    if (!is_null_inst(g.pending) && !g.counted.count(g.pending)) {
+	      return fmt::format("gw{} rejoined {} with no count on it", glabel(g),
+				 g.pending);
+	    }
+	    const bool shadow = on_shadow(w, out.bound);
+	    const auto storage = shadow ? sname(out.bound)
+					: w.versions.at(w.olh_cur).tail;
+	    for (auto& rd : g.opens) {
+	      if (!rd.writer && rd.cs == o.cs) {
+		rd.cs = out.bound;
+		rd.storage = storage;
+		rd.instance = g.pending;
+	      }
+	    }
+	    o.cs = out.bound;
+	    o.storage = storage;
+	    o.instance = g.pending;
+	    if (out.drained) {
+	      g.step = DRAIN_SEND;
+	      g.step_cs = *out.drained;
+	    }
+	    return std::nullopt;
+	  }});
       break;
     case V_OCNT_SEND:
       acts.push_back({fmt::format("gw{} ocnt-send {}", glabel(g), g.step_inst),
@@ -4183,6 +4263,24 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   for (size_t oi = 0; oi < g.opens.size(); ++oi) {
     const auto& o = g.opens[oi];
     construct_action(w0, gi, oi, acts);
+    /* §4.7 rule 6:  an unwritten writer follows the version the OLH
+     * names, or a session on it:  counted there first (V_COUNT), then
+     * V_REJOIN;  once per gateway */
+    if (o.writer && !o.first && !g.did_rejoin && !g.did_io &&
+	!writes_shadow(w0, o) && w0.head.hdr && !w0.olh_cur.empty() &&
+	(w0.olh_cur != o.instance ||
+	 (w0.head.hdr->cur_shadow && *w0.head.hdr->cur_shadow != o.cs))) {
+      acts.push_back({fmt::format("gw{} rejoin-read-olh", glabel(g)),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    g.did_rejoin = 1;
+	    g.pending = w.olh_cur;
+	    g.rejoining = 1;
+	    g.step = is_null_inst(g.pending) || g.counted.count(g.pending) ?
+	      V_REJOIN : V_COUNT;
+	    return std::nullopt;
+	  }});
+    }
     if (o.writer && !g.did_io && writes_shadow(w0, o)) {
       acts.push_back({fmt::format("gw{} write {}", glabel(g), o.storage),
 	  [gi, oi](World& w) -> std::optional<std::string> {

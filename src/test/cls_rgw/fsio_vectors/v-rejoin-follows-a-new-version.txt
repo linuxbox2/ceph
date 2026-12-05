@@ -1,0 +1,17 @@
+# §4.7 rule 6 (2026-12-05), versioned:  a write open before its first
+# write, and its gateway's reader, follow the version an S3 PUT made:
+# counted on the new version first, then fsio_rejoin, the old count off
+# after;  searched on from there:  the build from the new version, the
+# publish, the old version's removal.  Expected clean.
+# replay: search
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=f FSIO_MODEL_S3_OPS=2 FSIO_MODEL_RESENDS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+gw1 read-olh-write
+gw1 count I1
+gw1 open-write I1
+gw1 read-olh-read
+gw1 count I1
+gw1 open-read I1
+s3 put
+gw1 rejoin-read-olh
+gw1 count I2
+gw1 rejoin I2

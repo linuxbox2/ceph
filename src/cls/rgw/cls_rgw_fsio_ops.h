@@ -767,6 +767,7 @@ struct cls_rgw_fsio_rejoin_op {
   cls_rgw_fsio_id rcs;           // its readers'
   uint32_t readers = 0;
   std::set<uint64_t> expired;
+  std::string instance;          // versioned:  the version the OLH names
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -776,6 +777,7 @@ struct cls_rgw_fsio_rejoin_op {
     encode(rcs, bl);
     encode(readers, bl);
     encode(expired, bl);
+    encode(instance, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -786,6 +788,7 @@ struct cls_rgw_fsio_rejoin_op {
     decode(rcs, bl);
     decode(readers, bl);
     decode(expired, bl);
+    decode(instance, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

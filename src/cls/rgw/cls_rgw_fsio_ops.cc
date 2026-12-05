@@ -781,7 +781,7 @@ int rgw_fsio_rejoin(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_rejoin_ret ret;
   int r = on_head(hctx, {}, [&](auto& h, auto& fx) {
     fsio::rejoin_in rin{op.caller, op.seq, op.cs, op.rcs, op.readers,
-			op.expired};
+			op.expired, op.instance};
     fsio::rejoin_out rout;
     int r = fsio::rejoin(h, rin, rout, fx);
     ret.bound = rout.bound;
