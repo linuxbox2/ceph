@@ -102,7 +102,9 @@ void Notifier::add(const rgw_fh_hk& hk,
     if (pending.empty()) {
       first = std::chrono::steady_clock::now();
     }
-    pending[{hk.bucket, hk.object}] = token;
+    if (!pending.insert_or_assign({hk.bucket, hk.object}, token).second) {
+      ++n_replaced;
+    }
     dirty = true;
   }
   cv.notify_all();			// the first, or a full set
@@ -160,6 +162,9 @@ int Notifier::send(
     c.key_version = rgw::fh_key_version;
     c.token = std::move(t);
     n.changes.push_back(std::move(c));
+  }
+  if (n.changes.size() > 1) {
+    ++n_batched;
   }
   /* (D):  sent once, not retried;  a barrier event's notify returns once
    * every watcher acked it, or timed out (§4.3) */

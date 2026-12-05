@@ -1441,8 +1441,14 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	     ceph::real_time mtime, truncate_out& out)
 {
   out = truncate_out{};
+  auto is_view = [&] {
+    const auto t = view_token(h);
+    return t && t->k == cls_rgw_fsio_view_token::kind::session &&
+      t->shadow == cs;
+  };
   if (already_applied(h, caller, seq)) {
     out.already_applied = true;
+    out.view = is_view();		// its reply lost:  the send with it
     return 0;
   }
   auto* e = writer_shadow(h, caller, cs);
@@ -1461,6 +1467,7 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   sh.trunc_low = sh.trunc_low ? std::min(*sh.trunc_low, size) : size;
   out.trunc_epoch = sh.trunc_epoch;
   applied(h, caller, seq);
+  out.view = is_view();
   return 0;
 }
 

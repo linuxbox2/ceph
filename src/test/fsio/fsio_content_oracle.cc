@@ -82,6 +82,7 @@ ShadowId join(State& s, HandleId h,
   if (hd.writing) {
     return *hd.writing;
   }
+  const bool built = !s.cur;
   const ShadowId id = s.cur ? *s.cur : build(s, read);
   auto& sh = s.shadows.at(id);
   sh.writers.insert(h);
@@ -101,6 +102,24 @@ ShadowId join(State& s, HandleId h,
     if (r.snapshot || (r.shadow && *r.shadow != id)) {
       r.snapshot.reset();
       r.shadow = id;
+    }
+  }
+  /* S1 (a):  constructing a shadow binds every writer of the generation:
+   * another handle's write open that has not written, on the published
+   * content, moves to it (its readers with it, one binding), and the
+   * publish waits for its close */
+  if (built) {
+    for (auto& [g, other] : s.handles) {
+      if (g == h || other.writing || other.removed) {
+	continue;
+      }
+      if (std::any_of(other.opens.begin(), other.opens.end(),
+		      [&](const auto& kv) {
+			return kv.second.writer && kv.second.snapshot &&
+			  kv.second.generation == s.generation;
+		      })) {
+	join(s, g);
+      }
     }
   }
   return id;
@@ -137,6 +156,7 @@ void follow_view(State& s, HandleId h, bool reported)
     } else if (s.object) {
       r.shadow.reset();
       r.snapshot = *s.object;
+      r.generation = s.generation;
     }
   }
 }
@@ -188,6 +208,7 @@ void finish(State& s, ShadowId id)
   const bool current = s.cur && *s.cur == id;
   if (sh.written || (sh.created && current)) {
     s.object = sh.data;
+    ++s.generation;
   }
   sh.ended = true;
   if (current) {
@@ -275,9 +296,11 @@ bool apply_open(State& s, const Open& e)
   if (!e.create && !exists(s)) {
     return false;
   }
-  /* a creation's shadow is built at its join (§3.1 step 0);  any other
-   * write open reads what a read open would until its first write */
-  if (e.writer && (!exists(s) || e.trunc ||
+  /* a creation's shadow is built at its join (§3.1 step 0);  a write
+   * open joins the current shadow as a writer, as `fsio_join` binds it
+   * (§3.1);  any other write open reads what a read open would until its
+   * first write */
+  if (e.writer && (!exists(s) || e.trunc || s.cur ||
 		   s.handles[e.handle].writing)) {
     const bool creation = !exists(s);
     const ShadowId id = join(s, e.handle, std::nullopt, creation);
@@ -310,6 +333,7 @@ bool apply_open(State& s, const Open& e)
     }
     r.snapshot = w->second.snapshot;
     r.shadow = w->second.shadow;
+    r.generation = w->second.generation;
   } else if (s.cur && (!s.object || live(s))) {
     /* a creation's shadow (§3.1 step 1), or the session with data
      * written, the one mutable view a new open joins (D4) */
@@ -321,11 +345,13 @@ bool apply_open(State& s, const Open& e)
   } else if (s.object) {
     hd.removed = false;			// re-created:  the readers move (D2)
     r.snapshot = *s.object;
+    r.generation = s.generation;
     /* W12, R6:  a handle has one binding;  a read open with no writer on
      * it moves its readers to the published content */
     for (auto& [o, other] : hd.opens) {
       other.snapshot = *s.object;
       other.shadow.reset();
+      other.generation = s.generation;
     }
   } else {
     tidy(s, e.handle);
@@ -402,7 +428,7 @@ bool apply_getattr(State& s, const Getattr& e)
   if (it == s.handles.end() || it->second.writing) {
     return true;
   }
-  follow_view(s, e.handle, true);
+  follow_view(s, e.handle, !e.notified);
   return true;
 }
 
@@ -481,6 +507,7 @@ bool apply(State& s, const Event& e)
      * carries into the next, the name's view (D6) */
     [&](const S3Put& p) {
       s.object = p.bytes;
+      ++s.generation;
       if (!live(s)) {
 	s.cur.reset();
       }
@@ -488,6 +515,7 @@ bool apply(State& s, const Event& e)
     },
     [&](const S3Delete&) {
       s.object.reset();
+      ++s.generation;
       if (live(s)) {
 	return true;			// the session is the name (D6)
       }
@@ -503,6 +531,7 @@ bool apply(State& s, const Event& e)
       if (!s.object) {
 	return false;
       }
+      ++s.generation;
       if (!live(s)) {
 	s.cur.reset();
       }

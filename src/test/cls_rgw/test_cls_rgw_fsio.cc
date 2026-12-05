@@ -1298,6 +1298,12 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
 			     ceph::real_time(std::chrono::seconds(UINT32_MAX)),
 			     cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
   EXPECT_LE(size(rj), cap);
+  /* a tail tag:  32 random characters and the xattr's NUL */
+  cls_rgw_fsio_replace_ret rp{true, true, big,
+			      cls_rgw_fsio_view_token{
+				cls_rgw_fsio_view_token::kind::published,
+				std::string(33, 't'), big}};
+  EXPECT_LE(size(rp), cap);
 }
 
 /* W20:  only the recorded publisher may release a publishing shadow
@@ -2162,6 +2168,28 @@ TEST(cls_rgw_fsio_size, truncate_is_sequenced)
   ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
   EXPECT_TRUE(tout.already_applied);
   EXPECT_EQ(1u, h.hdr->find(s)->shadow->trunc_epoch);
+}
+
+/* §4.4 (2026-12-05):  a truncate of the session that is the name's view
+ * says so, a resend included, for the gateway's invalidation;  an
+ * unlinked generation's session is never the view (§3.6) */
+TEST(cls_rgw_fsio_size, truncate_says_whether_it_is_the_view)
+{
+  auto h = head("C0");
+  const auto s = construct(h, GW1);
+  const auto seq = next_seq();
+  fsio::truncate_out tout;
+  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
+  EXPECT_TRUE(tout.view);
+  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
+  EXPECT_TRUE(tout.already_applied);
+  EXPECT_TRUE(tout.view);
+
+  auto h2 = head("C0");
+  const auto s2 = construct(h2, GW1);
+  ASSERT_EQ(0, nfs_unlink(h2));
+  ASSERT_EQ(0, fsio::truncate(h2, GW1, next_seq(), s2, 10, secs(7), tout));
+  EXPECT_FALSE(tout.view);
 }
 
 /* a report from an older epoch merges nothing:  the writer gets the

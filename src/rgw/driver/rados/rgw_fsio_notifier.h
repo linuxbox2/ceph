@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -52,6 +53,12 @@ public:
    * returns once it is acked, the stream flushed to every receiver */
   int barrier(const DoutPrefixProvider* dpp);
 
+  /* for a test:  that coalescing happened -- batches sent with more than
+   * one change, and changes a later one for the same object replaced
+   * before they were sent */
+  uint64_t batched() const { return n_batched; }
+  uint64_t replaced() const { return n_replaced; }
+
   CephContext* get_cct() const override { return cct; }
   unsigned get_subsys() const override;
   std::ostream& gen_prefix(std::ostream& out) const override;
@@ -72,6 +79,7 @@ private:
   /* a change added since a barrier last took the stream:  clean, a
    * barrier has nothing to flush and returns at once */
   bool dirty = false;
+  std::atomic<uint64_t> n_batched{0}, n_replaced{0};
   std::chrono::steady_clock::time_point first;
   std::thread worker;
 

@@ -61,6 +61,9 @@ edition = "2021"
 //!   live           the live open2 checker's tier:  random walks over
 //!                  librgw and S3 in one process, checked by the content
 //!                  oracle                                     (RADOS)
+//!   live-gateways  the live checker's stage 2:  random walks across two
+//!                  gateway processes, reliable then relaxed mounts,
+//!                  relaxed proving the notifiers coalesced    (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but
 //!                  --marker1:  a smoke test of this branch's stale
@@ -145,9 +148,10 @@ const AWS_KEY: &str = "0555b35654ad1656d804";
 const AWS_SECRET: &str = "h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==";
 
 const STEPS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "gateways", "cluster-tier", "live", "model", "nsfs-librgw"];
+                         "gateways", "cluster-tier", "live", "live-gateways", "model",
+                         "nsfs-librgw"];
 const RADOS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "gateways", "cluster-tier", "live"];
+                         "gateways", "cluster-tier", "live", "live-gateways"];
 
 /// --pool:  the data pool kinds the RADOS steps run on (plan 9h)
 #[derive(Clone, Copy, PartialEq)]
@@ -222,6 +226,7 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         "build" => 1200,
         "model" => 1800,
         "cluster-tier" | "live" => 1200,
+        "live-gateways" => 900,
         "bench" => 900,
         "nsfs-librgw" | "write2-rados" | "gateways" => 300,
         "rados-stop" | "rados-chown" => 120,
@@ -281,6 +286,7 @@ fn main() {
                 "nsfs-librgw" | "write2-rados" =>
                     &["rgw", "ceph_test_librgw_file_write2", "ceph_test_librgw_file_nfsns"][..],
                 "gateways" => &["rgw", "ceph_test_rgw_fsio_gateways"][..],
+                "live-gateways" => &["rgw", "ceph_test_rgw_fsio_live_gateways"][..],
                 _ => &[][..],
             });
         }
@@ -471,6 +477,20 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                             "{keys} bin/ceph_test_rgw_fsio_gateways")),
                         sh("gateways", "the same, reliable mounts", format!(
                             "{keys} FSIO_GATEWAYS_DELIVERY=reliable                              bin/ceph_test_rgw_fsio_gateways")),
+                    ]
+                }
+                /* the live checker's stage 2:  two gateway processes, the
+                 * second its child */
+                "live-gateways" => {
+                    let keys = format!("env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} \
+                                        AWS_SECRET_ACCESS_KEY='{AWS_SECRET}'{dbg}");
+                    vec![
+                        sh("live-gateways", "two gateways' walks, reliable", format!(
+                            "{keys} FSIO_LIVE2_MODE=reliable FSIO_LIVE2_LOG={}/live-gateways-reliable \
+                             bin/ceph_test_rgw_fsio_live_gateways", run_dir.display())),
+                        sh("live-gateways", "the same, relaxed and coalescing", format!(
+                            "{keys} FSIO_LIVE2_MODE=relaxed FSIO_LIVE2_LOG={}/live-gateways-relaxed \
+                             bin/ceph_test_rgw_fsio_live_gateways", run_dir.display())),
                     ]
                 }
                 "bench" => {
@@ -853,7 +873,8 @@ fn pool_names(pool: Pool, step: &str) -> Option<&'static str> {
     match step {
         "cls" => Some(r"^zone\.4125\.1[_~]"),
         "cluster-tier" => Some(r"^fsiom\."),
-        "librgw-rados" | "harness" | "bench" | "write2-rados" | "gateways" | "live" => Some("."),
+        "librgw-rados" | "harness" | "bench" | "write2-rados" | "gateways" | "live"
+            | "live-gateways" => Some("."),
         _ => None,
     }
 }

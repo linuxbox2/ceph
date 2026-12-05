@@ -535,3 +535,46 @@ TEST(ContentOracle, RemovedReadersFollowASessionThatBecomesTheView)
   EXPECT_TRUE(k.reads(A, 1, "Xbc"));		// followed
 }
 
+
+/* S1 (a):  constructing a shadow binds every writer of the generation;
+ * another gateway's write open that has not written moves to it, and the
+ * publish waits for its close */
+TEST(ContentOracle, AConstructionBindsAnotherHandlesUnwrittenWriter)
+{
+  Key k;
+  k.ok(S3Put{"seed1"});
+  k.ok(wopen(B, 1));
+  k.ok(Truncate{A, 7});
+  EXPECT_EQ(s3_get(k.s), "seed1");		// B is still a writer
+  EXPECT_TRUE(k.reads(B, 1, std::string("seed1\0\0", 7)));
+  k.ok(Close{B, 1});
+  EXPECT_EQ(s3_get(k.s), std::string("seed1\0\0", 7));
+}
+
+/* a write open joins the current shadow as a writer (§3.1) */
+TEST(ContentOracle, AWriteOpenJoinsTheCurrentSession)
+{
+  Key k;
+  k.ok(S3Put{"abc"});
+  k.ok(wopen(A, 1));
+  k.ok(Write{A, 0, "X"});
+  k.ok(wopen(B, 1));
+  EXPECT_TRUE(k.reads(B, 1, "Xbc"));
+  k.ok(Close{A, 1});
+  EXPECT_EQ(s3_get(k.s), "abc");		// B is still a writer
+  k.ok(Close{B, 1});
+  EXPECT_EQ(s3_get(k.s), "Xbc");
+}
+
+/* S1 (a) binds the generation's writers only:  one on content an S3 PUT
+ * replaced stays there (until its GETATTR, rule 6) */
+TEST(ContentOracle, AConstructionLeavesAnEarlierGenerationsWriter)
+{
+  Key k;
+  k.ok(S3Put{"abc"});
+  k.ok(wopen(B, 1));
+  k.ok(S3Put{"def"});
+  k.ok(Truncate{A, 1});
+  EXPECT_EQ(s3_get(k.s), "d");
+  EXPECT_TRUE(k.reads(B, 1, "abc"));
+}

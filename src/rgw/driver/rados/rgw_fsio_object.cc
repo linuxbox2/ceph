@@ -1152,11 +1152,17 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
 		  "lost", wcs.to_str());
     unsure = true;
     dirty = true;
+    if (ret.view) {
+      notify_session(wcs);
+    }
     return 0;
   }
   trunc_epoch = ret.trunc_epoch;
   wsize = size;
   dirty = false;
+  if (ret.view) {
+    notify_session(wcs);
+  }
   return 0;
 }
 
@@ -1844,6 +1850,10 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     }
     return r;
   }
+  ldpp_dout_fmt(dpp, 10, "FSIO:  {} joined {} as {}:  state {}{}{}", head_oid,
+		ret.bound.to_str(), writer ? "writer" : "reader", ret.state,
+		ret.construct ? ", to construct" : "",
+		ret.others ? ", others bound" : "");
   if (!writer) {
     cs = ret.bound;
     rgeo = g;
@@ -1856,9 +1866,15 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
       binding = Binding::PUBLISHED;
     }
     /* §3.1, 2026-11-25:  a name being created has only its shadow,
-     * which the reader reads as a follower does */
-    if (!counted && !src.id_tag.length() && !src.manifest.length() &&
-	!writing) {
+     * which the reader reads as a follower does;  and D4:  a new open
+     * joins the session with data written, another gateway's too, which
+     * it reads as a follower does, not the published content
+     * (unversioned:  a versioned reader bound to a publishing shadow
+     * reads the version through its instance head, §3.1 step 4) */
+    const bool session = static_cast<cls_rgw_fsio_cs_state>(ret.state) ==
+      cls_rgw_fsio_cs_state::READY;
+    if (!counted && !writing &&
+	((!src.id_tag.length() && !src.manifest.length()) || session)) {
       ceph::buffer::list pm;
       if (int r = shadow_pm(dpp, cs, &pm); r < 0) {
 	return r;
@@ -1880,6 +1896,9 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
    * from the join's hint, which carries this handle's reports */
   hwm = 0;
   attr_role = 0;			// plan 9g:  a new shadow's clone
+  /* §7:  the periodic size report's starting gun:  the first one interval
+   * after the writer joins, whatever the host's uptime (2026-12-05) */
+  last_report = ceph::mono_clock::now();
   /* §4.1:  bound to the generation it joined;  its first data write
    * builds the shadow.  Until then it reads that content, as a reader */
   const auto st = static_cast<cls_rgw_fsio_cs_state>(ret.state);
@@ -2249,16 +2268,17 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     clear_due = true;
   }
   if (ret.view_switched) {
-    notify_view_switched(ret.bound);
+    notify_session(ret.bound);
   }
   first_written = true;
   return 0;
 }
 
-/* §4.4 (2026-12-04):  a first write whose construct made its session the
- * name's view, in place of the published content or a removal, reaches
- * the other gateways, coalesced */
-void RadosFSIOObject::notify_view_switched(const cls_rgw_fsio_id& session)
+/* §4.4:  a change to a session that is the name's view reaches the
+ * other gateways, coalesced:  a first write whose construct made it the
+ * view, in place of the published content or a removal (2026-12-04), and
+ * a truncate of it (2026-12-05) */
+void RadosFSIOObject::notify_session(const cls_rgw_fsio_id& session)
 {
   cls_rgw_fsio_view_token t;
   t.k = cls_rgw_fsio_view_token::kind::session;
@@ -2361,7 +2381,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     clear_due = true;
   }
   if (ret.view_switched) {
-    notify_view_switched(ret.bound);
+    notify_session(ret.bound);
   }
   if (ret.construct) {
     if (src.manifest.length()) {
@@ -4899,6 +4919,10 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
     }
     (*out)["others"] = std::to_string(rados->fsio_presence->others());
     (*out)["acked"] = rados->fsio_presence->present_acked() ? "1" : "0";
+    if (rados->fsio_notifier) {	// §4.4:  the coalescing, for a test
+      (*out)["batched"] = std::to_string(rados->fsio_notifier->batched());
+      (*out)["replaced"] = std::to_string(rados->fsio_notifier->replaced());
+    }
     return 0;
   }
   if (hint != "fsio-inspect") {

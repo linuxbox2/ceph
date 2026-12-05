@@ -619,17 +619,20 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_truncate_op)
 struct cls_rgw_fsio_truncate_ret {
   uint64_t trunc_epoch = 0;      // the new epoch
   bool already_applied = false;
+  bool view = false;             // §4.4:  the shadow is the name's view
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(trunc_epoch, bl);
     encode(already_applied, bl);
+    encode(view, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(trunc_epoch, bl);
     decode(already_applied, bl);
+    decode(view, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

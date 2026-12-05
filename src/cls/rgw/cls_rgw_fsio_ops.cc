@@ -656,6 +656,7 @@ int rgw_fsio_truncate(cls_method_context_t hctx, ceph::buffer::list* in,
 			   tout);
     ret.trunc_epoch = tout.trunc_epoch;
     ret.already_applied = tout.already_applied;
+    ret.view = tout.view;
     return r;
   });
   if (r < 0) {

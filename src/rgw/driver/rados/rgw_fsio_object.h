@@ -618,7 +618,7 @@ private:
    * sends the call for the flags alone (first_write()) */
   std::atomic<bool> first_written{false};
   int first_write(const DoutPrefixProvider* dpp, bool privileged);
-  void notify_view_switched(const cls_rgw_fsio_id& session);
+  void notify_session(const cls_rgw_fsio_id& session);
   /* §4.6:  the conditional setid clear is due at the next unprivileged
    * write:  the first write found a bit, or the handle was re-armed */
   std::atomic<bool> clear_due{false};

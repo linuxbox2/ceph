@@ -1158,9 +1158,9 @@ TEST_F(FSIORados, ReaderKeepsItsContentAcrossAnOverwrite)
   ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
-/* a writer reads its shadow:  a change made in a shadow chunk is seen by
- * the writer and not by a reader of the published content */
-TEST_F(FSIORados, WriterReadsTheShadow)
+/* a writer reads its shadow, and a new reader joins it (D4):  a change
+ * made in a shadow chunk is seen by both */
+TEST_F(FSIORados, WriterAndANewReaderReadTheSession)
 {
   const auto a = pattern(9 * MiB, 1);
   ASSERT_EQ(0, put("obj", a));
@@ -1175,7 +1175,7 @@ TEST_F(FSIORados, WriterReadsTheShadow)
   EXPECT_EQ("XYZ", read(w, 4 * MiB, 3));
   auto r = open("obj", false);
   ASSERT_TRUE(r);
-  EXPECT_EQ(a.substr(4 * MiB, 3), read(r, 4 * MiB, 3));
+  EXPECT_EQ("XYZ", read(r, 4 * MiB, 3));
   ASSERT_EQ(0, r->close(env->dpp.get(), 0));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
@@ -1395,6 +1395,28 @@ TEST_F(FSIORados, ReportsOnlyWhileWatched)
   ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
   ASSERT_EQ(0, r->close(env->dpp.get(), 0));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+}
+
+/* §7 (2026-12-05):  the periodic report's starting gun is the writer's
+ * join:  a watched writer's first report comes one interval after it,
+ * whatever the host's uptime, then one each interval */
+TEST_F(FSIORados, FirstPeriodicReportIsAnIntervalAfterTheJoin)
+{
+  g_conf().set_val_or_die("rgw_fsio_hint_interval", "2");
+  ASSERT_EQ(0, put("watched", pattern(9 * MiB, 1)));
+  auto r = open("watched", false);
+  auto w = open("watched", true);
+  ASSERT_TRUE(r && w);
+  ASSERT_EQ(0, write(w, 9 * MiB, {"q"}));
+  EXPECT_EQ(9 * MiB, size_hint_of("watched", rados_fsio(w)->writing_to()))
+    << "reported at once, not an interval after the join";
+  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+  ASSERT_EQ(0, write(w, 9 * MiB + 1, {"r"}));
+  EXPECT_EQ(9 * MiB + 2, size_hint_of("watched", rados_fsio(w)->writing_to()))
+    << "not reported once the interval passed";
+  g_conf().set_val_or_die("rgw_fsio_hint_interval", "3");
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
 }
 
 /* the driver's step 5:  fstat and ftruncate (FSIO design §2.7, §3.3) */
@@ -4919,9 +4941,9 @@ TEST_F(FSIORadosStatView, VersionedReaderOfACreatedName)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
-/* §3.6:  after an S3 PUT over a name an FSIO writer holds, a reader binds
- * the PUT's content, never the superseded generation's shadow */
-TEST_F(FSIORadosStatView, ReaderAfterAnS3PutBindsThePut)
+/* D6, D4:  a session with data written survives an S3 PUT as the name's
+ * view, and a new reader joins it, not the PUT's content */
+TEST_F(FSIORadosStatView, ReaderAfterAnS3PutJoinsTheLiveSession)
 {
   set_versioning(0);
   ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
@@ -4934,7 +4956,7 @@ TEST_F(FSIORadosStatView, ReaderAfterAnS3PutBindsThePut)
   EXPECT_FALSE(r->resumed());
   std::string got;
   ASSERT_EQ(0, read(r, 0, {MiB}, &got));
-  EXPECT_EQ(pattern(MiB, 2), got);
+  EXPECT_EQ("WRITER" + pattern(MiB, 1).substr(6), got);
   ASSERT_EQ(0, r->close(env->dpp.get(), 0));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }

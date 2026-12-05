@@ -85,8 +85,11 @@ struct S3CopySelf {};
  * not write, or whose writer has not written (rule 6), its opens follow
  * another gateway's live session with data written, else move to the
  * published content;  after a removal they keep theirs.  (The gateway does this at its next READ;  the checker
- * reads after its GETATTRs.) */
-struct Getattr { HandleId handle; };
+ * reads after its GETATTRs.)  A head re-read shows a session once it
+ * has reported a size;  `notified`:  the gateway learned of it from
+ * another gateway's invalidation, which names it once it has data
+ * written (the view switched, §4.4) */
+struct Getattr { HandleId handle;  bool notified = false; };
 
 using Event = std::variant<Open, Write, Truncate, Close, S3Put, S3Delete,
 			   S3CopySelf, Getattr>;
@@ -140,6 +143,7 @@ struct OpenRec {
   bool writer = false;
   std::optional<std::string> snapshot;	// bound to published content
   std::optional<ShadowId> shadow;	// or to a shadow
+  uint64_t generation = 0;		// the snapshot's
   bool operator==(const OpenRec&) const = default;
 };
 
@@ -157,6 +161,8 @@ struct Handle {
 struct State {
   std::optional<std::string> object;	// the S3 object, if any
   std::optional<ShadowId> cur;		// the current generation's shadow
+  /* the published content's:  a publish or an S3 write ends it */
+  uint64_t generation = 0;
   std::map<ShadowId, Shadow> shadows;
   ShadowId next_shadow = 1;
   std::map<HandleId, Handle> handles;

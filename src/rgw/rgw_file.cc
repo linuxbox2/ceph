@@ -1335,7 +1335,8 @@ namespace rgw {
     if (rc == -ENOENT) {
       return -ESTALE;			// §3.9 step 4, by handle
     }
-    if (rc == 0 && f->fsio_view.valid) {
+    /* an empty change sends nothing and returns no stat (C4) */
+    if (rc == 0 && ! empty && f->fsio_view.valid) {
       rgw_fh->set_fsio_stat(st, f->fsio_view);	// the post-change stat
     }
     return rc;
@@ -3982,6 +3983,11 @@ namespace rgw {
 			      __func__, object_name());
               }
             }
+            /* write_unix_attrs() cached the session's view;  the publish
+             * (end_write(), or close() below) may have rebased it, and
+             * sets times and identity only the head holds:  GETATTR
+             * re-reads the head */
+            f->attrs_read = {};
           } else if (! f->fsio_path) {
             /* no FSIO view:  the last writer finishes the legacy write
              * transaction its writes started, or abandons it */

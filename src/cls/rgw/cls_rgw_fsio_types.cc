@@ -778,6 +778,7 @@ void cls_rgw_fsio_truncate_ret::dump(ceph::Formatter *f) const
 {
   encode_json("trunc_epoch", trunc_epoch, f);
   encode_json("already_applied", already_applied, f);
+  encode_json("view", view, f);
 }
 
 std::list<cls_rgw_fsio_truncate_ret> cls_rgw_fsio_truncate_ret::generate_test_instances()
@@ -786,6 +787,7 @@ std::list<cls_rgw_fsio_truncate_ret> cls_rgw_fsio_truncate_ret::generate_test_in
   cls_rgw_fsio_truncate_ret i;
   i.trunc_epoch = 1;
   i.already_applied = true;
+  i.view = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

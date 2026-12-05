@@ -434,6 +434,9 @@ int hint(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 struct truncate_out {
   uint64_t trunc_epoch = 0;    // the new epoch
   bool already_applied = false;
+  /* §4.4 (2026-12-05):  the shadow is the name's view:  the gateway sends
+   * the per-change invalidation, as for an fsio_setattrs */
+  bool view = false;
 };
 int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	     uint64_t seq, const cls_rgw_fsio_id& cs, uint64_t size,
