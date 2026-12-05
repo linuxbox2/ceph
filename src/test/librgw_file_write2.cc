@@ -858,6 +858,53 @@ TEST(OPEN2, CREATE_ADVANCES_PARENT_TIMES)
       << "a failed create moved the parent's mtime";
 }
 
+TEST(OPEN2, EXCLUSIVE_VERIFIER_SHOWS_WHILE_THE_CREATE_IS_OPEN)
+{
+  /* §4.7 open question 3, A.4:  a new file with no data write has no last
+   * write, so GETATTR shows its explicit times while the create's open is
+   * held -- the EXCLUSIVE verifier, both halves -- and a retransmitted
+   * create (EEXIST, then ganesha's check_verifier against GETATTR) still
+   * matches;  rule 13's live mtime begins with the first write */
+  const std::string name{"cm-verifier-open"};
+  (void) rgw_unlink(fs, bucket_fh, name.c_str(), RGW_UNLINK_FLAG_NONE);
+
+  struct stat st{};
+  st.st_mode = 0640;
+  st.st_atim.tv_sec = 0x11223344;
+  st.st_mtim.tv_sec = 0x55667788;
+  auto args = cm_args(RGW_CREATEMODE_EXCLUSIVE, &st,
+		      RGW_SETATTR_MODE|RGW_SETATTR_ATIME|RGW_SETATTR_MTIME);
+
+  Open2Helper o2h(fs, bucket_fh);
+  ASSERT_EQ(get<0>(o2h.lookup(name)), 0);
+  auto ofw = o2h.open(O_RDWR, RGW_OPEN_FLAG_NONE, &args);
+  ASSERT_EQ(get<0>(ofw), 0);
+
+  auto held = o2h.stat();
+  ASSERT_EQ(get<0>(held), 0);
+  EXPECT_EQ(get<1>(held).st_atim.tv_sec, 0x11223344)
+    << "GETATTR with the create's open held:  the verifier's atime half";
+  EXPECT_EQ(get<1>(held).st_mtim.tv_sec, 0x55667788)
+    << "GETATTR with the create's open held:  the verifier's mtime half";
+
+  /* the retransmission:  the same create again */
+  auto again_args = cm_args(RGW_CREATEMODE_EXCLUSIVE, &st,
+			    RGW_SETATTR_MODE|RGW_SETATTR_ATIME|
+			    RGW_SETATTR_MTIME);
+  auto again = o2h.open(O_RDWR, RGW_OPEN_FLAG_NONE, &again_args);
+  EXPECT_EQ(get<0>(again), -EEXIST);
+  if (get<0>(again) == 0) {
+    (void) o2h.close(get<1>(again));
+  }
+  auto replay = o2h.stat();
+  ASSERT_EQ(get<0>(replay), 0);
+  EXPECT_EQ(get<1>(replay).st_atim.tv_sec, 0x11223344);
+  EXPECT_EQ(get<1>(replay).st_mtim.tv_sec, 0x55667788)
+    << "check_verifier would fail the retransmission";
+
+  ASSERT_EQ(o2h.close(get<1>(ofw)), 0);
+}
+
 TEST(OPEN2, CREATEMODE_ATTRS_ARE_DURABLE_BEFORE_PUBLISH)
 {
   const std::string name{"cm-durable"};
