@@ -38,7 +38,14 @@ edition = "2021"
 //!            Matt:  "could we define something 30% or so of the run
 //!            time of the above daily run")
 //!   a day, or a milestone (a D-item done, before a push)
-//!            daily:  quick, vectors, skips, sample
+//!            daily:  quick, vectors, skips, sample, about 112 minutes;
+//!            or its two slices of about an hour, in any order, at
+//!            different times so long as no code changes between them,
+//!            both green on the tree pushed (2026-12-04;  Matt:  "can we
+//!            maybe slice things a bit finer?  maybe targeting 1h
+//!            runtime or thereabouts?")
+//!            daily-1:  quick, about 60 minutes
+//!            daily-2:  skips, vectors, sample, about 52 minutes
 //!
 //! Tiers:
 //!   smoke    small bounds over every configuration kind;  for every change
@@ -66,6 +73,7 @@ edition = "2021"
 //!            depth-first for two minutes each:  the walks' breadth and
 //!            the searches' first depths
 //!   daily    quick, vectors, skips and sample:  every search in full
+//!   daily-1, daily-2  daily's two slices, together exactly daily
 //!
 //! A vector whose steps no longer apply fails as STALE VECTOR.  A sample
 //! run's violation is also written as <out>/<name>.vector.txt.
@@ -1010,6 +1018,12 @@ fn main() {
                 runs.extend(quick());
                 runs.extend(vectors(&here));
                 runs.extend(skips(&here));
+                runs.extend(sample());
+            }
+            "daily-1" => runs.extend(quick()),
+            "daily-2" => {
+                runs.extend(skips(&here));
+                runs.extend(vectors(&here));
                 runs.extend(sample());
             }
             "vectors" => runs.extend(vectors(&here)),
