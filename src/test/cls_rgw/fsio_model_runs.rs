@@ -579,6 +579,14 @@ fn skip_table() -> Vec<Check> {
          * so an S3 PUT keeps a creation with a write as the view (kept as
          * a vector) */
         ("FIRST_WRITE_RECORDS_FLAGS", unv, UNLINK_CREATE_WW, true),
+        /* Z22, §3.4 (2026-12-04):  a zombie's resent join after its head
+         * was removed, then its construct naming the removed header's
+         * chunk set;  each check alone fences it (their unit tests), and
+         * sample walks caught the pair, the search within its cap does
+         * not (kept as a vector) */
+        ("HEAD_KEEPS_EXPIRED_SEQS,WRITER_BINDING_STAYS_IN_HEADER", unv,
+         &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_UNLINK", "1")],
+         false),
         /* D4 (2026-12-04):  a create of a removed name begins a creation
          * (kept as a vector) */
         ("CREATE_OVER_REMOVED_NAME", unv,

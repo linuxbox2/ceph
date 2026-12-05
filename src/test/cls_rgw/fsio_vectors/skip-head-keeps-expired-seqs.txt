@@ -1,0 +1,31 @@
+# HEAD_KEEPS_EXPIRED_SEQS, WRITER_BINDING_STAYS_IN_HEADER:  Z22 and §3.4,
+# built 2026-12-04;  found by sample-ff-unlink (daily-2), walk 181628 of
+# seed 17.  A partitioned gw1's writer, joined before an NFS unlink, is
+# expired;  gw2's leave settles the header away, and the tracking-only
+# head went with it, its kept last sequence number for gw1 too.  After an
+# S3 PUT, gw1's resent fsio_join was taken as a first join of the new
+# content, and its construct, naming the removed header's chunk set, fell
+# through writer_binding() to that join's binding:  gw1's writer from
+# before the unlink became the name's view.  Each check alone fences it:
+# the head stays while the sequence number is kept, so the resend is
+# answered already applied;  and a writer naming an earlier header's
+# chunk set finds no binding.  Replayed with both skipped, the violation.
+# skip: HEAD_KEEPS_EXPIRED_SEQS,WRITER_BINDING_STAYS_IN_HEADER
+# replay: walk
+# env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=2 FSIO_MODEL_UNLINK=1
+gw1 partition
+gw2 open-read
+gw1 open-read
+s3 delete-read
+gw1 open-write
+nfs unlink
+expirer expire
+gw2 close-read C0
+gw2 drain S1.10
+gc R1000,C0
+gw2 resend fsio_leave
+s3 put
+gw2 reread-drains
+gw1 resend fsio_join
+gw1 construct C0
+# => gw1's writer from before an NFS unlink is bound to the name's view S2.12

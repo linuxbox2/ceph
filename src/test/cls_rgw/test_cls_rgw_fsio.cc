@@ -1137,6 +1137,81 @@ TEST(cls_rgw_fsio, Z22_settle_keeps_a_sibling_seq)
   settle_keeps_sibling_seq();
 }
 
+/* Z22, §2.2:  a removed name's head stays while an expired handle's last
+ * sequence number is kept, so its resend still in flight, arriving after
+ * an S3 PUT made the name again, is answered already applied, never a
+ * first join of the new content */
+void removed_head_keeps_expired_seqs()
+{
+  auto h = head("C0");
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  const auto j = next_seq();
+  ASSERT_EQ(0, fsio::join(h, {GW1, j, true, 1, 10, {}}, out, fx));
+  const auto p = out.bound;
+  ASSERT_EQ(0, remove(h));
+  ASSERT_TRUE(h.tracking_only());
+  fsio::expire_out eout;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx));
+  EXPECT_EQ(nullptr, h.find(GW1));
+  ASSERT_TRUE(h.hdr && h.hdr->find(p));		// retired, drained
+  cls_rgw_fsio_effects ffx;
+  ASSERT_EQ(0, fsio::forget(h, p, ffx));
+  EXPECT_FALSE(ffx.remove_head) << "GW1's last sequence number is kept";
+  ASSERT_FALSE(h.hdr);
+  {
+    auto c = h;				// after grace:  then it goes
+    cls_rgw_fsio_effects dfx;
+    ASSERT_EQ(0, fsio::drop_seqs(c, I1, dfx));
+    EXPECT_TRUE(dfx.remove_head);
+  }
+  ASSERT_EQ(0, supersede(h));
+  h.id_tag = "t1";
+  fsio::join_out again;
+  ASSERT_EQ(0, fsio::join(h, {GW1, j, true, 1, 10, {}}, again, fx));
+  EXPECT_TRUE(again.already_applied);
+  EXPECT_EQ(nullptr, h.find(GW1));
+  EXPECT_FALSE(h.hdr);
+}
+
+TEST(cls_rgw_fsio, Z22_removed_head_keeps_expired_seqs)
+{
+  removed_head_keeps_expired_seqs();
+}
+
+/* §3.4:  a writer's call naming a chunk set of a header since removed
+ * finds no binding:  never the one its handle's later join made in the
+ * header made since.  Its construct returns EINVAL, its leave leaves the
+ * new binding alone */
+void writer_binding_stays_in_its_header()
+{
+  auto h = head("C0");
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+  const auto p = out.bound;
+  fsio::expire_out eout;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx));
+  ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx));
+  ASSERT_FALSE(h.hdr);
+  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 2, 10, {}}, out, fx));
+  const auto q = out.bound;
+  ASSERT_NE(p.nonce, q.nonce);
+  fsio::construct_out co;
+  EXPECT_EQ(-EINVAL, fsio::construct(h, {GW1, next_seq(), p, {}}, co, fx));
+  fsio::leave_out l;
+  fsio::leave(h, GW1, next_seq(), p, true, {}, l, fx);
+  const auto* o = h.find(GW1);
+  ASSERT_NE(nullptr, o);
+  ASSERT_TRUE(o->chunk_sets.count(q));
+  EXPECT_EQ(1u, o->chunk_sets.at(q).writers);
+}
+
+TEST(cls_rgw_fsio, writer_binding_stays_in_its_header)
+{
+  writer_binding_stays_in_its_header();
+}
+
 using runs = std::vector<cls_rgw_fsio_run>;
 
 /* Z11:  runs that overlap or touch merge;  one far write is one more
@@ -2745,6 +2820,9 @@ TEST(cls_rgw_fsio, each_check_is_detected)
      z22_resend_is_already_applied},
     {cls_rgw_fsio_check::Z22_EXPIRY_KEEPS_SEQ, z22_expiry_keeps_the_seq},
     {cls_rgw_fsio_check::SETTLE_KEEPS_SIBLING_SEQ, settle_keeps_sibling_seq},
+    {cls_rgw_fsio_check::HEAD_KEEPS_EXPIRED_SEQS, removed_head_keeps_expired_seqs},
+    {cls_rgw_fsio_check::WRITER_BINDING_STAYS_IN_HEADER,
+     writer_binding_stays_in_its_header},
     {cls_rgw_fsio_check::Z11_EXTENT_CAPS_RUNS, z11_extent_caps_runs},
   };
   for (const auto& [check, body] : table) {

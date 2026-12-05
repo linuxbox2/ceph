@@ -405,7 +405,11 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
     attrs_prune(v);
     h.replaced = std::move(v.replaced);
   }
-  if (!h.hdr && !h.holds_opens() && h.tracking_only()) {
+  /* Z22:  nor while an expired handle's last sequence number is kept:
+   * its resend still in flight is answered already applied, never taken
+   * as a first call on a head made since */
+  if (!h.hdr && !h.holds_opens() && h.tracking_only() &&
+      (h.opens.empty() || FSIO_SKIP_CHECK(HEAD_KEEPS_EXPIRED_SEQS))) {
     fx.remove_head = true;
   }
 }
@@ -760,6 +764,12 @@ cls_rgw_fsio_id writer_binding(cls_rgw_fsio_head& h,
 {
   auto* o = h.find(caller);
   if (!o) {
+    return named;
+  }
+  /* never into a header made since the one it names:  an open from before
+   * the head was removed has nothing on the head now */
+  if (!h.hdr || (named.nonce != h.hdr->nonce &&
+		 !FSIO_SKIP_CHECK(WRITER_BINDING_STAYS_IN_HEADER))) {
     return named;
   }
   if (auto i = o->chunk_sets.find(named);

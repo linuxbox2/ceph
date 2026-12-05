@@ -107,6 +107,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   UNLINK_MARKS_GENERATIONS,            // fsio_replace_head, an NFS unlink (§3.6)
   UNLINK_REMOVES_HELD_NAME,            // fsio_replace_head, an NFS unlink of a creation
   FIRST_WRITE_RECORDS_FLAGS,           // the gateway:  a bound writer's first write's fsio_construct
+  HEAD_KEEPS_EXPIRED_SEQS,             // settle:  Z22, a removed head's kept last sequence numbers
+  WRITER_BINDING_STAYS_IN_HEADER,      // fsio_construct, fsio_leave:  a writer naming an earlier header's chunk set
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
