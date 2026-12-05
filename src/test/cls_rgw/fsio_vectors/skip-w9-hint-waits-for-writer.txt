@@ -6,7 +6,7 @@
 # (2026-12-01, the join/construct split:  adapted from the committed
 # trace;  gw1 construct C0 added before step 4;  S1.10 renamed S1.12 from step 5.)
 gw1 read-olh-write
-gw1 count I1
+gw1 ocnt-add I1
 gw1 open-write I1
 gw1 construct C0
 gw1 ready S1.12

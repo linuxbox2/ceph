@@ -6,12 +6,12 @@
 # replay: search
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=f FSIO_MODEL_S3_OPS=2 FSIO_MODEL_RESENDS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
 gw1 read-olh-write
-gw1 count I1
+gw1 ocnt-add I1
 gw1 open-write I1
 gw1 read-olh-read
-gw1 count I1
+gw1 ocnt-add I1
 gw1 open-read I1
 s3 put
 gw1 rejoin-read-olh
-gw1 count I2
+gw1 ocnt-add I2
 gw1 rejoin I2

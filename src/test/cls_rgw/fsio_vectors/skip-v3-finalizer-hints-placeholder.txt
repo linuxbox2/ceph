@@ -7,11 +7,11 @@
 # (2026-12-01, the join/construct split:  re-recorded from
 # skips-search;  a write now constructs at its first data write.)
 gw1 read-olh-write
-gw1 count I1
+gw1 ocnt-add I1
 gw1 open-write I1
 gw1 construct C0
 gw1 ready S1.12
-gw1 uncount I1
+gw1 ocnt-remove I1
 gw1 partition
 expirer decide-finalize S1.12
 s3 suspend-versioning

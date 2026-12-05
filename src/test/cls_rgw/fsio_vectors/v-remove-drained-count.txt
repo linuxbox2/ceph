@@ -10,11 +10,11 @@
 # replay: walk
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=2
 gw2 read-olh-read
-gw2 count I1
+gw2 ocnt-add I1
 gw2 open-read I1
 s3 rewrite-version I1
 gw2 close-read C0
-gw2 uncount I1
+gw2 ocnt-remove I1
 gw2 resend fsio_leave
 s3 delete-version I1
 gw1 read-olh-write

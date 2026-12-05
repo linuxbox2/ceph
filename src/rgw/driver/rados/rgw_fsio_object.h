@@ -285,8 +285,8 @@ private:
   int read_olh(const DoutPrefixProvider* dpp, Olh* olh);
   /* §2.5, §4.3:  the presence hint on the instance head, then ocnt_add;
    * and the reverse */
-  int count(const DoutPrefixProvider* dpp);
-  int uncount(const DoutPrefixProvider* dpp);
+  int ocnt_add(const DoutPrefixProvider* dpp);
+  int ocnt_remove(const DoutPrefixProvider* dpp);
   /* §4.1 step 1:  the content this handle counted itself for, deferred by a
    * rewrite or removal since:  its record in the count's deferred list */
   int find_deferred(const DoutPrefixProvider* dpp, cls_rgw_fsio_replaced* rec);

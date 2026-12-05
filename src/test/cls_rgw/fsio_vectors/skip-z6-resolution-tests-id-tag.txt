@@ -10,8 +10,8 @@
 s3 stop
 gw2 read-olh-read
 gw1 read-olh-write
-gw2 count I1
-gw1 count I1
+gw2 ocnt-add I1
+gw1 ocnt-add I1
 gw1 open-write I1
 gw1 construct C0
 gw1 ready S1.12
@@ -21,7 +21,7 @@ gw1 crash
 gw2 close-read C0
 expirer ocnt I1 for 1
 expirer grace 1
-gw2 uncount I1
+gw2 ocnt-remove I1
 expirer decide-finalize S1.12
 expirer publish-hint for S1.12
 expirer placeholder I2

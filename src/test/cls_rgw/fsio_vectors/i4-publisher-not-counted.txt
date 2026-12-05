@@ -14,13 +14,13 @@
 s3 stop
 gw2 read-olh-write
 gw1 read-olh-write
-gw2 count I1
-gw1 count I1
+gw2 ocnt-add I1
+gw1 ocnt-add I1
 gw2 open-write I1
 gw2 ready S1.10
 gw1 open-write I1
 gw1 read-olh-read
-gw1 count I1
+gw1 ocnt-add I1
 gw2 close-write S1.10
 gw2 resend fsio_join
 gw1 resend fsio_join
@@ -36,7 +36,7 @@ gw2 close-leave S1.10
 gw2 publish-read S1.10
 gw2 release-abort I2
 gw1 unplace I3
-gw1 uncount I1
+gw1 ocnt-remove I1
 gw2 publish-release S1.10
 gw2 unplace-aborted I2
 gw2 publish-hint
@@ -50,10 +50,10 @@ gw2 publish S1.10
 gw2 publish-unhint I4
 expirer grace 1
 gw2 read-olh-read
-gw2 count I4
+gw2 ocnt-add I4
 gw2 open-read I4
-gw2 uncount I1
-gw2 uncount I2
+gw2 ocnt-remove I1
+gw2 ocnt-remove I2
 gw2 close-read S1.10
 gw2 crash
 expirer grace 2

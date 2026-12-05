@@ -9,8 +9,8 @@
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=null FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1 FSIO_MODEL_EXPIRER_CRASHES=0
 # (2026-12-01, the join/construct split:  the write's construct step
 # added, the shadow's id one later.)
-# (2026-11-19, I4:  "gw1 uncount I2" after the publish dropped;  the
-# publisher was never in I2's count, and only the bug made it uncount.)
+# (2026-11-19, I4:  "gw1 ocnt-remove I2" after the publish dropped;  the
+# publisher was never in I2's count, and only the bug made it remove one.)
 gw1 read-olh-write
 gw1 open-write null
 gw1 construct C0

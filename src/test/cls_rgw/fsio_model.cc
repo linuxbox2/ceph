@@ -3594,7 +3594,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   if (g.step != NONE) {
     switch (g.step) {
     case V_COUNT:
-      acts.push_back({fmt::format("gw{} count {}", glabel(g), g.pending),
+      acts.push_back({fmt::format("gw{} ocnt-add {}", glabel(g), g.pending),
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    /* §4.3:  the presence hint on the instance head comes first,
@@ -4528,7 +4528,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	continue;
       }
     }
-    acts.push_back({fmt::format("gw{} uncount {}", glabel(g), inst),
+    acts.push_back({fmt::format("gw{} ocnt-remove {}", glabel(g), inst),
 	[gi, inst](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  g.counted.erase(inst);

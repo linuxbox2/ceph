@@ -345,7 +345,7 @@ int RadosFSIOObject::read_olh(const DoutPrefixProvider* dpp, Olh* olh)
   return 0;
 }
 
-int RadosFSIOObject::count(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::ocnt_add(const DoutPrefixProvider* dpp)
 {
   rgw_raw_obj raw;
   store->getRados()->obj_to_raw(info.placement_rule,
@@ -395,7 +395,7 @@ int RadosFSIOObject::count(const DoutPrefixProvider* dpp)
   return r < 0 ? r : -ENOENT;
 }
 
-int RadosFSIOObject::uncount(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::ocnt_remove(const DoutPrefixProvider* dpp)
 {
   if (counted) {
     cls_rgw_fsio_ocnt_op in;
@@ -458,7 +458,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
 	absent = true;
       }
       if (counted) {
-	if (int u = uncount(dpp); u < 0) {
+	if (int u = ocnt_remove(dpp); u < 0) {
 	  return u;
 	}
       }
@@ -470,13 +470,13 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       /* §2.5:  count on the instance the OLH names;  a relink since the
        * last try moved it, so the old count comes off first */
       if (counted && inst != olh.instance) {
-	if (int u = uncount(dpp); u < 0) {
+	if (int u = ocnt_remove(dpp); u < 0) {
 	  return u;
 	}
       }
       if (!counted) {
 	inst = olh.instance;
-	if (int c = count(dpp); c < 0) {
+	if (int c = ocnt_add(dpp); c < 0) {
 	  return c;
 	}
       }
@@ -1838,7 +1838,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   cls_rgw_fsio_join_ret ret;
   if (int r = join(dpp, writer, &src, &g, &ret); r < 0) {
     if (!reading && !writing) {
-      uncount(dpp);
+      ocnt_remove(dpp);
       presence_hint(dpp, false, false);
       hinted = false;
     }
@@ -2105,7 +2105,7 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
   ldpp_dout_fmt(dpp, 1, "FSIO:  construction of {} on {} failed;  abandoned",
 		wcs.to_str(), head_oid);
   if (!reading) {
-    uncount(dpp);
+    ocnt_remove(dpp);
     presence_hint(dpp, false, false);
     hinted = false;
   }
@@ -2493,7 +2493,7 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
   /* a failure after a new count:  that count off, the old one back */
   auto restore = [&] {
     if (old) {
-      uncount(dpp);
+      ocnt_remove(dpp);
       put(std::move(*old));
       old.reset();
     }
@@ -2521,12 +2521,12 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 	/* counted on the new version first;  an intermediate one taken on
 	 * an earlier try comes off */
 	if (old) {
-	  uncount(dpp);
+	  ocnt_remove(dpp);
 	} else {
 	  old = take();
 	}
 	inst = olh.instance;
-	if (int c = count(dpp); c < 0) {
+	if (int c = ocnt_add(dpp); c < 0) {
 	  restore();
 	  return c == -ENOENT ? 0 : c;	// the version gone:  it stays
 	}
@@ -2646,7 +2646,7 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
       auto fresh = take();
       put(std::move(*old));
       old.reset();
-      if (int u = uncount(dpp); u < 0) {
+      if (int u = ocnt_remove(dpp); u < 0) {
 	ldpp_dout_fmt(dpp, 1, "FSIO:  removing the count on {} after a rejoin:  {}",
 		      inst, cpp_strerror(-u));
       }
@@ -3202,7 +3202,7 @@ int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
   }
   /* §2.5:  off the instance's count once it holds no open bound to it */
   if (!writing) {
-    if (int u = uncount(dpp); u < 0) {
+    if (int u = ocnt_remove(dpp); u < 0) {
       return u;
     }
   }
@@ -4471,7 +4471,7 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
     drain(dpp, *ret.drained);
   }
   if (!reading) {
-    uncount(dpp);
+    ocnt_remove(dpp);
     hinted = false;
     return presence_hint(dpp, false, false);
   }
@@ -4552,7 +4552,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       }
     }
     if (!reading && !kept) {
-      uncount(dpp);
+      ocnt_remove(dpp);
       hinted = false;
       const int r = pending ? unhint_both(dpp, *pending)
 			    : presence_hint(dpp, false, false);
@@ -4560,7 +4560,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       return r;
     }
     if (!reading) {
-      uncount(dpp);		// §4.3:  the kept count keeps the presence hint
+      ocnt_remove(dpp);		// §4.3:  the kept count keeps the presence hint
     }
     if (pending) {
       publish_hint(dpp, false, *pending);

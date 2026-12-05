@@ -7,7 +7,7 @@
 # (2026-12-01, the join/construct split:  re-recorded from
 # skips-search;  a write now constructs at its first data write.)
 gw1 read-olh-write
-gw1 count I1
+gw1 ocnt-add I1
 gw1 open-write I1
 gw1 construct C0
 gw1 ready S1.12
@@ -15,7 +15,7 @@ gw1 close-write S1.12
 gw1 publish-hint
 gw1 placeholder I2
 gw2 read-olh-read
-gw2 count I1
+gw2 ocnt-add I1
 gw2 open-read I1
 gw1 close-leave S1.12
 gw1 publish-read S1.12

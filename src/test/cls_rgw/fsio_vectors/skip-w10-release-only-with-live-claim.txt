@@ -9,8 +9,8 @@
 s3 put
 gw1 read-olh-write
 gw2 read-olh-read
-gw2 count I2
-gw1 count I2
+gw2 ocnt-add I2
+gw1 ocnt-add I2
 gw1 open-write I2
 gw2 open-read I2
 gw1 construct C1
@@ -19,7 +19,7 @@ gw2 follow S1.12
 gw1 close-write S1.12
 gw2 resend fsio_rebind
 gw1 publish-hint
-gw2 uncount I2
+gw2 ocnt-remove I2
 gw1 placeholder I3
 gw2 close-read S1.12
 gw1 resend fsio_construct

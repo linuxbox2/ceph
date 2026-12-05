@@ -20,7 +20,7 @@ gw1 instance-write I2
 gw1 link I2
 gw2 read-olh-read
 s3 rewrite-version I2
-gw2 count I2
+gw2 ocnt-add I2
 gw2 open-read I2
 gc S1.10
 # => (clean;  was:  gw2's open reads S1.10, collected)

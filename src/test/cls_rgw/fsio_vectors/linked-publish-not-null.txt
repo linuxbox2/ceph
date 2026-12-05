@@ -9,13 +9,13 @@
 # replay: walk
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=2
 gw1 read-olh-write
-gw1 count I1
+gw1 ocnt-add I1
 gw1 open-write I1
 s3 suspend-versioning
 s3 put (suspended)
 gw1 resend fsio_join
 gw1 ready S1.10
-gw1 uncount I1
+gw1 ocnt-remove I1
 gw1 close-write S1.10
 gw1 publish-hint
 gw2 read-olh-read
