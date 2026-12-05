@@ -2182,16 +2182,27 @@ namespace rgw {
     }
   }
 
+  /* §3, the key's version 3 (DECISIONS 2026-12-04):  a bucket by its full
+   * name, an object by its bucket's and its key, with no mounting user, so
+   * an object has one key through every mount and on every gateway */
   fh_key RGWFileHandle::make_fhk(const std::string& name)
   {
-    std::string tenant = get_fs()->get_user()->user_id.to_str();
     if (depth == 0) {
-      /* S3 bucket -- assert mount-at-bucket case reaches here */
-      return fh_key(name, name, tenant);
-    } else {
-      std::string key_name = make_key_name(name.c_str());
-      return fh_key(fhk.fh_hk.bucket, key_name.c_str(), tenant);
+      /* a bucket under "/":  its own tenant, which its user's lookups
+       * resolve in, only telling a tenanted installation's same-named
+       * buckets apart (tenants are deprecated);  usually empty */
+      return fh_key(rgw::fh_hk_bucket(
+	rgw_bucket(get_fs()->get_user()->user_id.tenant, name)
+	  .get_namespaced_name()));
     }
+    /* the object's key within its bucket, as RGW names it (rgw_obj_key),
+     * not librgw's path, which begins with the bucket */
+    std::string key_name{full_object_name(true /* omit_bucket */)};
+    if (! key_name.empty()) {
+      key_name += "/";
+    }
+    key_name += name;
+    return fh_key(rgw_fh_hk{fhk.fh_hk.bucket, rgw::fh_key_hash(key_name)});
   }
 
   void RGWFileHandle::encode_attrs(ceph::buffer::list& ux_key1,
@@ -4397,6 +4408,7 @@ void rgwfile_version(int *major, int *minor, int *extra)
     delete new_fs;
     return -EINVAL;
   }
+  new_fs->key_root();
 
   /* register fs for shared gc */
   g_rgwlib->get_fe()->get_process()->register_fs(new_fs);
@@ -4449,6 +4461,7 @@ int rgw_mount2(librgw_t rgw, const char *uid, const char *acc_key,
     delete new_fs;
     return -EINVAL;
   }
+  new_fs->key_root();
 
   /* register fs for shared gc */
   g_rgwlib->get_fe()->get_process()->register_fs(new_fs);

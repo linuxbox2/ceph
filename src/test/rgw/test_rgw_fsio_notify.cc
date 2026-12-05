@@ -14,6 +14,7 @@
 #include "rgw_cache.h"
 #include "driver/rados/rgw_fsio_notify.h"
 #include "driver/rados/rgw_fsio_presence.h"
+#include "rgw_fh_key.h"
 
 namespace {
 
@@ -174,4 +175,21 @@ TEST(FSIOPresence, CountsOtherFSIOGateways)
   a.set_enabled(true);
   a.run_once();
   EXPECT_TRUE(a.present_acked());
+}
+
+/* §3, the key's version 3:  what a change record names an object by;  a
+ * bucket's full name carries its tenant, an empty one adding nothing */
+TEST(FSIOHandleKey, VersionThree)
+{
+  const auto b = rgw_bucket("", "b").get_namespaced_name();
+  const auto tb = rgw_bucket("t", "b").get_namespaced_name();
+  EXPECT_EQ("b", b);
+  EXPECT_EQ("t/b", tb);
+  EXPECT_NE(rgw::fh_hk_bucket(b).bucket, rgw::fh_hk_bucket(tb).bucket);
+  const auto bk = rgw::fh_hk_bucket(b);
+  EXPECT_EQ(bk.bucket, bk.object);
+  const auto ok = rgw::fh_hk_object(b, "dir/file");
+  EXPECT_EQ(bk.bucket, ok.bucket);
+  EXPECT_EQ(rgw::fh_key_hash("dir/file"), ok.object);
+  EXPECT_NE(ok.object, rgw::fh_hk_object(tb, "dir/file").bucket);
 }

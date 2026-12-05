@@ -32,6 +32,7 @@
 #include <boost/container/flat_map.hpp>
 #include <boost/optional.hpp>
 #include "xxhash.h"
+#include "rgw_fh_key.h"
 #include "include/buffer.h"
 #include "common/cohort_lru.h"
 #include "common/ceph_timer.h"
@@ -97,7 +98,7 @@ namespace rgw {
     rgw_fh_hk fh_hk {};
     uint32_t version;
 
-    static constexpr uint64_t seed = 8675309;
+    static constexpr uint64_t seed = rgw::fh_key_seed;
 
     fh_key() : version(0) {}
 
@@ -112,27 +113,11 @@ namespace rgw {
       fh_hk.object = ok;
     }
 
-    fh_key(const uint64_t bk, const char *_o, const std::string& _t)
-      : version(0) {
-      fh_hk.bucket = bk;
-      std::string to = _t + ":" + _o;
-      fh_hk.object = XXH64(to.c_str(), to.length(), seed);
-    }
-
-    fh_key(const std::string& _b, const std::string& _o,
-	   const std::string& _t /* tenant */)
-      : version(0) {
-      std::string tb = _t + ":" + _b;
-      std::string to = _t + ":" + _o;
-      fh_hk.bucket = XXH64(tb.c_str(), tb.length(), seed);
-      fh_hk.object = XXH64(to.c_str(), to.length(), seed);
-    }
-
     void encode(buffer::list& bl) const {
       ENCODE_START(2, 1, bl);
       encode(fh_hk.bucket, bl);
       encode(fh_hk.object, bl);
-      encode((uint32_t)2, bl);
+      encode(rgw::fh_key_version, bl);
       ENCODE_FINISH(bl);
     }
 
@@ -480,6 +465,15 @@ namespace rgw {
       } else {
         flags |= RGWFileHandle::FLAG_ROOT | RGWFileHandle::FLAG_MOUNT;
       }
+    }
+
+    /* §3, the key's version 3:  a bucket mount's root is its bucket, keyed
+     * by the bucket's full name, which needs the tenant the mount's user
+     * resolves buckets in:  known once the mount is authorized */
+    void key_root_bucket(const std::string& tenant) {
+      fh.fh_hk = rgw::fh_hk_bucket(
+	rgw_bucket(tenant, name).get_namespaced_name());
+      fhk = fh.fh_hk;
     }
 
     /* UNIX1:  its format is rgw::unix_fields::unix1's (FSIO design §4.6) */
@@ -1504,6 +1498,13 @@ namespace rgw {
       return ret;
     } /* authorize */
 
+    /* §3:  after authorize(), a bucket mount's root takes its v3 key */
+    void key_root() {
+      if (root_fh.is_bucket()) {
+	root_fh.key_root_bucket(user->get_tenant());
+      }
+    }
+
     int register_invalidate(rgw_fh_callback_t cb, void *arg, uint32_t flags) {
       invalidate_cb = cb;
       invalidate_arg = arg;
@@ -1746,7 +1747,9 @@ namespace rgw {
 	  fh = &root_fh;
 	  goto out;
 	}
-	ldpp_dout_fmt(this, 0, "{} handle lookup failed {}", __func__,
+	/* a v2 filehandle, from before the key's version 3 (§3), is not
+	 * found:  ESTALE to the client */
+	ldpp_dout_fmt(this, 10, "{} handle lookup failed {}", __func__,
 		      fhk);
 	goto out;
       }

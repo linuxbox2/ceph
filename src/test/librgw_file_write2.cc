@@ -46,6 +46,7 @@
 #include "rgw_lib.h" /* driver hints */
 #include "common/ceph_crypto.h"
 #include "rgw/rgw_file_int.h" /* the private view: refcounts, handles */
+#include "rgw_fh_key.h"
 #include "librgw_sal_fixture.h" /* SAL-level bucket state the C API cannot set */
 
 #include "gtest/gtest.h"
@@ -3242,6 +3243,47 @@ static int mount_bucket(rgw_fs** m, rgw_file_handle** bfh)
   }
   return rgw_lookup(*m, (*m)->root_fh, bucket_name.c_str(), bfh, nullptr, 0,
 		    RGW_LOOKUP_FLAG_NONE);
+}
+
+TEST(OPEN2, HANDLE_KEY_IS_THE_OBJECTS_THROUGH_EVERY_MOUNT)
+{
+  /* §3, the key's version 3 (DECISIONS 2026-12-04):  an object's handle
+   * key is its bucket's full name and its key, whatever mounts it -- "/" or
+   * the bucket itself -- so an FSIO invalidation naming it by that key
+   * finds it on every gateway (§4.4) */
+  const std::string name{"fhk-v3"};
+  ASSERT_EQ(0, s3_put(name, "v3"));
+
+  struct rgw_file_handle* via_root = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &via_root, nullptr, 0,
+			  RGW_LOOKUP_FLAG_NONE));
+
+  struct rgw_fs* bfs = nullptr;
+  ASSERT_EQ(0, rgw_mount2(rgw_h, userid.c_str(), access_key.c_str(),
+			  secret_key.c_str(), bucket_name.c_str(), &bfs,
+			  RGW_MOUNT_FLAG_NONE));
+  struct rgw_file_handle* via_bucket = nullptr;
+  ASSERT_EQ(0, rgw_lookup(bfs, bfs->root_fh, name.c_str(), &via_bucket,
+			  nullptr, 0, RGW_LOOKUP_FLAG_NONE));
+
+  auto* rfs = static_cast<rgw::RGWLibFS*>(fs->fs_private);
+  const auto full = rgw_bucket(rfs->get_user()->user_id.tenant, bucket_name)
+    .get_namespaced_name();
+  const auto bk = rgw::fh_hk_bucket(full);
+  const auto ok = rgw::fh_hk_object(full, name);
+  EXPECT_EQ(bk.bucket, bucket_fh->fh_hk.bucket);
+  EXPECT_EQ(bk.object, bucket_fh->fh_hk.object);
+  EXPECT_EQ(bk.bucket, bfs->root_fh->fh_hk.bucket);
+  EXPECT_EQ(bk.object, bfs->root_fh->fh_hk.object);
+  EXPECT_EQ(ok.bucket, via_root->fh_hk.bucket);
+  EXPECT_EQ(ok.object, via_root->fh_hk.object);
+  EXPECT_EQ(ok.bucket, via_bucket->fh_hk.bucket);
+  EXPECT_EQ(ok.object, via_bucket->fh_hk.object);
+
+  ASSERT_EQ(0, rgw_fh_rele(bfs, via_bucket, RGW_FH_RELE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_umount(bfs, RGW_UMOUNT_FLAG_NONE));
+  ASSERT_EQ(0, rgw_fh_rele(fs, via_root, RGW_FH_RELE_FLAG_NONE));
+  (void) s3_delete(name);
 }
 
 /* a file still open at the unmount is closed by it, and published */
