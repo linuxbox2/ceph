@@ -109,6 +109,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   FIRST_WRITE_RECORDS_FLAGS,           // the gateway:  a bound writer's first write's fsio_construct
   HEAD_KEEPS_EXPIRED_SEQS,             // settle:  Z22, a removed head's kept last sequence numbers
   WRITER_BINDING_STAYS_IN_HEADER,      // fsio_construct, fsio_leave:  a writer naming an earlier header's chunk set
+  REJOIN_KEEPS_UNLINKED,               // fsio_rejoin:  a writer of a file an NFS unlink removed
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -487,6 +488,28 @@ struct rebind_out {
 int rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   uint64_t seq, const cls_rgw_fsio_id& from, const cls_rgw_fsio_id& to,
 	   uint32_t readers, rebind_out* out = nullptr);
+
+/* §4.7 rule 6 (2026-12-05):  a write open before its first write
+ * follows the view as a new open would.  The caller's writer, bound to
+ * `cs` or where a construction moved it (S1), and `readers` of its
+ * reader counts on `rcs`, move to what a writer's join binds now:  the
+ * current shadow, else the published chunk set.  A writer on a shadow
+ * other than the current one never moves (EINVAL), nor one of a file an
+ * NFS unlink removed (§3.6);  a removed name with no session has
+ * nothing to follow (ENOENT);  unversioned only (EOPNOTSUPP) */
+struct rejoin_in {
+  cls_rgw_fsio_handle caller;
+  uint64_t seq = 0;
+  cls_rgw_fsio_id cs;
+  cls_rgw_fsio_id rcs;
+  uint32_t readers = 0;
+  expired_t expired;
+};
+struct rejoin_out : join_out {
+  std::optional<cls_rgw_fsio_id> drained;   // what the move emptied (§3.4)
+};
+int rejoin(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
+	   cls_rgw_fsio_effects& fx);
 
 enum class replace_mode { SUPERSEDE, DELETE, PUBLISH,
   REMOVE_NULL,                     // version removal of the null version (§2.5a)

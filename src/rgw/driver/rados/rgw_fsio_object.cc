@@ -2418,6 +2418,132 @@ int RadosFSIOObject::adopt_shadow(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+/* §4.7 rule 6 (2026-12-05):  what a writer's join binds now, if that is
+ * not where it is:  the current shadow, else the published content.
+ * Moved with fsio_rejoin, its reader with it;  never once it has
+ * constructed, which construct_lock orders against its first write */
+int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
+{
+  std::lock_guard cl{construct_lock};
+  if (!writing || constructed || info.versioned()) {
+    return 0;
+  }
+  {
+    cls_rgw_fsio_hdr hdr;
+    if (int r = read_header(dpp, &hdr); r == -ENOENT || r == -ENODATA) {
+      return 0;
+    } else if (r < 0) {
+      return r;
+    }
+    bool current = false;
+    if (hdr.cur_shadow) {
+      current = *hdr.cur_shadow == wcs;
+    } else {
+      for (const auto& c : hdr.chunk_sets) {
+	current |= c.id == wcs && c.state == cls_rgw_fsio_cs_state::PUBLISHED;
+      }
+    }
+    if (current && (!reading || cs == wcs)) {
+      return 0;
+    }
+  }
+  const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_join_wait");
+  const auto until = ceph::mono_clock::now() + wait;
+  auto backoff = std::chrono::milliseconds(50);
+  static constexpr int tries = 10;	// of S3 writes landing in between
+  for (int t = 0; t < tries; ) {
+    /* the content it may bind, read under the guard as a join's */
+    Source src;
+    FSIOGeometry g;
+    neorados::WriteOp op;
+    if (int s = read_source(dpp, head_oid, head_ioc, &src); s == -ENOENT) {
+      return 0;				// no head:  nothing to follow
+    } else if (s < 0) {
+      return s;
+    }
+    if (src.id_tag.length() || src.manifest.length()) {
+      if (int e = make_geometry(dpp, src.manifest, &g); e < 0) {
+	return e;
+      }
+      if (src.id_tag.length()) {
+	op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, src.id_tag);
+      }
+    }
+    cls_rgw_fsio_rejoin_op in;
+    in.caller = h;
+    in.seq = seq + 1;		// taken only if the call applies
+    in.cs = wcs;
+    in.rcs = cs;
+    in.readers = reading ? 1 : 0;
+    cls_rgw_fsio_rejoin_ret ret;
+    op.exec(neorados::cls::rgw_fsio::rejoin(in, &ret));
+    int r = exec_head(head_oid, head_ioc, std::move(op));
+    if (r == -ECANCELED) {
+      ++t;
+      continue;			// an S3 write landed:  read again
+    }
+    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+      const auto now = ceph::mono_clock::now();
+      if (now >= until) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_rejoin on {} waited {}s:  EAGAIN",
+		      head_oid, wait.count());
+	return -EAGAIN;
+      }
+      phase_busy(std::min<ceph::timespan>(backoff, until - now));
+      std::this_thread::sleep_for(std::min<ceph::timespan>(backoff, until - now));
+      backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
+      continue;
+    }
+    if (r == -ENOENT) {
+      return 0;			// a removed name:  it keeps what it joined
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_rejoin of {} on {} by {}.{}:  {}",
+		    wcs.to_str(), head_oid, h.incarnation, h.handle,
+		    cpp_strerror(-r));
+      return r;
+    }
+    seq = in.seq;
+    if (reading) {
+      cs = ret.bound;
+    }
+    if (static_cast<cls_rgw_fsio_cs_state>(ret.state) ==
+	cls_rgw_fsio_cs_state::READY) {
+      /* the current session:  joined as a join of it is, not written */
+      if (int a = adopt_shadow(dpp, ret.bound); a < 0) {
+	return a;
+      }
+      {
+	std::lock_guard l{state_lock};
+	wsize = ret.size_hint;
+	wmtime_hint = ret.mtime_hint;
+	known.clear();
+	if (ret.last_run) {
+	  know(*ret.last_run);
+	}
+	trunc_epoch = ret.trunc_epoch;
+	others = ret.others;
+      }
+      first_written = false;
+      reader_on_shadow = reading;
+    } else {
+      wcs = ret.bound;
+      rgeo = g;
+      rmtime = src.mtime;
+      seg_oid = src.oid;
+      seg_tag = src.tail_tag;
+      seg_moved.reset();
+      reader_on_shadow = false;
+      binding = Binding::PUBLISHED;
+    }
+    ldpp_dout_fmt(dpp, 10, "FSIO:  {} rejoined {}", head_oid,
+		  ret.bound.to_str());
+    return ret.drained ? drain(dpp, *ret.drained) : 0;
+  }
+  return -EAGAIN;
+}
+
 /* W12:  a read open after the handle's first */
 int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
 {
@@ -2432,10 +2558,16 @@ int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
 	return 0;		// C8 (b):  its reads are the kept shadow's
       }
     }
+    if (before_first_write()) {
+      /* rule 6:  the writer to the view first, as a new open would */
+      if (int r = rejoin(dpp); r < 0) {
+	return r;
+      }
+    }
     if (writing && !constructed) {
-      /* a writer not yet constructed reads the content it joined (§4.1):
-       * its reader joins, then binds there too (round 26), and the
-       * writer's view stays */
+      /* a writer not yet constructed reads the content it joined (§4.1),
+       * the view once it has rejoined:  its reader joins, then binds
+       * there too (round 26), and the writer's view stays */
       const auto geo = rgeo;
       const auto mt = rmtime;
       const auto so = seg_oid;
@@ -2481,6 +2613,12 @@ int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
     return follow_own_shadow(dpp);
   }
   if (writing) {
+    if (before_first_write()) {
+      /* rule 6:  a writer before its first write follows the view */
+      if (int r = rejoin(dpp); r < 0) {
+	return r;
+      }
+    }
     return follow_own_shadow(dpp);
   }
   /* no writer here:  bound to the published content still? */

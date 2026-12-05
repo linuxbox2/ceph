@@ -283,7 +283,8 @@ enum Step : uint8_t { NONE, CONSTRUCT, PUBLISH_WRITE, PUBLISH_GC, DRAIN_SEND,
 /* a handle's latest sequenced call, as sent (§3, Z22):  resent with the
  * same sequence number, it models a reply lost past the PG log's dup
  * window and the op run again */
-enum class Counted : uint8_t { JOIN, LEAVE, REBIND, TRUNCATE, CONSTRUCT };
+enum class Counted : uint8_t { JOIN, LEAVE, REBIND, TRUNCATE, CONSTRUCT,
+  REJOIN };
 struct Resend {
   Counted kind = Counted::JOIN;
   uint64_t seq = 0;
@@ -295,11 +296,13 @@ struct Resend {
   uint64_t size = 0;             // truncate
   std::optional<fsio::publish_intent> intent;   // leave
   bool kept = false;             // leave:  a closed writer's kept count
+  uint32_t readers = 0;          // rejoin:  its readers on `to`
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode((uint8_t)kind, bl); encode(writer, bl);   // seq:  the handle's
     encode(nonce, bl); encode(expired, bl); encode(instance, bl);
     encode(cs, bl); encode(to, bl); encode(size, bl); encode(kept, bl);
+    encode(readers, bl);
     encode(intent.has_value(), bl);
     if (intent) {
       encode(intent->instance, bl); encode(intent->token, bl);
@@ -345,6 +348,7 @@ struct Gw {
   uint8_t did_lose_join = 0;
   fid_t lost_to;                 // a lost fsio_rebind's target
   uint8_t did_lose_rebind = 0, did_lose_trunc = 0;
+  uint8_t did_rejoin = 0;        // §4.7 rule 6:  its unwritten writer moved
   /* versioned */
   std::string pending;           // the instance an open in progress read
   bool pending_writer = false;
@@ -395,6 +399,7 @@ struct Gw {
     encode(resent, bl);            // seq:  equal to its records' last_seq
     encode(pre_unlink, bl);
     encode(owe_drains, bl); encode(owe_reread, bl);
+    encode(did_rejoin, bl);
     encode(resend.has_value(), bl);
     if (resend) {
       resend->encode(bl);
@@ -732,6 +737,31 @@ int m_rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   if (pout) {
     *pout = out;
+  }
+  return r;
+}
+
+int m_rejoin(cls_rgw_fsio_head& h, const fsio::rejoin_in& in,
+	     fsio::rejoin_out& out, cls_rgw_fsio_effects& fx)
+{
+  cls_rgw_fsio_rejoin_op op;
+  op.caller = in.caller;
+  op.seq = in.seq;
+  op.cs = in.cs;
+  op.rcs = in.rcs;
+  op.readers = in.readers;
+  op.expired = in.expired;
+  ceph::buffer::list reply;
+  const int r = on_cluster_head("fsio_rejoin", cls::rgw::method::fsio_rejoin, h, fx, op, [&] {
+      return fsio::rejoin(h, in, out, fx);
+    }, &reply);
+  if (cl.on && r == 0 && reply.length()) {
+    if (auto ret = dec<cls_rgw_fsio_rejoin_ret>("fsio_rejoin", reply);
+	ret && (ret->already_applied != out.already_applied ||
+		ret->bound != out.bound || ret->drained != out.drained ||
+		ret->state != static_cast<uint8_t>(out.state))) {
+      cl.reply_mismatch("fsio_rejoin", "differs from the core's rejoin_out");
+    }
   }
   return r;
 }
@@ -1252,6 +1282,27 @@ int counted_rebind(cls_rgw_fsio_head& h, Gw& g, const fid_t& from,
     Resend rs{Counted::REBIND, seq};
     rs.cs = from;
     rs.to = to;
+    g.resend = rs;
+  }
+  return r;
+}
+
+/* §4.7 rule 6:  sequenced, as fsio_rebind */
+int counted_rejoin(cls_rgw_fsio_head& h, Gw& g, fsio::rejoin_in& in,
+		   fsio::rejoin_out& out, cls_rgw_fsio_effects& fx)
+{
+  in.seq = g.seq + 1;
+  int r = m_rejoin(h, in, out, fx);
+  g.resend.reset();
+  if (r == 0) {
+    g.seq = in.seq;
+  }
+  if (r == 0 && g.resent < cfg.resends) {
+    Resend rs{Counted::REJOIN, in.seq};
+    rs.cs = in.cs;
+    rs.to = in.rcs;
+    rs.readers = in.readers;
+    rs.expired = in.expired;
     g.resend = rs;
   }
   return r;
@@ -2088,6 +2139,97 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	  w.base[s] = base;
 	  g.step = CONSTRUCT;
 	  g.step_cs = out.bound;
+	}
+	return std::nullopt;
+      }});
+}
+
+const cls_rgw_fsio_chunk_set* live_view(const cls_rgw_fsio_head& h);
+
+/* §4.7 rule 6 (2026-12-05):  a write open before its first write follows
+ * the view at its next READ, as a new open would -- the current shadow,
+ * else the published content -- its gateway's readers of what it joined
+ * with it (one slot, D4):  fsio_rejoin.  Unversioned;  once per gateway */
+void rejoin_action(const World& w0, size_t gi, size_t oi,
+		   std::vector<Action>& acts)
+{
+  const auto& g = w0.gws[gi];
+  const auto& o = g.opens[oi];
+  if (!o.writer || o.first || g.did_rejoin || g.did_io ||
+      writes_shadow(w0, o) || !w0.head.hdr || w0.head.olh ||
+      !is_null_inst(o.instance)) {
+    return;
+  }
+  /* offered only when the view is not what it joined */
+  const auto& hdr = *w0.head.hdr;
+  bool current = false;
+  if (hdr.cur_shadow) {
+    current = *hdr.cur_shadow == o.cs;
+  } else if (const auto* e = hdr.find(o.cs)) {
+    current = e->state == state::PUBLISHED && o.storage == w0.head_tok();
+  }
+  if (current) {
+    return;
+  }
+  acts.push_back({fmt::format("gw{} rejoin", glabel(g)),
+      [gi, oi](World& w) -> std::optional<std::string> {
+	auto& g = w.gws[gi];
+	g.did_rejoin = 1;
+	auto& o = g.opens[oi];
+	uint32_t readers = 0;
+	for (const auto& r : g.opens) {
+	  readers += !r.writer && r.cs == o.cs;
+	}
+	fsio::rejoin_in in{hd(g), 0, o.cs, o.cs, readers, w.dead_for(g)};
+	fsio::rejoin_out out;
+	cls_rgw_fsio_effects fx;
+	const auto save = w.head;
+	const int r = counted_rejoin(w.head, g, in, out, fx);
+	if (r < 0) {
+	  w.head = save;
+	  /* nothing to follow only where nothing is the view */
+	  if (r == -ENOENT && (w.head_real() || live_view(w.head))) {
+	    return fmt::format("gw{}'s rejoin returned ENOENT while the name "
+			       "has a view", glabel(g));
+	  }
+	  if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	    g.did_rejoin = 0;		// the gateway waits and tries again
+	  }
+	  return std::nullopt;		// EINVAL, ENOENT:  it stays
+	}
+	apply_remove_head(w, fx);
+	const auto& h = *w.head.hdr;
+	const auto* e = h.find(out.bound);
+	if (h.cur_shadow ? out.bound != *h.cur_shadow
+			 : (!e || e->state != state::PUBLISHED)) {
+	  return fmt::format("gw{} rejoined {}, not the view a new open joins",
+			     glabel(g), sname(out.bound));
+	}
+	/* §3.6:  a writer from before an NFS unlink never becomes the name's */
+	if (g.pre_unlink) {
+	  return fmt::format("gw{}'s writer from before an NFS unlink rejoined "
+			     "the name's view {}", glabel(g), sname(out.bound));
+	}
+	if (out.bound != o.cs) {
+	  attr_join(w, g, out.bound);
+	}
+	const bool shadow = on_shadow(w, out.bound);
+	const auto storage = shadow ? sname(out.bound) : w.head_tok();
+	for (auto& rd : g.opens) {
+	  if (!rd.writer && rd.cs == o.cs) {
+	    rd.cs = out.bound;
+	    rd.storage = storage;
+	  }
+	}
+	o.cs = out.bound;
+	o.storage = storage;
+	if (cfg.sizes) {
+	  g.hwm = out.size_hint;
+	  g.hwm_epoch = out.trunc_epoch;
+	}
+	if (out.drained) {
+	  g.step = DRAIN_SEND;		// §3.4:  the caller's to send
+	  g.step_cs = *out.drained;
 	}
 	return std::nullopt;
       }});
@@ -3006,6 +3148,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   for (size_t oi = 0; oi < g.opens.size(); ++oi) {
     const auto& o = g.opens[oi];
     construct_action(w0, gi, oi, acts);
+    rejoin_action(w0, gi, oi, acts);
     /* FSIO_MODEL_ATTRS:  the write by a caller without privilege, too */
     for (int up = 0; o.writer && !g.did_io && writes_shadow(w0, o) &&
 	   up < (cfg.attrs ? 2 : 1); ++up) {
@@ -5640,7 +5783,8 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     return;
   }
   static const char* names[] = {"fsio_join", "fsio_leave", "fsio_rebind",
-				"fsio_truncate", "fsio_construct"};
+				"fsio_truncate", "fsio_construct",
+				"fsio_rejoin"};
   acts.push_back({fmt::format("gw{} resend {}", glabel(g),
 			      names[(int)g.resend->kind]),
       [gi](World& w) -> std::optional<std::string> {
@@ -5688,6 +5832,19 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  ret = m_construct(w.head, in, out, fx);
 	  if (ret == 0) {
 	    apply_clones(w, fx, tok);
+	  }
+	  break;
+	}
+	case Counted::REJOIN: {
+	  fsio::rejoin_in in{hd(g), r.seq, r.cs, r.to, r.readers, r.expired};
+	  fsio::rejoin_out out;
+	  ret = m_rejoin(w.head, in, out, fx);
+	  if (ret == 0 && !out.already_applied) {
+	    return fmt::format("gw{}'s resent fsio_rejoin applied again",
+			       glabel(g));
+	  }
+	  if (ret == 0) {
+	    apply_remove_head(w, fx);
 	  }
 	  break;
 	}
@@ -6880,6 +7037,7 @@ TEST(FSIOModel, Explore)
       {"LEAVE_KEEPS_CLOSING_WRITER",
        cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER},
       {"REBIND_TO_OWN_BINDING", cls_rgw_fsio_check::REBIND_TO_OWN_BINDING},
+      {"REJOIN_KEEPS_UNLINKED", cls_rgw_fsio_check::REJOIN_KEEPS_UNLINKED},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},

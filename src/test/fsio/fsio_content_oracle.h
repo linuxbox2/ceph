@@ -21,9 +21,11 @@
  * publish still lands, last writer wins (§1).
  *
  * The generations rules (2026-12-03):  a writer's shadow is built at its
- * first write (§4.1);  until then it reads what a reader would, and at its
- * build it joins the current session or builds from the content then
- * current, a writer that had not written moving to it (D1, D4);  after a
+ * first write (§4.1);  until then it reads what a reader would, its handle
+ * following the view with its readers at a GETATTR's re-read or a new
+ * read open (rule 6, 2026-12-05), and at its build it joins the current
+ * session or builds from the content then current, a writer that had not
+ * written moving to it (D1, D4);  after a
  * removal with no session it builds from what it read, and its session
  * becomes the name's view (D6).  A session with data written is NFS's one
  * mutable view:  an S3 write or DELETE does not end it, the name exists
@@ -80,9 +82,9 @@ struct S3Delete {};
 /* a copy onto itself:  the content kept, the generation ended (§3.6) */
 struct S3CopySelf {};
 /* a GETATTR that re-read the head (§4.7 rule 7):  on a gateway that does
- * not write, its readers follow another gateway's live session with data
- * written, else move to the published content;  after a removal they
- * keep theirs.  (The gateway does this at its next READ;  the checker
+ * not write, or whose writer has not written (rule 6), its opens follow
+ * another gateway's live session with data written, else move to the
+ * published content;  after a removal they keep theirs.  (The gateway does this at its next READ;  the checker
  * reads after its GETATTRs.) */
 struct Getattr { HandleId handle; };
 

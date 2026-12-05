@@ -1219,6 +1219,11 @@ public:
 	    const int r = rgw_getattr(L.mounts[m].fs, slot.fh, &sb,
 				      RGW_GETATTR_FLAG_NONE);
 	    const std::string who = fmt::format("{} key {}", mount_name(m), k);
+	    /* the head re-read (bound 0) marks the view;  a write open that
+	     * has not written follows it at this GETATTR (§4.7 rule 6), the
+	     * reads below revalidate (rule 7);  a GETATTR without a writer
+	     * reports the head either way */
+	    co::apply(st[k], co::Getattr{GW});
 	    check_size(who, co::getattr(st[k], GW), r, sb);
 	    const ao::Attrs want = want_attrs(k);
 	    check_identity(who, want.identity, sb);
@@ -1226,9 +1231,6 @@ public:
 	      check_xattrs(who, L.mounts[m].fs, slot.fh, want);
 	    }
 	    check_times(who, k, sb);
-	    /* the head re-read (bound 0) marks the view;  the reads below
-	     * revalidate (§4.7 rule 7) */
-	    co::apply(st[k], co::Getattr{GW});
 	  }
 	  for (auto& [o, op] : slot.opens) {
 	    std::string buf(READ_MAX, '\0');
@@ -1267,6 +1269,7 @@ public:
 	  struct stat sb{};
 	  r = rgw_getattr(obs.fs, fh, &sb, RGW_GETATTR_FLAG_NONE);
 	  const std::string who = fmt::format("OBS key {}", k);
+	  co::apply(st[k], co::Getattr{GW});	// as observe()'s:  rule 6
 	  try {
 	    check_size(who, co::getattr(st[k], GW), r, sb);
 	    const ao::Attrs want = want_attrs(k);
@@ -1278,7 +1281,6 @@ public:
 	    throw;
 	  }
 	  rgw_fh_rele(obs.fs, fh, RGW_FH_RELE_FLAG_NONE);
-	  co::apply(st[k], co::Getattr{GW});
 	}
 	std::string got;
 	const int g = L.s3_get(names[k], &got);

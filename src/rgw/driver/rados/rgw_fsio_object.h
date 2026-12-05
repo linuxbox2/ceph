@@ -108,6 +108,10 @@ public:
 		   const rgw_owner* writer,
 		   const Object::FSIOCreateSpec* spec) override;
   int revalidate(const DoutPrefixProvider* dpp, uint32_t flags) override;
+  /* §4.7 rule 6:  a writer before its first write, unversioned */
+  bool before_first_write() const override {
+    return writing && !constructed && !info.versioned();
+  }
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
    * completes;  until it lands the freeze is released and -ENOTSUP */
@@ -307,6 +311,10 @@ private:
    * another writer of its generation built:  that shadow adopted as its
    * own, its layout from the attribute clone */
   int adopt_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id);
+  /* §4.7 rule 6 (2026-12-05):  a write open before its first write
+   * follows the view as a new open would, its reader with it
+   * (fsio_rejoin);  the caller holds the quiesce */
+  int rejoin(const DoutPrefixProvider* dpp);
   /* every chunk of g's source but skip_oid, its head's, cloned to
    * f(anchor, id);  n, the source's chunk count */
   int clone_chunks(const DoutPrefixProvider* dpp, const FSIOGeometry& g,

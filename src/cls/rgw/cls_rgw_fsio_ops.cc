@@ -768,6 +768,40 @@ int rgw_fsio_rebind(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+int rgw_fsio_rejoin(cls_method_context_t hctx, ceph::buffer::list* in,
+		    ceph::buffer::list* out)
+{
+  cls_rgw_fsio_rejoin_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_rejoin_ret ret;
+  int r = on_head(hctx, {}, [&](auto& h, auto& fx) {
+    fsio::rejoin_in rin{op.caller, op.seq, op.cs, op.rcs, op.readers,
+			op.expired};
+    fsio::rejoin_out rout;
+    int r = fsio::rejoin(h, rin, rout, fx);
+    ret.bound = rout.bound;
+    ret.already_applied = rout.already_applied;
+    ret.state = static_cast<uint8_t>(rout.state);
+    ret.others = rout.others;
+    ret.trunc_epoch = rout.trunc_epoch;
+    ret.size_hint = rout.size_hint;
+    ret.mtime_hint = rout.mtime_hint;
+    ret.last_run = rout.last_run;
+    ret.drained = rout.drained;
+    return r;
+  });
+  if (r < 0) {
+    return r;
+  }
+  encode(ret, *out);
+  return 0;
+}
+
 int rgw_fsio_publish_release(cls_method_context_t hctx, ceph::buffer::list* in,
 			 ceph::buffer::list* out)
 {
@@ -1353,7 +1387,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[25];
+  static cls_method_handle_t h[26];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1381,4 +1415,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_construct, rgw_fsio_construct, &h[22]);
   cls.register_cxx_method(fsio_setattrs, rgw_fsio_setattrs, &h[23]);
   cls.register_cxx_method(fsio_stat, rgw_fsio_stat, &h[24]);
+  cls.register_cxx_method(fsio_rejoin, rgw_fsio_rejoin, &h[25]);
 }

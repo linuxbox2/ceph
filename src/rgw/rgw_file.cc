@@ -1246,6 +1246,25 @@ namespace rgw {
       if (! (live && (writes || missing))) {
 	return rgw_fh->stat(st, RGWFileHandle::FLAG_STAT_HEAD);
       }
+      /* §4.7 rule 6 (2026-12-05):  a write open before its first write
+       * follows the view once the gateway learns it moved -- here, so
+       * the size reported is what the next READ returns.  Best effort:  a
+       * failure reports what is bound */
+      if (writes && live->before_first_write()) {
+	bool due;
+	{
+	  lock_guard guard(rgw_fh->mtx);
+	  due = f->view_changed;
+	  f->view_changed = false;
+	}
+	if (due) {
+	  const DoutPrefix dp(cct, dout_subsys, "rgw getattr: ");
+	  if (int r = live->revalidate(&dp, 0); r < 0) {
+	    ldpp_dout_fmt(&dp, 1, "{}:  revalidate at a GETATTR:  {}",
+			  rgw_fh->object_name(), r);
+	  }
+	}
+      }
     }
     /* if rgw_fh is a directory, mtime will be advanced */
     return rgw_fh->stat(st);
@@ -3600,10 +3619,15 @@ namespace rgw {
         }
         if (open->held && f->held) {
           held = f->held->binding;
-        } else if (f->view_changed && f->fsio_hdl && (f->write_opens == 0)) {
+        } else if (f->view_changed && f->fsio_hdl &&
+                   ((f->write_opens == 0) ||
+                    f->fsio_hdl->before_first_write())) {
           /* §4.7 rule 7:  a head read showed the published content
            * replaced, or another gateway's live session:  rebind or follow
-           * before reading.  Best effort:  a failure reads what is bound */
+           * before reading.  A writing handle's readers follow its writer
+           * (rules 2, 6), which moves only before its first write;  the
+           * flag stays for the last write's close.  Best effort:  a
+           * failure reads what is bound */
           f->view_changed = false;
           CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
           const DoutPrefix dp(cct, dout_subsys, "rgw readv: ");

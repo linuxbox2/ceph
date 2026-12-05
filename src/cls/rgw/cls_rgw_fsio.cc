@@ -548,6 +548,8 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		const cls_rgw_fsio_id& from, const cls_rgw_fsio_id& to,
 		uint32_t readers, rebind_out& out);
+int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
+		cls_rgw_fsio_effects& fx);
 
 } // anonymous namespace
 
@@ -623,6 +625,20 @@ int rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     *out = o;
   }
   return 0;
+}
+
+int rejoin(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
+	   cls_rgw_fsio_effects& fx)
+{
+  if (already_applied(h, in.caller, in.seq)) {
+    out.already_applied = true;
+    return 0;
+  }
+  int r = rejoin_once(h, in, out, fx);
+  if (r == 0) {
+    applied(h, in.caller, in.seq);
+  }
+  return r;
 }
 
 namespace {
@@ -1755,6 +1771,75 @@ int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (!drained.empty()) {
     out.drained = drained.front();
   }
+  return 0;
+}
+
+int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
+		cls_rgw_fsio_effects& fx)
+{
+  if (!h.hdr) {
+    return -EINVAL;
+  }
+  auto& hdr = *h.hdr;
+  if (h.olh || !hdr.cur_instance.empty()) {
+    return -EOPNOTSUPP;			// versioned:  to follow
+  }
+  auto* o = h.find(in.caller);
+  if (!o) {
+    return -EINVAL;
+  }
+  const auto from = writer_binding(h, in.caller, in.cs);
+  const auto fi = o->chunk_sets.find(from);
+  const auto* e = hdr.find(from);
+  if (fi == o->chunk_sets.end() || fi->second.writers == 0 || !e) {
+    return -EINVAL;
+  }
+  /* §3.6:  a writer of the file an NFS unlink removed builds that file's
+   * session, never the name's view, whatever made the name since */
+  if (e->unlinked && !FSIO_SKIP_CHECK(REJOIN_KEEPS_UNLINKED)) {
+    return -EINVAL;
+  }
+  /* rule 6:  a writer that has written never moves;  one moved into the
+   * current shadow by another's construction (S1) is where a join binds */
+  if (e->is_shadow() && !(hdr.cur_shadow && *hdr.cur_shadow == from)) {
+    return -EINVAL;
+  }
+  if (in.readers && (!o->chunk_sets.count(in.rcs) ||
+		     o->chunk_sets.at(in.rcs).readers <
+		       in.readers + held_count(*o, in.rcs))) {
+    return -EINVAL;
+  }
+  /* a name being created with no session:  a writer's join would build a
+   * creation, which a write open made before it is not */
+  if (hdr.created && !current_shadow(hdr)) {
+    return -ENOENT;
+  }
+  const auto before = fi->second;
+  join_in jin{in.caller, 0, true, 0, 0, in.expired, {},
+	      before.writer_identity};
+  if (int r = join_once(h, jin, out, fx); r < 0) {
+    return r;
+  }
+  const auto to = out.bound;
+  o = h.find(in.caller);
+  auto& fc = o->chunk_sets[from];
+  --fc.writers;
+  if (to == from) {
+    /* no move:  the join it made is the one it had */
+    fc.joined_seq = before.joined_seq;
+  }
+  if (in.readers && in.rcs != to) {
+    o->chunk_sets[in.rcs].readers -= in.readers;
+    o->chunk_sets[to].readers += in.readers;
+  }
+  drop_moved(*o);			// its gateway reads where it moved
+  /* §3.4:  what empties is handled as fsio_leave handles it */
+  std::vector<cls_rgw_fsio_id> drained;
+  settle(h, drained, fx, in.caller);
+  if (!drained.empty()) {
+    out.drained = drained.front();
+  }
+  out.others = others_bound(h, in.caller, to);
   return 0;
 }
 

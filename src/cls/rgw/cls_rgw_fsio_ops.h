@@ -758,6 +758,84 @@ struct cls_rgw_fsio_rebind_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_rebind_ret)
 
+/* fsio_rejoin (§4.7 rule 6):  a write open before its first write, and
+ * its readers, to what a writer's join binds now */
+struct cls_rgw_fsio_rejoin_op {
+  cls_rgw_fsio_handle caller;
+  uint64_t seq = 0;
+  cls_rgw_fsio_id cs;            // the chunk set its writer open is bound to
+  cls_rgw_fsio_id rcs;           // its readers'
+  uint32_t readers = 0;
+  std::set<uint64_t> expired;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(caller, bl);
+    encode(seq, bl);
+    encode(cs, bl);
+    encode(rcs, bl);
+    encode(readers, bl);
+    encode(expired, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(caller, bl);
+    decode(seq, bl);
+    decode(cs, bl);
+    decode(rcs, bl);
+    decode(readers, bl);
+    decode(expired, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_rejoin_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_rejoin_op)
+
+/* fsio_rejoin's reply:  as a join's, and what the move emptied */
+struct cls_rgw_fsio_rejoin_ret {
+  cls_rgw_fsio_id bound;
+  bool already_applied = false;
+  uint8_t state = 0;             // cls_rgw_fsio_cs_state:  the bound chunk set's
+  bool others = false;           // another handle bound here (Z4)
+  uint64_t trunc_epoch = 0;      // a shadow's:  its record's
+  uint64_t size_hint = 0;
+  ceph::real_time mtime_hint;
+  std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
+  std::optional<cls_rgw_fsio_id> drained;     // a chunk set it emptied (§3.4)
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(bound, bl);
+    encode(already_applied, bl);
+    encode(state, bl);
+    encode(others, bl);
+    encode(trunc_epoch, bl);
+    encode(size_hint, bl);
+    encode(mtime_hint, bl);
+    encode(last_run, bl);
+    encode(drained, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(bound, bl);
+    decode(already_applied, bl);
+    decode(state, bl);
+    decode(others, bl);
+    decode(trunc_epoch, bl);
+    decode(size_hint, bl);
+    decode(mtime_hint, bl);
+    decode(last_run, bl);
+    decode(drained, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_rejoin_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_rejoin_ret)
+
 /* fsio_publish_release, fsio_forget:  a handle and a chunk set */
 struct cls_rgw_fsio_cs_op {
   cls_rgw_fsio_handle caller;
@@ -1236,6 +1314,7 @@ constexpr auto fsio_hint = ClsMethod<RdWrTag, ClassId>("fsio_hint");
 constexpr auto fsio_truncate = ClsMethod<RdWrTag, ClassId>("fsio_truncate");
 constexpr auto fsio_leave = ClsMethod<RdWrTag, ClassId>("fsio_leave");
 constexpr auto fsio_rebind = ClsMethod<RdWrTag, ClassId>("fsio_rebind");
+constexpr auto fsio_rejoin = ClsMethod<RdWrTag, ClassId>("fsio_rejoin");
 constexpr auto fsio_publish_release =
   ClsMethod<RdWrTag, ClassId>("fsio_publish_release");
 constexpr auto fsio_fenced_finalize =

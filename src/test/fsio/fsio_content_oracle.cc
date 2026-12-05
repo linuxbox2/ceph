@@ -112,6 +112,35 @@ bool has_writer(const Handle& hd)
 		     [](const auto& kv) { return kv.second.writer; });
 }
 
+/* §4.7 rules 6, 7 (2026-12-05):  a handle that does not write, or whose
+ * writer has not written, follows the view:  a session with data written
+ * (reported, at a GETATTR's head re-read), else the published content;
+ * after a removal it keeps its content, until the name is re-created or
+ * such a session is the view.  Every open of the handle moves, its one
+ * binding */
+void follow_view(State& s, HandleId h, bool reported)
+{
+  auto& hd = s.handles[h];
+  if (hd.removed && !s.object && !live(s)) {
+    return;
+  }
+  hd.removed = false;
+  const bool session = s.cur && s.shadows.at(*s.cur).written &&
+    (!reported || s.shadows.at(*s.cur).reported_any);
+  for (auto& [o, r] : hd.opens) {
+    if (session) {
+      if (!r.shadow || *r.shadow != *s.cur) {
+	r.snapshot.reset();
+	r.shadow = *s.cur;
+	bind(s, h, *s.cur);
+      }
+    } else if (s.object) {
+      r.shadow.reset();
+      r.snapshot = *s.object;
+    }
+  }
+}
+
 /* what a write open that has not written reads:  its handle's content,
  * after a removal what it opened (D6 builds from it) */
 std::optional<std::string> what_read(const Handle& hd)
@@ -273,7 +302,12 @@ bool apply_open(State& s, const Open& e)
 			  [](const auto& kv) { return kv.second.writer; });
 	     w != hd.opens.end()) {
     /* W12:  a handle with a writer keeps its one binding:  a new open
-     * shares a write open's that has not written (§4.1) */
+     * shares a write open's that has not written (§4.1);  a read open
+     * first moves it to the view, as a new open would (rule 6,
+     * 2026-12-05) */
+    if (!e.writer) {
+      follow_view(s, e.handle, false);
+    }
     r.snapshot = w->second.snapshot;
     r.shadow = w->second.shadow;
   } else if (s.cur && (!s.object || live(s))) {
@@ -360,42 +394,15 @@ bool apply_truncate(State& s, const Truncate& e)
 bool apply_getattr(State& s, const Getattr& e)
 {
   auto it = s.handles.find(e.handle);
-  /* rule 7:  on a gateway that does not write;  a write open writes,
-   * written or not (rule 13) */
-  if (it == s.handles.end() || it->second.writing ||
-      has_writer(it->second)) {
+  /* rule 7:  on a gateway that does not write, or whose writer has not
+   * written (rule 6, 2026-12-05);  a write open that has written never
+   * moves.  After a removal the readers keep their content until the
+   * name is re-created or a session with data written is the view, which
+   * the gateway learns here (rule 8, D2) */
+  if (it == s.handles.end() || it->second.writing) {
     return true;
   }
-  auto& hd = it->second;
-  /* §4.7 rule 8, D2:  after a removal the readers keep their content
-   * until the name is re-created or a session with data written is the
-   * view, which the gateway learns here */
-  if (hd.removed && !s.object && !fsio::oracle::content::live(s)) {
-    return true;
-  }
-  hd.removed = false;
-  const Shadow* live = nullptr;
-  if (s.cur) {
-    const auto& sh = s.shadows.at(*s.cur);
-    if (sh.written && sh.reported_any) {
-      live = &sh;
-    }
-  }
-  for (auto& [o, r] : hd.opens) {
-    if (r.writer) {
-      continue;
-    }
-    if (live) {
-      if (!r.shadow || *r.shadow != *s.cur) {
-	r.snapshot.reset();
-	r.shadow = *s.cur;
-	bind(s, e.handle, *s.cur);
-      }
-    } else if (s.object) {
-      r.shadow.reset();
-      r.snapshot = *s.object;
-    }
-  }
+  follow_view(s, e.handle, true);
   return true;
 }
 

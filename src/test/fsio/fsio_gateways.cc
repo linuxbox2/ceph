@@ -125,26 +125,30 @@ struct Child {
     if (cmd == "upcalls") {
       return std::to_string(up.count(name == "." ? bfh : fhs.at(name)));
     }
-    if (cmd == "open") {
+    /* "open" a read open, "openw" a write open (its fd "w:name") */
+    if (cmd == "open" || cmd == "openw") {
+      const bool w = cmd == "openw";
       rgw_open_fd fd = nullptr;
-      int r = rgw_open2(fs, fhs.at(name), &fd, nullptr, O_RDONLY,
+      int r = rgw_open2(fs, fhs.at(name), &fd, nullptr, w ? O_RDWR : O_RDONLY,
 			RGW_OPEN_FLAG_NONE);
       if (r == 0) {
-	fds[name] = fd;
+	fds[w ? "w:" + name : name] = fd;
       }
       return std::to_string(r);
     }
-    if (cmd == "read") {
+    if (cmd == "read" || cmd == "readw") {
       char buf[64]{};
       struct iovec iov{buf, sizeof(buf)};
       uint64_t n = 0;
-      int r = rgw_readv(fds.at(name), &iov, 1, 0, &n, RGW_READ_FLAG_NONE);
+      int r = rgw_readv(fds.at(cmd == "readw" ? "w:" + name : name), &iov, 1,
+			0, &n, RGW_READ_FLAG_NONE);
       return fmt::format("{} {}", r, std::string(buf, n));
     }
-    if (cmd == "close") {
-      int r = rgw_close2(fds.at(name), RGW_CLOSE_FLAG_NONE);
-      rgw_release2(fds.at(name), RGW_RELEASE_FLAG_NONE);
-      fds.erase(name);
+    if (cmd == "close" || cmd == "closew") {
+      const auto k = cmd == "closew" ? "w:" + name : name;
+      int r = rgw_close2(fds.at(k), RGW_CLOSE_FLAG_NONE);
+      rgw_release2(fds.at(k), RGW_RELEASE_FLAG_NONE);
+      fds.erase(k);
       return std::to_string(r);
     }
     return "?";
@@ -297,6 +301,35 @@ TEST(FSIOGateways, CreateChangesTheOthersDirectory)
     return std::stoi(ask("upcalls .")) > before;
   }));
   (void) rgw_unlink(fs, bfh, "gw-create", RGW_UNLINK_FLAG_NONE);
+}
+
+/* §4.7 rule 6 (2026-12-05):  the other gateway's write open that has not
+ * written, and its reader, follow this gateway's session once it has data
+ * written, at their next READ after the invalidation;  their later reads
+ * are the session's */
+TEST(FSIOGateways, UnwrittenWriterFollowsTheOthersSession)
+{
+  auto* fh = write_file("gw-rejoin", "one");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup gw-rejoin"));
+  ASSERT_EQ("0", ask("openw gw-rejoin"));
+  ASSERT_EQ("0", ask("open gw-rejoin"));
+  ASSERT_EQ("0 one", ask("readw gw-rejoin"));
+  ASSERT_EQ("0 one", ask("read gw-rejoin"));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  std::string two{"TWO"};
+  struct iovec iov{two.data(), two.size()};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  EXPECT_TRUE(eventually([] { return ask("readw gw-rejoin") == "0 TWO"; }))
+    << "the write open reads " << ask("readw gw-rejoin");
+  EXPECT_EQ("0 TWO", ask("read gw-rejoin")) << "its reader with it";
+  EXPECT_EQ("0", ask("closew gw-rejoin"));
+  EXPECT_EQ("0", ask("close gw-rejoin"));
+  EXPECT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
 /* F12, §4.6:  a change sent while the other's watches are lost does not

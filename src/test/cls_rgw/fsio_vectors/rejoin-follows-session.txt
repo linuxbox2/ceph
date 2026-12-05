@@ -1,0 +1,14 @@
+# §4.7 rule 6 (2026-12-05):  a write open before its first write, and its
+# gateway's reader, follow another gateway's session once it has data
+# written (fsio_rejoin;  the writer moved there by the other's build, S1);
+# searched on from there.  Expected clean.
+# replay: search
+# env: FSIO_MODEL_ROLES=fw FSIO_MODEL_S3_OPS=1 FSIO_MODEL_RESENDS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+s3 put
+gw1 open-write
+gw1 open-read
+gw2 open-write
+gw2 construct C1
+gw2 ready S1.13
+gw2 write S1.13
+gw1 rejoin

@@ -1,0 +1,11 @@
+# §4.7 rule 6 (2026-12-05):  a write open before its first write, and its
+# gateway's reader of what it joined, follow an S3 overwrite as a new open
+# would (fsio_rejoin);  searched on from there:  the build from the new
+# content, the publish, the reads, a resend.  Expected clean.
+# replay: search
+# env: FSIO_MODEL_ROLES=f FSIO_MODEL_S3_OPS=2 FSIO_MODEL_RESENDS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+s3 put
+gw1 open-write
+gw1 open-read
+s3 put
+gw1 rejoin

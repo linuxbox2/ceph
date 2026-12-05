@@ -4268,6 +4268,59 @@ TEST(OPEN2, CREATION_WITH_A_WRITE_STAYS_THE_VIEW_OVER_AN_S3_PUT)
   EXPECT_EQ(s3_contents("zcput"), a4) << "published over the PUT";
 }
 
+/* every GETATTR re-reads the head while it lives */
+struct AttrRevalidate {
+  AttrRevalidate() { set("0"); }
+  ~AttrRevalidate() { set("3"); }
+  static void set(const char* secs) {
+    g_conf().set_val("rgw_nfs_attr_revalidate_secs", secs);
+    g_conf().apply_changes(nullptr);
+  }
+};
+
+TEST(OPEN2, UNWRITTEN_WRITER_FOLLOWS_AN_S3_PUT)
+{
+  /* §4.7 rule 6 (2026-12-05):  a write open before its first write
+   * follows the view as a new open would:  once the gateway learns of an
+   * S3 PUT (a GETATTR's re-read of the head), the next READ of the write
+   * open and of the handle's reader returns the PUT's content;  the first
+   * write lands on what they read, and reads back (rule 2), and the close
+   * publishes it */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  AttrRevalidate every;
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("zrejoin");
+  ASSERT_EQ(s3_put("zrejoin", "AAAA"), 0);
+  ASSERT_EQ(get<0>(o2h->lookup("zrejoin")), 0);
+  auto w = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(w), 0);
+  auto r = o2h->open(O_RDONLY, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(r), 0);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "AAAA");
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "AAAA");
+
+  ASSERT_EQ(s3_put("zrejoin", "BBBBBB"), 0);
+  auto st = o2h->stat();
+  ASSERT_EQ(get<0>(st), 0);
+  EXPECT_EQ(get<1>(st).st_size, 6);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "BBBBBB")
+    << "the write open follows the PUT before its first write";
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "BBBBBB")
+    << "and its handle's reader with it";
+
+  std::string cc{"cc"};
+  ASSERT_EQ(get<0>(o2h->write(get<1>(w), cc, 0, cc.length())), 0);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "ccBBBB")
+    << "its write lands on what it read, and reads back";
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "ccBBBB");
+  ASSERT_EQ(o2h->close(get<1>(w)), 0);
+  ASSERT_EQ(o2h->close(get<1>(r)), 0);
+  EXPECT_EQ(s3_contents("zrejoin"), "ccBBBB");
+}
+
 TEST(OPEN2, SESSION_ATTRS_SURVIVE_AN_S3_DELETE)
 {
   /* §4.7 rule 15, D6 rule 11, Z3 (2026-12-04):  after an S3 DELETE a
@@ -4726,6 +4779,65 @@ struct IoPark {
     cv.notify_all();
   }
 };
+
+TEST(OPEN2, UNWRITTEN_WRITER_REJOINS_UNDER_ITS_FIRST_WRITE)
+{
+  /* §4.7 rule 6 (2026-12-05):  a first write admitted, not yet at the
+   * driver, while a GETATTR moves the write open to the PUT's content:
+   * the write lands where it moved, and every read after it returns its
+   * bytes.  After the first write the open never moves:  a later S3 PUT
+   * leaves it on its session (D6).  (The driver's own order, the rejoin
+   * against the first write's fsio_construct, is construct_lock's;  no
+   * hook parks inside it) */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  AttrRevalidate every;
+  std::unique_ptr<Open2Helper> o2h =
+      std::make_unique<Open2Helper>(fs, bucket_fh);
+  reset_object("zrejoin2");
+  ASSERT_EQ(s3_put("zrejoin2", "AAAA"), 0);
+  ASSERT_EQ(get<0>(o2h->lookup("zrejoin2")), 0);
+  auto w = o2h->open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(w), 0);
+  auto r = o2h->open(O_RDONLY, RGW_OPEN_FLAG_NONE);
+  ASSERT_EQ(get<0>(r), 0);
+  ASSERT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "AAAA");
+  ASSERT_EQ(s3_put("zrejoin2", "BBBBBB"), 0);
+
+  int wrc{-1};
+  {
+    /* EXPECTs, not ASSERTs, until the writer is released and joined */
+    IoPark park;
+    std::thread writer([&] {
+      std::string cc{"cc"};
+      wrc = get<0>(o2h->write(get<1>(w), cc, 0, cc.length()));
+    });
+    const bool parked = park.wait_parked();
+    EXPECT_TRUE(parked);
+    if (parked) {
+      auto st = o2h->stat();
+      EXPECT_EQ(get<0>(st), 0);
+      EXPECT_EQ(get<1>(st).st_size, 6) << "moved under the admitted write";
+    }
+    park.release();
+    writer.join();
+  }
+  ASSERT_EQ(wrc, 0);
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "ccBBBB")
+    << "the write landed where the open moved, and reads back";
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "ccBBBB");
+
+  ASSERT_EQ(s3_put("zrejoin2", "ZZZZZZZZ"), 0);
+  auto st = o2h->stat();
+  ASSERT_EQ(get<0>(st), 0);
+  EXPECT_EQ(get<1>(st).st_size, 6) << "written, it never moves";
+  EXPECT_EQ(get<1>(o2h->read(get<1>(w), 0, 64)), "ccBBBB");
+  EXPECT_EQ(get<1>(o2h->read(get<1>(r), 0, 64)), "ccBBBB");
+  ASSERT_EQ(o2h->close(get<1>(w)), 0);
+  ASSERT_EQ(o2h->close(get<1>(r)), 0);
+  EXPECT_EQ(s3_contents("zrejoin2"), "ccBBBB") << "published over the PUT";
+}
 
 TEST(OPEN2, GLOBAL_FINALIZE_WAITS_FOR_IO_IN_FLIGHT)
 {

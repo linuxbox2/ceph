@@ -1313,6 +1313,12 @@ class Object {
       virtual int revalidate(const DoutPrefixProvider* dpp, uint32_t flags) {
 	return 0;
       }
+      /* §4.7 rule 6 (2026-12-05):  the handle's writer has not written
+       * yet, so its view moves at the next READ as a reader's does
+       * (revalidate());  a driver whose writer never moves returns false */
+      virtual bool before_first_write() const {
+	return false;
+      }
       /* this handle's last write open returned while read opens remain:
        * the driver publishes if no writer remains, and the handle stays
        * a reader */

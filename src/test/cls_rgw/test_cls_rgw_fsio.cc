@@ -1294,6 +1294,10 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
 			       ceph::real_time(std::chrono::seconds(UINT32_MAX)),
 			       cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
   EXPECT_LE(size(c), cap);
+  cls_rgw_fsio_rejoin_ret rj{big, true, 0xff, true, UINT64_MAX, UINT64_MAX,
+			     ceph::real_time(std::chrono::seconds(UINT32_MAX)),
+			     cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
+  EXPECT_LE(size(rj), cap);
 }
 
 /* W20:  only the recorded publisher may release a publishing shadow
@@ -2472,6 +2476,150 @@ TEST(cls_rgw_fsio_rebind, to_own_unconstructed_writers_content)
   EXPECT_EQ(1u, h.find(GW1)->chunk_sets[w.bound].readers);
 }
 
+/* §4.7 rule 6 (2026-12-05):  fsio_rejoin.  An unwritten writer's join,
+ * bound to the published content with no shadow */
+cls_rgw_fsio_id unwritten_writer(cls_rgw_fsio_head& h,
+				 const cls_rgw_fsio_handle& inc)
+{
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(0, fsio::join(h, {inc, next_seq(), true, 1, 10, {}}, w, fx));
+  EXPECT_FALSE(w.construct);
+  return w.bound;
+}
+
+int rejoin(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc,
+	   const cls_rgw_fsio_id& cs, const cls_rgw_fsio_id& rcs,
+	   uint32_t readers, fsio::rejoin_out& out, uint64_t seq = 0)
+{
+  cls_rgw_fsio_effects fx;
+  return fsio::rejoin(h, {inc, seq ? seq : next_seq(), cs, rcs, readers, {}},
+		      out, fx);
+}
+
+/* a write open before its first write follows an S3 overwrite as a new
+ * open would, its reader with it;  what it left, bound by nothing,
+ * drains */
+TEST(cls_rgw_fsio_rejoin, follows_an_overwrite_with_its_reader)
+{
+  auto h = head("C0");
+  const auto c0 = unwritten_writer(h, GW1);
+  ASSERT_EQ(c0, join_reader(h, GW1));
+  ASSERT_EQ(0, supersede(h));		// an S3 PUT:  c0 retired
+  h.id_tag = "t1";
+  fsio::rejoin_out out;
+  ASSERT_EQ(0, rejoin(h, GW1, c0, c0, 1, out));
+  EXPECT_NE(c0, out.bound);
+  EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, out.state);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[out.bound].writers);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[out.bound].readers);
+  EXPECT_EQ(std::optional(c0), out.drained) << "the overwritten content";
+  /* its first write builds from what it now reads */
+  fsio::construct_out co;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), out.bound, {}}, co, fx));
+  EXPECT_TRUE(co.construct);
+}
+
+/* moved into another gateway's session by its construction (S1), the
+ * writer is where a join binds:  its reader follows it there */
+TEST(cls_rgw_fsio_rejoin, follows_another_gateways_session)
+{
+  auto h = head("C0");
+  const auto c0 = unwritten_writer(h, GW2);
+  ASSERT_EQ(c0, join_reader(h, GW2));
+  const auto s1 = construct(h, GW1);	// GW2's writer moved with it
+  ASSERT_EQ(1u, h.find(GW2)->chunk_sets[s1].writers);
+  fsio::rejoin_out out;
+  ASSERT_EQ(0, rejoin(h, GW2, c0, c0, 1, out));
+  EXPECT_EQ(s1, out.bound);
+  EXPECT_EQ(cls_rgw_fsio_cs_state::READY, out.state);
+  EXPECT_TRUE(out.others);
+  const auto& o = *h.find(GW2);
+  EXPECT_EQ(1u, o.chunk_sets.at(s1).writers);
+  EXPECT_EQ(1u, o.chunk_sets.at(s1).readers);
+  EXPECT_FALSE(o.moved_from) << "its gateway reads there now";
+  EXPECT_FALSE(o.chunk_sets.count(c0) && o.chunk_sets.at(c0).readers);
+}
+
+/* a writer that has written never moves:  on its session, a no-op;  on
+ * one no longer current (after an NFS unlink), EINVAL */
+TEST(cls_rgw_fsio_rejoin, a_written_writer_stays)
+{
+  auto h = head("C0");
+  const auto s1 = construct(h, GW1);
+  ASSERT_EQ(0, supersede(h));		// D6:  the session carries
+  h.id_tag = "t1";
+  fsio::rejoin_out out;
+  ASSERT_EQ(0, rejoin(h, GW1, s1, s1, 0, out));
+  EXPECT_EQ(s1, out.bound);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[s1].writers);
+  auto g = head("C0");
+  const auto t1 = construct(g, GW1);
+  ASSERT_EQ(0, nfs_unlink(g));
+  fsio::rejoin_out x;
+  EXPECT_EQ(-EINVAL, rejoin(g, GW1, t1, t1, 0, x));
+}
+
+/* a removed name with no session has nothing to follow:  the writer
+ * keeps what it joined (rule 8) */
+TEST(cls_rgw_fsio_rejoin, a_removed_name_keeps_it)
+{
+  auto h = head("C0");
+  const auto c0 = unwritten_writer(h, GW1);
+  ASSERT_EQ(0, remove(h));
+  fsio::rejoin_out out;
+  EXPECT_EQ(-ENOENT, rejoin(h, GW1, c0, c0, 0, out));
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[c0].writers);
+}
+
+/* versioned:  stage 3 */
+TEST(cls_rgw_fsio_rejoin, versioned_is_not_supported)
+{
+  auto h = head("C0");
+  h.olh = true;
+  const auto c0 = unwritten_writer(h, GW1);
+  fsio::rejoin_out out;
+  EXPECT_EQ(-EOPNOTSUPP, rejoin(h, GW1, c0, c0, 0, out));
+}
+
+/* Z22:  a resend applies nothing again */
+TEST(cls_rgw_fsio_rejoin, resend_is_already_applied)
+{
+  auto h = head("C0");
+  const auto c0 = unwritten_writer(h, GW1);
+  ASSERT_EQ(0, supersede(h));
+  h.id_tag = "t1";
+  const auto seq = next_seq();
+  fsio::rejoin_out out;
+  ASSERT_EQ(0, rejoin(h, GW1, c0, c0, 0, out, seq));
+  fsio::rejoin_out again;
+  ASSERT_EQ(0, rejoin(h, GW1, c0, c0, 0, again, seq));
+  EXPECT_TRUE(again.already_applied);
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[out.bound].writers);
+}
+
+/* §3.6:  a writer from before an NFS unlink never rejoins the file a
+ * create made since */
+void rejoin_keeps_unlinked()
+{
+  auto h = head("C0");
+  const auto c0 = unwritten_writer(h, GW1);
+  ASSERT_EQ(0, nfs_unlink(h));
+  fsio::join_out w;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, create_join(h, GW2, fsio::create_mode::UNCHECKED, w, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW2, w.bound, {{0, 0}}));
+  fsio::rejoin_out out;
+  EXPECT_EQ(-EINVAL, rejoin(h, GW1, c0, c0, 0, out));
+  EXPECT_EQ(1u, h.find(GW1)->chunk_sets[c0].writers);
+}
+
+TEST(cls_rgw_fsio_rejoin, keeps_an_unlinked_files_writer)
+{
+  rejoin_keeps_unlinked();
+}
+
 /* A23, §3.5, Y16, Z14:  a writer's join records its identity and the
  * order it joined in;  the freeze records the publisher's identity */
 TEST(cls_rgw_fsio_identity, join_and_freeze_record_it)
@@ -2813,6 +2961,7 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::PUBLISH_DROPS_KEPT_READERS,
      closing_writer_stays_bound_until_the_publish},
     {cls_rgw_fsio_check::REBIND_TO_OWN_BINDING, rebind_to_own_binding},
+    {cls_rgw_fsio_check::REJOIN_KEEPS_UNLINKED, rejoin_keeps_unlinked},
     {cls_rgw_fsio_check::W20_RELEASE_CHECKS_PUBLISHER,
      w20_release_requires_the_publisher},
     {cls_rgw_fsio_check::RESUME_REPLACES_CLAIM, resume_replaces_the_claim},

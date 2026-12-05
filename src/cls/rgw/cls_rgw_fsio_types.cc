@@ -882,6 +882,62 @@ std::list<cls_rgw_fsio_rebind_ret> cls_rgw_fsio_rebind_ret::generate_test_instan
   return o;
 }
 
+void cls_rgw_fsio_rejoin_op::dump(ceph::Formatter *f) const
+{
+  encode_json("caller", caller, f);
+  encode_json("seq", seq, f);
+  encode_json("cs", cs, f);
+  encode_json("rcs", rcs, f);
+  encode_json("readers", readers, f);
+  encode_json("expired", expired, f);
+}
+
+std::list<cls_rgw_fsio_rejoin_op> cls_rgw_fsio_rejoin_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_rejoin_op> o;
+  cls_rgw_fsio_rejoin_op i;
+  i.caller = cls_rgw_fsio_handle{1, 1};
+  i.seq = 2;
+  i.cs = cls_rgw_fsio_id{3, 7};
+  i.rcs = cls_rgw_fsio_id{4, 7};
+  i.readers = 1;
+  i.expired = {5};
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_rejoin_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("bound", bound, f);
+  encode_json("already_applied", already_applied, f);
+  encode_json("state", static_cast<int>(state), f);
+  encode_json("others", others, f);
+  encode_json("trunc_epoch", trunc_epoch, f);
+  encode_json("size_hint", size_hint, f);
+  encode_json("mtime_hint", mtime_hint, f);
+  encode_json("last_run", last_run, f);
+  encode_json("drained", drained, f);
+}
+
+std::list<cls_rgw_fsio_rejoin_ret> cls_rgw_fsio_rejoin_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_rejoin_ret> o;
+  cls_rgw_fsio_rejoin_ret i;
+  i.bound = cls_rgw_fsio_id{1, 7};
+  i.already_applied = true;
+  i.state = 2;
+  i.others = true;
+  i.trunc_epoch = 4;
+  i.size_hint = 5;
+  i.mtime_hint = ceph::real_time(std::chrono::seconds(6));
+  i.last_run = cls_rgw_fsio_run{7, 9};
+  i.drained = cls_rgw_fsio_id{2, 7};
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
 void cls_rgw_fsio_cs_op::dump(ceph::Formatter *f) const
 {
   encode_json("caller", caller, f);

@@ -149,6 +149,14 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_rebind, in, ret, ec);
 }
 
+/* §4.7 rule 6:  a write open before its first write follows the view */
+[[nodiscard]] inline auto rejoin(const cls_rgw_fsio_rejoin_op& in,
+                                 cls_rgw_fsio_rejoin_ret* ret = nullptr,
+                                 boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_rejoin, in, ret, ec);
+}
+
 /* §4.2 step 6:  a versioned publish's fsio_replace_head, standalone on
  * the OLH head (no RGW head write rides with it) */
 [[nodiscard]] inline auto replace_head(const cls_rgw_fsio_replace_op& in,

@@ -985,6 +985,112 @@ TEST_F(FSIORados, ReadWaitsForABindingChange)
   ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
+/* §4.7 rule 6 (2026-12-05):  a rejoin and the first write, on two
+ * threads, are ordered by the quiesce:  whichever takes it first runs
+ * whole, the other waits.  The quiesce hook parks the first so the other
+ * is seen waiting;  only the order is chosen, as concurrent NFS calls on
+ * one file choose it */
+struct ParkFirstQuiesce {
+  std::mutex m;
+  std::condition_variable cv;
+  bool parked = false, go = false;
+  std::atomic<bool> armed{true};
+  explicit ParkFirstQuiesce(rgw::sal::RadosFSIOObject* o) {
+    o->on_quiesced([this] {
+      if (!armed.exchange(false)) {
+	return;
+      }
+      std::unique_lock l{m};
+      parked = true;
+      cv.notify_all();
+      cv.wait(l, [this] { return go; });
+    });
+  }
+  void wait_parked() {
+    std::unique_lock l{m};
+    cv.wait(l, [this] { return parked; });
+  }
+  void release() {
+    {
+      std::lock_guard l{m};
+      go = true;
+    }
+    cv.notify_all();
+  }
+};
+
+/* the rejoin first:  the first write waits, then builds from where the
+ * write open moved, the content an S3 PUT made */
+TEST_F(FSIORados, RejoinBeforeTheFirstWrite)
+{
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
+  auto fh = open("obj", true);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ("11", read(fh, 0, 2));
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
+  ASSERT_TRUE(fh->before_first_write());
+
+  ParkFirstQuiesce park{rados_fsio(fh)};
+  std::thread change([&] {
+    EXPECT_EQ(0, fh->revalidate(env->dpp.get(), 0));
+  });
+  park.wait_parked();
+  std::atomic<bool> done{false};
+  int wr = -1;
+  std::thread writer([&] {
+    wr = write(fh, 0, {"XY"});
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(done) << "the first write ran inside the rejoin";
+  park.release();
+  change.join();
+  writer.join();
+  ASSERT_EQ(0, wr);
+  EXPECT_FALSE(fh->before_first_write());
+  EXPECT_EQ("XY22", read(fh, 0, 4)) << "built from the PUT's content";
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("XY22", now.substr(0, 4));
+}
+
+/* the first write first:  the rejoin waits, then finds the write open
+ * written and leaves it on its session, so it reads what it wrote */
+TEST_F(FSIORados, FirstWriteBeforeTheRejoin)
+{
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1')));
+  auto fh = open("obj", true);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ("11", read(fh, 0, 2));
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2')));
+
+  ParkFirstQuiesce park{rados_fsio(fh)};
+  int wr = -1;
+  std::thread writer([&] { wr = write(fh, 0, {"XY"}); });
+  park.wait_parked();
+  std::atomic<bool> done{false};
+  std::thread change([&] {
+    EXPECT_EQ(0, fh->revalidate(env->dpp.get(), 0));
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(done) << "the rejoin ran inside the first write's build";
+  park.release();
+  writer.join();
+  change.join();
+  ASSERT_EQ(0, wr);
+  const auto session = rados_fsio(fh)->writing_to();
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '3')));	// D6:  it stays
+  EXPECT_EQ(0, fh->revalidate(env->dpp.get(), 0));
+  EXPECT_EQ(session, rados_fsio(fh)->writing_to()) << "written, never moved";
+  EXPECT_EQ("XY22", read(fh, 0, 4)) << "it reads what it wrote";
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("XY22", now.substr(0, 4)) << "published over the PUT";
+}
+
 /* the driver's step 4, element 2:  reads (FSIO design §2.7).  Each
  * object's bytes depend on their offset, so a misplaced read shows */
 static constexpr uint64_t MiB = 1 << 20;

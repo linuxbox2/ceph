@@ -575,6 +575,9 @@ fn skip_table() -> Vec<Check> {
         /* §3.6:  an NFS unlink of a creation not yet published (kept as a
          * vector) */
         ("UNLINK_REMOVES_HELD_NAME", unv, UNLINK_CREATE_WW, true),
+        /* §4.7 rule 6 (2026-12-05):  a writer from before an NFS unlink
+         * never rejoins the file a create made since */
+        ("REJOIN_KEEPS_UNLINKED", unv, UNLINK_CREATE_WW, true),
         /* §3.5, D6:  a bound writer's first data write records its flags,
          * so an S3 PUT keeps a creation with a write as the view (kept as
          * a vector) */

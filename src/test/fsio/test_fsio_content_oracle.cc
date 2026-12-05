@@ -241,25 +241,49 @@ TEST(ContentOracle, AnUnwrittenWritersGetattrIsWhatItReads)
   EXPECT_EQ(k.size(A), (Range{3, 3}));
 }
 
-/* W12:  a read open on a handle with a writer does not move the handle,
- * a write open that has not written included (live-1k-2m-s3,
- * 2026-12-04) */
-TEST(ContentOracle, AReadOpenBesideAnUnwrittenWriterSharesItsBinding)
+/* rule 6 (2026-12-05):  a read open beside a write open that has not
+ * written moves the handle's one binding, the writer's included, to the
+ * view a new open joins;  so does a GETATTR's re-read of the head;  a
+ * second write open shares it, and the first write builds from it.
+ * Overturns W12's "a read open beside an unwritten writer shares its
+ * binding" (live-1k-2m-s3, 2026-12-04) */
+TEST(ContentOracle, AReadOpenBesideAnUnwrittenWriterMovesItToTheView)
 {
   Key k;
   k.ok(S3Put{"abcde"});
   k.ok(wopen(A, 1));
   k.ok(S3Put{"s1"});
+  EXPECT_TRUE(k.reads(A, 1, "abcde"));	// the gateway has not learned
   k.ok(ropen(A, 2));
-  EXPECT_TRUE(k.reads(A, 2, "abcde"));
-  EXPECT_EQ(k.size(A), (Range{5, 5}));
-  k.ok(Getattr{A});			// rule 7:  a writing gateway's
-  EXPECT_TRUE(k.reads(A, 2, "abcde"));	// readers stay
-  k.ok(wopen(A, 3));			// a second write open too
-  EXPECT_TRUE(k.reads(A, 3, "abcde"));
-  EXPECT_EQ(k.size(A), (Range{5, 5}));
-  k.ok(Write{A, 0, "X"});		// the first write moves both
-  EXPECT_TRUE(k.reads(A, 2, "X1"));
+  EXPECT_TRUE(k.reads(A, 2, "s1"));
+  EXPECT_TRUE(k.reads(A, 1, "s1"));
+  EXPECT_EQ(k.size(A), (Range{2, 2}));
+  k.ok(S3Put{"t22"});
+  k.ok(Getattr{A});			// rule 7, its writer not written
+  EXPECT_TRUE(k.reads(A, 2, "t22"));
+  EXPECT_TRUE(k.reads(A, 1, "t22"));
+  k.ok(wopen(A, 3));			// a second write open shares it
+  EXPECT_TRUE(k.reads(A, 3, "t22"));
+  k.ok(Write{A, 0, "X"});		// the first write builds from it
+  EXPECT_TRUE(k.reads(A, 2, "X22"));
+  k.ok(Close{A, 1});
+  k.ok(Close{A, 3});
+  EXPECT_EQ(s3_get(k.s), "X22");
+}
+
+/* rule 6:  a write open that has written never moves:  its handle reads
+ * its session whatever a GETATTR's re-read shows (D6) */
+TEST(ContentOracle, AWrittenWriterStaysAtAGetattr)
+{
+  Key k;
+  k.ok(S3Put{"abcd"});
+  k.ok(wopen(A, 1));
+  k.ok(ropen(A, 2));
+  k.ok(Write{A, 0, "X"});
+  k.ok(S3Put{"zz"});
+  k.ok(Getattr{A});
+  EXPECT_TRUE(k.reads(A, 1, "Xbcd"));
+  EXPECT_TRUE(k.reads(A, 2, "Xbcd"));
 }
 
 /* D4:  a new read open joins the session with data written */
