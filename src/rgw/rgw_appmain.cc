@@ -73,6 +73,8 @@
 #include "rgw_lua.h"
 #ifdef WITH_RADOSGW_RADOS
 #include "rgw_dedup.h"
+#include "rgw_sal_rados.h"
+#include "common/dout_fmt.h"
 #endif
 #ifdef WITH_RADOSGW_DBSTORE
 #include "rgw_sal_dbstore.h"
@@ -644,6 +646,20 @@ void rgw::AppMain::init_lua()
 } /* init_lua */
 
 #ifdef WITH_RADOSGW_RADOS
+void rgw::AppMain::init_fsio()
+{
+  rgw::sal::Driver* driver = env.driver;
+  if (driver->get_name() != "rados") { /* FSIO's notify is RadosStore's */
+    return;
+  }
+  int r = static_cast<rgw::sal::RadosStore*>(driver)->getRados()
+    ->fsio_presence_start(dpp, protocol_type == ProtocolType::NFS);
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the present protocol did not start:  {}",
+		  cpp_strerror(-r));
+  }
+}
+
 void rgw::AppMain::init_dedup()
 {
   // Helper lambda to get dedup thread config flag based on protocol type

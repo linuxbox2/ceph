@@ -562,6 +562,7 @@ namespace rgw {
 #endif
 #ifdef WITH_RADOSGW_RADOS
     main.init_dedup();
+    main.init_fsio();
 #endif
 
     return 0;

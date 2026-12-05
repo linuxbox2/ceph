@@ -315,6 +315,7 @@ int main(int argc, char *argv[])
 #endif
 #ifdef WITH_RADOSGW_RADOS
   main.init_dedup();
+  main.init_fsio();
 #endif
   r = main.init_frontends2(nullptr /* RGWLib */);
   if (r != 0) {

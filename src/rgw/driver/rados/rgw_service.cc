@@ -66,9 +66,8 @@ int RGWServices_Def::init(CephContext *cct,
   config_key_rados = std::make_unique<RGWSI_ConfigKey_RADOS>(cct);
   datalog_rados = std::make_unique<RGWDataChangesLog>(driver);
   mdlog = std::make_unique<RGWSI_MDLog>(cct, run_sync, cfgstore);
-  if (have_cache) {
-    notify = std::make_unique<RGWSI_Notify>(cct);
-  }
+  /* FSIO design 4.4:  FSIO uses the watches with the cache on or off */
+  notify = std::make_unique<RGWSI_Notify>(cct);
   zone = std::make_unique<RGWSI_Zone>(cct, cfgstore, site);
   zone_utils = std::make_unique<RGWSI_ZoneUtils>(cct);
   quota = std::make_unique<RGWSI_Quota>(cct);
@@ -102,7 +101,8 @@ int RGWServices_Def::init(CephContext *cct,
   mdlog->init(driver->getRados()->get_rados_handle(), zone.get(), sysobj.get(),
 	      cls.get(), async_processor.get());
   if (notify) {
-    notify->init(zone.get(), driver->getRados()->get_rados_handle());
+    notify->init(zone.get(), driver->getRados()->get_rados_handle(),
+                 have_cache);
   }
   zone->init(sysobj.get(), driver->getRados()->get_rados_handle(),
 	     sync_modules.get(), bucket_sync_sobj.get());
@@ -123,7 +123,9 @@ int RGWServices_Def::init(CephContext *cct,
 
   int r = 0;
 
-  if (notify) {
+  /* constructed always;  started as before, with the cache, or for FSIO
+   * outside raw mode, which starts no zone service */
+  if (notify && (have_cache || !raw)) {
     r = notify->start(y, dpp);
     if (r < 0) {
       ldpp_dout(dpp, 0) << "ERROR: failed to start notify service (" << cpp_strerror(-r) << dendl;
@@ -302,6 +304,7 @@ int RGWServices::do_init(CephContext *_cct, rgw::sal::RadosStore* driver, bool h
   sync_modules = _svc.sync_modules.get();
   sysobj = _svc.sysobj.get();
   cache = _svc.sysobj_cache.get();
+  notify = _svc.notify.get();
   core = _svc.sysobj_core.get();
   user = _svc.user_rados.get();
   async_processor = _svc.async_processor.get();

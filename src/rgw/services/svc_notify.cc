@@ -7,12 +7,15 @@
 #include "common/async/spawn_throttle.h"
 #include "common/errno.h"
 #include "common/error_code.h"
+#include "common/dout_fmt.h"
 
 #include "rgw_cache.h"
 #include "svc_notify.h"
 #include "svc_zone.h"
 
 #include "rgw_zone.h"
+#include "rgw_zone_features.h"
+#include "driver/rados/rgw_fsio_notify.h"
 
 #include <shared_mutex> // for std::shared_lock
 
@@ -73,9 +76,9 @@ public:
       return;
     }
 
-    svc->watch_cb(this, notify_id, cookie, notifier_id, bl);
+    bufferlist reply_bl; // empty, but for FSIO's *present* (FSIO design 4.4)
+    svc->watch_cb(this, notify_id, cookie, notifier_id, bl, reply_bl);
 
-    bufferlist reply_bl; // empty reply payload
     obj.notify_ack(notify_id, cookie, reply_bl);
   }
   void handle_error(uint64_t cookie, int err) override {
@@ -247,12 +250,20 @@ int RGWSI_Notify::do_start(optional_yield y, const DoutPrefixProvider *dpp)
   assert(zone_svc->is_started()); /* otherwise there's an ordering problem */
 
   finisher.start();
+  finisher_started = true;
 
   inject_notify_timeout_probability =
     cct->_conf.get_val<double>("rgw_inject_notify_timeout_probability");
   max_notify_retries = cct->_conf.get_val<uint64_t>("rgw_max_notify_retries");
 
   control_pool = zone_svc->get_zone_params().control_pool;
+
+  /* constructed always;  the watches only for a consumer */
+  if (!have_cache && !fsio_enabled()) {
+    ldpp_dout(dpp, 10) << "notify: neither the cache nor FSIO, no watches"
+		       << dendl;
+    return 0;
+  }
 
   int ret = 0;
 
@@ -301,8 +312,10 @@ void RGWSI_Notify::shutdown()
 
   // wait for any racing C_ReinitWatch calls on the finisher thread
   // before destroying the RGWWatchers
-  finisher.wait_for_empty();
-  finisher.stop();
+  if (finisher_started) {
+    finisher.wait_for_empty();
+    finisher.stop();
+  }
 
   watchers.clear();
 
@@ -353,8 +366,24 @@ int RGWSI_Notify::watch_cb(const DoutPrefixProvider *dpp,
                            uint64_t notify_id,
                            uint64_t cookie,
                            uint64_t notifier_id,
-                           bufferlist& bl)
+                           bufferlist& bl,
+                           bufferlist& reply)
 {
+  if (rgw::fsio::is_fsio_message(bl)) {
+    rgw_fsio_notify n;
+    try {
+      n = rgw::fsio::decode_notify(bl);
+    } catch (const buffer::error& e) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  bad notify from {}:  {}",
+		    notifier_id, e.what());
+      return -EIO;
+    }
+    std::shared_lock l{watchers_lock};
+    if (fsio_cb) {
+      fsio_cb->handle_fsio(dpp, n, notifier_id, reply);
+    }
+    return 0;
+  }
   std::shared_lock l{watchers_lock};
   if (cb) {
     return cb->watch_cb(dpp, notify_id, cookie, notifier_id, bl);
@@ -373,6 +402,9 @@ void RGWSI_Notify::_set_enabled(bool status)
   enabled = status;
   if (cb) {
     cb->set_enabled(status);
+  }
+  if (fsio_cb) {
+    fsio_cb->set_enabled(status);
   }
 }
 
@@ -495,6 +527,94 @@ int RGWSI_Notify::robust_notify(const DoutPrefixProvider *dpp,
     }
   }
   return r;
+}
+
+bool RGWSI_Notify::fsio_enabled() const
+{
+  return zone_svc->get_zonegroup().supports(rgw::zone_features::fsio);
+}
+
+/* a notify's reply:  each ack's watcher and payload, then the watchers
+ * that timed out */
+static void decode_acks(const bufferlist& bl,
+                        std::vector<RGWSI_Notify::fsio_ack>* acks,
+                        size_t* timeouts)
+{
+  using ceph::decode;
+  auto p = bl.begin();
+  uint32_t num_acks;
+  decode(num_acks, p);
+  for (auto i = 0u; i < num_acks; ++i) {
+    std::pair<uint64_t, uint64_t> id;
+    decode(id, p);
+    bufferlist payload;
+    decode(payload, p);
+    if (acks) {
+      acks->push_back({id.first, id.second, std::move(payload)});
+    }
+  }
+  uint32_t num_timeouts;
+  decode(num_timeouts, p);
+  if (timeouts) {
+    *timeouts = num_timeouts;
+  }
+}
+
+int RGWSI_Notify::distribute(const DoutPrefixProvider *dpp,
+                             const std::string& key,
+                             const rgw_fsio_notify& n,
+                             std::vector<fsio_ack>* acks, size_t* timeouts,
+                             optional_yield y)
+{
+  if (num_watchers <= 0 || !fsio_enabled()) {
+    return 0;
+  }
+  auto notify_obj = pick_control_obj(key);
+  bufferlist bl = rgw::fsio::encode_notify(n);
+  bufferlist rbl;
+  int r = notify_obj.notify(dpp, bl, 0, &rbl, y);
+  if (r < 0 && r != -ETIMEDOUT) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  notify on {} failed:  {}",
+		  notify_obj.obj.oid, cpp_strerror(-r));
+    return r;
+  }
+  try {
+    decode_acks(rbl, acks, timeouts);
+  } catch (const buffer::error& e) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  cannot decode the acks on {}:  {}",
+		  notify_obj.obj.oid, e.what());
+    return -EIO;
+  }
+  /* a watcher that timed out is not counted, and the sender goes on */
+  return 0;
+}
+
+int RGWSI_Notify::list_watchers(const DoutPrefixProvider *dpp,
+                                const std::string& key,
+                                std::vector<uint64_t>* ids)
+{
+  if (num_watchers <= 0) {
+    return 0;
+  }
+  auto obj = pick_control_obj(key);
+  std::list<obj_watch_t> watchers;
+  int r = obj.ioctx.list_watchers(obj.obj.oid, &watchers);
+  if (r < 0) {
+    return r;
+  }
+  for (const auto& w : watchers) {
+    ids->push_back(w.watcher_id);
+  }
+  return 0;
+}
+
+void RGWSI_Notify::register_fsio_cb(FSIOCB *_cb)
+{
+  std::unique_lock l{watchers_lock};
+  fsio_cb = _cb;
+  if (fsio_cb) {
+    fsio_cb->set_enabled(enabled);
+  }
 }
 
 void RGWSI_Notify::register_watch_cb(CB *_cb)

@@ -142,6 +142,7 @@ struct RGWServices
   RGWSI_SyncModules *sync_modules{nullptr};
   RGWSI_SysObj *sysobj{nullptr};
   RGWSI_SysObj_Cache *cache{nullptr};
+  RGWSI_Notify *notify{nullptr};
   RGWSI_SysObj_Core *core{nullptr};
   RGWSI_User *user{nullptr};
   RGWAsyncRadosProcessor* async_processor;

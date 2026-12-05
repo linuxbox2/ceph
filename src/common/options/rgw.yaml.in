@@ -2931,6 +2931,17 @@ options:
   default: 3
   services:
   - rgw
+- name: rgw_fsio_watchers_refresh_secs
+  type: secs
+  level: advanced
+  desc: How often a gateway recounts the other FSIO gateways
+  long_desc: A gateway counts the other FSIO gateways from their present
+    messages and their acks to its own, and at this interval drops those
+    no longer watching the control objects.  Alone, it sends no per-change
+    invalidation (FSIO design 4.4).
+  default: 30
+  services:
+  - rgw
 - name: rgw_fsio_extent_reserve
   type: uint
   level: advanced

@@ -46,6 +46,7 @@
 #include "rgw_pubsub.h"
 #include "rgw_tools.h"
 #include "rgw_restore.h"
+#include "rgw_fsio_presence.h"
 
 struct D3nDataCache;
 struct RGWLCCloudTierCtx;
@@ -1966,6 +1967,11 @@ public:
   /* its watches on the zone's FSIO liveness objects, when the zonegroup
    * has the fsio feature */
   std::shared_ptr<RGWFSIOWatch> fsio_watch;
+  /* §4.4 (C):  the *present* protocol over the notify service, when the
+   * zonegroup has the fsio feature;  `counted` for an NFS gateway */
+  std::unique_ptr<RGWFSIOPresence::Transport> fsio_transport;
+  std::unique_ptr<RGWFSIOPresence> fsio_presence;
+  int fsio_presence_start(const DoutPrefixProvider* dpp, bool counted);
   /* §2.2, Z4:  each FSIO view of an object a handle of its own */
   std::atomic<uint64_t> fsio_next_handle{1};
   std::optional<bool> gc_manifest_for_test;

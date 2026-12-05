@@ -188,6 +188,8 @@ public:
 #endif
 #ifdef WITH_RADOSGW_RADOS
   void init_dedup();
+  /* FSIO design 4.4:  the *present* protocol, counted for an NFS gateway */
+  void init_fsio();
 #endif
 
   bool have_http() {

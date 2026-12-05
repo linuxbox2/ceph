@@ -1139,6 +1139,12 @@ bool RGWIndexCompletionManager::handle_completion(completion_t cb, complete_op_d
 
 void RGWRados::finalize()
 {
+  if (fsio_presence) {
+    svc.notify->register_fsio_cb(nullptr);
+    fsio_presence->stop();
+    fsio_presence.reset();
+    fsio_transport.reset();
+  }
   if (run_sync_thread) {
     std::lock_guard l{meta_sync_thread_lock};
     meta_sync_processor_thread->set_down_flag();
@@ -13603,6 +13609,39 @@ int RGWRados::get_target_shard_id(const rgw::bucket_index_normal_layout& layout,
       r = -ENOTSUP;
   }
   return r;
+}
+
+namespace {
+/* §4.4:  the *present* protocol's transport, the notify service */
+struct FSIONotifyTransport : RGWFSIOPresence::Transport {
+  RGWSI_Notify* notify;
+  explicit FSIONotifyTransport(RGWSI_Notify* notify) : notify(notify) {}
+  int send(const DoutPrefixProvider* dpp, const std::string& key,
+	   const rgw_fsio_notify& n,
+	   std::vector<RGWSI_Notify::fsio_ack>* acks) override {
+    return notify->distribute(dpp, key, n, acks, nullptr, null_yield);
+  }
+  int watchers(const DoutPrefixProvider* dpp, const std::string& key,
+	       std::vector<uint64_t>* ids) override {
+    return notify->list_watchers(dpp, key, ids);
+  }
+};
+} // anonymous namespace
+
+int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
+				  bool counted)
+{
+  if (!svc.notify || !svc.notify->fsio_enabled()) {
+    return 0;
+  }
+  fsio_transport = std::make_unique<FSIONotifyTransport>(svc.notify);
+  fsio_presence = std::make_unique<RGWFSIOPresence>(
+    cct, *fsio_transport, fsio_incarnation(), counted);
+  fsio_presence->start();
+  svc.notify->register_fsio_cb(fsio_presence.get());
+  ldpp_dout_fmt(dpp, 5, "FSIO:  the present protocol started, {}",
+		counted ? "an NFS gateway" : "S3 only");
+  return 0;
 }
 
 uint64_t RGWRados::fsio_incarnation()

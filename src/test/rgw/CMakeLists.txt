@@ -209,6 +209,14 @@ target_link_libraries(unittest_rgw_ratelimit ${rgw_libs})
 add_ceph_unittest(unittest_rgw_ratelimit)
 
 if(WITH_RADOSGW_RADOS)
+# FSIO design 4.4:  the control objects' FSIO message and *present*
+add_executable(unittest_rgw_fsio_notify test_rgw_fsio_notify.cc
+  $<TARGET_OBJECTS:unit-main>)
+target_link_libraries(unittest_rgw_fsio_notify ${rgw_libs})
+add_ceph_unittest(unittest_rgw_fsio_notify)
+endif()
+
+if(WITH_RADOSGW_RADOS)
 # ceph_test_rgw_manifest
 set(test_rgw_manifest_srcs test_rgw_manifest.cc)
 add_executable(ceph_test_rgw_manifest
