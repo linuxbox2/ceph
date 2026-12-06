@@ -31,6 +31,10 @@
 /* §3.9 step 3:  the op's mtime is not above the head's;  the reply
  * carries the current one, and the gateway resends at that + 1 ns */
 #define CLS_RGW_ERR_FSIO_MTIME    2312
+/* §4.7 rule 6 (2026-12-05):  a rejoin would leave a ready shadow with no
+ * writer, unpublished:  the caller publishes it first, as its close
+ * would, then joins the view as a new write open */
+#define CLS_RGW_ERR_FSIO_PUBLISH_FIRST 2313
 
 /* §4.4:  the content a name shows:  the tail tag of published content,
  * the shadow id of a live session that is the view, or none for a removed

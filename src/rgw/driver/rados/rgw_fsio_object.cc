@@ -2523,13 +2523,14 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
   const auto until = ceph::mono_clock::now() + wait;
   auto backoff = std::chrono::milliseconds(50);
   static constexpr int tries = 10;	// of S3 writes landing in between
+  bool reread = false;			// after publishing first
   for (int t = 0; t < tries; ) {
     /* the content it may bind, read under the guard as a join's */
     Source src;
     FSIOGeometry g;
     neorados::WriteOp op;
     std::string instance;
-    if (via_olh && t > 0) {
+    if (via_olh && (t > 0 || std::exchange(reread, false))) {
       /* a relink since the last try:  follow it */
       if (int r = read_olh(dpp, &olh); r < 0 || olh.removed) {
 	restore();
@@ -2618,6 +2619,30 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
     if (r == -ENOENT) {
       restore();
       return 0;			// a removed name:  it keeps what it joined
+    }
+    if (r == -CLS_RGW_ERR_FSIO_PUBLISH_FIRST) {
+      /* rule 6 (2026-12-05):  the last writer of a session with data
+       * written, which S1 (a) moved it into:  that session published as
+       * its close would publish it, then a new write open joins the view,
+       * with the identity it had;  its readers follow at the caller's
+       * follow_own_shadow() */
+      restore();
+      ldpp_dout_fmt(dpp, 10, "FSIO:  {}:  the rejoin publishes {} first",
+		    head_oid, wcs.to_str());
+      if (int e = end_write(dpp, WRITE_FLAG_NONE); e < 0) {
+	return e;
+      }
+      if (int o = open(dpp, true, nullptr); o < 0) {
+	return o;
+      }
+      if (!reading) {
+	return 0;
+      }
+      /* its readers next, to where the new write open joined:  the rejoin
+       * again, the writer not moving */
+      reread = true;
+      ++t;
+      continue;
     }
     if (r < 0) {
       ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_rejoin of {} on {} by {}.{}:  {}",

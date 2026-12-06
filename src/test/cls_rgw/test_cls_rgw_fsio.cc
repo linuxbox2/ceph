@@ -2642,6 +2642,60 @@ TEST(cls_rgw_fsio_rejoin, versioned_follows_a_session_on_the_new_version)
   EXPECT_EQ(1u, h.find(GW1)->chunk_sets[w.bound].writers);
 }
 
+/* versioned, rule 6 (2026-12-05):  moved into another gateway's session
+ * by its construction (S1 (a)), then its last writer once that one
+ * closed:  a rejoin naming a new version would strand the session's
+ * written data;  it applies nothing and asks the gateway to publish it
+ * first.  While the session has another writer it moves */
+void rejoin_publishes_first()
+{
+  auto build = [](cls_rgw_fsio_head& h, cls_rgw_fsio_id& c1,
+		  cls_rgw_fsio_id& s1) {
+    c1 = unwritten_writer(h, GW2, "I1");
+    fsio::join_out w;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"},
+				    w, fx));
+    s1 = w.bound;
+    ASSERT_EQ(0, fsio::ready(h, GW1, s1, {{0, 0}}));
+    fsio::truncate_out tout;
+    ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s1, 5, secs(1), tout));
+    ASSERT_EQ(1u, h.find(GW2)->chunk_sets[s1].writers) << "S1 (a)";
+  };
+  auto h = olh();
+  cls_rgw_fsio_id c1, s1;
+  build(h, c1, s1);
+  fsio::leave_out lout;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s1, true, {}, lout, fx));
+  ASSERT_FALSE(lout.publishing) << "GW2 is still its writer";
+  ceph::buffer::list before;
+  encode(h, before);
+  fsio::rejoin_out out;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_PUBLISH_FIRST,
+	    rejoin(h, GW2, c1, c1, 0, out, 0, "I2"));
+  ceph::buffer::list after;
+  encode(h, after);
+  EXPECT_TRUE(before.contents_equal(after)) << "a refused rejoin changed the head";
+  /* its close, as the gateway's publish first:  the session publishes */
+  fsio::leave_out pout;
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), c1, true, {}, pout, fx));
+  EXPECT_TRUE(pout.publishing);
+  EXPECT_EQ(s1, pout.left);
+
+  auto g = olh();
+  build(g, c1, s1);
+  fsio::rejoin_out moved;
+  ASSERT_EQ(0, rejoin(g, GW2, c1, c1, 0, moved, 0, "I2"));
+  EXPECT_NE(s1, moved.bound);
+  EXPECT_EQ(1u, g.bound(s1).writers) << "GW1 still publishes it";
+}
+
+TEST(cls_rgw_fsio_rejoin, publishes_first_rather_than_strand)
+{
+  rejoin_publishes_first();
+}
+
 /* Z22:  a resend applies nothing again */
 TEST(cls_rgw_fsio_rejoin, resend_is_already_applied)
 {
@@ -3021,6 +3075,7 @@ TEST(cls_rgw_fsio, each_check_is_detected)
      closing_writer_stays_bound_until_the_publish},
     {cls_rgw_fsio_check::REBIND_TO_OWN_BINDING, rebind_to_own_binding},
     {cls_rgw_fsio_check::REJOIN_KEEPS_UNLINKED, rejoin_keeps_unlinked},
+    {cls_rgw_fsio_check::REJOIN_PUBLISHES_FIRST, rejoin_publishes_first},
     {cls_rgw_fsio_check::W20_RELEASE_CHECKS_PUBLISHER,
      w20_release_requires_the_publisher},
     {cls_rgw_fsio_check::RESUME_REPLACES_CLAIM, resume_replaces_the_claim},

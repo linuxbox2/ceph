@@ -578,6 +578,13 @@ fn skip_table() -> Vec<Check> {
         /* §4.7 rule 6 (2026-12-05):  a writer from before an NFS unlink
          * never rejoins the file a create made since */
         ("REJOIN_KEEPS_UNLINKED", unv, UNLINK_CREATE_WW, true),
+        /* §4.7 rule 6 (2026-12-05), versioned:  a rejoin that would strand
+         * the written session S1 (a) moved it into publishes it first
+         * (kept as a vector) */
+        ("REJOIN_PUBLISHES_FIRST", ver,
+         &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CREATE", "1"),
+           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
         /* §3.5, D6:  a bound writer's first data write records its flags,
          * so an S3 PUT keeps a creation with a write as the view (kept as
          * a vector) */

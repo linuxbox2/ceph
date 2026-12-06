@@ -1819,12 +1819,27 @@ int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
     return -ENOENT;
   }
   const auto before = fi->second;
+  /* the last writer of a session S1 (a) moved it into, its other writers
+   * gone:  its leave would publish that session (§3.4), so a move away
+   * would strand what they wrote */
+  const bool strands = e->is_shadow() && e->state == state::READY &&
+    h.bound(from).writers == 1 && !FSIO_SKIP_CHECK(REJOIN_PUBLISHES_FIRST);
+  std::optional<std::pair<cls_rgw_fsio_head, cls_rgw_fsio_effects>> saved;
+  if (strands) {
+    saved.emplace(h, fx);		// the join below, undone if it moves
+  }
   join_in jin{in.caller, 0, true, 0, 0, in.expired, in.instance,
 	      before.writer_identity};
   if (int r = join_once(h, jin, out, fx); r < 0) {
     return r;
   }
   const auto to = out.bound;
+  if (to != from && saved) {
+    h = std::move(saved->first);
+    fx = std::move(saved->second);
+    out = rejoin_out{};
+    return -CLS_RGW_ERR_FSIO_PUBLISH_FIRST;	// nothing applied
+  }
   o = h.find(in.caller);
   auto& fc = o->chunk_sets[from];
   --fc.writers;

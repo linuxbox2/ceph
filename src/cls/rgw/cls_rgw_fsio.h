@@ -110,6 +110,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   HEAD_KEEPS_EXPIRED_SEQS,             // settle:  Z22, a removed head's kept last sequence numbers
   WRITER_BINDING_STAYS_IN_HEADER,      // fsio_construct, fsio_leave:  a writer naming an earlier header's chunk set
   REJOIN_KEEPS_UNLINKED,               // fsio_rejoin:  a writer of a file an NFS unlink removed
+  REJOIN_PUBLISHES_FIRST,              // fsio_rejoin:  a ready shadow's last writer leaving it
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

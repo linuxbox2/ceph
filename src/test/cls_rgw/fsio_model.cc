@@ -2149,6 +2149,51 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 
 const cls_rgw_fsio_chunk_set* live_view(const cls_rgw_fsio_head& h);
 
+/* versioned, §4.1:  a writer that never constructed wrote nothing:  its
+ * leave;  moved since its open (S1 (a)), it may be the last writer of a
+ * shadow another built, which the leave's left names:  that shadow
+ * released, then published with a claim, as its own.  Its close, and a
+ * rejoin's that would leave that shadow (rule 6,
+ * CLS_RGW_ERR_FSIO_PUBLISH_FIRST) */
+void close_unconstructed_writer(World& w, Gw& g, const LOpen& o)
+{
+  fsio::leave_out out;
+  cls_rgw_fsio_effects fx;
+  auto save = w.head;
+  if (counted_leave(w.head, g, o.cs, true, w.dead_for(g), out, fx) < 0) {
+    w.head = save;
+    g.release_failed = 1;         // keeps its hint (H1)
+    return;
+  }
+  apply_remove_head(w, fx);
+  if (out.publishing && !(w.suspended &&
+			  !FSIO_SKIP_CHECK(PUBLISH_FOLLOWS_STATE))) {
+    g.step = V_ADOPT_RELEASE;
+    g.pub_began_suspended = w.suspended;
+    g.step_cs = out.left;
+    g.step_drained = out.drained;
+  } else if (out.publishing) {
+    g.step = PUBLISH_HINT;
+    g.step_cs = out.left;
+    g.step_drained = out.drained;	// sent after the publish
+  } else if (out.drained) {
+    g.step = DRAIN_SEND;
+    g.step_cs = *out.drained;
+  }
+}
+
+/* versioned, §4.7 rule 6:  the rejoin that would strand a written
+ * shadow:  the writer's open closed as its close would, publishing that
+ * shadow, and a new write open then joins the view (the gateway's, as one
+ * call) */
+void publish_first(World& w, Gw& g, size_t oi)
+{
+  const auto o = g.opens[oi];
+  g.opens.erase(g.opens.begin() + oi);
+  close_unconstructed_writer(w, g, o);
+  g.did_write = 0;
+}
+
 /* §4.7 rule 6 (2026-12-05):  a write open before its first write follows
  * the view at its next READ, as a new open would -- the current shadow,
  * else the published content -- its gateway's readers of what it joined
@@ -2190,6 +2235,12 @@ void rejoin_action(const World& w0, size_t gi, size_t oi,
 	const int r = counted_rejoin(w.head, g, in, out, fx);
 	if (r < 0) {
 	  w.head = save;
+	  /* unversioned, the session with data written stays the view (D6):
+	   * a rejoin never moves off one */
+	  if (r == -CLS_RGW_ERR_FSIO_PUBLISH_FIRST) {
+	    return fmt::format("gw{}'s unversioned rejoin would leave {} with "
+			       "data written", glabel(g), sname(o.cs));
+	  }
 	  /* nothing to follow only where nothing is the view */
 	  if (r == -ENOENT && (w.head_real() || live_view(w.head))) {
 	    return fmt::format("gw{}'s rejoin returned ENOENT while the name "
@@ -3805,6 +3856,8 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      w.head = save;
 	      if (r == -CLS_RGW_ERR_FSIO_BUSY) {
 		g.did_rejoin = 0;		// the gateway waits and tries again
+	      } else if (r == -CLS_RGW_ERR_FSIO_PUBLISH_FIRST) {
+		publish_first(w, g, oi);
 	      }
 	      return std::nullopt;
 	    }
@@ -4420,34 +4473,8 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	  auto& g = w.gws[gi];
 	  auto o = g.opens[oi];
 	  g.opens.erase(g.opens.begin() + oi);
-	  /* §4.1:  a writer that never constructed wrote nothing:  its
-	   * leave;  moved since its open (S1 (a)), it may be the last writer
-	   * of a shadow another built, which the leave's left names:  that
-	   * shadow released, then published with a claim, as its own */
 	  if (o.writer && o.storage != sname(o.cs)) {
-	    fsio::leave_out out;
-	    cls_rgw_fsio_effects fx;
-	    auto save = w.head;
-	    if (counted_leave(w.head, g, o.cs, true, w.dead_for(g), out, fx) < 0) {
-	      w.head = save;
-	      g.release_failed = 1;         // keeps its hint (H1)
-	      return std::nullopt;
-	    }
-	    apply_remove_head(w, fx);
-	    if (out.publishing && !(w.suspended &&
-				    !FSIO_SKIP_CHECK(PUBLISH_FOLLOWS_STATE))) {
-	      g.step = V_ADOPT_RELEASE;
-	      g.pub_began_suspended = w.suspended;
-	      g.step_cs = out.left;
-	      g.step_drained = out.drained;
-	    } else if (out.publishing) {
-	      g.step = PUBLISH_HINT;
-	      g.step_cs = out.left;
-	      g.step_drained = out.drained;	// sent after the publish
-	    } else if (out.drained) {
-	      g.step = DRAIN_SEND;
-	      g.step_cs = *out.drained;
-	    }
+	    close_unconstructed_writer(w, g, o);
 	    return std::nullopt;
 	  }
 	  if (o.writer && !(w.suspended &&
@@ -7136,6 +7163,7 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::LEAVE_KEEPS_CLOSING_WRITER},
       {"REBIND_TO_OWN_BINDING", cls_rgw_fsio_check::REBIND_TO_OWN_BINDING},
       {"REJOIN_KEEPS_UNLINKED", cls_rgw_fsio_check::REJOIN_KEEPS_UNLINKED},
+      {"REJOIN_PUBLISHES_FIRST", cls_rgw_fsio_check::REJOIN_PUBLISHES_FIRST},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},

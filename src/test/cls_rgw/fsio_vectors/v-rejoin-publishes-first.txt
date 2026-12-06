@@ -1,0 +1,33 @@
+# §4.7 rule 6 (2026-12-05), versioned:  gw2's write open, before its
+# first write, moved into gw1's session by gw1's construction (S1 (a));
+# gw1 writes and closes, leaving gw2 the session's last writer;  an S3 PUT
+# makes a new version, and gw2's rejoin naming it would strand gw1's
+# written data:  fsio_rejoin returns CLS_RGW_ERR_FSIO_PUBLISH_FIRST, gw2
+# publishes the session as its close would, then opens for write again.
+# Found by daily-1 (quick-v-ww-create, 2026-12-05):  the session left with
+# no writer, never published.  Searched on from the rejoin.  Expected
+# clean.
+# replay: search
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_CREATE=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+gw1 read-olh-write
+gw1 ocnt-add I1
+gw1 open-write I1
+gw2 read-olh-write
+gw2 ocnt-add I1
+gw2 open-write I1
+gw1 construct C0
+gw1 ready S1.13
+gw1 write S1.13
+gw1 close-write S1.13
+gw1 publish-hint
+gw1 placeholder I2
+gw1 close-leave S1.13
+gw1 unplace I2
+gw1 ocnt-remove I1
+gw1 release-kept S1.13
+gw2 rejoin-read-olh
+s3 put
+gw2 rejoin I1
+gw2 rejoin-read-olh
+gw2 ocnt-add I3
+gw2 rejoin I3
