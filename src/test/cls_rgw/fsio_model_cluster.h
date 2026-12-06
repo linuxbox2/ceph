@@ -166,6 +166,27 @@ inline std::string describe(const Obj& o)
   return s;
 }
 
+/* the attributes both have, with different bytes:  each with both values
+ * in hex, the cluster's first */
+inline std::string differing(const Obj& got, const Obj& want)
+{
+  const auto hex = [](const ceph::buffer::list& bl) {
+    std::string h;
+    for (auto it = bl.begin(); it != bl.end(); ++it) {
+      h += fmt::format("{:02x}", static_cast<uint8_t>(*it));
+    }
+    return h;
+  };
+  std::string s;
+  for (const auto& [k, v] : got.attrs) {
+    if (auto w = want.attrs.find(k); w != want.attrs.end() && !(w->second == v)) {
+      s += fmt::format(";  {} differs:  cluster {}, core {}", k, hex(v),
+		       hex(w->second));
+    }
+  }
+  return s;
+}
+
 class Cluster {
   librados::Rados rados;
   librados::IoCtx io;
@@ -355,8 +376,8 @@ public:
     if (got.exists != expect.exists || got.data != expect.data ||
 	got.attrs != expect.attrs) {
       diverge(fmt::format("cluster:  after {} (returned {}), {} is {};  the "
-			  "core says {}", method, err(r_core), oid, describe(got),
-			  describe(expect)));
+			  "core says {}{}", method, err(r_core), oid, describe(got),
+			  describe(expect), differing(got, expect)));
       return;
     }
     if (r_core < 0) {

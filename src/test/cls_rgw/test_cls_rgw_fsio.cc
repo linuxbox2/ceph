@@ -1304,6 +1304,11 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
 				cls_rgw_fsio_view_token::kind::published,
 				std::string(33, 't'), big}};
   EXPECT_LE(size(rp), cap);
+  cls_rgw_fsio_s3_setattrs_ret s3{
+    ceph::real_time(std::chrono::seconds(UINT32_MAX)), true,
+    cls_rgw_fsio_view_token{cls_rgw_fsio_view_token::kind::published,
+			    std::string(33, 't'), big}};
+  EXPECT_LE(size(s3), cap);
 }
 
 /* W20:  only the recorded publisher may release a publishing shadow
@@ -3740,6 +3745,182 @@ TEST(cls_rgw_fsio, conditional_setid_clear_is_its_own_call)
   in.clear_setid = cls_rgw_fsio_id{999, 9};
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::setattrs(h, in))
     << "no such session";
+}
+
+/* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 or Swift in-place
+ * attribute writer on a file head in an FSIO bucket */
+
+namespace {
+
+ceph::buffer::list bl_of(std::string_view s)
+{
+  ceph::buffer::list bl;
+  bl.append(s);
+  return bl;
+}
+
+using xattrs_t = std::map<std::string, ceph::buffer::list>;
+
+/* a PutObjectTagging's request:  it read the ACL and the tags */
+fsio::s3_setattrs_in tagging_in(const xattrs_t& read)
+{
+  fsio::s3_setattrs_in in;
+  for (const char* n : {"user.rgw.acl", "user.rgw.x-amz-tagging"}) {
+    auto i = read.find(n);
+    in.expected[n] = i == read.end() ? ceph::buffer::list{} : i->second;
+  }
+  in.set["user.rgw.x-amz-tagging"] = bl_of("new-tags");
+  in.id_tag = "t9";
+  return in;
+}
+
+} // anonymous namespace
+
+/* §3.9 steps 1 and 4, shared with fsio_setattrs:  a rename's hold BUSY, no
+ * head ENOENT, a versioned head left to stage 3;  each changes nothing */
+TEST(cls_rgw_fsio_s3_setattrs, refuses_before_any_change)
+{
+  const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
+  auto h = head("C0");
+  h.hdr.emplace();
+  h.hdr->rename_hold = GW1;
+  fsio::s3_setattrs_out out;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::s3_setattrs(h, x, tagging_in(x), out));
+  EXPECT_EQ("t0", h.id_tag);
+  cls_rgw_fsio_head none;
+  EXPECT_EQ(-ENOENT, fsio::s3_setattrs(none, {}, tagging_in({}), out));
+  auto v = head("C0");
+  v.olh = true;
+  EXPECT_EQ(-EOPNOTSUPP, fsio::s3_setattrs(v, x, tagging_in(x), out));
+}
+
+/* step 5, a routed writer (A.1):  a tracking-only head -- an object an S3
+ * DELETE removed during a session -- is reported and nothing written, so
+ * the change cannot survive into a later publish */
+TEST(cls_rgw_fsio_s3_setattrs, tracking_only_writes_nothing)
+{
+  auto h = head("C0");
+  h.id_tag.clear();
+  fsio::s3_setattrs_out out;
+  ASSERT_EQ(0, fsio::s3_setattrs(h, {}, tagging_in({}), out));
+  EXPECT_TRUE(out.tracking_only);
+  EXPECT_TRUE(out.set.empty());
+  EXPECT_TRUE(out.remove.empty());
+  EXPECT_TRUE(h.id_tag.empty());
+}
+
+/* the guard set (A.1, A.2):  each input the write was computed from,
+ * compared byte for byte, an absent one as empty;  a change to any one
+ * returns ECANCELED */
+TEST(cls_rgw_fsio_s3_setattrs, guard_set_each_input)
+{
+  const xattrs_t read{{"user.rgw.acl", bl_of("acl")},
+		      {"user.rgw.x-amz-tagging", bl_of("tags")}};
+  for (const char* n : {"user.rgw.acl", "user.rgw.x-amz-tagging"}) {
+    auto now = read;
+    now[n] = bl_of("changed");
+    auto h = head("C0");
+    fsio::s3_setattrs_out out;
+    EXPECT_EQ(-ECANCELED, fsio::s3_setattrs(h, now, tagging_in(read), out)) << n;
+    EXPECT_EQ("t0", h.id_tag) << n;
+    now.erase(n);			// removed since the read
+    EXPECT_EQ(-ECANCELED, fsio::s3_setattrs(h, now, tagging_in(read), out)) << n;
+  }
+  /* absent when read, and still absent:  the guard holds;  set since:  it
+   * fails */
+  const xattrs_t untagged{{"user.rgw.acl", bl_of("acl")}};
+  auto h = head("C0");
+  fsio::s3_setattrs_out out;
+  ASSERT_EQ(0, fsio::s3_setattrs(h, untagged, tagging_in(untagged), out));
+  auto tagged = untagged;
+  tagged["user.rgw.x-amz-tagging"] = bl_of("tags");
+  auto g = head("C0");
+  EXPECT_EQ(-ECANCELED, fsio::s3_setattrs(g, tagged, tagging_in(untagged), out));
+}
+
+/* the reason for the guard set (V3, W1, W4):  an NFS chmod, a publish or a
+ * setid clear moves the ID tag and no guarded input, so it does not cancel
+ * an S3 tagging call made across it */
+TEST(cls_rgw_fsio_s3_setattrs, an_nfs_chmod_between_does_not_conflict)
+{
+  xattrs_t x{{"user.rgw.acl", bl_of("acl")},
+	     {"user.rgw.x-amz-tagging", bl_of("tags")}};
+  auto in = tagging_in(x);		// the S3 op's read
+  auto h = head("C0");
+  ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0100600)));	// NFS, between
+  ASSERT_EQ("t9", h.id_tag);
+  x["user.rgw.x-amz-meta-file-permissions"] = bl_of("0100600");
+  in.id_tag = "t10";
+  fsio::s3_setattrs_out out;
+  ASSERT_EQ(0, fsio::s3_setattrs(h, x, in, out));
+  EXPECT_FALSE(out.tracking_only);
+  ASSERT_EQ(1u, out.set.size());
+  EXPECT_TRUE(out.set.at("user.rgw.x-amz-tagging").contents_equal(bl_of("new-tags")));
+  EXPECT_EQ("t10", h.id_tag) << "step 6:  the prepare's new ID tag";
+}
+
+/* a removal of an absent name is dropped, not an error;  a name both set
+ * and removed, and FSIO's, the unix fields' and the ID tag's names, are
+ * not an S3 writer's (EINVAL) */
+TEST(cls_rgw_fsio_s3_setattrs, removes_and_reserved_names)
+{
+  const xattrs_t x{{"user.rgw.x-amz-tagging", bl_of("tags")}};
+  fsio::s3_setattrs_in in;
+  in.id_tag = "t9";
+  in.remove = {"user.rgw.x-amz-tagging", "user.rgw.absent"};
+  auto h = head("C0");
+  fsio::s3_setattrs_out out;
+  ASSERT_EQ(0, fsio::s3_setattrs(h, x, in, out));
+  EXPECT_EQ(std::set<std::string>{"user.rgw.x-amz-tagging"}, out.remove);
+  for (const char* n : {"user.rgw.fsio.hdr", "user.rgw.unix.mtime",
+			"user.rgw.unix1", "user.rgw.idtag"}) {
+    fsio::s3_setattrs_in s;
+    s.id_tag = "t9";
+    s.set[n] = bl_of("x");
+    auto g = head("C0");
+    EXPECT_EQ(-EINVAL, fsio::s3_setattrs(g, x, s, out)) << "set " << n;
+    fsio::s3_setattrs_in r;
+    r.id_tag = "t9";
+    r.remove.insert(n);
+    EXPECT_EQ(-EINVAL, fsio::s3_setattrs(g, x, r, out)) << "remove " << n;
+  }
+  fsio::s3_setattrs_in both;
+  both.id_tag = "t9";
+  both.set["user.rgw.x-amz-tagging"] = bl_of("x");
+  both.remove.insert("user.rgw.x-amz-tagging");
+  auto g = head("C0");
+  EXPECT_EQ(-EINVAL, fsio::s3_setattrs(g, x, both, out));
+  fsio::s3_setattrs_in no_tag = tagging_in(x);
+  no_tag.id_tag.clear();		// no prepare for an existing head
+  EXPECT_EQ(-EINVAL, fsio::s3_setattrs(g, x, no_tag, out));
+}
+
+/* Swift POST's prefix-replace (A.2, A.8):  the request's user metadata
+ * replaces the head's;  the S3 Files POSIX metadata is neither removed nor
+ * set by it;  other attributes stay */
+TEST(cls_rgw_fsio_s3_setattrs, prefix_replace_exempts_the_posix_keys)
+{
+  const xattrs_t x{{"user.rgw.x-amz-meta-old", bl_of("1")},
+		   {"user.rgw.x-amz-meta-kept", bl_of("2")},
+		   {"user.rgw.x-amz-meta-file-owner", bl_of("1000")},
+		   {"user.rgw.x-amz-meta-file-group", bl_of("1000")},
+		   {"user.rgw.x-amz-meta-file-permissions", bl_of("0100644")},
+		   {"user.rgw.content_type", bl_of("text/plain")}};
+  fsio::s3_setattrs_in in;
+  in.id_tag = "t9";
+  in.prefix_replace = true;
+  in.set["user.rgw.x-amz-meta-kept"] = bl_of("3");
+  in.set["user.rgw.x-amz-meta-new"] = bl_of("4");
+  auto h = head("C0");
+  fsio::s3_setattrs_out out;
+  ASSERT_EQ(0, fsio::s3_setattrs(h, x, in, out));
+  EXPECT_EQ(std::set<std::string>{"user.rgw.x-amz-meta-old"}, out.remove);
+  EXPECT_EQ(2u, out.set.size());
+  auto p = in;
+  p.set["user.rgw.x-amz-meta-file-owner"] = bl_of("0");
+  auto g = head("C0");
+  EXPECT_EQ(-EINVAL, fsio::s3_setattrs(g, x, p, out))
+    << "Swift POST sets no NFS identity";
 }
 
 /* §4.1:  fsio_construct sets the session's parent lineage tag from what

@@ -589,6 +589,77 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+/* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 or Swift in-place
+ * attribute writer, its guard set checked and the xattrs written as given
+ * between the gateway's index prepare and complete */
+int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
+			 ceph::buffer::list* out)
+{
+  cls_rgw_fsio_s3_setattrs_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_head h;
+  loaded l;
+  int r = load_head(hctx, h, l);
+  if (r < 0) {
+    return r;
+  }
+  ceph::real_time cur;
+  if (h.exists && (r = cls_cxx_stat2(hctx, nullptr, &cur)) < 0) {
+    return r;
+  }
+  fsio::s3_setattrs_in sin;
+  sin.expected = std::move(op.expected);
+  sin.set = std::move(op.set);
+  sin.remove = std::move(op.remove);
+  sin.prefix_replace = op.prefix_replace;
+  sin.id_tag = op.id_tag;
+  fsio::s3_setattrs_out sout;
+  if ((r = fsio::s3_setattrs(h, l.all, sin, sout)) < 0) {
+    return r;
+  }
+  cls_rgw_fsio_s3_setattrs_ret ret{cur};
+  /* step 5:  failed, so nothing is applied, the reply saying why */
+  if (sout.tracking_only) {
+    ret.tracking_only = true;
+    encode(ret, *out);
+    return -ENOENT;
+  }
+  /* step 3:  a logged write's mtime strictly increases;  the gateway
+   * resends at the current + 1 ns */
+  if (op.log_op && op.mtime <= cur) {
+    encode(ret, *out);
+    return -CLS_RGW_ERR_FSIO_MTIME;
+  }
+  for (const auto& n : sout.remove) {
+    if ((r = cls_cxx_rmxattr(hctx, n.c_str())) < 0) {
+      return r;
+    }
+  }
+  for (auto& [n, v] : sout.set) {
+    if ((r = cls_cxx_setxattr(hctx, n.c_str(), &v)) < 0) {
+      return r;
+    }
+  }
+  /* step 6:  the new ID tag, and every peer zone refetches */
+  ceph::buffer::list bl;
+  bl.append(h.id_tag);
+  if ((r = cls_cxx_setxattr(hctx, ID_TAG.data(), &bl)) < 0) {
+    return r;
+  }
+  if (l.all.count("user.rgw.replication-trace") &&	// RGW_ATTR_OBJ_REPLICATION_TRACE
+      (r = cls_cxx_rmxattr(hctx, "user.rgw.replication-trace")) < 0) {
+    return r;
+  }
+  if (op.log_op) {
+    ret.mtime = op.mtime;
+  }
+  ret.token = fsio::view_token(h);
+  encode(ret, *out);
+  return 0;
+}
+
 int rgw_fsio_ready(cls_method_context_t hctx, ceph::buffer::list* in,
 	       ceph::buffer::list* out)
 {
@@ -1388,7 +1459,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[26];
+  static cls_method_handle_t h[27];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1417,4 +1488,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_setattrs, rgw_fsio_setattrs, &h[23]);
   cls.register_cxx_method(fsio_stat, rgw_fsio_stat, &h[24]);
   cls.register_cxx_method(fsio_rejoin, rgw_fsio_rejoin, &h[25]);
+  cls.register_cxx_method(fsio_s3_setattrs, rgw_fsio_s3_setattrs, &h[26]);
 }

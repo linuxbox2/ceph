@@ -10,6 +10,8 @@
 
 #include <fmt/format.h>
 
+#include "rgw/rgw_unix_fields.h"
+
 /* Each transition follows FSIO_RADOS_DESIGN.md as written (§3, §4), so
  * that the model checker measures the design;  a fix lands in the design
  * and here together. */
@@ -2416,7 +2418,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   return 0;
 }
 
-int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
+int setattrs_check(const cls_rgw_fsio_head& h)
 {
   /* step 1:  a rename holds the name (§6.3) */
   if (h.hdr && h.hdr->rename_hold) {
@@ -2429,6 +2431,83 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
   /* versioned (step 5a, the instance form):  stage 3 */
   if (h.olh) {
     return -EOPNOTSUPP;
+  }
+  return 0;
+}
+
+int s3_setattrs(cls_rgw_fsio_head& h,
+		const std::map<std::string, ceph::buffer::list>& xattrs,
+		const s3_setattrs_in& in, s3_setattrs_out& out)
+{
+  namespace uf = rgw::unix_fields;
+  if (int r = setattrs_check(h); r < 0) {
+    return r;
+  }
+  /* step 5, a routed writer (A.1):  a tracking-only head is an object S3
+   * deleted, or one not yet published;  nothing is written */
+  if (h.tracking_only()) {
+    out.tracking_only = true;
+    return 0;
+  }
+  if (in.id_tag.empty()) {
+    return -EINVAL;
+  }
+  /* FSIO's records, the unix fields and the ID tag are not an S3
+   * writer's;  under the prefix-replace the S3 Files POSIX metadata is
+   * not Swift POST's either (A.8) */
+  auto posix_key = [](std::string_view n) {
+    return n == uf::FILE_OWNER || n == uf::FILE_GROUP ||
+      n == uf::FILE_PERMISSIONS;
+  };
+  auto reserved = [&](std::string_view n) {
+    return n.starts_with("user.rgw.fsio.") || n.starts_with(uf::ATTR_PREFIX) ||
+      n == uf::ATTR_UNIX1 || n == "user.rgw.idtag" ||
+      (in.prefix_replace && posix_key(n));
+  };
+  for (const auto& [n, v] : in.set) {
+    if (reserved(n) || in.remove.count(n)) {
+      return -EINVAL;
+    }
+  }
+  for (const auto& n : in.remove) {
+    if (reserved(n)) {
+      return -EINVAL;
+    }
+  }
+  /* the guard set (A.2):  an input changed since the op read it */
+  for (const auto& [n, v] : in.expected) {
+    auto i = xattrs.find(n);
+    const auto& cur = i == xattrs.end() ? ceph::buffer::list{} : i->second;
+    if (!cur.contents_equal(v)) {
+      return -ECANCELED;
+    }
+  }
+  out.set = in.set;
+  out.remove.clear();
+  for (const auto& n : in.remove) {
+    if (xattrs.count(n)) {
+      out.remove.insert(n);
+    }
+  }
+  /* Swift POST's prefix-replace (A.2):  every other user-metadata name
+   * goes */
+  if (in.prefix_replace) {
+    for (const auto& [n, v] : xattrs) {
+      if (n.starts_with(uf::META_PREFIX) && !posix_key(n) &&
+	  !in.set.count(n)) {
+	out.remove.insert(n);
+      }
+    }
+  }
+  /* step 6:  a new ID tag, the index prepare's */
+  h.id_tag = in.id_tag;
+  return 0;
+}
+
+int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
+{
+  if (int r = setattrs_check(h); r < 0) {
+    return r;
   }
   /* step 2:  the guard;  the handle saw a tracking-only head exactly when
    * its tag is none, so no index op was prepared for one */

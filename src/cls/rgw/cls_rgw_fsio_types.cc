@@ -548,6 +548,50 @@ std::list<cls_rgw_fsio_setattrs_ret> cls_rgw_fsio_setattrs_ret::generate_test_in
   return o;
 }
 
+void cls_rgw_fsio_s3_setattrs_op::dump(ceph::Formatter *f) const
+{
+  encode_json("expected", expected, f);
+  encode_json("set", set, f);
+  encode_json("remove", remove, f);
+  encode_json("prefix_replace", prefix_replace, f);
+  encode_json("id_tag", id_tag, f);
+  encode_json("log_op", log_op, f);
+  encode_json("mtime", mtime, f);
+}
+
+std::list<cls_rgw_fsio_s3_setattrs_op> cls_rgw_fsio_s3_setattrs_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_s3_setattrs_op> o;
+  cls_rgw_fsio_s3_setattrs_op i;
+  i.expected["user.rgw.acl"].append("acl");
+  i.set["user.rgw.x-amz-tagging"].append("tags");
+  i.remove.insert("user.rgw.x-amz-meta-old");
+  i.prefix_replace = true;
+  i.id_tag = "t1";
+  i.log_op = false;
+  i.mtime = ceph::real_time(std::chrono::seconds(6));
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_s3_setattrs_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("mtime", mtime, f);
+  encode_json("tracking_only", tracking_only, f);
+}
+
+std::list<cls_rgw_fsio_s3_setattrs_ret> cls_rgw_fsio_s3_setattrs_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_s3_setattrs_ret> o;
+  cls_rgw_fsio_s3_setattrs_ret i;
+  i.mtime = ceph::real_time(std::chrono::seconds(6));
+  i.tracking_only = true;
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
 void cls_rgw_fsio_ready_ret::dump(ceph::Formatter *f) const
 {
   encode_json("drained", drained, f);

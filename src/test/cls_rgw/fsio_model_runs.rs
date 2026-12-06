@@ -271,6 +271,12 @@ fn quick() -> Vec<Run> {
                                  ("FSIO_MODEL_TAGS", "1"), ("FSIO_MODEL_RESENDS", "0")]));
     v.push(run("quick-wr-tags", &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1"),
                                   ("FSIO_MODEL_TAGS", "1"), ("FSIO_MODEL_RESENDS", "0")]));
+    /* §3.9 (DECISIONS 2026-12-05):  S3 tagging routed through
+     * fsio_s3_setattrs, an NFS chmod between its read and its write
+     * (FSIO_MODEL_ATTRS):  the guard set conflicts only on the tags */
+    v.push(run("quick-attrs-w-tags", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
+                                       ("FSIO_MODEL_TAGS", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                       ("FSIO_MODEL_RESENDS", "0")]));
     /* §3:  every call that is not sequence-numbered applied twice, its
      * first reply lost (FSIO_MODEL_DUP, off elsewhere) */
     v.push(run("quick-v-w-dup", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "w"),

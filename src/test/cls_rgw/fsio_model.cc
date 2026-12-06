@@ -293,18 +293,19 @@ struct Resend {
   bool writer = false;           // fsio_join, fsio_leave
   uint64_t nonce = 0;            // join
   std::set<uint64_t> expired;    // fsio_join, fsio_leave
-  std::string instance;          // join:  versioned
+  std::string instance;          // join, rejoin:  versioned
   fid_t cs, to;                  // leave, truncate:  cs;  rebind:  cs to `to`
   uint64_t size = 0;             // truncate
   std::optional<fsio::publish_intent> intent;   // leave
   bool kept = false;             // leave:  a closed writer's kept count
   uint32_t readers = 0;          // rejoin:  its readers on `to`
+  bool privileged = true;        // construct
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode((uint8_t)kind, bl); encode(writer, bl);   // seq:  the handle's
     encode(nonce, bl); encode(expired, bl); encode(instance, bl);
     encode(cs, bl); encode(to, bl); encode(size, bl); encode(kept, bl);
-    encode(readers, bl);
+    encode(readers, bl); encode(privileged, bl);
     encode(intent.has_value(), bl);
     if (intent) {
       encode(intent->instance, bl); encode(intent->token, bl);
@@ -644,6 +645,46 @@ int m_setattrs(cls_rgw_fsio_head& h, const fsio::setattrs_in& in)
   return r;
 }
 
+/* §3.9 (DECISIONS 2026-12-05):  fsio_s3_setattrs, a logged write, its
+ * op's mtime above the head's RADOS mtime as the cluster sets it;  the
+ * core's tracking-only report is the method's ENOENT, nothing written */
+int m_s3_setattrs(cls_rgw_fsio_head& h,
+		  const std::map<std::string, ceph::buffer::list>& xattrs,
+		  const fsio::s3_setattrs_in& in, fsio::s3_setattrs_out& out)
+{
+  if (!cl.on) {
+    return fsio::s3_setattrs(h, xattrs, in, out);
+  }
+  cls_rgw_fsio_s3_setattrs_op op;
+  op.expected = in.expected;
+  op.set = in.set;
+  op.remove = in.remove;
+  op.prefix_replace = in.prefix_replace;
+  op.id_tag = in.id_tag;
+  op.mtime = ceph::real_time(std::chrono::seconds(2));
+  auto pre = fc::head_obj(h);
+  pre.mtime = ceph::real_time(std::chrono::seconds(1));
+  cls_rgw_fsio_effects fx;
+  const int r = fsio::s3_setattrs(h, xattrs, in, out);
+  ceph::buffer::list reply;
+  const auto oid = cl.head_oid();
+  const int rc = cl.call(oid, pre, fx, cls::rgw::method::fsio_s3_setattrs,
+			 enc(op), reply, op.mtime);
+  /* the core returns the writes, which the caller applies to its head */
+  auto want = head_after(h, fx);
+  if (r == 0 && !out.tracking_only) {
+    for (const auto& n : out.remove) {
+      want.attrs.erase(n);
+    }
+    for (const auto& [n, v] : out.set) {
+      want.attrs[n] = v;
+    }
+  }
+  cl.check("fsio_s3_setattrs", oid, out.tracking_only ? -ENOENT : r, rc, pre,
+	   want, fx);
+  return r;
+}
+
 int m_construct(cls_rgw_fsio_head& h, const fsio::construct_in& in,
 		fsio::construct_out& out, cls_rgw_fsio_effects& fx)
 {
@@ -653,6 +694,7 @@ int m_construct(cls_rgw_fsio_head& h, const fsio::construct_in& in,
   op.cs = in.cs;
   op.expired = in.expired;
   op.marker = cl.marker;
+  op.privileged = in.privileged;
   /* as rgw_fsio_construct() stats the head (m_join) */
   auto cin = in;
   cin.head_data = h.exists && !h.id_tag.empty();
@@ -754,6 +796,7 @@ int m_rejoin(cls_rgw_fsio_head& h, const fsio::rejoin_in& in,
   op.rcs = in.rcs;
   op.readers = in.readers;
   op.expired = in.expired;
+  op.instance = in.instance;
   ceph::buffer::list reply;
   const int r = on_cluster_head("fsio_rejoin", cls::rgw::method::fsio_rejoin, h, fx, op, [&] {
       return fsio::rejoin(h, in, out, fx);
@@ -1306,6 +1349,7 @@ int counted_rejoin(cls_rgw_fsio_head& h, Gw& g, fsio::rejoin_in& in,
     rs.to = in.rcs;
     rs.readers = in.readers;
     rs.expired = in.expired;
+    rs.instance = in.instance;
     g.resend = rs;
   }
   return r;
@@ -1328,6 +1372,7 @@ int counted_construct(cls_rgw_fsio_head& h, Gw& g, fsio::construct_in& in,
     Resend rs{Counted::CONSTRUCT, in.seq};
     rs.cs = in.cs;
     rs.expired = in.expired;
+    rs.privileged = in.privileged;
     g.resend = rs;
   }
   return r;
@@ -1351,6 +1396,10 @@ struct World {
   int s3_budget = 0;
   uint8_t del_phase = 0;
   std::string del_tag, del_tok;
+  /* §3.9 (DECISIONS 2026-12-05):  an S3 tagging call between its read
+   * and its fsio_s3_setattrs:  1 a put, 2 a delete;  the tags it read */
+  uint8_t tag_phase = 0;
+  ceph::buffer::list tag_read;
   /* ghost:  an NFS unlink removed the name, which nothing has made again
    * (an S3 write, a publish, or the head gone) */
   uint8_t unlinked = 0;
@@ -1448,6 +1497,7 @@ struct World {
     for (auto& g : gws) g.encode(bl);
     encode(s3_budget, bl); encode(del_phase, bl); encode(del_tag, bl);
     encode(del_tok, bl); encode(unlinked, bl);
+    encode(tag_phase, bl); encode(tag_read, bl);
     encode((uint8_t)ex, bl); encode(ex_to, bl);
     encode(ex_from, bl); encode(ex_inc, bl); encode(ex_crashes, bl);
     encode(acked, bl); encode(data_acked, bl); encode(base, bl);
@@ -4578,8 +4628,67 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   fail_actions(g, gi, acts);
 }
 
+/* §3.9 (DECISIONS 2026-12-05):  an S3 tagging call's write, routed:
+ * fsio_s3_setattrs guarded on the tags it read, whatever came between.
+ * It conflicts exactly when the tags changed since the read;  on an
+ * object deleted since, it writes nothing (404) */
+void s3_tagging_write(const World& w0, std::vector<Action>& acts)
+{
+  if (!w0.tag_phase) {
+    return;
+  }
+  acts.push_back({w0.tag_phase == 1 ? "s3 put-tagging" : "s3 delete-tagging",
+      [](World& w) -> std::optional<std::string> {
+	const bool put = w.tag_phase == 1;
+	w.tag_phase = 0;
+	const std::string tags_name(fc::TAGS);
+	std::map<std::string, ceph::buffer::list> x;
+	if (w.head.tags.length()) {
+	  x[tags_name] = w.head.tags;
+	}
+	fsio::s3_setattrs_in in;
+	in.expected[tags_name] = w.tag_read;
+	const auto tags = put ? tok_bl(fmt::format("g{}", w.next_tag++)) :
+	  ceph::buffer::list{};
+	if (put) {
+	  in.set[tags_name] = tags;
+	} else {
+	  in.remove.insert(tags_name);
+	}
+	in.id_tag = fmt::format("t{}", w.next_tag++);
+	const bool changed = !w.head.tags.contents_equal(w.tag_read);
+	const bool gone = !w.head_real();
+	fsio::s3_setattrs_out out;
+	const int r = m_s3_setattrs(w.head, x, in, out);
+	if (gone) {
+	  if (r != -ENOENT && !(r == 0 && out.tracking_only)) {
+	    return fmt::format("S3 tagging of an object deleted since its read "
+			       "returned {}, not 404", r);
+	  }
+	  return std::nullopt;
+	}
+	if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	  return std::nullopt;			// 503:  the client retries
+	}
+	if ((r == -ECANCELED) != changed) {
+	  return fmt::format("S3 tagging returned {}, the tags {}changed since "
+			     "its read", r, changed ? "" : "un");
+	}
+	if (r == -ECANCELED) {
+	  return std::nullopt;			// 503
+	}
+	if (r < 0 || out.tracking_only) {
+	  return fmt::format("S3 tagging of a live object returned {}", r);
+	}
+	w.head.tags = tags;
+	return attr_other(w, oa::S3Tagging{tok(w.head.tags)}, false,
+			  put ? "S3 tagging" : "an S3 tagging delete");
+      }});
+}
+
 void s3_actions(const World& w0, std::vector<Action>& acts)
 {
+  s3_tagging_write(w0, acts);
   if (w0.s3_budget <= 0) {
     return;
   }
@@ -4625,22 +4734,23 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 	  return attr_other(w, oa::S3Put{"s3", s3_request(w, 2000, 0644),
 					 tick(w)}, false, "an S3 PUT");
 	}});
-    /* §3.5, C1:  tag writes change only the head's tags attribute */
-    if (cfg.tags && w0.head_real()) {
-      acts.push_back({"s3 put-tagging",
+    /* §3.5, C1:  tag writes change only the head's tags attribute;
+     * §3.9:  routed, the read first (s3_tagging_write) */
+    if (cfg.tags && w0.head_real() && !w0.tag_phase) {
+      acts.push_back({"s3 put-tagging-read",
 	  [](World& w) -> std::optional<std::string> {
 	    --w.s3_budget;
-	    w.head.tags = tok_bl(fmt::format("g{}", w.next_tag++));
-	    return attr_other(w, oa::S3Tagging{tok(w.head.tags)}, false,
-			      "S3 tagging");
+	    w.tag_phase = 1;
+	    w.tag_read = w.head.tags;
+	    return std::nullopt;
 	  }});
       if (w0.head.tags.length()) {
-	acts.push_back({"s3 delete-tagging",
+	acts.push_back({"s3 delete-tagging-read",
 	    [](World& w) -> std::optional<std::string> {
 	      --w.s3_budget;
-	      w.head.tags.clear();
-	      return attr_other(w, oa::S3Tagging{}, false,
-				"an S3 tagging delete");
+	      w.tag_phase = 2;
+	      w.tag_read = w.head.tags;
+	      return std::nullopt;
 	    }});
       }
     }
@@ -5952,6 +6062,7 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}
 	case Counted::CONSTRUCT: {
 	  fsio::construct_in in{hd(g), r.seq, r.cs, r.expired};
+	  in.privileged = r.privileged;
 	  fsio::construct_out out;
 	  const auto tok = w.head_tok();
 	  ret = m_construct(w.head, in, out, fx);
@@ -5961,7 +6072,8 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  break;
 	}
 	case Counted::REJOIN: {
-	  fsio::rejoin_in in{hd(g), r.seq, r.cs, r.to, r.readers, r.expired};
+	  fsio::rejoin_in in{hd(g), r.seq, r.cs, r.to, r.readers, r.expired,
+			     r.instance};
 	  fsio::rejoin_out out;
 	  ret = m_rejoin(w.head, in, out, fx);
 	  if (ret == 0 && !out.already_applied) {

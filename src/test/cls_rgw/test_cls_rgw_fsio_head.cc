@@ -1256,6 +1256,97 @@ TEST_F(FsioHead, SetattrsStoresTheChangeAndEnforcesTheMtime)
 	    ceph::real_clock::from_timespec(cur));
 }
 
+/* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 attribute writer's
+ * sets and removes written as given, guarded on what it read;  the new ID
+ * tag and the replication trace gone;  a logged write's mtime strictly
+ * above the head's, an unlogged one's not moved;  a tracking-only head
+ * fails ENOENT with its bit in the reply, nothing written */
+TEST_F(FsioHead, S3SetattrsWritesGuardedAndKeepsTheRules)
+{
+  std::string key;
+  const auto head = make_head(key);
+  buffer::list tr, acl, old;
+  tr.append("zone-a");
+  acl.append("acl");
+  old.append("1");
+  ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.replication-trace", tr));
+  ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.acl", acl));
+  ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-meta-old", old));
+  uint64_t size = 0;
+  struct timespec cur;
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  const auto head_mtime = ceph::real_clock::from_timespec(cur);
+  auto send = [&](const std::string& oid, cls_rgw_fsio_s3_setattrs_op in,
+		  cls_rgw_fsio_s3_setattrs_ret* ret) {
+    buffer::list inbl, out;
+    encode(in, inbl);
+    int rval = 0;
+    ObjectWriteOperation op;
+    /* unlogged:  an explicit zero op mtime, which the OSD does not apply
+     * (librados sends now when given none) */
+    auto ts = ceph::real_clock::to_timespec(in.log_op ? in.mtime :
+					    ceph::real_time{});
+    op.mtime2(&ts);
+    op.exec(cls::rgw::method::fsio_s3_setattrs, inbl, &out, &rval);
+    int r = ioctx.operate(oid, &op, OPERATION_RETURNVEC);
+    if (ret && out.length()) {
+      auto it = out.cbegin();
+      decode(*ret, it);
+    }
+    return r;
+  };
+  cls_rgw_fsio_s3_setattrs_op in;
+  in.expected["user.rgw.acl"] = acl;
+  in.expected["user.rgw.x-amz-tagging"];	// absent when read
+  in.set["user.rgw.x-amz-tagging"].append("tags");
+  in.remove.insert("user.rgw.x-amz-meta-old");
+  in.id_tag = "t1";
+  in.mtime = head_mtime + std::chrono::seconds(1);
+  auto stale = in;
+  stale.expected["user.rgw.acl"].append("-changed");
+  EXPECT_EQ(-ECANCELED, send(head, stale, nullptr));
+  cls_rgw_fsio_s3_setattrs_ret ret;
+  auto early = in;
+  early.mtime = head_mtime;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_MTIME, send(head, early, &ret));
+  EXPECT_EQ(head_mtime, ret.mtime) << "the reply of a failed write";
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.x-amz-tagging"));
+  ASSERT_EQ(0, send(head, in, &ret));
+  EXPECT_EQ(in.mtime, ret.mtime);
+  std::string v;
+  ASSERT_LE(0, getxattr(head, "user.rgw.x-amz-tagging", &v));
+  EXPECT_EQ("tags", v);
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.x-amz-meta-old"));
+  ASSERT_LE(0, getxattr(head, "user.rgw.idtag", &v));
+  EXPECT_EQ("t1", v);
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.replication-trace"));
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.unix.ctime"))
+    << "an S3 writer makes no head look NFS-touched";
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  EXPECT_EQ(in.mtime, ceph::real_clock::from_timespec(cur));
+  /* unlogged (GET's replication status):  no mtime sent, none moved */
+  cls_rgw_fsio_s3_setattrs_op quiet;
+  quiet.expected["user.rgw.x-amz-tagging"].append("tags");
+  quiet.set["user.rgw.replication-status"].append("COMPLETED");
+  quiet.id_tag = "t2";
+  quiet.log_op = false;
+  ASSERT_EQ(0, send(head, quiet, nullptr));
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  EXPECT_EQ(in.mtime, ceph::real_clock::from_timespec(cur));
+  /* tracking-only (an S3 DELETE during a session):  ENOENT, the bit, no
+   * write */
+  std::string tkey;
+  const auto tracking = make_head(tkey);
+  ASSERT_EQ(0, ioctx.rmxattr(tracking, "user.rgw.idtag"));
+  cls_rgw_fsio_s3_setattrs_ret tret;
+  auto tin = in;
+  tin.expected.erase("user.rgw.acl");
+  EXPECT_EQ(-ENOENT, send(tracking, tin, &tret));
+  EXPECT_TRUE(tret.tracking_only);
+  EXPECT_EQ(-ENODATA, getxattr(tracking, "user.rgw.x-amz-tagging"));
+  EXPECT_EQ(-ENODATA, getxattr(tracking, "user.rgw.idtag"));
+}
+
 /* fsio_stat (§4.7 rule 15, D6 rule 11, Z3, 2026-12-04):  after an S3
  * DELETE a live session survives, the name's view is the session, with
  * the deleted object's attributes, which the DELETE took off the head */

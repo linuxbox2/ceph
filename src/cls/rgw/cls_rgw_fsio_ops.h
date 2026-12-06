@@ -341,6 +341,79 @@ struct cls_rgw_fsio_setattrs_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_setattrs_ret)
 
+/* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 or Swift in-place
+ * attribute writer on a file head in an FSIO bucket, the head's xattrs
+ * written as given, guarded on the values the write was computed from */
+struct cls_rgw_fsio_s3_setattrs_op {
+  /* the guard set (A.1):  each as the op read it, an absent one empty */
+  std::map<std::string, ceph::buffer::list> expected;
+  std::map<std::string, ceph::buffer::list> set;
+  std::set<std::string> remove;
+  /* Swift POST (A.2):  the request's user metadata replaces the head's,
+   * the S3 Files POSIX metadata exempt */
+  bool prefix_replace = false;
+  std::string id_tag;            // the index prepare's, RGW_ATTR_ID_TAG's bytes
+  /* a logged write moves the mtime strictly (step 3);  an unlogged one
+   * (GET's replication status, restore's status) is sent with a zero op
+   * mtime and moves none */
+  bool log_op = true;
+  ceph::real_time mtime;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(expected, bl);
+    encode(set, bl);
+    encode(remove, bl);
+    encode(prefix_replace, bl);
+    encode(id_tag, bl);
+    encode(log_op, bl);
+    encode(mtime, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(expected, bl);
+    decode(set, bl);
+    decode(remove, bl);
+    decode(prefix_replace, bl);
+    decode(id_tag, bl);
+    decode(log_op, bl);
+    decode(mtime, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_s3_setattrs_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_s3_setattrs_op)
+
+/* fixed size:  with CLS_RGW_ERR_FSIO_MTIME the head's current mtime;
+ * with ENOENT, whether the head is tracking-only (step 5:  the caller
+ * cancels its index prepare and returns 404);  on success the view after
+ * it, for the invalidation (§4.4) */
+struct cls_rgw_fsio_s3_setattrs_ret {
+  ceph::real_time mtime;
+  bool tracking_only = false;
+  std::optional<cls_rgw_fsio_view_token> token;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(mtime, bl);
+    encode(tracking_only, bl);
+    encode(token, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(mtime, bl);
+    decode(tracking_only, bl);
+    decode(token, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_s3_setattrs_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_s3_setattrs_ret)
+
 /* fsio_ready's reply:  a deferred generation's parent, drained once its
  * shadow is ready, for the constructor to send (§4.1, F5) */
 struct cls_rgw_fsio_ready_ret {
@@ -1314,6 +1387,8 @@ namespace cls::rgw::method {
 constexpr auto fsio_join = ClsMethod<RdWrTag, ClassId>("fsio_join");
 constexpr auto fsio_construct = ClsMethod<RdWrTag, ClassId>("fsio_construct");
 constexpr auto fsio_setattrs = ClsMethod<RdWrTag, ClassId>("fsio_setattrs");
+constexpr auto fsio_s3_setattrs =
+  ClsMethod<RdWrTag, ClassId>("fsio_s3_setattrs");
 constexpr auto fsio_ready = ClsMethod<RdWrTag, ClassId>("fsio_ready");
 constexpr auto fsio_extend = ClsMethod<RdWrTag, ClassId>("fsio_extend");
 constexpr auto fsio_hint = ClsMethod<RdWrTag, ClassId>("fsio_hint");

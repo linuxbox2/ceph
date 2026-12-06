@@ -573,6 +573,35 @@ struct setattrs_in {
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 
+/* §3.9 steps 1 and 4, and versioned heads left to stage 3:  what both
+ * forms of an in-place attribute write check first */
+int setattrs_check(const cls_rgw_fsio_head& h);
+
+/* §3.9:  fsio_s3_setattrs, an S3 or Swift in-place attribute writer on a
+ * file head in an FSIO bucket (A.1, A.2;  DECISIONS 2026-12-05).  It
+ * writes the head's xattrs as given, never its decoded fields, a
+ * session's `changes` or a unix field;  the op layer checks the strict
+ * mtime (step 3) */
+struct s3_setattrs_in {
+  /* the guard set:  each value the write was computed from, as the op
+   * read it, an absent one as empty (A.1) */
+  std::map<std::string, ceph::buffer::list> expected;
+  std::map<std::string, ceph::buffer::list> set;
+  std::set<std::string> remove;
+  /* Swift POST (A.2):  the request's user metadata replaces the head's,
+   * the S3 Files POSIX metadata exempt (A.8) */
+  bool prefix_replace = false;
+  std::string id_tag;               // the index prepare's
+};
+struct s3_setattrs_out {
+  bool tracking_only = false;       // nothing written:  the caller's 404
+  std::map<std::string, ceph::buffer::list> set;
+  std::set<std::string> remove;
+};
+int s3_setattrs(cls_rgw_fsio_head& h,
+		const std::map<std::string, ceph::buffer::list>& xattrs,
+		const s3_setattrs_in& in, s3_setattrs_out& out);
+
 /* after an incarnation's grace:  the last_seq its expired handles kept
  * goes (§4.3, Z22) */
 int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,

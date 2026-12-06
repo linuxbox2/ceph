@@ -96,6 +96,33 @@ namespace m = ::cls::rgw::method;
   }};
 }
 
+/* fsio_s3_setattrs:  the reply is read on failure too (its mtime with
+ * CLS_RGW_ERR_FSIO_MTIME, its tracking-only bit with ENOENT) */
+[[nodiscard]] inline auto s3_setattrs(const cls_rgw_fsio_s3_setattrs_op& in,
+                                      cls_rgw_fsio_s3_setattrs_ret* ret = nullptr,
+                                      boost::system::error_code* ec = nullptr)
+{
+  buffer::list bl;
+  encode(in, bl);
+  return ClsWriteOp{[bl = std::move(bl), ret, ec](WriteOp& op) {
+    op.returnvec();
+    op.exec(m::fsio_s3_setattrs, bl,
+            [ret, ec](boost::system::error_code e, const buffer::list& out) {
+              if (ret && out.length()) {
+                try {
+                  auto it = out.cbegin();
+                  decode(*ret, it);
+                } catch (const ceph::buffer::error&) {
+                  e = make_error_code(boost::system::errc::bad_message);
+                }
+              }
+              if (ec) {
+                *ec = e;
+              }
+            });
+  }};
+}
+
 [[nodiscard]] inline auto construct(const cls_rgw_fsio_construct_op& in,
                                     cls_rgw_fsio_construct_ret* ret = nullptr,
                                     boost::system::error_code* ec = nullptr)
