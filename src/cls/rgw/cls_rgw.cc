@@ -1867,6 +1867,22 @@ static int rgw_bucket_link_olh(cls_method_context_t hctx, bufferlist *in, buffer
     return ret;
   }
 
+  /* the caller's expectation of the current version, checked before any
+   * change (FSIO's versioned publish, which retargets on a mismatch) */
+  if (op.expect_current) {
+    rgw_bucket_olh_current cur;
+    if (olh_found && olh.exists()) {
+      cur.exists = true;
+      cur.key = olh.get_entry().key;
+      cur.delete_marker = olh.get_entry().delete_marker;
+    }
+    if (!(cur == *op.expect_current)) {
+      CLS_LOG(5, "NOTICE: %s: key=%s:  the current version is not the one "
+	      "expected", __func__, op.key.to_string().c_str());
+      return -CLS_RGW_ERR_FSIO_RETARGET;
+    }
+  }
+
   uint64_t now_epoch = duration_cast<std::chrono::nanoseconds>(real_clock::now().time_since_epoch()).count();
 
   if (existed && !real_clock::is_zero(op.unmod_since)) {

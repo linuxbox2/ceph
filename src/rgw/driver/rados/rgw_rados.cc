@@ -10727,7 +10727,8 @@ int RGWRados::bucket_index_link_olh(const DoutPrefixProvider *dpp, RGWBucketInfo
                                     uint64_t olh_epoch,
                                     real_time unmod_since, bool high_precision_time,
 				    optional_yield y,
-                                    rgw_zone_set *_zones_trace, bool log_data_change)
+                                    rgw_zone_set *_zones_trace, bool log_data_change,
+                                    const rgw_bucket_olh_current* expect_current)
 {
   rgw_rados_ref ref;
   int r = get_obj_head_ref(dpp, bucket_info, obj_instance, &ref);
@@ -10762,7 +10763,8 @@ int RGWRados::bucket_index_link_olh(const DoutPrefixProvider *dpp, RGWBucketInfo
 	                epoch_out_bl.clear();
 	                op_issuer.link_olh(op, olh_state.olh_tag, delete_marker,
 	                                   meta, olh_epoch, unmod_since,
-	                                   high_precision_time, &epoch_out_bl);
+	                                   high_precision_time, &epoch_out_bl,
+	                                   expect_current);
 	                return rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid,
 	                                        std::move(op), y,
 	                                        librados::OPERATION_RETURNVEC);
@@ -11408,7 +11410,8 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
 		      rgw_bucket_dir_entry_meta *meta,
                       uint64_t olh_epoch, real_time unmod_since, bool high_precision_time,
                       optional_yield y, rgw_zone_set *zones_trace, bool log_data_change,
-		      bool skip_olh_obj_update)
+		      bool skip_olh_obj_update,
+		      const rgw_bucket_olh_current* expect_current)
 {
   string op_tag;
 
@@ -11446,7 +11449,8 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
     } else {
       ret = bucket_index_link_olh(dpp, bucket_info, *state, target_obj,
 		                              delete_marker, op_tag, meta, olh_epoch, unmod_since,
-		                              high_precision_time, y, zones_trace, log_data_change);
+		                              high_precision_time, y, zones_trace, log_data_change,
+		                              expect_current);
     }
     if (ret < 0) {
       ldpp_dout(dpp, 20) << "bucket_index_link_olh() target_obj=" << target_obj << " delete_marker=" << (int)delete_marker << " returned " << ret << dendl;

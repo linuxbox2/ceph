@@ -1600,7 +1600,8 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                             ceph::real_time unmod_since, bool high_precision_time,
 			    optional_yield y,
                             rgw_zone_set *zones_trace = nullptr,
-                            bool log_data_change = false);
+                            bool log_data_change = false,
+                            const rgw_bucket_olh_current* expect_current = nullptr);
   int bucket_index_refresh_instance(const DoutPrefixProvider *dpp,
                                     RGWBucketInfo& bucket_info,
                                     const rgw_obj& obj_instance,
@@ -1649,7 +1650,10 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
               optional_yield y,
 	      rgw_zone_set *zones_trace = nullptr,
 	      bool log_data_change = false,
-	      bool skip_olh_obj_update = false); // can skip the OLH object update if, for example, repairing index
+	      bool skip_olh_obj_update = false, // can skip the OLH object update if, for example, repairing index
+	      /* the version the OLH entry must still name as current, else
+	       * CLS_RGW_ERR_FSIO_RETARGET, returned as is (FSIO, §4.2) */
+	      const rgw_bucket_olh_current* expect_current = nullptr);
   int repair_olh(const DoutPrefixProvider *dpp, RGWObjState* state, const RGWBucketInfo& bucket_info,
                  const rgw_obj& obj, optional_yield y);
   int unlink_obj_instance(const DoutPrefixProvider *dpp,

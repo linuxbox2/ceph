@@ -176,11 +176,15 @@ struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
   uint64_t olh_epoch{0};
   ceph::real_time unmod_since; /* only create delete marker if newer than this */
   bool high_precision_time{false};
+  /* the OLH entry's current version as the caller read it:  set, a link
+   * finding another fails CLS_RGW_ERR_FSIO_RETARGET before any change
+   * (FSIO's versioned publish, §4.2);  unset, as before */
+  std::optional<rgw_bucket_olh_current> expect_current;
 
   rgw_cls_link_olh_op() {}
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(5, 1, bl);
+    ENCODE_START(6, 1, bl);
     encode(key, bl);
     encode(olh_tag, bl);
     encode(delete_marker, bl);
@@ -194,11 +198,12 @@ struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
     encode(unmod_since, bl);
     encode(high_precision_time, bl);
     encode(zones_trace, bl);
+    encode(expect_current, bl);
     ENCODE_FINISH(bl);
   }
 
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(5, bl);
+    DECODE_START(6, bl);
     decode(key, bl);
     decode(olh_tag, bl);
     decode(delete_marker, bl);
@@ -222,6 +227,9 @@ struct rgw_cls_link_olh_op : cls_rgw_bi_log_related_op {
     }
     if (struct_v >= 5) {
       decode(zones_trace, bl);
+    }
+    if (struct_v >= 6) {
+      decode(expect_current, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1871,7 +1879,8 @@ struct CLSRGWLinkOLHBase : private cls_rgw_bi_log_related_op {
                 uint64_t olh_epoch,
                 ceph::real_time unmod_since,
                 bool high_precision_time,
-                ceph::bufferlist* epoch_out_bl = nullptr) const;
+                ceph::bufferlist* epoch_out_bl = nullptr,
+                const rgw_bucket_olh_current* expect_current = nullptr) const;
 };
 
 // typed OLH-link issuer. DeleteMarkerV selects LINK_OLH vs LINK_OLH_DM.

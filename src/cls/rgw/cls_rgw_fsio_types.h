@@ -35,6 +35,10 @@
  * writer, unpublished:  the caller publishes it first, as its close
  * would, then joins the view as a new write open */
 #define CLS_RGW_ERR_FSIO_PUBLISH_FIRST 2313
+/* §4.2:  a link_olh whose expectation of the OLH entry's current version
+ * no longer holds:  the versioned publish retargets.  Not ECANCELED, which
+ * set_olh() answers with repair_olh() and its retries */
+#define CLS_RGW_ERR_FSIO_RETARGET 2314
 
 /* §4.4:  the content a name shows:  the tail tag of published content,
  * the shadow id of a live session that is the view, or none for a removed

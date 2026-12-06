@@ -195,6 +195,11 @@ list<rgw_cls_link_olh_op> rgw_cls_link_olh_op::generate_test_instances()
   op.meta = *iter;
   op.log_op = true;
 
+  o.push_back(op);
+  op.expect_current.emplace();
+  op.expect_current->exists = true;
+  op.expect_current->key.name = "name";
+  op.expect_current->key.instance = "i1";
   o.push_back(std::move(op));
 
   o.emplace_back();
@@ -215,6 +220,13 @@ void rgw_cls_link_olh_op::dump(Formatter *f) const
   encode_json("unmod_since", ut, f);
   encode_json("high_precision_time", high_precision_time, f);
   encode_json("zones_trace", zones_trace, f);
+  if (expect_current) {
+    f->open_object_section("expect_current");
+    encode_json("exists", expect_current->exists, f);
+    encode_json("key", expect_current->key, f);
+    encode_json("delete_marker", expect_current->delete_marker, f);
+    f->close_section();
+  }
 }
 
 list<rgw_cls_refresh_instance_op> rgw_cls_refresh_instance_op::generate_test_instances()

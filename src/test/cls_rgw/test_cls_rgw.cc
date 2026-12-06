@@ -1749,6 +1749,56 @@ TEST_P(TestClsRgw, bi_put_entries)
   }
 }
 
+/* link_olh's expectation of the current version (FSIO's versioned
+ * publish, §4.2):  unset, as before;  matching, the link lands;  another
+ * version current, CLS_RGW_ERR_FSIO_RETARGET and nothing changed */
+TEST_P(TestClsRgw, link_olh_expect_current)
+{
+  const string bucket_oid = str_int("bucket", 20);
+  ObjectWriteOperation op;
+  cls_rgw_bucket_init_index(op);
+  ASSERT_EQ(0, ioctx.operate(bucket_oid, &op));
+  rgw_bucket_dir_entry_meta meta;
+  meta.category = RGWObjCategory::Main;
+  meta.size = 8;
+  const cls_rgw_obj_key v1("obj", "v1"), v2("obj", "v2"), v3("obj", "v3");
+  index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, "t1", v1, "");
+  index_complete(ioctx, bucket_oid, CLS_RGW_OP_ADD, "t1", 1, v1, meta);
+  auto current = [&] {
+    rgw_cls_bi_entry e;
+    EXPECT_EQ(0, cls_rgw_bi_get(ioctx, bucket_oid, BIIndexType::OLH,
+				cls_rgw_obj_key("obj"), &e));
+    rgw_bucket_olh_entry olh;
+    auto it = e.data.cbegin();
+    decode(olh, it);
+    return olh.key;
+  };
+  ASSERT_EQ(v1, current());
+  bufferlist olh_tag;
+  olh_tag.append("t1");
+  rgw_zone_set zones;
+  auto link = [&](const cls_rgw_obj_key& k, const string& tag, uint64_t epoch,
+		  const rgw_bucket_olh_current* expect) {
+    index_prepare(ioctx, bucket_oid, CLS_RGW_OP_ADD, tag, k, "");
+    ObjectWriteOperation op;
+    cls_rgw_bucket_link_olh(op, k, olh_tag, false, tag, &meta, epoch,
+			    ceph::real_time{}, true, true, zones, nullptr,
+			    expect);
+    return ioctx.operate(bucket_oid, &op);
+  };
+  rgw_bucket_olh_current stale;
+  stale.exists = true;
+  stale.key = v3;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_RETARGET, link(v2, "t2", 2, &stale));
+  EXPECT_EQ(v1, current()) << "a refused link changed the current version";
+  rgw_bucket_olh_current read;
+  read.exists = true;
+  read.key = v1;
+  EXPECT_EQ(0, link(v2, "t2", 2, &read));
+  EXPECT_EQ(v2, current());
+  EXPECT_EQ(0, link(v3, "t3", 3, nullptr)) << "unset, as before";
+  EXPECT_EQ(v3, current());
+}
 
 INSTANTIATE_TEST_SUITE_P(, TestClsRgw,
   ::testing::Values(PoolType::REPLICATED, PoolType::FAST_EC),

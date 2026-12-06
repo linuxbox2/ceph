@@ -621,6 +621,34 @@ struct rgw_bucket_olh_entry {
 };
 WRITE_CLASS_ENCODER(rgw_bucket_olh_entry)
 
+/* the version a bucket index OLH entry names as current, as a caller read
+ * it:  `exists` false when there is none (no entry, or a removed one) */
+struct rgw_bucket_olh_current {
+  bool exists = false;
+  cls_rgw_obj_key key;
+  bool delete_marker = false;
+
+  bool operator==(const rgw_bucket_olh_current& o) const {
+    return exists == o.exists &&
+      (!exists || (key == o.key && delete_marker == o.delete_marker));
+  }
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(exists, bl);
+    encode(key, bl);
+    encode(delete_marker, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(exists, bl);
+    decode(key, bl);
+    decode(delete_marker, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(rgw_bucket_olh_current)
+
 struct rgw_bucket_deleted_entry {
   cls_rgw_obj_key key;
   rgw_bucket_deleted_entry() {}
