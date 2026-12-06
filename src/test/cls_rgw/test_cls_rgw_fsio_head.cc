@@ -1347,6 +1347,109 @@ TEST_F(FsioHead, S3SetattrsWritesGuardedAndKeepsTheRules)
   EXPECT_EQ(-ENODATA, getxattr(tracking, "user.rgw.idtag"));
 }
 
+/* fsio_s3_setattrs's load by name (§2.2):  a head with no FSIO header is
+ * read only for what the method uses, every reader of FSIO's other records
+ * going through the header.  Such a head may carry an opens record kept
+ * for its last sequence numbers and a replaced-content record:  the write
+ * is guarded and applied as on any head, those records are left as they
+ * were, and the reply's view is the published one.  With a header, every
+ * xattr is read, and the same write gives the same result */
+TEST_F(FsioHead, S3SetattrsReadsByNameWithoutAHeader)
+{
+  auto send = [&](const std::string& oid, const cls_rgw_fsio_s3_setattrs_op& in,
+		  cls_rgw_fsio_s3_setattrs_ret* ret) {
+    buffer::list inbl, out;
+    encode(in, inbl);
+    int rval = 0;
+    ObjectWriteOperation op;
+    auto ts = ceph::real_clock::to_timespec(in.mtime);
+    op.mtime2(&ts);
+    op.exec(cls::rgw::method::fsio_s3_setattrs, inbl, &out, &rval);
+    int r = ioctx.operate(oid, &op, OPERATION_RETURNVEC);
+    if (ret && out.length()) {
+      auto it = out.cbegin();
+      decode(*ret, it);
+    }
+    return r;
+  };
+  auto prepare = [&](const std::string& head) {
+    buffer::list tags, gone;
+    tags.append("tags-0");
+    gone.append("x");
+    EXPECT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-tagging", tags));
+    EXPECT_EQ(0, ioctx.setxattr(head, "user.rgw.x-amz-meta-gone", gone));
+    for (int k = 0; k < 40; ++k) {
+      buffer::list m;
+      m.append(std::string(64, 'm'));
+      const auto name = fmt::format("user.rgw.x-amz-meta-k{}", k);
+      EXPECT_EQ(0, ioctx.setxattr(head, name.c_str(), m));
+    }
+  };
+  auto write = [&](const std::string& head, const std::string& read_tags,
+		   cls_rgw_fsio_s3_setattrs_ret* ret) {
+    uint64_t size = 0;
+    struct timespec cur;
+    EXPECT_EQ(0, ioctx.stat2(head, &size, &cur));
+    cls_rgw_fsio_s3_setattrs_op in;
+    in.expected["user.rgw.x-amz-tagging"].append(read_tags);
+    in.set["user.rgw.x-amz-tagging"].append("tags-1");
+    in.remove.insert("user.rgw.x-amz-meta-gone");
+    in.remove.insert("user.rgw.x-amz-meta-never");	// absent:  not an error
+    in.id_tag = "t1";
+    in.mtime = ceph::real_clock::from_timespec(cur) + std::chrono::seconds(1);
+    return send(head, in, ret);
+  };
+  /* no header, and the records that can be there without one */
+  std::string key;
+  const auto bare = make_head(key);
+  prepare(bare);
+  cls_rgw_fsio_opens kept;
+  kept.seqs[7] = 42;
+  buffer::list kept_bl;
+  encode(kept, kept_bl);
+  const std::string kept_name = "user.rgw.fsio.m.0000000000000001";
+  ASSERT_EQ(0, ioctx.setxattr(bare, kept_name.c_str(), kept_bl));
+  std::map<std::string, cls_rgw_fsio_replaced_attrs> replaced;
+  replaced["r1"].replaced = true;
+  buffer::list ra_bl;
+  encode(replaced, ra_bl);
+  ASSERT_EQ(0, ioctx.setxattr(bare, "user.rgw.fsio.ra", ra_bl));
+  ASSERT_EQ(-ENODATA, getxattr(bare, "user.rgw.fsio.hdr"));
+  EXPECT_EQ(-ECANCELED, write(bare, "tags-stale", nullptr));
+  cls_rgw_fsio_s3_setattrs_ret ret;
+  ASSERT_EQ(0, write(bare, "tags-0", &ret));
+  std::string v;
+  ASSERT_LE(0, getxattr(bare, "user.rgw.x-amz-tagging", &v));
+  EXPECT_EQ("tags-1", v);
+  EXPECT_EQ(-ENODATA, getxattr(bare, "user.rgw.x-amz-meta-gone"));
+  ASSERT_LE(0, getxattr(bare, "user.rgw.idtag", &v));
+  EXPECT_EQ("t1", v);
+  ASSERT_LE(0, getxattr(bare, "user.rgw.x-amz-meta-k39", &v));
+  EXPECT_EQ(std::string(64, 'm'), v);
+  buffer::list now;
+  ASSERT_LE(0, ioctx.getxattr(bare, kept_name.c_str(), now));
+  EXPECT_TRUE(now.contents_equal(kept_bl)) << "the kept opens record changed";
+  now.clear();
+  ASSERT_LE(0, ioctx.getxattr(bare, "user.rgw.fsio.ra", now));
+  EXPECT_TRUE(now.contents_equal(ra_bl)) << "the replaced record changed";
+  ASSERT_TRUE(ret.token);
+  EXPECT_EQ(cls_rgw_fsio_view_token::kind::published, ret.token->k);
+  EXPECT_EQ("l0", ret.token->tail_tag);
+  /* a header (a reader's join):  every xattr read, the same result */
+  const auto with_hdr = make_head(key);
+  prepare(with_hdr);
+  join(with_hdr, 1, false);
+  ASSERT_LE(0, getxattr(with_hdr, "user.rgw.fsio.hdr"));
+  EXPECT_EQ(-ECANCELED, write(with_hdr, "tags-stale", nullptr));
+  cls_rgw_fsio_s3_setattrs_ret hret;
+  ASSERT_EQ(0, write(with_hdr, "tags-0", &hret));
+  ASSERT_LE(0, getxattr(with_hdr, "user.rgw.x-amz-tagging", &v));
+  EXPECT_EQ("tags-1", v);
+  EXPECT_EQ(-ENODATA, getxattr(with_hdr, "user.rgw.x-amz-meta-gone"));
+  ASSERT_TRUE(hret.token);
+  EXPECT_EQ(cls_rgw_fsio_view_token::kind::published, hret.token->k);
+}
+
 /* fsio_stat (§4.7 rule 15, D6 rule 11, Z3, 2026-12-04):  after an S3
  * DELETE a live session survives, the name's view is the session, with
  * the deleted object's attributes, which the DELETE took off the head */

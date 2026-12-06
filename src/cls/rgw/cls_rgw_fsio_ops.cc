@@ -7,6 +7,7 @@
  * removes those that went, applies the effects, and encodes its reply.
  * A method never reads back what it wrote (Z32). */
 
+#include <set>
 #include <type_traits>
 #include <utility>
 
@@ -72,13 +73,10 @@ int read_attrs(cls_method_context_t hctx, bool& exists,
   return cls_cxx_getxattrs(hctx, &attrs);
 }
 
-int load_head(cls_method_context_t hctx, cls_rgw_fsio_head& h, loaded& l)
+/* the head's fields from the xattrs in l.all, of an existing head */
+int parse_head(cls_rgw_fsio_head& h, loaded& l)
 {
   auto& attrs = l.all;
-  int r = read_attrs(hctx, h.exists, attrs, &l.mtime, &l.size);
-  if (r < 0 || !h.exists) {
-    return r;
-  }
   try {
     for (auto& [k, v] : attrs) {
       if (k == ID_TAG) {
@@ -116,6 +114,70 @@ int load_head(cls_method_context_t hctx, cls_rgw_fsio_head& h, loaded& l)
   l.attrs = cls_rgw_fsio::load_head_attrs(attrs);
   h.attrs = l.attrs.fields;
   return 0;
+}
+
+int load_head(cls_method_context_t hctx, cls_rgw_fsio_head& h, loaded& l)
+{
+  int r = read_attrs(hctx, h.exists, l.all, &l.mtime, &l.size);
+  if (r < 0 || !h.exists) {
+    return r;
+  }
+  return parse_head(h, l);
+}
+
+/* fsio_s3_setattrs's load (§2.2).  A head with no FSIO header is read by
+ * name, only what the method uses:  every reader of FSIO's other records
+ * (an opens record kept for its last sequence numbers, a replaced-content
+ * record) goes through the header -- setattrs_check(), stat() -- and the
+ * method stores none of them.  Every xattr is read otherwise, and for
+ * Swift's prefix-replace, which removes every other user-metadata name:
+ * their number grows with the object's user metadata */
+int load_s3_head(cls_method_context_t hctx,
+		 const cls_rgw_fsio_s3_setattrs_op& op,
+		 cls_rgw_fsio_head& h, loaded& l)
+{
+  int r = cls_cxx_stat2(hctx, &l.size, &l.mtime);
+  if (r == -ENOENT) {
+    h.exists = false;
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  h.exists = true;
+  if (!op.prefix_replace) {
+    ceph::buffer::list hdr;
+    r = cls_cxx_getxattr(hctx, HDR.data(), &hdr);
+    if (r == -ENODATA) {
+      std::set<std::string> names{std::string(ID_TAG), std::string(TAIL_TAG),
+				  std::string(LINEAGE_TAG),
+				  std::string(OLH_INFO),
+				  "user.rgw.replication-trace"};
+      for (const auto& [n, v] : op.expected) {
+	names.insert(n);
+      }
+      names.insert(op.remove.begin(), op.remove.end());
+      for (const auto& n : names) {
+	ceph::buffer::list bl;
+	r = cls_cxx_getxattr(hctx, n.c_str(), &bl);
+	if (r == -ENODATA) {
+	  continue;
+	}
+	if (r < 0) {
+	  return r;
+	}
+	l.all[n] = std::move(bl);
+      }
+      return parse_head(h, l);
+    }
+    if (r < 0) {
+      return r;
+    }
+  }
+  if ((r = cls_cxx_getxattrs(hctx, &l.all)) < 0) {
+    return r;
+  }
+  return parse_head(h, l);
 }
 
 int set_if_changed(cls_method_context_t hctx, const loaded& before,
@@ -608,7 +670,7 @@ int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   }
   cls_rgw_fsio_head h;
   loaded l;
-  int r = load_head(hctx, h, l);
+  int r = load_s3_head(hctx, op, h, l);
   if (r < 0) {
     return r;
   }
