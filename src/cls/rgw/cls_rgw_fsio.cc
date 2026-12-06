@@ -1181,6 +1181,8 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     if (inst) {
       sh.base = *inst;
     }
+    /* stage 3:  the version it joined is its parent (§3.5) */
+    sh.parent_lineage_tag = in.parent_lineage_tag;
     if (on_head) {
       fx.clones.push_back(cls_rgw_fsio_clone{
 	  to, in.head_data ? 'd' : 'a', {},
@@ -1200,9 +1202,10 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
       to = sh->id;
     } else {
       to = new_shadow(h, in.caller, versioned, in.head_data, true, fx);
-      if (!versioned) {
-	hdr.find(to)->shadow->parent_lineage_tag = h.lineage_tag;
-      }
+      /* versioned (stage 3), the joined instance's, which the gateway
+       * read:  the OLH head carries none */
+      hdr.find(to)->shadow->parent_lineage_tag =
+	versioned ? in.parent_lineage_tag : h.lineage_tag;
       out.construct = true;
     }
     move_writers(h, from, to, in.caller);
@@ -2505,6 +2508,55 @@ int s3_setattrs(cls_rgw_fsio_head& h,
   return 0;
 }
 
+namespace {
+
+/* §4.6, A.4:  the first-setattr wtime, in the third of the last-write
+ * states only (neither wtime nor mtime_set):  the head's RADOS mtime;
+ * and converting an object that predates the fields:  mtime_set
+ * UNIX1's ctime, at least wtime, so its displayed mtime stays */
+void first_fields(cls_rgw_fsio_attrs& a, const setattrs_in& in)
+{
+  if (!a.wtime && !a.mtime_set) {
+    a.wtime = in.head_mtime;
+  }
+  if (in.unix1_ctime) {
+    a.mtime_set = std::max(*in.unix1_ctime,
+			   a.wtime.value_or(ceph::real_time{}));
+  }
+}
+
+/* §3.9 step 6, an rgw_file change to the fields, on a head or an
+ * instance head:  RFC 8276's flags first, every name or none (§7), a
+ * removal of a name the object lacks ENODATA;  then the change as the
+ * attribute core applies it */
+int apply_change(attr_state& v, const setattrs_in& in)
+{
+  auto& a = v.head;
+  for (const auto& [name, val] : in.change.user_meta) {
+    const bool has = a.user_meta.count(name);
+    if (!val && !has) {
+      return -ENODATA;
+    }
+    if (val && has && (in.xattr_flags & setattrs_in::XATTR_CREATE)) {
+      return -EEXIST;
+    }
+    if (val && !has && (in.xattr_flags & setattrs_in::XATTR_REPLACE)) {
+      return -ENODATA;
+    }
+  }
+  first_fields(a, in);
+  /* §4.6:  a mode without a type keeps the stored one */
+  auto c = in.change;
+  if (c.mode && !(*c.mode & S_IFMT) &&
+      a.identity.has(cls_rgw_fsio_identity::MODE)) {
+    *c.mode |= a.identity.mode & S_IFMT;
+  }
+  attrs_setattrs(v, c, in.creation, in.now);
+  return 0;
+}
+
+} // anonymous namespace
+
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 {
   if (int r = setattrs_check(h); r < 0) {
@@ -2519,20 +2571,6 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
     return -EINVAL;
   }
   auto v = attr_view(h);
-  auto& a = v.head;
-  /* §4.6, A.4:  the first-setattr wtime, in the third of the last-write
-   * states only (neither wtime nor mtime_set):  the head's RADOS mtime;
-   * and converting an object that predates the fields:  mtime_set
-   * UNIX1's ctime, at least wtime, so its displayed mtime stays */
-  auto first_fields = [&] {
-    if (!a.wtime && !a.mtime_set) {
-      a.wtime = in.head_mtime;
-    }
-    if (in.unix1_ctime) {
-      a.mtime_set = std::max(*in.unix1_ctime,
-			     a.wtime.value_or(ceph::real_time{}));
-    }
-  };
   /* §4.6, A.8:  the conditional clear:  against the stored mode, nothing
    * else changed;  the session's flag set either way, the fields only
    * when it clears a bit */
@@ -2549,7 +2587,7 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
       }
     }
     if (attrs_clear_setid(v, cs)) {
-      first_fields();
+      first_fields(v.head, in);
     }
     attr_apply(h, v);
     if (!h.id_tag.empty()) {
@@ -2557,33 +2595,122 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
     }
     return 0;
   }
-  /* §7:  every name or none:  RFC 8276's flags, and a removal of a name
-   * the object lacks returns ENODATA */
-  for (const auto& [name, v] : in.change.user_meta) {
-    const bool has = a.user_meta.count(name);
-    if (!v && !has) {
-      return -ENODATA;
-    }
-    if (v && has && (in.xattr_flags & setattrs_in::XATTR_CREATE)) {
-      return -EEXIST;
-    }
-    if (v && !has && (in.xattr_flags & setattrs_in::XATTR_REPLACE)) {
-      return -ENODATA;
-    }
+  if (int r = apply_change(v, in); r < 0) {
+    return r;
   }
-  first_fields();
-  /* §4.6:  a mode without a type keeps the stored one */
-  auto c = in.change;
-  if (c.mode && !(*c.mode & S_IFMT) &&
-      a.identity.has(cls_rgw_fsio_identity::MODE)) {
-    *c.mode |= a.identity.mode & S_IFMT;
-  }
-  attrs_setattrs(v, c, in.creation, in.now);
   attr_apply(h, v);
   /* step 6:  a new ID tag, the index prepare's;  step 5:  none on a
    * tracking-only head */
   if (!h.id_tag.empty()) {
     h.id_tag = in.id_tag;
+  }
+  return 0;
+}
+
+int setattrs_instance(cls_rgw_fsio_instance_head& ih, const setattrs_in& in)
+{
+  /* step 4:  no head, a removed version's tracking-only one, or a
+   * publish's placeholder (§4.2 step 1):  never created or revealed */
+  if (!ih.exists || ih.id_tag.empty()) {
+    return -ENOENT;
+  }
+  /* step 1:  a versioned publish is displacing this version, from its
+   * step 3a to its link (§4.2) */
+  if (ih.displaced_by) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  /* step 2:  the guard, the instance's ID tag as the handle read it */
+  if (in.expected_id_tag != ih.id_tag) {
+    return -ECANCELED;
+  }
+  if (in.id_tag.empty()) {
+    return -EINVAL;
+  }
+  /* the conditional setid clear is a session's, and a versioned
+   * session's flags are on the OLH head */
+  if (in.clear_setid) {
+    return -EINVAL;
+  }
+  attr_state v;
+  v.head = ih.attrs;
+  v.object = true;
+  if (int r = apply_change(v, in); r < 0) {
+    return r;
+  }
+  ih.attrs = v.head;
+  /* step 6:  a new ID tag, the index prepare's */
+  ih.id_tag = in.id_tag;
+  return 0;
+}
+
+int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
+		 setattrs_olh_out& out)
+{
+  if (!h.exists) {
+    return -ENOENT;
+  }
+  /* not an OLH head, or one naming the null version, whose change is the
+   * head form's (§2.5a) */
+  if (!h.olh || h.olh_names_null()) {
+    return -EINVAL;
+  }
+  /* step 5a:  a delete marker current, no version to write the change to
+   * (A.1);  the gateway names no instance, and the key is the OLH op's
+   * own mtime */
+  if (in.instance.empty()) {
+    if (!h.olh_removed) {
+      return -EINVAL;			// a version is current:  the instance form's
+    }
+    const auto v = attr_view(h);
+    std::set<std::string> keys;
+    for (const auto& [cs, sa] : v.sessions) {
+      if (sa.parent_lineage_tag) {
+	keys.insert(*sa.parent_lineage_tag);
+      }
+    }
+    keys.insert(v.bound.begin(), v.bound.end());
+    /* rule 1:  into each live write session's record, `no_target` set,
+     * no ID tag, no index ops;  rule 3:  gone with the session
+     * (attrs_prune()) */
+    for (const auto& key : keys) {
+      if (FSIO_SKIP_CHECK(V_NO_TARGET_TO_SESSIONS)) {
+	break;
+      }
+      attrs_olh_change(h.replaced[key], in.change, in.creation, {},
+		       in.instance_mtime, true);
+      out.found = true;
+    }
+    /* rule 1:  a reader bound and no write session:  success, applied
+     * nowhere;  otherwise ENOENT (ESTALE by handle) */
+    if (out.found || h.holds_opens()) {
+      return 0;
+    }
+    return -ENOENT;
+  }
+  /* A.1:  the OLH names another version than the one the gateway wrote:
+   * it reads again (DECISIONS 2026-12-06, in place of the OLH_INFO bytes
+   * guard) */
+  if (h.olh_removed || h.olh_instance != in.instance) {
+    return -ECANCELED;
+  }
+  const auto v = attr_view(h);
+  std::set<std::string> took;
+  for (const auto& [cs, sa] : v.sessions) {
+    /* a session with no parent lineage tag has no record to keep */
+    if (!sa.parent_lineage_tag) {
+      continue;
+    }
+    const auto& key = *sa.parent_lineage_tag;
+    if (!fsio_content_replaced(in.current_lineage_tag, h.replaced,
+			       sa.parent_lineage_tag) || took.count(key)) {
+      continue;
+    }
+    auto& ra = h.replaced[key];
+    attrs_olh_change(ra, in.change, in.creation, in.instance,
+		     in.instance_mtime, false);
+    ra.replaced = true;			// sticky, as the head form sets it
+    took.insert(key);
+    out.found = true;
   }
   return 0;
 }

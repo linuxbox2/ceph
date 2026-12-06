@@ -258,6 +258,9 @@ private:
     uint64_t head_size = 0;
     uint64_t size = 0;
     ceph::real_time mtime;
+    /* §3.5:  its content's lineage tag (user.rgw.lineage_tag, else the
+     * tail tag);  versioned, a session's parent (stage 3) */
+    std::optional<std::string> lineage_tag;
   };
   int read_source(const DoutPrefixProvider* dpp, const std::string& oid,
 		  const neorados::IOContext& ioc, Source* src);

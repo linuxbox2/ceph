@@ -515,6 +515,7 @@ void cls_rgw_fsio_setattrs_op::dump(ceph::Formatter *f) const
   encode_json("creation", creation, f);
   encode_json("mtime", mtime, f);
   encode_json("now", now, f);
+  encode_json("target", static_cast<uint32_t>(target), f);
 }
 
 std::list<cls_rgw_fsio_setattrs_op> cls_rgw_fsio_setattrs_op::generate_test_instances()
@@ -528,6 +529,8 @@ std::list<cls_rgw_fsio_setattrs_op> cls_rgw_fsio_setattrs_op::generate_test_inst
   i.creation = true;
   i.mtime = ceph::real_time(std::chrono::seconds(6));
   i.now = ceph::real_time(std::chrono::seconds(7));
+  o.push_back(i);
+  i.target = cls_rgw_fsio_setattrs_target::INSTANCE_HEAD;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

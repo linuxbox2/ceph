@@ -291,6 +291,7 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
   if (auto i = attrs.find(RGW_ATTR_MANIFEST); i != attrs.end()) {
     src->manifest = std::move(i->second);
   }
+  src->lineage_tag = fsio_lineage_tag(attrs);
   /* the object's size is the manifest's;  an object without one is its
    * head */
   src->size = src->head_size;
@@ -2341,6 +2342,11 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     in.cs = wcs;
     in.marker = info.bucket.marker;
     in.privileged = privileged;
+    /* stage 3 (§3.5):  versioned, the instance it joined is the session's
+     * parent, whose lineage tag the OLH head cannot read */
+    if (counted) {
+      in.parent_lineage_tag = src.lineage_tag;
+    }
     ret = cls_rgw_fsio_construct_ret{};
     op.exec(neorados::cls::rgw_fsio::construct(in, &ret));
     int r = exec_head(head_oid, head_ioc, std::move(op));

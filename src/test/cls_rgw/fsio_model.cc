@@ -300,12 +300,13 @@ struct Resend {
   bool kept = false;             // leave:  a closed writer's kept count
   uint32_t readers = 0;          // rejoin:  its readers on `to`
   bool privileged = true;        // construct
+  std::optional<std::string> parent_lineage;   // construct, versioned
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode((uint8_t)kind, bl); encode(writer, bl);   // seq:  the handle's
     encode(nonce, bl); encode(expired, bl); encode(instance, bl);
     encode(cs, bl); encode(to, bl); encode(size, bl); encode(kept, bl);
-    encode(readers, bl); encode(privileged, bl);
+    encode(readers, bl); encode(privileged, bl); encode(parent_lineage, bl);
     encode(intent.has_value(), bl);
     if (intent) {
       encode(intent->instance, bl); encode(intent->token, bl);
@@ -333,6 +334,9 @@ struct Gw {
   std::string step_tags;         // PUBLISH_READ:  the tags it evaluated (C1)
   uint8_t did_handoff = 0;       // 8j:  one failed publish handed off
   uint8_t did_setattr = 0;       // FSIO_MODEL_ATTRS:  its rgw_file change
+  /* stage 3 (vattrs):  its rgw_file change made on the instance head, the
+   * OLH head's call still to send (§3.9) */
+  std::optional<cls_rgw_fsio_setattrs_op> polh;
   uint8_t owe_head_hint = 0;     // PRESENCE_HINT_BEFORE_JOIN skipped:  to add
   uint8_t release_failed = 0;    // a release call failed:  keeps its hint (H1)
   std::string owe_ih_hint;       // PRESENCE_HINT_BEFORE_OCNT skipped:  to add
@@ -391,7 +395,7 @@ struct Gw {
     encode(lost_to, bl); encode(did_lose_rebind, bl); encode(did_lose_trunc, bl);
     encode((uint8_t)step, bl); encode(step_cs, bl); encode(step_r, bl);
     encode(step_born, bl); encode(step_drained, bl); encode(step_tags, bl);
-    encode(did_handoff, bl); encode(did_setattr, bl);
+    encode(did_handoff, bl); encode(did_setattr, bl); encode(polh, bl);
     encode(owe_head_hint, bl); encode(owe_ih_hint, bl);
     encode(release_failed, bl);
     encode(pending, bl); encode(pending_writer, bl); encode(counted, bl);
@@ -440,6 +444,10 @@ struct Config {
   bool handoff = false;          // FSIO_MODEL_HANDOFF:  the hand-off (§4.2, 8j)
   bool discard = false;          // FSIO_MODEL_DISCARD:  a refused publish (§3.5, 8h)
   bool attrs = false;            // FSIO_MODEL_ATTRS:  the attributes (§3.5, §4.6)
+  /* FSIO_MODEL_ATTRS with FSIO_MODEL_VERSIONED (stage 3):  the versioned
+   * attribute calls and their checks;  `attrs`, the unversioned layer and
+   * its oracle, off */
+  bool vattrs = false;
   bool unlink = false;           // FSIO_MODEL_UNLINK:  an NFS unlink (D6 amended)
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
@@ -453,10 +461,20 @@ struct Version {
   std::string tail;              // its content:  "C<n>", or a shadow "S<id>"
   uint64_t epoch = 0;            // linked at
   std::optional<std::string> claim;  // user.rgw.fsio.claim:  a token, "aborted"
+  /* stage 3 (§3.5):  its content's lineage tag, which a gateway reads
+   * with the instance and passes to fsio_construct as a session's parent;
+   * a rewrite keeps it, new content gets a new one */
+  std::string lineage;
+  /* ghost (vattrs):  per attribute, the instance mtime of the last
+   * rgw_file change made on this version, and of the last whose OLH call
+   * a session's record took:  equal, that change is the one the record
+   * must hold (V_CHANGES_CONVERGE) */
+  std::map<std::string, ceph::real_time> vlast, vlanded;
   bool placeholder() const { return ih.exists && ih.id_tag.empty() && claim; }
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(ih, bl); encode(tail, bl); encode(epoch, bl); encode(claim, bl);
+    encode(lineage, bl); encode(vlast, bl); encode(vlanded, bl);
   }
 };
 
@@ -645,6 +663,74 @@ int m_setattrs(cls_rgw_fsio_head& h, const fsio::setattrs_in& in)
   return r;
 }
 
+/* stage 3 (§3.9):  fsio_setattrs on a version's instance head, its op
+ * built from the core's input field by field, the instance's RADOS mtime
+ * the core's input so the CLS reads the same */
+int m_setattrs_instance(const std::string& inst,
+			cls_rgw_fsio_instance_head& ih,
+			const fsio::setattrs_in& in)
+{
+  cls_rgw_fsio_setattrs_op op;
+  op.target = cls_rgw_fsio_setattrs_target::INSTANCE_HEAD;
+  op.expected_id_tag = in.expected_id_tag;
+  op.id_tag = in.id_tag;
+  op.change = in.change;
+  op.creation = in.creation;
+  op.mtime = in.now;
+  op.now = in.now;
+  op.clear_setid = in.clear_setid;
+  op.xattr_flags = in.xattr_flags;
+  if (!cl.on) {
+    return fsio::setattrs_instance(ih, in);
+  }
+  auto pre = fc::instance_obj(ih);
+  pre.mtime = in.head_mtime;
+  const int r = fsio::setattrs_instance(ih, in);
+  cls_rgw_fsio_effects fx;
+  ceph::buffer::list reply;
+  const auto oid = cl.instance_oid(inst);
+  const int rc = cl.call(oid, pre, fx, cls::rgw::method::fsio_setattrs,
+			 enc(op), reply, op.mtime);
+  cl.check("fsio_setattrs (instance head)", oid, r, rc, pre,
+	   fc::instance_obj(ih), fx);
+  return r;
+}
+
+/* stage 3 (§3.9):  fsio_setattrs on the OLH head, its op built from the
+ * core's input field by field;  `mtime` the op's, above the OLH head's */
+int m_setattrs_olh(cls_rgw_fsio_head& h, const fsio::setattrs_olh_in& in,
+		   fsio::setattrs_olh_out& out, ceph::real_time mtime)
+{
+  cls_rgw_fsio_setattrs_op op;
+  op.target = cls_rgw_fsio_setattrs_target::OLH_HEAD;
+  op.change = in.change;
+  op.creation = in.creation;
+  op.instance = in.instance;
+  op.instance_mtime = in.instance_mtime;
+  op.current_lineage_tag = in.current_lineage_tag;
+  op.mtime = mtime;
+  op.now = mtime;
+  if (!cl.on) {
+    return fsio::setattrs_olh(h, in, out);
+  }
+  auto pre = fc::head_obj(h);
+  pre.mtime = mtime - std::chrono::nanoseconds(1);
+  cls_rgw_fsio_effects fx;
+  const int r = fsio::setattrs_olh(h, in, out);
+  ceph::buffer::list reply;
+  const auto oid = cl.head_oid();
+  const int rc = cl.call(oid, pre, fx, cls::rgw::method::fsio_setattrs,
+			 enc(op), reply, op.mtime);
+  cl.check("fsio_setattrs (OLH head)", oid, r, rc, pre, head_after(h, fx), fx);
+  if (r == 0 && rc == 0) {
+    if (auto ret = dec<cls_rgw_fsio_setattrs_ret>("fsio_setattrs", reply);
+	ret && ret->found != out.found) {
+      cl.reply_mismatch("fsio_setattrs (OLH head)", "found differs");
+    }
+  }
+  return r;
+}
+
 /* §3.9 (DECISIONS 2026-12-05):  fsio_s3_setattrs, a logged write, its
  * op's mtime above the head's RADOS mtime as the cluster sets it;  the
  * core's tracking-only report is the method's ENOENT, nothing written */
@@ -695,6 +781,7 @@ int m_construct(cls_rgw_fsio_head& h, const fsio::construct_in& in,
   op.expired = in.expired;
   op.marker = cl.marker;
   op.privileged = in.privileged;
+  op.parent_lineage_tag = in.parent_lineage_tag;
   /* as rgw_fsio_construct() stats the head (m_join) */
   auto cin = in;
   cin.head_data = h.exists && !h.id_tag.empty();
@@ -1373,6 +1460,7 @@ int counted_construct(cls_rgw_fsio_head& h, Gw& g, fsio::construct_in& in,
     rs.cs = in.cs;
     rs.expired = in.expired;
     rs.privileged = in.privileged;
+    rs.parent_lineage = in.parent_lineage_tag;
     g.resend = rs;
   }
   return r;
@@ -1451,6 +1539,11 @@ struct World {
    * oracle, a fenced finalize's `to` taking its `from`'s;  a logical
    * clock */
   oa::State oattrs;
+  /* stage 3 (vattrs), ghost:  each no-target change an OLH call
+   * returned success for, by the parent lineage tag of each session it
+   * must reach and the attribute, with the op's time:  held while such a
+   * session lives (V_NO_TARGET_HELD) */
+  std::map<std::pair<std::string, std::string>, ceph::real_time> nt_held;
   std::map<fid_t, oa::SessionId> osession;
   oa::SessionId next_osession = 1;
   oa::Time clock = 0;
@@ -1473,10 +1566,13 @@ struct World {
     ceph::buffer::list bl;
     /* a handle record's last_seq equals its handle's counter (Z22,
      * counted_join), so neither is part of the state */
-    if (head.opens.empty()) {
+    if (head.opens.empty() && head.olh_instance.empty() && !head.olh_removed) {
       encode(head, bl);
     } else {
+      /* what the OLH names is olh_cur's, set before a call that reads it */
       auto h = head;
+      h.olh_instance.clear();
+      h.olh_removed = false;
       for (auto& [i, o] : h.opens) {
 	for (auto& [k, ho] : o.handles) {
 	  ho.last_seq = 0;
@@ -1520,6 +1616,9 @@ struct World {
     for (const auto& h : hints) h.encode(bl);
     encode(graced, bl); encode(suspended, bl); encode(creates, bl);
     encode(next_epoch, bl);
+    if (cfg.vattrs) {
+      encode(nt_held, bl);
+    }
     if (cfg.attrs) {
       encode(fsio_attr::to_core(oattrs.head), bl); encode(oattrs.exists, bl);
       encode(oattrs.lineage, bl); encode(oattrs.next_lineage, bl);
@@ -2004,6 +2103,7 @@ void set_null_version(World& w, const std::string& tail)
   v.ih.manifest = tok_bl(tail);
   v.tail = tail;
   v.epoch = w.next_epoch++;
+  v.lineage = w.head.lineage_tag.value_or("");
   w.versions["null"] = v;
   w.olh_cur = "null";
   w.olh_epoch = v.epoch;
@@ -2063,6 +2163,21 @@ bool is_null_inst(const std::string& i)
   return i.empty() || i == "null";
 }
 
+/* stage 3 (§3.5):  versioned, the lineage tag of the version an open
+ * joined, which the gateway reads with it and passes to fsio_construct as
+ * the session's parent;  the null version's is the head's own */
+std::optional<std::string> joined_lineage(const World& w, const LOpen& o)
+{
+  if (is_null_inst(o.instance)) {
+    return std::nullopt;
+  }
+  auto i = w.versions.find(o.instance);
+  if (i == w.versions.end() || i->second.lineage.empty()) {
+    return std::nullopt;
+  }
+  return i->second.lineage;
+}
+
 /* §3.5:  the first data write of a writer bound to a shadow already:
  * fsio_construct records its flags and builds nothing.  `failed`:  the
  * write fails to the client */
@@ -2075,6 +2190,7 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
   }
   fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
   in.privileged = privileged;
+  in.parent_lineage_tag = joined_lineage(w, o);
   fsio::construct_out out;
   cls_rgw_fsio_effects fx;
   const auto save = w.head;
@@ -2113,6 +2229,7 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	auto& g = w.gws[gi];
 	auto& o = g.opens[oi];
 	fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
+	in.parent_lineage_tag = joined_lineage(w, o);
 	fsio::construct_out out;
 	cls_rgw_fsio_effects fx;
 	auto save = w.head;
@@ -3674,6 +3791,277 @@ bool begin_olh(World& w)
   return true;
 }
 
+/* --- stage 3 (vattrs):  versioned rgw_file changes (§3.9) --- */
+
+/* what the OLH names, as the gateway and CLS decode it, set on the head
+ * before a call that reads it */
+void name_olh(World& w)
+{
+  if (!w.head.olh) {
+    return;
+  }
+  w.head.olh_removed = w.olh_cur.empty();
+  w.head.olh_instance = w.olh_cur;
+}
+
+/* the attributes a change sets, by the names its record keys them under */
+std::vector<std::string> change_names(const cls_rgw_fsio_change& c)
+{
+  std::vector<std::string> n;
+  if (c.uid) n.push_back("uid");
+  if (c.gid) n.push_back("gid");
+  if (c.mode) n.push_back("mode");
+  if (c.uid || c.gid) n.push_back("setid_clear");	// never a creation here
+  if (c.mtime) n.push_back("mtime");
+  if (c.atime) n.push_back("atime");
+  for (const auto& [k, v] : c.user_meta) n.push_back("meta:" + k);
+  return n;
+}
+
+/* one rgw_file change per gateway, privileged:  a chmod setting S_ISUID,
+ * its bits the gateway's own so two chmods' order shows, or a chown, its
+ * clear.  On a real version current:  the instance call,
+ * then the OLH call;  with a delete marker current:  the OLH call alone,
+ * `no_target` (step 5a) */
+void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
+{
+  if (!cfg.vattrs) {
+    return;
+  }
+  const auto& g = w0.gws[gi];
+  if (g.polh) {
+    acts.push_back({fmt::format("gw{} setattrs-olh {}", glabel(g),
+				g.polh->instance.empty() ? "(no target)" :
+				g.polh->instance),
+	[gi](World& w) -> std::optional<std::string> {
+	  auto& g = w.gws[gi];
+	  const auto op = *g.polh;
+	  g.polh.reset();
+	  if (!w.head.exists || !w.head.olh) {
+	    return std::nullopt;	// no OLH:  nothing to write to
+	  }
+	  name_olh(w);
+	  fsio::setattrs_olh_in in;
+	  in.change = op.change;
+	  in.creation = op.creation;
+	  in.instance = op.instance;
+	  in.instance_mtime = op.instance_mtime;
+	  in.current_lineage_tag = op.current_lineage_tag;
+	  fsio::setattrs_olh_out out;
+	  /* the sessions a no-target change must reach:  each live write
+	   * session's parent (step 5a, rule 1) */
+	  std::set<std::string> parents;
+	  if (op.instance.empty()) {
+	    for (const auto& [cs, sa] : fsio::attr_view(w.head).sessions) {
+	      if (sa.parent_lineage_tag) {
+		parents.insert(*sa.parent_lineage_tag);
+	      }
+	    }
+	  }
+	  const auto now = tick(w);
+	  const int r = m_setattrs_olh(w.head, in, out, fsio_attr::rt(now));
+	  /* the OLH moved (ECANCELED), names the null version (EINVAL), or
+	   * no one holds a no-target change (ENOENT):  the gateway resolves
+	   * again (increment 4);  here, the change stays where it landed */
+	  if (r == -ECANCELED || r == -EINVAL || r == -ENOENT) {
+	    return std::nullopt;
+	  }
+	  if (r < 0) {
+	    return fmt::format("gw{}'s OLH call:  {}", glabel(g), r);
+	  }
+	  if (op.instance.empty()) {
+	    for (const auto& key : parents) {
+	      for (const auto& n : change_names(op.change)) {
+		w.nt_held[{key, n}] = op.instance_mtime;
+	      }
+	    }
+	    return std::nullopt;
+	  }
+	  if (!out.found) {
+	    return std::nullopt;
+	  }
+	  if (auto v = w.versions.find(op.instance);
+		     v != w.versions.end()) {
+	    for (const auto& n : change_names(op.change)) {
+	      auto& l = v->second.vlanded[n];
+	      l = std::max(l, op.instance_mtime);
+	    }
+	  }
+	  return std::nullopt;
+	}});
+    return;
+  }
+  if (g.did_setattr || !w0.head.olh) {
+    return;
+  }
+  const auto& cur = w0.olh_cur;
+  const bool marker = cur.empty();
+  const auto vi = w0.versions.find(cur);
+  const bool real = !marker && !is_null_inst(cur) && vi != w0.versions.end() &&
+    vi->second.ih.exists && !vi->second.ih.id_tag.empty();
+  if (!real && !marker) {
+    return;
+  }
+  const uint32_t mode = gi % 2 ? 04711 : 04755;
+  for (int k = 0; k < 2; ++k) {
+    acts.push_back({fmt::format("gw{} {} ({})", glabel(g),
+				k ? std::string("chown 0") :
+				fmt::format("chmod {:o}", mode),
+				marker ? "no target" : cur),
+	[gi, k, mode](World& w) -> std::optional<std::string> {
+	  auto& g = w.gws[gi];
+	  g.did_setattr = 1;
+	  cls_rgw_fsio_change c;
+	  if (k) {
+	    c.uid = 0;
+	  } else {
+	    c.mode = mode;
+	  }
+	  const auto now = tick(w);
+	  cls_rgw_fsio_setattrs_op op;
+	  op.target = cls_rgw_fsio_setattrs_target::OLH_HEAD;
+	  op.change = c;
+	  op.instance_mtime = fsio_attr::rt(now);
+	  if (!w.olh_cur.empty()) {
+	    const auto inst = w.olh_cur;
+	    auto& v = w.versions.at(inst);
+	    fsio::setattrs_in in;
+	    in.expected_id_tag = v.ih.id_tag;
+	    in.id_tag = fmt::format("i{}", w.next_tag++);
+	    in.change = c;
+	    in.now = fsio_attr::rt(now);
+	    in.head_mtime = fsio_attr::rt(now - 1);
+	    const int r = m_setattrs_instance(inst, v.ih, in);
+	    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	      return std::nullopt;	// a displacing publish:  it waits
+	    }
+	    if (r < 0) {
+	      return fmt::format("gw{}'s instance call on {}:  {}", glabel(g),
+				 inst, r);
+	    }
+	    for (const auto& n : change_names(c)) {
+	      v.vlast[n] = op.instance_mtime;
+	    }
+	    op.instance = inst;
+	    op.current_lineage_tag = v.lineage;
+	  }
+	  g.polh = op;
+	  return std::nullopt;
+	}});
+  }
+}
+
+/* stage 3's checks */
+std::optional<std::string> vattr_check(const World& w)
+{
+  /* V_KEYS_IN_CHANGES:  every key names an attribute in `changes` */
+  for (const auto& [key, ra] : w.head.replaced) {
+    const auto& c = ra.changes;
+    for (const auto& [n, k] : ra.keys) {
+      const bool in = n == "uid" ? c.uid.has_value() :
+	n == "gid" ? c.gid.has_value() :
+	n == "mode" ? c.mode.has_value() :
+	n == "setid_clear" ? c.clear_setid :
+	n == "mtime" ? c.mtime.has_value() :
+	n == "atime" ? c.atime.has_value() :
+	n.starts_with("meta:") && c.user_meta.count(n.substr(5));
+      if (!in) {
+	return fmt::format("V_KEYS_IN_CHANGES:  {} keyed in {}'s record, not "
+			   "in its changes", n, key);
+      }
+    }
+  }
+  /* V_NO_TARGET_HELD:  a no-target change stays in its record while a
+   * session with that parent lives */
+  const auto view = fsio::attr_view(w.head);
+  for (const auto& [kn, at] : w.nt_held) {
+    const auto& [key, n] = kn;
+    const bool live = std::any_of(view.sessions.begin(), view.sessions.end(),
+				  [&](const auto& p) {
+				    return p.second.parent_lineage_tag == key;
+				  });
+    if (!live) {
+      continue;
+    }
+    auto ra = w.head.replaced.find(key);
+    if (ra == w.head.replaced.end() || !ra->second.keys.count(n) ||
+	ra->second.keys.at(n).instance_mtime < at) {
+      return fmt::format("V_NO_TARGET_HELD:  {}'s no-target {} gone while "
+			 "its session lives", key, n);
+    }
+  }
+  /* V_CHANGES_CONVERGE:  with no OLH call in flight, each record holds,
+   * for an attribute whose last change on the current version reached
+   * it, that change's value:  the instance's */
+  for (const auto& g : w.gws) {
+    if (g.polh) {
+      return std::nullopt;
+    }
+  }
+  const auto vi = w.versions.find(w.olh_cur);
+  if (w.olh_cur.empty() || is_null_inst(w.olh_cur) || vi == w.versions.end()) {
+    return std::nullopt;
+  }
+  const auto& x = vi->first;
+  const auto& v = vi->second;
+  const auto& id = v.ih.attrs.identity;
+  for (const auto& [key, ra] : w.head.replaced) {
+    if (ra.keys.empty()) {
+      continue;
+    }
+    const auto eff = fsio::effective_changes(ra);
+    /* the last change on x to n reached this record:  its key is x's, at
+     * the instance mtime of x's last change to n */
+    auto last_here = [&](const std::string& n) {
+      auto l = v.vlast.find(n);
+      auto d = v.vlanded.find(n);
+      auto k = ra.keys.find(n);
+      return l != v.vlast.end() && d != v.vlanded.end() &&
+	l->second == d->second && k != ra.keys.end() &&
+	!k->second.no_target && k->second.instance == x &&
+	k->second.instance_mtime == l->second;
+    };
+    auto landed_latest = [&](const std::string& n) {
+      auto l = v.vlast.find(n);
+      auto d = v.vlanded.find(n);
+      return l != v.vlast.end() && d != v.vlanded.end() &&
+	l->second == d->second;
+    };
+    if (landed_latest("uid") && ra.keys.count("uid") &&
+	ra.keys.at("uid").instance == x) {
+      if (!last_here("uid")) {
+	return fmt::format("V_CHANGES_CONVERGE:  {}'s record keeps an older "
+			   "uid change on {} than its last, which reached it",
+			   key, x);
+      }
+      if (eff.uid != std::optional<uint32_t>(id.uid)) {
+	return fmt::format("V_CHANGES_CONVERGE:  {}'s record has uid {} from "
+			   "{}, the instance {}", key,
+			   eff.uid ? std::to_string(*eff.uid) : "none", x,
+			   id.uid);
+      }
+    }
+    const bool mode_x = landed_latest("mode") && ra.keys.count("mode") &&
+      ra.keys.at("mode").instance == x;
+    const bool clear_ok = !v.vlast.count("setid_clear") ||
+      (landed_latest("setid_clear") && ra.keys.count("setid_clear") &&
+       ra.keys.at("setid_clear").instance == x);
+    if (mode_x && clear_ok) {
+      if (!last_here("mode")) {
+	return fmt::format("V_CHANGES_CONVERGE:  {}'s record keeps an older "
+			   "mode change on {} than its last, which reached it",
+			   key, x);
+      }
+      if (!eff.mode || (*eff.mode & 07777) != (id.mode & 07777)) {
+	return fmt::format("V_CHANGES_CONVERGE:  {}'s record has mode {:o}, "
+			   "the instance {} {:o}", key,
+			   eff.mode ? *eff.mode & 07777 : 0, x, id.mode & 07777);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g = w0.gws[gi];
@@ -3686,6 +4074,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   if (owed_drain_actions(g, gi, acts)) {
     return;
   }
+  vattr_actions(w0, gi, acts);
   if (g.step == PUBLISH_HINT || g.step == PUBLISH_READ ||
       g.step == PUBLISH_WRITE || g.step == PUBLISH_GC) {
     gw_actions(w0, gi, acts);  // a suspended bucket's publish (§2.5a)
@@ -4025,6 +4414,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    v.ih.exists = true;
 	    v.ih.id_tag = fmt::format("i{}", w.next_tag++);
 	    v.ih.manifest = tok_bl(sn);
+	    v.lineage = fmt::format("l{}", w.next_tag++);
 	    if (!g.pub_incs.empty()) {
 	      v.ih.ocnt.emplace();
 	      v.ih.ocnt->holders = g.pub_incs;
@@ -5345,6 +5735,10 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  v.ih.manifest = tok_bl(c);
 	  v.tail = c;
 	  v.epoch = w.next_epoch++;
+	  v.lineage = fmt::format("l{}", w.next_tag++);
+	  if (cfg.vattrs) {
+	    v.ih.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
+	  }
 	  w.versions[inst] = v;
 	  w.olh_cur = inst;
 	  w.olh_epoch = v.epoch;
@@ -5592,6 +5986,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    v.ih.manifest = tok_bl(ts);
 	    v.tail = ts;
 	    v.epoch = t && t->publishing ? t->publishing->olh_epoch : 0;
+	    v.lineage = fmt::format("l{}", w.next_tag++);
 	    vi->second = v;
 	    if (FSIO_SKIP_CHECK(Z6_INSTANCE_WRITE_DROPS_CLAIM)) {
 	      vi->second.claim = w.ex_token;     // written back (§3, Z6)
@@ -6063,6 +6458,7 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	case Counted::CONSTRUCT: {
 	  fsio::construct_in in{hd(g), r.seq, r.cs, r.expired};
 	  in.privileged = r.privileged;
+	  in.parent_lineage_tag = r.parent_lineage;
 	  fsio::construct_out out;
 	  const auto tok = w.head_tok();
 	  ret = m_construct(w.head, in, out, fx);
@@ -6243,8 +6639,15 @@ void gc_actions(const World& w0, std::vector<Action>& acts)
   }
 }
 
+std::optional<std::string> vattr_check(const World& w);
+
 std::optional<std::string> check_state(const World& w)
 {
+  if (cfg.vattrs) {
+    if (auto v = vattr_check(w)) {
+      return v;
+    }
+  }
   /* D6 amended, rule 11:  after an NFS unlink no session is the name's
    * view until something makes the name again */
   if (w.unlinked && w.head.hdr && w.head.hdr->cur_shadow) {
@@ -7099,6 +7502,7 @@ World initial(const std::string& roles, int s3_ops)
     v.ih.id_tag = "t0";
     v.ih.manifest = tok_bl("C0");
     v.tail = "C0";
+    v.lineage = w.head.lineage_tag.value_or("");
     w.versions["null"] = v;
     w.olh_cur = "null";
   } else if (cfg.versioned && cfg.vstart_none) {
@@ -7114,6 +7518,10 @@ World initial(const std::string& roles, int s3_ops)
     v.ih.id_tag = "i0";
     v.ih.manifest = tok_bl("C0");
     v.tail = "C0";
+    v.lineage = "l0";
+    if (cfg.vattrs) {
+      v.ih.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
+    }
     w.versions["I1"] = v;
     w.olh_cur = cfg.vstart_marker ? "" : "I1";   // "":  a delete marker
   } else if (cfg.create) {
@@ -7276,6 +7684,9 @@ TEST(FSIOModel, Explore)
       {"REBIND_TO_OWN_BINDING", cls_rgw_fsio_check::REBIND_TO_OWN_BINDING},
       {"REJOIN_KEEPS_UNLINKED", cls_rgw_fsio_check::REJOIN_KEEPS_UNLINKED},
       {"REJOIN_PUBLISHES_FIRST", cls_rgw_fsio_check::REJOIN_PUBLISHES_FIRST},
+      {"V_ORDER_KEY_ON_ONE_INSTANCE", cls_rgw_fsio_check::V_ORDER_KEY_ON_ONE_INSTANCE},
+      {"V_SETID_CLEAR_BY_KEYS", cls_rgw_fsio_check::V_SETID_CLEAR_BY_KEYS},
+      {"V_NO_TARGET_TO_SESSIONS", cls_rgw_fsio_check::V_NO_TARGET_TO_SESSIONS},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},
@@ -7338,9 +7749,10 @@ TEST(FSIOModel, Explore)
     }
   }
   cfg.versioned = env_int("FSIO_MODEL_VERSIONED", 0);
-  ASSERT_FALSE(cfg.attrs && cfg.versioned)
-    << "FSIO_MODEL_ATTRS is unversioned:  the versioned attributes are "
-       "stage 3's";
+  if (cfg.attrs && cfg.versioned) {
+    cfg.vattrs = true;
+    cfg.attrs = false;
+  }
   ASSERT_FALSE(cfg.handoff && cfg.versioned)
     << "FSIO_MODEL_HANDOFF is unversioned:  the versioned hand-off is the "
        "unit and harness tests'";

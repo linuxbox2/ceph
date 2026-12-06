@@ -182,6 +182,10 @@ struct cls_rgw_fsio_construct_op {
   std::string marker;            // the bucket's, to name a head clone (§2.7)
   /* §4.6:  the data write's caller;  an older caller's is privileged */
   bool privileged = true;
+  /* stage 3 (§3.5):  versioned, the lineage tag of the instance the
+   * writer joined, which the gateway read with it:  the session's parent
+   * lineage tag, which the OLH head cannot read */
+  std::optional<std::string> parent_lineage_tag;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -191,6 +195,7 @@ struct cls_rgw_fsio_construct_op {
     encode(expired, bl);
     encode(marker, bl);
     encode(privileged, bl);
+    encode(parent_lineage_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -202,6 +207,7 @@ struct cls_rgw_fsio_construct_op {
     decode(marker, bl);
     if (struct_v >= 2) {
       decode(privileged, bl);
+      decode(parent_lineage_tag, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -271,6 +277,13 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_construct_ret)
 /* fsio_setattrs (§3.9):  an rgw_file attribute change on an unversioned
  * head, in the head op the gateway's index prepare and complete surround;
  * the op's client mtime is `mtime` too (the OSD applies the op's) */
+/* §3.9:  the object an fsio_setattrs call is made on */
+enum class cls_rgw_fsio_setattrs_target : uint8_t {
+  HEAD,           // an unversioned head, or a null version's (§2.5a)
+  INSTANCE_HEAD,  // a version's instance head:  its fields (stage 3)
+  OLH_HEAD,       // the OLH head:  a live session's `changes` (stage 3)
+};
+
 struct cls_rgw_fsio_setattrs_op {
   std::string expected_id_tag;   // the guard:  the handle's (A.2, A.3)
   std::string id_tag;            // the index prepare's, RGW_ATTR_ID_TAG's
@@ -287,6 +300,13 @@ struct cls_rgw_fsio_setattrs_op {
   /* RFC 8276, for every user-metadata name the change sets (§7) */
   static constexpr uint8_t XATTR_CREATE = 1, XATTR_REPLACE = 2;
   uint8_t xattr_flags = 0;
+  cls_rgw_fsio_setattrs_target target = cls_rgw_fsio_setattrs_target::HEAD;
+  /* OLH_HEAD (stage 3, §3.9):  the instance the first call wrote, which
+   * the gateway read as current, that call's resulting mtime (the order
+   * key) and that version's lineage tag */
+  std::string instance;
+  ceph::real_time instance_mtime;
+  std::optional<std::string> current_lineage_tag;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -298,6 +318,10 @@ struct cls_rgw_fsio_setattrs_op {
     encode(clear_setid, bl);
     encode(xattr_flags, bl);
     encode(now, bl);
+    encode(static_cast<uint8_t>(target), bl);
+    encode(instance, bl);
+    encode(instance_mtime, bl);
+    encode(current_lineage_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -310,6 +334,12 @@ struct cls_rgw_fsio_setattrs_op {
     decode(clear_setid, bl);
     decode(xattr_flags, bl);
     decode(now, bl);
+    uint8_t t;
+    decode(t, bl);
+    target = static_cast<cls_rgw_fsio_setattrs_target>(t);
+    decode(instance, bl);
+    decode(instance_mtime, bl);
+    decode(current_lineage_tag, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -323,17 +353,22 @@ struct cls_rgw_fsio_setattrs_ret {
   ceph::real_time mtime;
   /* on success, the view after it, for the invalidation (§4.4) */
   std::optional<cls_rgw_fsio_view_token> token;
+  /* OLH_HEAD:  a live session's record took the change;  else the
+   * gateway resolves the current version again (§3.9) */
+  bool found = true;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(mtime, bl);
     encode(token, bl);
+    encode(found, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(mtime, bl);
     decode(token, bl);
+    decode(found, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 smarttab
 
 #include "cls_rgw_fsio_attrs.h"
+#include "cls_rgw_fsio.h"
 
 #include <sys/stat.h>
 
@@ -98,6 +99,17 @@ void merge(cls_rgw_fsio_change& into, const cls_rgw_fsio_change& c,
   }
 }
 
+/* stage 3:  whether key `a` was written after key `b`:  on one instance
+ * by its op's mtime, else by the record's sequence */
+bool key_later(const cls_rgw_fsio_change_key& a,
+	       const cls_rgw_fsio_change_key& b)
+{
+  if (!a.no_target && !b.no_target && a.instance == b.instance) {
+    return a.instance_mtime > b.instance_mtime;
+  }
+  return a.seq > b.seq;
+}
+
 bool needed(const attr_state& s, const std::string& key)
 {
   return s.bound.count(key) ||
@@ -191,7 +203,7 @@ attrs_published attrs_live(const attr_state& s, const cls_rgw_fsio_id& cs)
     a = s.head;
   } else if (ra != s.replaced.end() && ra->second.parent_attrs) {
     a = *ra->second.parent_attrs;
-    apply(a, ra->second.changes, true);
+    apply(a, effective_changes(ra->second), true);
   }
   a.tags = fsio_publish_tags(s.lineage_tag, s.head.tags, s.replaced, key);
   if (a.identity.has(cls_rgw_fsio_identity::MODE) && sa.unpriv_written) {
@@ -272,6 +284,72 @@ void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs)
 void attrs_prune(attr_state& s)
 {
   std::erase_if(s.replaced, [&](const auto& r) { return !needed(s, r.first); });
+}
+
+void attrs_olh_change(cls_rgw_fsio_replaced_attrs& ra,
+		      const cls_rgw_fsio_change& c, bool creation,
+		      const std::string& instance,
+		      ceph::real_time instance_mtime, bool no_target)
+{
+  const cls_rgw_fsio_change_key k{instance, instance_mtime, ++ra.seq,
+				  no_target};
+  /* whether the attribute's entry is this op's to write */
+  auto take = [&](const std::string& name) {
+    auto i = ra.keys.find(name);
+    if (i != ra.keys.end() && i->second.instance == instance &&
+	i->second.no_target == no_target &&
+	i->second.instance_mtime >= instance_mtime &&
+	!FSIO_SKIP_CHECK(V_ORDER_KEY_ON_ONE_INSTANCE)) {
+      return false;
+    }
+    ra.keys[name] = k;
+    return true;
+  };
+  auto& into = ra.changes;
+  if (c.uid && take("uid")) {
+    into.uid = c.uid;
+  }
+  if (c.gid && take("gid")) {
+    into.gid = c.gid;
+  }
+  /* the raw mode and the chown's clear apart, each keyed:
+   * effective_changes() orders them */
+  if (c.mode && take("mode")) {
+    into.mode = c.mode;
+  }
+  if ((c.uid || c.gid) && !creation && take("setid_clear")) {
+    into.clear_setid = true;
+  }
+  if (c.mtime && take("mtime")) {
+    into.mtime = c.mtime;
+    into.mtime_set = c.mtime_set;
+    into.mtime_server = c.mtime_server;
+  }
+  if (c.atime && take("atime")) {
+    into.atime = c.atime;
+  }
+  for (const auto& [name, v] : c.user_meta) {
+    if (take("meta:" + name)) {
+      into.user_meta[name] = v;
+    }
+  }
+}
+
+cls_rgw_fsio_change effective_changes(const cls_rgw_fsio_replaced_attrs& ra)
+{
+  auto c = ra.changes;
+  if (ra.keys.empty() || !c.clear_setid || !c.mode) {
+    return c;
+  }
+  const auto m = ra.keys.find("mode");
+  const auto x = ra.keys.find("setid_clear");
+  if (m != ra.keys.end() && x != ra.keys.end() &&
+      key_later(x->second, m->second) &&
+      !FSIO_SKIP_CHECK(V_SETID_CLEAR_BY_KEYS)) {
+    c.mode = clear_setid(*c.mode);
+  }
+  c.clear_setid = false;
+  return c;
 }
 
 } // namespace cls_rgw_fsio

@@ -1,0 +1,16 @@
+# V_NO_TARGET_TO_SESSIONS:  stage 3, built 2026-12-06 (§3.9 step 5a).
+# Over a delete marker, no version current, gw1 and gw2 each chmod the
+# name, so each OLH call is no-target;  gw2 opens it for writing,
+# exclusively, and gw1's OLH call lands while that session lives.  Rule
+# 1:  the change goes to each live session's record, held while it lives;
+# skipped, it is applied nowhere (V_NO_TARGET_HELD).
+# skip: V_NO_TARGET_TO_SESSIONS
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=marker FSIO_MODEL_CREATE=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_EXPIRER_CRASHES=0
+gw1 chmod 4755 (no target)
+gw2 read-olh-write (exclusive)
+gw1 read-olh-write
+s3 suspend-versioning
+gw2 chmod 4711 (no target)
+gw2 setattrs-olh (no target)
+gw1 open-write 
+gw1 setattrs-olh (no target)

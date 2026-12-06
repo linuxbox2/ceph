@@ -3747,6 +3747,309 @@ TEST(cls_rgw_fsio, conditional_setid_clear_is_its_own_call)
     << "no such session";
 }
 
+namespace {
+
+/* stage 3:  an OLH head naming i2, with GW1's write session whose parent
+ * is the content under lineage tag l0 */
+cls_rgw_fsio_head olh_with_session(cls_rgw_fsio_id* cs = nullptr)
+{
+  auto h = head("C0");
+  auto s = construct(h, GW1);
+  if (cs) {
+    *cs = s;
+  }
+  h.olh = true;
+  h.olh_instance = "i2";
+  return h;
+}
+
+fsio::setattrs_olh_in olh_in(cls_rgw_fsio_change c, ceph::real_time t,
+			     const std::string& instance = "i2",
+			     const std::string& current = "l9")
+{
+  fsio::setattrs_olh_in in;
+  in.change = std::move(c);
+  in.instance = instance;
+  in.instance_mtime = t;
+  in.current_lineage_tag = current;
+  return in;
+}
+
+cls_rgw_fsio_change chmod_c(uint32_t mode)
+{
+  cls_rgw_fsio_change c;
+  c.mode = mode;
+  return c;
+}
+
+cls_rgw_fsio_change chown_c(uint32_t uid)
+{
+  cls_rgw_fsio_change c;
+  c.uid = uid;
+  return c;
+}
+
+} // anonymous namespace
+
+/* §3.9 (stage 3), the OLH form:  a live session whose content another
+ * version replaced takes the change, keyed;  one whose parent is the
+ * current version's content does not, and the reply says no session
+ * took it */
+TEST(cls_rgw_fsio, setattrs_olh_reaches_a_replaced_session)
+{
+  auto h = olh_with_session();
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10)), out));
+  EXPECT_TRUE(out.found);
+  ASSERT_TRUE(h.replaced.count("l0"));
+  const auto& ra = h.replaced.at("l0");
+  EXPECT_EQ(std::optional<uint32_t>(0100600), ra.changes.mode);
+  EXPECT_TRUE(ra.replaced);
+  ASSERT_TRUE(ra.keys.count("mode"));
+  EXPECT_EQ("i2", ra.keys.at("mode").instance);
+  EXPECT_EQ(secs(10), ra.keys.at("mode").instance_mtime);
+
+  auto u = olh_with_session();
+  fsio::setattrs_olh_out uo;
+  ASSERT_EQ(0, fsio::setattrs_olh(u, olh_in(chmod_c(0100600), secs(10),
+					     "i2", "l0"), uo));
+  EXPECT_FALSE(uo.found) << "the parent is the current version's content";
+  EXPECT_FALSE(u.replaced.count("l0"));
+}
+
+/* the OLH form checks what the OLH names (DECISIONS 2026-12-06):
+ * another version or a delete marker ECANCELED, the gateway reads again;
+ * the null version, or no OLH, EINVAL (the head form's);  nothing changed */
+TEST(cls_rgw_fsio, setattrs_olh_checks_what_the_olh_names)
+{
+  auto h = olh_with_session();
+  fsio::setattrs_olh_out out;
+  EXPECT_EQ(-ECANCELED,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0600), secs(10), "i1"), out));
+  h.olh_removed = true;
+  EXPECT_EQ(-ECANCELED,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0600), secs(10)), out));
+  h.olh_removed = false;
+  h.olh_instance = "null";
+  EXPECT_EQ(-EINVAL,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0600), secs(10), "null"), out));
+  h.olh = false;
+  EXPECT_EQ(-EINVAL,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0600), secs(10)), out));
+  EXPECT_TRUE(h.replaced.empty());
+}
+
+/* the order key (A.1):  on one instance an older op's value never
+ * replaces a newer one's, whatever order the OLH ops land in */
+TEST(cls_rgw_fsio, setattrs_olh_order_key_on_one_instance)
+{
+  for (bool newer_first : {false, true}) {
+    auto h = olh_with_session();
+    fsio::setattrs_olh_out out;
+    const auto a = olh_in(chmod_c(0100600), secs(10));
+    const auto b = olh_in(chmod_c(0100640), secs(20));
+    ASSERT_EQ(0, fsio::setattrs_olh(h, newer_first ? b : a, out));
+    ASSERT_EQ(0, fsio::setattrs_olh(h, newer_first ? a : b, out));
+    EXPECT_EQ(std::optional<uint32_t>(0100640), h.replaced.at("l0").changes.mode)
+      << (newer_first ? "newer first" : "older first");
+  }
+}
+
+/* DECISIONS 2026-12-06:  a chmod 4755 then a chown on the instance leave
+ * 0755 there;  whichever OLH op lands first, the effective mode is 0755.
+ * A chmod after the chown keeps its bits */
+TEST(cls_rgw_fsio, setattrs_olh_chown_clear_converges)
+{
+  for (bool chown_first : {false, true}) {
+    auto h = olh_with_session();
+    fsio::setattrs_olh_out out;
+    const auto m = olh_in(chmod_c(0104755), secs(10));
+    const auto o = olh_in(chown_c(1000), secs(20));
+    ASSERT_EQ(0, fsio::setattrs_olh(h, chown_first ? o : m, out));
+    ASSERT_EQ(0, fsio::setattrs_olh(h, chown_first ? m : o, out));
+    const auto c = fsio::effective_changes(h.replaced.at("l0"));
+    EXPECT_EQ(std::optional<uint32_t>(0100755), c.mode)
+      << (chown_first ? "chown first" : "chmod first");
+    EXPECT_FALSE(c.clear_setid);
+    EXPECT_EQ(std::optional<uint32_t>(1000), c.uid);
+  }
+  auto h = olh_with_session();
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chown_c(1000), secs(10)), out));
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0104755), secs(20)), out));
+  EXPECT_EQ(std::optional<uint32_t>(0104755),
+	    fsio::effective_changes(h.replaced.at("l0")).mode)
+    << "a chmod after the chown keeps its setuid";
+}
+
+/* across instances mtimes cannot compare (A->B->A:  a version made
+ * current again carries older ones);  the record's sequence orders the
+ * clear against the mode */
+TEST(cls_rgw_fsio, setattrs_olh_clear_across_instances_by_sequence)
+{
+  auto h = olh_with_session();
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0104755), secs(50)), out));
+  h.olh_instance = "i3";		// B current, its mtimes older
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chown_c(1000), secs(5), "i3"),
+				  out));
+  EXPECT_EQ(std::optional<uint32_t>(0100755),
+	    fsio::effective_changes(h.replaced.at("l0")).mode)
+    << "the later clear by sequence";
+}
+
+/* stage 3's checks, each detected when skipped:  the order key on one
+ * instance (an older op's value written over a newer one's) and the clear
+ * ordered by its key (a chmod landing after a chown undoing its clear) */
+TEST(cls_rgw_fsio, stage3_checks_are_detected)
+{
+  const std::pair<cls_rgw_fsio_check, void (*)()> table[] = {
+    {cls_rgw_fsio_check::V_ORDER_KEY_ON_ONE_INSTANCE, [] {
+      auto h = olh_with_session();
+      fsio::setattrs_olh_out out;
+      ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100640), secs(20)),
+				      out));
+      ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10)),
+				      out));
+      EXPECT_EQ(std::optional<uint32_t>(0100640),
+		h.replaced.at("l0").changes.mode);
+    }},
+    {cls_rgw_fsio_check::V_NO_TARGET_TO_SESSIONS, [] {
+      auto h = olh_with_session();
+      h.olh_instance.clear();
+      h.olh_removed = true;
+      fsio::setattrs_olh_out out;
+      ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10),
+						""), out));
+      EXPECT_TRUE(h.replaced.count("l0"));
+    }},
+    {cls_rgw_fsio_check::V_SETID_CLEAR_BY_KEYS, [] {
+      auto h = olh_with_session();
+      fsio::setattrs_olh_out out;
+      ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chown_c(1000), secs(20)), out));
+      ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0104755), secs(10)),
+				      out));
+      EXPECT_EQ(std::optional<uint32_t>(0100755),
+		fsio::effective_changes(h.replaced.at("l0")).mode);
+    }},
+  };
+  for (const auto& [check, body] : table) {
+    fsio::skipped_check = check;
+    ::testing::TestPartResultArray results;
+    {
+      ::testing::ScopedFakeTestPartResultReporter intercept(
+	::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+	&results);
+      body();
+    }
+    fsio::skipped_check = cls_rgw_fsio_check::NONE;
+    EXPECT_GT(results.size(), 0) << "check " << int(check)
+				 << " not detected";
+  }
+}
+
+/* a chown with no mode set keeps its clear for the parent's mode, as the
+ * head form does;  an unversioned record comes back as stored */
+TEST(cls_rgw_fsio, effective_changes_keeps_a_clear_without_a_mode)
+{
+  auto h = olh_with_session();
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chown_c(1000), secs(10)), out));
+  const auto c = fsio::effective_changes(h.replaced.at("l0"));
+  EXPECT_TRUE(c.clear_setid);
+  EXPECT_FALSE(c.mode);
+  cls_rgw_fsio_replaced_attrs unv;
+  unv.changes.mode = 0100755;
+  unv.changes.clear_setid = false;
+  EXPECT_EQ(std::optional<uint32_t>(0100755), fsio::effective_changes(unv).mode);
+}
+
+/* §3.9 step 5a (stage 3):  a delete marker current, nothing to write the
+ * change to.  Rule 1:  a live write session keeps it, `no_target` set;  a
+ * reader alone, success applied nowhere;  else ENOENT.  Rule 3:  gone
+ * with the session */
+TEST(cls_rgw_fsio, setattrs_olh_no_target)
+{
+  cls_rgw_fsio_id cs;
+  auto h = olh_with_session(&cs);
+  h.olh_instance.clear();
+  h.olh_removed = true;
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10), ""),
+				  out));
+  EXPECT_TRUE(out.found);
+  ASSERT_TRUE(h.replaced.count("l0"));
+  const auto& ra = h.replaced.at("l0");
+  EXPECT_EQ(std::optional<uint32_t>(0100600), ra.changes.mode);
+  ASSERT_TRUE(ra.keys.count("mode"));
+  EXPECT_TRUE(ra.keys.at("mode").no_target);
+  EXPECT_FALSE(ra.replaced) << "the publish decides replaced";
+  EXPECT_EQ("t0", h.id_tag) << "no ID tag change";
+  /* a version current:  the instance form's */
+  h.olh_removed = false;
+  h.olh_instance = "i2";
+  EXPECT_EQ(-EINVAL, fsio::setattrs_olh(h, olh_in(chmod_c(0600), secs(11), ""),
+					out));
+  /* rule 3:  the session discarded, its record goes */
+  h.olh_removed = true;
+  h.olh_instance.clear();
+  auto v = fsio::attr_view(h);
+  fsio::attrs_discard(v, cs);
+  EXPECT_FALSE(v.replaced.count("l0"));
+
+  /* a reader alone */
+  auto r = head("C0");
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(r, {GW1, next_seq(), false, 1, 10, {}}, jo, fx));
+  r.olh = true;
+  r.olh_removed = true;
+  fsio::setattrs_olh_out ro;
+  EXPECT_EQ(0, fsio::setattrs_olh(r, olh_in(chmod_c(0600), secs(10), ""), ro));
+  EXPECT_FALSE(ro.found);
+  EXPECT_TRUE(r.replaced.empty()) << "applied nowhere";
+
+  /* nobody */
+  auto n = head("C0");
+  n.olh = true;
+  n.olh_removed = true;
+  fsio::setattrs_olh_out no;
+  EXPECT_EQ(-ENOENT, fsio::setattrs_olh(n, olh_in(chmod_c(0600), secs(10), ""),
+					no));
+}
+
+/* stage 3, increment 1b (§3.5):  a versioned writer's construct records
+ * the joined instance's lineage tag, which the gateway passes, as its
+ * session's parent;  the OLH head carries none of its own */
+TEST(cls_rgw_fsio, versioned_construct_records_the_joined_lineage)
+{
+  cls_rgw_fsio_head h;
+  h.exists = true;
+  h.olh = true;
+  h.olh_instance = "i1";
+  fsio::join_in jin{GW1, next_seq(), true, 1, 10, {}};
+  jin.instance = "i1";
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, jin, jo, fx));
+  fsio::construct_in ci{GW1, next_seq(), jo.bound, {}};
+  ci.parent_lineage_tag = "L1";
+  fsio::construct_out co;
+  ASSERT_EQ(0, fsio::construct(h, ci, co, fx));
+  ASSERT_TRUE(co.construct);
+  const auto* e = h.hdr->find(co.bound);
+  ASSERT_TRUE(e && e->is_shadow());
+  EXPECT_EQ(std::optional<std::string>("L1"), e->shadow->parent_lineage_tag);
+  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
+  /* so the OLH form finds it once another version is current */
+  h.olh_instance = "i2";
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10),
+					     "i2", "L2"), out));
+  EXPECT_TRUE(out.found);
+  EXPECT_TRUE(h.replaced.count("L1"));
+}
+
 /* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 or Swift in-place
  * attribute writer on a file head in an FSIO bucket */
 
@@ -3775,6 +4078,114 @@ fsio::s3_setattrs_in tagging_in(const xattrs_t& read)
 }
 
 } // anonymous namespace
+
+namespace {
+
+/* stage 3:  a version's instance head, as an S3 PUT wrote it */
+cls_rgw_fsio_instance_head instance(const std::string& id_tag = "i0")
+{
+  cls_rgw_fsio_instance_head ih;
+  ih.exists = true;
+  ih.id_tag = id_tag;
+  ih.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
+  return ih;
+}
+
+fsio::setattrs_in ichmod_in(const cls_rgw_fsio_instance_head& ih,
+			    uint32_t mode)
+{
+  fsio::setattrs_in in;
+  in.expected_id_tag = ih.id_tag;
+  in.id_tag = "t9";
+  in.change.mode = mode;
+  in.now = secs(100);
+  in.head_mtime = secs(50);
+  return in;
+}
+
+bool same(const cls_rgw_fsio_instance_head& a,
+	  const cls_rgw_fsio_instance_head& b)
+{
+  ceph::buffer::list x, y;
+  encode(a, x);
+  encode(b, y);
+  return x.contents_equal(y);
+}
+
+} // anonymous namespace
+
+/* §3.9 (stage 3), the instance form:  the version's fields as the head
+ * form sets a head's -- the first-setattr wtime, ctime, the stored type
+ * kept -- and a new ID tag, the prepare's */
+TEST(cls_rgw_fsio, setattrs_instance_sets_the_fields_and_the_id_tag)
+{
+  auto ih = instance();
+  ASSERT_EQ(0, fsio::setattrs_instance(ih, ichmod_in(ih, 0600)));
+  EXPECT_EQ("t9", ih.id_tag);
+  EXPECT_EQ(0100600u, ih.attrs.identity.mode) << "the stored S_IFREG kept";
+  EXPECT_EQ(std::optional(secs(50)), ih.attrs.wtime);
+  EXPECT_EQ(std::optional(secs(100)), ih.attrs.ctime);
+}
+
+/* §3.9 steps 1, 2, 4 on an instance head:  a displacing publish BUSY, the
+ * handle's stale tag ECANCELED;  no head, a removed version's
+ * tracking-only head and a publish's placeholder ENOENT, never created or
+ * revealed;  a prepare missing EINVAL, and the setid clear, a session's,
+ * EINVAL;  each changes nothing */
+TEST(cls_rgw_fsio, setattrs_instance_refuses_before_any_change)
+{
+  auto ih = instance();
+  ih.displaced_by = "token";
+  auto before = ih;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::setattrs_instance(ih, ichmod_in(ih, 0600)));
+  EXPECT_TRUE(same(before, ih));
+  ih.displaced_by.reset();
+  before = ih;
+  auto in = ichmod_in(ih, 0600);
+  in.expected_id_tag = "t-stale";
+  EXPECT_EQ(-ECANCELED, fsio::setattrs_instance(ih, in));
+  EXPECT_TRUE(same(before, ih));
+  in = ichmod_in(ih, 0600);
+  in.id_tag.clear();
+  EXPECT_EQ(-EINVAL, fsio::setattrs_instance(ih, in));
+  in = ichmod_in(ih, 0600);
+  in.clear_setid = cls_rgw_fsio_id{};
+  EXPECT_EQ(-EINVAL, fsio::setattrs_instance(ih, in));
+  EXPECT_TRUE(same(before, ih));
+
+  cls_rgw_fsio_instance_head none;
+  EXPECT_EQ(-ENOENT, fsio::setattrs_instance(none, ichmod_in(none, 0600)));
+  EXPECT_FALSE(none.exists) << "created";
+  auto removed = instance("");
+  before = removed;
+  EXPECT_EQ(-ENOENT,
+	    fsio::setattrs_instance(removed, ichmod_in(removed, 0600)));
+  EXPECT_TRUE(same(before, removed)) << "a removed version revealed";
+  auto placeholder = instance("");
+  placeholder.claim = true;
+  before = placeholder;
+  EXPECT_EQ(-ENOENT, fsio::setattrs_instance(placeholder,
+					     ichmod_in(placeholder, 0600)));
+  EXPECT_TRUE(same(before, placeholder)) << "a placeholder revealed";
+}
+
+/* RFC 8276's flags on an instance head as on a head (§7) */
+TEST(cls_rgw_fsio, setattrs_instance_xattr_flags)
+{
+  auto ih = instance();
+  ih.attrs.user_meta["user.rgw.x-amz-meta-a"] = "1";
+  auto in = ichmod_in(ih, 0600);
+  in.change.mode.reset();
+  in.change.user_meta["user.rgw.x-amz-meta-a"] = "2";
+  in.xattr_flags = fsio::setattrs_in::XATTR_CREATE;
+  EXPECT_EQ(-EEXIST, fsio::setattrs_instance(ih, in));
+  in.change.user_meta.clear();
+  in.change.user_meta["user.rgw.x-amz-meta-b"] = std::nullopt;
+  in.xattr_flags = 0;
+  EXPECT_EQ(-ENODATA, fsio::setattrs_instance(ih, in));
+  EXPECT_EQ("i0", ih.id_tag);
+}
 
 /* §3.9 steps 1 and 4, shared with fsio_setattrs:  a rename's hold BUSY, no
  * head ENOENT;  an OLH head naming a real version or a delete marker

@@ -309,8 +309,18 @@ fn quick() -> Vec<Run> {
                                     ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_RESENDS", "0"),
                                     ("FSIO_MODEL_ZOMBIES", "0"),
                                     ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
+    /* stage 3:  versioned rgw_file changes (FSIO_MODEL_ATTRS with
+     * FSIO_MODEL_VERSIONED):  each gateway's instance call and OLH call,
+     * over a session an S3 PUT's version replaced */
+    v.push(run("quick-v-attrs-ww", V_ATTRS_WW));
     v
 }
+
+/* stage 3:  versioned rgw_file changes over a session a version replaced */
+const V_ATTRS_WW: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                          ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+                          ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+                          ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 
 /* dev:  one cheap run per mechanism, picked by their times (2026-12-02,
  * Matt:  "I'd really like to define a more compact set of model runs for
@@ -326,7 +336,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-wr-lost", "quick-w+r-keep-tail", "quick-wr-create", "quick-ww-create",
     "quick-v-wr-create-none", "quick-v-ww-create", "quick-w-tags", "quick-wr-tags",
     "quick-w+r-keep-tail-dup", "quick-attrs-f-3", "quick-attrs-ww-1",
-    "quick-attrs-w-create",
+    "quick-attrs-w-create", "quick-v-attrs-ww",
 ];
 
 /* group:  quick's longer configurations' searches, capped */
@@ -374,6 +384,8 @@ fn dev(src: &Path) -> Vec<Run> {
                              ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                              ("FSIO_MODEL_CRASHES", "0"),
                              ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
+    /* stage 3:  versioned rgw_file changes */
+    v.push(run("dev-v-attrs-ww", V_ATTRS_WW));
     v.extend(vectors(src));
     for r in &mut v {
         r.env.push(("FSIO_MODEL_SECONDS".into(), DEV_SECONDS.into()));
@@ -707,6 +719,15 @@ fn skip_table() -> Vec<Check> {
         ("W20_RELEASE_CHECKS_PUBLISHER", null,
          &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
+        /* stage 3 (2026-12-06):  the order key on one instance, the
+         * keyed setid clear, no-target changes to the live sessions (kept
+         * as vectors:  their searches reach past the cap) */
+        ("V_ORDER_KEY_ON_ONE_INSTANCE", ver, V_ATTRS_WW, true),
+        ("V_SETID_CLEAR_BY_KEYS", ver, V_ATTRS_WW, true),
+        ("V_NO_TARGET_TO_SESSIONS", ver,
+         &[("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
+           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
     ]
 }
 
@@ -826,6 +847,16 @@ fn sample() -> Vec<Run> {
          * seeds before it stay as they were */
         ("sample-ff-unlink", vec![("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2"),
                                   ("FSIO_MODEL_UNLINK", "1")]),
+        /* stage 3:  versioned rgw_file changes, over a replaced session
+         * and over a delete marker's creations;  last, so the seeds before
+         * them stay as they were */
+        ("sample-v-attrs-ww-1", [v, &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                                      ("FSIO_MODEL_S3_OPS", "1")]].concat()),
+        ("sample-v-attrs-ww-create-marker", [v, &[("FSIO_MODEL_ATTRS", "1"),
+                                                  ("FSIO_MODEL_VSTART", "marker"),
+                                                  ("FSIO_MODEL_CREATE", "1"),
+                                                  ("FSIO_MODEL_ROLES", "ww"),
+                                                  ("FSIO_MODEL_S3_OPS", "1")]].concat()),
     ];
     configs
         .iter()

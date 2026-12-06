@@ -154,6 +154,18 @@ inline Obj instance_obj(const cls_rgw_fsio_instance_head& ih)
   if (o.exists && ih.ocnt) {
     encode(*ih.ocnt, o.attrs[std::string(OCNT)]);
   }
+  /* stage 3:  the version's attributes as the CLS stores them, and the
+   * displacement tag */
+  if (o.exists) {
+    for (auto& [k, v] : cls_rgw_fsio::store_head_attrs({}, ih.attrs)) {
+      if (v) {
+	o.attrs[k] = std::move(*v);
+      }
+    }
+    if (ih.displaced_by) {
+      o.attrs["user.rgw.fsio.displaced_by"] = str_bl(*ih.displaced_by);
+    }
+  }
   return o;
 }
 

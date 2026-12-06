@@ -111,6 +111,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   WRITER_BINDING_STAYS_IN_HEADER,      // fsio_construct, fsio_leave:  a writer naming an earlier header's chunk set
   REJOIN_KEEPS_UNLINKED,               // fsio_rejoin:  a writer of a file an NFS unlink removed
   REJOIN_PUBLISHES_FIRST,              // fsio_rejoin:  a ready shadow's last writer leaving it
+  V_ORDER_KEY_ON_ONE_INSTANCE,         // fsio_setattrs on the OLH head, stage 3
+  V_SETID_CLEAR_BY_KEYS,               // effective_changes(), stage 3
+  V_NO_TARGET_TO_SESSIONS,             // fsio_setattrs on the OLH head, step 5a
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -230,6 +233,14 @@ struct cls_rgw_fsio_instance_head {
   std::string tail_tag;                // RGW_ATTR_TAIL_TAG, when set
   ceph::buffer::list manifest;         // RGW_ATTR_MANIFEST, opaque
   std::optional<cls_rgw_fsio_ocnt> ocnt;
+  /* stage 3 (§3.9):  the version's attributes, as the attribute core reads
+   * them;  `user.rgw.fsio.displaced_by`, the claim token of a versioned
+   * publish displacing this version (§4.2 step 3a);  and whether a claim
+   * is on it (`user.rgw.fsio.claim`), a placeholder's when it has no ID
+   * tag (§4.2 step 1) */
+  cls_rgw_fsio_attrs attrs;
+  std::optional<std::string> displaced_by;
+  bool claim = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -238,6 +249,9 @@ struct cls_rgw_fsio_instance_head {
     encode(manifest, bl);
     encode(ocnt, bl);
     encode(tail_tag, bl);
+    encode(attrs, bl);
+    encode(displaced_by, bl);
+    encode(claim, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -248,6 +262,9 @@ struct cls_rgw_fsio_instance_head {
     decode(ocnt, bl);
     if (struct_v >= 2) {
       decode(tail_tag, bl);
+      decode(attrs, bl);
+      decode(displaced_by, bl);
+      decode(claim, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -374,6 +391,9 @@ struct construct_in {
   /* §4.6:  the data write's caller (rgw_call_ctx):  an unprivileged one
    * sets unpriv_written and clears the head mode's setid bits */
   bool privileged = true;
+  /* stage 3 (§3.5):  versioned, the joined instance's lineage tag, the
+   * session's parent lineage tag */
+  std::optional<std::string> parent_lineage_tag;
 };
 struct construct_out {
   cls_rgw_fsio_id bound;            // the shadow its writer open is now bound to
@@ -586,6 +606,34 @@ struct setattrs_in {
   uint8_t xattr_flags = 0;
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
+
+/* §3.9 (stage 3):  fsio_setattrs on a version's instance head, an
+ * rgw_file attribute change to its fields, as setattrs() makes one;  the
+ * change reaches a live session's `changes` by the OLH head's call.  The
+ * op layer checks the strict mtime (step 3) */
+int setattrs_instance(cls_rgw_fsio_instance_head& ih, const setattrs_in& in);
+
+/* §3.9 (stage 3):  fsio_setattrs on the OLH head, the second call of a
+ * versioned rgw_file change:  into the `changes` of every live write
+ * session whose content is replaced, by the order key (A.1);  no field
+ * written here.  The op layer checks the strict mtime (step 3) */
+struct setattrs_olh_in {
+  cls_rgw_fsio_change change;
+  bool creation = false;            // the chown clear exempt
+  /* the instance the first call wrote, which the gateway read as current,
+   * and that call's resulting mtime:  the order key */
+  std::string instance;
+  ceph::real_time instance_mtime;
+  /* that version's lineage tag, the replaced test's (§3.5) */
+  std::optional<std::string> current_lineage_tag;
+};
+struct setattrs_olh_out {
+  /* a live session's record took it;  else the gateway resolves the
+   * current version again and writes it there too (§3.9) */
+  bool found = false;
+};
+int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
+		 setattrs_olh_out& out);
 
 /* §3.9 steps 1 and 4:  what both forms of an in-place attribute write on
  * a head check first;  an OLH head is one only while the OLH names the

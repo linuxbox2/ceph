@@ -190,18 +190,56 @@ struct cls_rgw_fsio_change {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_change)
 
+/* stage 3 (§3.9, A.1):  the order key of one attribute's entry in a
+ * versioned session's `changes`:  the instance op it came from and that
+ * op's resulting mtime, which order entries made on one instance;  the
+ * record's sequence when it was written, which orders entries made on
+ * different instances (a version made current again carries older
+ * mtimes) and `no_target` ones (§3.9 step 5a), which have no instance */
+struct cls_rgw_fsio_change_key {
+  std::string instance;
+  ceph::real_time instance_mtime;
+  uint64_t seq = 0;
+  bool no_target = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(instance, bl);
+    encode(instance_mtime, bl);
+    encode(seq, bl);
+    encode(no_target, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(instance, bl);
+    decode(instance_mtime, bl);
+    decode(seq, bl);
+    decode(no_target, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_change_key)
+
 /* §2.2:  the replaced-content record of the sessions with one parent
- * lineage tag (`user.rgw.fsio.ra`) */
+ * lineage tag (`user.rgw.fsio.ra`).  Versioned (stage 3), each attribute
+ * an OLH op wrote has its key, by attribute name (`uid`, `gid`, `mode`,
+ * `setid_clear`, `mtime`, `atime`, `meta:<name>`), and `seq` is the
+ * record's sequence;  an unversioned record has neither */
 struct cls_rgw_fsio_replaced_attrs {
   std::optional<cls_rgw_fsio_attrs> parent_attrs;
   cls_rgw_fsio_change changes;
   bool replaced = false;		// sticky
+  std::map<std::string, cls_rgw_fsio_change_key> keys;
+  uint64_t seq = 0;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(parent_attrs, bl);
     encode(changes, bl);
     encode(replaced, bl);
+    encode(keys, bl);
+    encode(seq, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -209,6 +247,8 @@ struct cls_rgw_fsio_replaced_attrs {
     decode(parent_attrs, bl);
     decode(changes, bl);
     decode(replaced, bl);
+    decode(keys, bl);
+    decode(seq, bl);
     DECODE_FINISH(bl);
   }
 };
@@ -364,6 +404,24 @@ void attrs_finalize(attr_state& s, const cls_rgw_fsio_id& from,
 
 /* a session ended with nothing published */
 void attrs_discard(attr_state& s, const cls_rgw_fsio_id& cs);
+
+/* stage 3 (§3.9, A.1):  an rgw_file change into a versioned session's
+ * record by the OLH head's op, per attribute by its order key:  written if
+ * the attribute has no entry, or its entry came from another instance (the
+ * op's is current, the op layer checked) or a `no_target` op, or from
+ * the same instance at an older mtime.  A chown's setid clear is an
+ * attribute of its own (`setid_clear`), relative, kept beside the raw
+ * mode (DECISIONS 2026-12-06) */
+void attrs_olh_change(cls_rgw_fsio_replaced_attrs& ra,
+		      const cls_rgw_fsio_change& c, bool creation,
+		      const std::string& instance,
+		      ceph::real_time instance_mtime, bool no_target);
+
+/* a record's `changes` as every reader applies them:  versioned, the
+ * setid clear applied to the raw mode when it is later than the mode,
+ * dropped when it is not, kept for the parent's mode when no mode was
+ * set;  unversioned (no keys), as stored, merge() having folded it in */
+cls_rgw_fsio_change effective_changes(const cls_rgw_fsio_replaced_attrs& ra);
 
 /* §2.2:  every replaced-content record no live session or bound writer
  * needs any more removed (a publish, a discard, an abandon, a finalize's

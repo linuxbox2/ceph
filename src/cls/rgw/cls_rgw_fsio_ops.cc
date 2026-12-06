@@ -35,6 +35,8 @@ static constexpr std::string_view OPENS = "user.rgw.fsio.m.";         // + the i
 static constexpr std::string_view REPLACED = "user.rgw.fsio.ra";      // §2.2
 static constexpr std::string_view OCNT = "user.rgw.fsio.ocnt";
 static constexpr std::string_view GEN = "user.rgw.fsio.gen";
+static constexpr std::string_view CLAIM = "user.rgw.fsio.claim";     // §4.2 step 1
+static constexpr std::string_view DISPLACED_BY = "user.rgw.fsio.displaced_by";  // §4.2 step 3a
 static constexpr std::string_view PM = "user.rgw.fsio.pm";
 static constexpr std::string_view REFCOUNT = "refcount";       // cls_refcount's REFCOUNT_ATTR
 
@@ -274,7 +276,7 @@ int load_instance(cls_method_context_t hctx, cls_rgw_fsio_instance_head& ih,
 		  loaded& l)
 {
   std::map<std::string, ceph::buffer::list> attrs;
-  int r = read_attrs(hctx, ih.exists, attrs);
+  int r = read_attrs(hctx, ih.exists, attrs, &l.mtime, &l.size);
   if (r < 0 || !ih.exists) {
     return r;
   }
@@ -287,6 +289,10 @@ int load_instance(cls_method_context_t hctx, cls_rgw_fsio_instance_head& ih,
 	ih.tail_tag = v.to_str();
       } else if (k == MANIFEST) {
 	ih.manifest = v;
+      } else if (k == CLAIM) {
+	ih.claim = true;
+      } else if (k == DISPLACED_BY) {
+	ih.displaced_by = v.to_str();
       } else if (k == OCNT) {
 	l.fsio[k] = v;
 	auto it = v.cbegin();
@@ -298,6 +304,9 @@ int load_instance(cls_method_context_t hctx, cls_rgw_fsio_instance_head& ih,
     CLS_ERR("ERROR: %s: decoding the open count: %s", __func__, e.what());
     return -EIO;
   }
+  /* stage 3 (§3.9):  the version's attributes */
+  l.attrs = cls_rgw_fsio::load_head_attrs(attrs);
+  ih.attrs = l.attrs.fields;
   return 0;
 }
 
@@ -330,6 +339,19 @@ int store_instance(cls_method_context_t hctx, const loaded& before,
   }
   if (was.manifest.length() && !ih.manifest.length()) {
     if ((r = cls_cxx_rmxattr(hctx, MANIFEST.data())) < 0) {
+      return r;
+    }
+  }
+  /* stage 3 (§3.9):  the version's attributes, only what changed */
+  for (const auto& [name, v] :
+	 cls_rgw_fsio::store_head_attrs(before.attrs, ih.attrs)) {
+    if (v) {
+      ceph::buffer::list bl = *v;
+      r = cls_cxx_setxattr(hctx, name.c_str(), &bl);
+    } else if (before.all.count(name)) {
+      r = cls_cxx_rmxattr(hctx, name.c_str());
+    }
+    if (r < 0) {
       return r;
     }
   }
@@ -580,6 +602,7 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto& l) {
     fsio::construct_in cin{op.caller, op.seq, op.cs, op.expired};
     cin.privileged = op.privileged;
+    cin.parent_lineage_tag = op.parent_lineage_tag;
     cin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::construct_out cout;
     int r = fsio::construct(h, cin, cout, fx);
@@ -606,12 +629,117 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
 }
 
 /* §3.9:  not origin-checked:  any gateway, open or not, sends it */
+/* §3.9 (stage 3):  fsio_setattrs on a version's instance head.  The
+ * gateway decided it by what the OLH names;  an object with an FSIO header
+ * or OLH info is not an instance head, and is not reinterpreted as one */
+int setattrs_on_instance(cls_method_context_t hctx,
+			 const cls_rgw_fsio_setattrs_op& op,
+			 ceph::buffer::list* out)
+{
+  cls_rgw_fsio_instance_head ih;
+  loaded l;
+  int r = load_instance(hctx, ih, l);
+  if (r < 0) {
+    return r;
+  }
+  if (l.all.count(std::string(HDR)) || l.all.count(std::string(OLH_INFO))) {
+    return -EINVAL;
+  }
+  const ceph::real_time cur = l.mtime;
+  fsio::setattrs_in sin;
+  sin.expected_id_tag = op.expected_id_tag;
+  sin.id_tag = op.id_tag;
+  sin.change = op.change;
+  sin.creation = op.creation;
+  sin.clear_setid = op.clear_setid;
+  sin.xattr_flags = op.xattr_flags;
+  sin.now = op.now;			// gateway time (§4.6, A.4)
+  sin.head_mtime = cur;
+  if (l.attrs.unix1) {
+    if (l.attrs.unix1->fh_type != 1) {	// RGW_FS_TYPE_FILE
+      return -EINVAL;
+    }
+    sin.unix1_ctime = l.attrs.unix1->ctime.to_real_time();
+  }
+  const auto was = ih;
+  if ((r = fsio::setattrs_instance(ih, sin)) < 0) {
+    return r;
+  }
+  /* step 3:  the mtime strictly increases */
+  if (op.mtime <= cur) {
+    encode(cls_rgw_fsio_setattrs_ret{cur}, *out);
+    return -CLS_RGW_ERR_FSIO_MTIME;
+  }
+  if ((r = store_instance(hctx, l, was, ih)) < 0) {
+    return r;
+  }
+  encode(cls_rgw_fsio_setattrs_ret{op.mtime}, *out);
+  /* step 6:  the new ID tag, and every peer zone refetches */
+  ceph::buffer::list bl;
+  bl.append(ih.id_tag);
+  if ((r = cls_cxx_setxattr(hctx, ID_TAG.data(), &bl)) < 0) {
+    return r;
+  }
+  if (l.all.count("user.rgw.replication-trace") &&	// RGW_ATTR_OBJ_REPLICATION_TRACE
+      (r = cls_cxx_rmxattr(hctx, "user.rgw.replication-trace")) < 0) {
+    return r;
+  }
+  return 0;
+}
+
+/* §3.9 (stage 3):  fsio_setattrs on the OLH head, the change into the
+ * `changes` of every live session whose content is replaced;  the OLH
+ * head's mtime moves strictly, as a tracking-only head's does (step 5) */
+int setattrs_on_olh(cls_method_context_t hctx,
+		    const cls_rgw_fsio_setattrs_op& op,
+		    ceph::buffer::list* out)
+{
+  cls_rgw_fsio_head h;
+  loaded l;
+  int r = load_head(hctx, h, l);
+  if (r < 0) {
+    return r;
+  }
+  const ceph::real_time cur = l.mtime;
+  fsio::setattrs_olh_in oin;
+  oin.change = op.change;
+  oin.creation = op.creation;
+  oin.instance = op.instance;
+  oin.instance_mtime = op.instance_mtime;
+  oin.current_lineage_tag = op.current_lineage_tag;
+  fsio::setattrs_olh_out oout;
+  if ((r = fsio::setattrs_olh(h, oin, oout)) < 0) {
+    return r;
+  }
+  if (op.mtime <= cur) {
+    encode(cls_rgw_fsio_setattrs_ret{cur}, *out);
+    return -CLS_RGW_ERR_FSIO_MTIME;
+  }
+  if ((r = store_head(hctx, l, h)) < 0) {
+    return r;
+  }
+  cls_rgw_fsio_setattrs_ret ret{op.mtime};
+  ret.found = oout.found;
+  encode(ret, *out);
+  return 0;
+}
+
 int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
 		      ceph::buffer::list* out)
 {
   cls_rgw_fsio_setattrs_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
+  }
+  switch (op.target) {
+  case cls_rgw_fsio_setattrs_target::HEAD:
+    break;
+  case cls_rgw_fsio_setattrs_target::INSTANCE_HEAD:
+    return setattrs_on_instance(hctx, op, out);
+  case cls_rgw_fsio_setattrs_target::OLH_HEAD:
+    return setattrs_on_olh(hctx, op, out);
+  default:
+    return -EINVAL;
   }
   cls_rgw_fsio_head h;
   loaded l;

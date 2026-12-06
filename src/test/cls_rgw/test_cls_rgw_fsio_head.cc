@@ -1265,6 +1265,150 @@ TEST_F(FsioHead, SetattrsStoresTheChangeAndEnforcesTheMtime)
 	    ceph::real_clock::from_timespec(cur));
 }
 
+/* §3.9 (stage 3):  fsio_setattrs on a version's instance head:  the
+ * fields stored, the new ID tag, the mtime the op's;  a displacement tag
+ * BUSY, a placeholder (a claim, no ID tag) ENOENT, neither revealed;  an
+ * OLH head named as an instance head EINVAL, never reinterpreted */
+TEST_F(FsioHead, SetattrsOnAnInstanceHead)
+{
+  const auto key = fmt::format("key{}", next++);
+  const auto ih = MARKER + "__:i1_" + key;
+  {
+    ObjectWriteOperation op;
+    buffer::list t;
+    t.append("i0");
+    op.create(true);
+    op.setxattr("user.rgw.idtag", t);
+    ASSERT_EQ(0, ioctx.operate(ih, &op));
+  }
+  uint64_t size = 0;
+  struct timespec cur;
+  ASSERT_EQ(0, ioctx.stat2(ih, &size, &cur));
+  const auto mtime = ceph::real_clock::from_timespec(cur) +
+    std::chrono::seconds(1);
+  auto send = [&](const std::string& oid, const std::string& guard) {
+    cls_rgw_fsio_setattrs_op in;
+    in.target = cls_rgw_fsio_setattrs_target::INSTANCE_HEAD;
+    in.expected_id_tag = guard;
+    in.id_tag = "t1";
+    in.change.mode = 0100600;
+    in.mtime = mtime;
+    buffer::list inbl, out;
+    encode(in, inbl);
+    int rval = 0;
+    ObjectWriteOperation op;
+    auto ts = ceph::real_clock::to_timespec(mtime);
+    op.mtime2(&ts);
+    op.exec(cls::rgw::method::fsio_setattrs, inbl, &out, &rval);
+    return ioctx.operate(oid, &op, OPERATION_RETURNVEC);
+  };
+  {
+    buffer::list d;
+    d.append("token");
+    ASSERT_EQ(0, ioctx.setxattr(ih, "user.rgw.fsio.displaced_by", d));
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, send(ih, "i0"));
+    ASSERT_EQ(0, ioctx.rmxattr(ih, "user.rgw.fsio.displaced_by"));
+  }
+  EXPECT_EQ(-ECANCELED, send(ih, "t-stale"));
+  ASSERT_EQ(0, send(ih, "i0"));
+  std::string v;
+  ASSERT_LE(0, getxattr(ih, "user.rgw.x-amz-meta-file-permissions", &v));
+  EXPECT_EQ("0100600", v);
+  ASSERT_LE(0, getxattr(ih, "user.rgw.idtag", &v));
+  EXPECT_EQ("t1", v);
+  ASSERT_EQ(0, ioctx.stat2(ih, &size, &cur));
+  EXPECT_EQ(mtime, ceph::real_clock::from_timespec(cur));
+
+  const auto ph = MARKER + "__:i2_" + key;	// a publish's placeholder
+  {
+    ObjectWriteOperation op;
+    buffer::list c;
+    c.append("token");
+    op.create(true);
+    op.setxattr("user.rgw.fsio.claim", c);
+    ASSERT_EQ(0, ioctx.operate(ph, &op));
+  }
+  EXPECT_EQ(-ENOENT, send(ph, ""));
+  EXPECT_EQ(-ENODATA, getxattr(ph, "user.rgw.idtag")) << "revealed";
+  EXPECT_EQ(-ENOENT, send(MARKER + "__:i3_" + key, "i0"));
+  EXPECT_EQ(-ENOENT, ioctx.stat(MARKER + "__:i3_" + key, &size, nullptr))
+    << "created";
+
+  const auto olh = MARKER + "_" + key;
+  {
+    ObjectWriteOperation op;
+    buffer::list o, t;
+    RGWOLHInfo oi;
+    oi.target.key.instance = "i1";	// a real version current
+    encode(oi, o);
+    t.append("i0");
+    op.create(true);
+    op.setxattr("user.rgw.olh.info", o);
+    op.setxattr("user.rgw.idtag", t);
+    ASSERT_EQ(0, ioctx.operate(olh, &op));
+  }
+  EXPECT_EQ(-EINVAL, send(olh, "i0"));
+}
+
+/* §3.9 (stage 3):  fsio_setattrs on the OLH head, CLS decoding what the
+ * OLH names (DECISIONS 2026-12-06):  another version ECANCELED, the null
+ * version EINVAL (the head form's), the named one accepted with no live
+ * session to take it (found false), its mtime strictly the OLH head's */
+TEST_F(FsioHead, SetattrsOnTheOlhHead)
+{
+  const auto key = fmt::format("key{}", next++);
+  const auto olh = MARKER + "_" + key;
+  auto olh_info = [](const std::string& instance) {
+    RGWOLHInfo oi;
+    oi.target.key.instance = instance;
+    buffer::list bl;
+    encode(oi, bl);
+    return bl;
+  };
+  {
+    ObjectWriteOperation op;
+    op.create(true);
+    op.setxattr("user.rgw.olh.info", olh_info("i2"));
+    ASSERT_EQ(0, ioctx.operate(olh, &op));
+  }
+  uint64_t size = 0;
+  struct timespec cur;
+  ASSERT_EQ(0, ioctx.stat2(olh, &size, &cur));
+  const auto mtime = ceph::real_clock::from_timespec(cur) +
+    std::chrono::seconds(1);
+  auto send = [&](const std::string& instance,
+		  cls_rgw_fsio_setattrs_ret* ret) {
+    cls_rgw_fsio_setattrs_op in;
+    in.target = cls_rgw_fsio_setattrs_target::OLH_HEAD;
+    in.change.mode = 0100600;
+    in.instance = instance;
+    in.instance_mtime = mtime;
+    in.current_lineage_tag = "l9";
+    in.mtime = mtime;
+    buffer::list inbl, out;
+    encode(in, inbl);
+    int rval = 0;
+    ObjectWriteOperation op;
+    auto ts = ceph::real_clock::to_timespec(mtime);
+    op.mtime2(&ts);
+    op.exec(cls::rgw::method::fsio_setattrs, inbl, &out, &rval);
+    int r = ioctx.operate(olh, &op, OPERATION_RETURNVEC);
+    if (ret && out.length()) {
+      auto it = out.cbegin();
+      decode(*ret, it);
+    }
+    return r;
+  };
+  EXPECT_EQ(-ECANCELED, send("i1", nullptr));
+  cls_rgw_fsio_setattrs_ret ret;
+  ASSERT_EQ(0, send("i2", &ret));
+  EXPECT_FALSE(ret.found) << "no live session to take it";
+  EXPECT_EQ(-ENODATA, getxattr(olh, "user.rgw.fsio.ra"));
+  auto null_info = olh_info("null");
+  ASSERT_EQ(0, ioctx.setxattr(olh, "user.rgw.olh.info", null_info));
+  EXPECT_EQ(-EINVAL, send("null", nullptr));
+}
+
 /* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 attribute writer's
  * sets and removes written as given, guarded on what it read;  the new ID
  * tag and the replication trace gone;  a logged write's mtime strictly
