@@ -1073,6 +1073,18 @@ std::optional<uint64_t> RADOS::get_pool_alignment(int64_t pool_id)
     });
 }
 
+std::optional<int64_t> RADOS::pool_id_in_osdmap(std::string_view name)
+{
+  const int64_t id = impl->objecter->with_osdmap(
+    [name](const OSDMap &o) {
+      return o.lookup_pg_pool_name(name);
+    });
+  if (id < 0) {
+    return std::nullopt;
+  }
+  return id;
+}
+
 bool RADOS::pool_is_erasure(int64_t pool_id)
 {
   return impl->objecter->with_osdmap(

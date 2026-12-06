@@ -1453,6 +1453,12 @@ public:
 
   std::optional<uint64_t> get_pool_alignment(int64_t pool_id);
 
+  /// \brief A pool's id by name, from the client's OSDMap as it is:
+  /// unlike lookup_pool(), a pool not in it is not waited for
+  ///
+  /// \return std::nullopt if the pool is not in it
+  std::optional<int64_t> pool_id_in_osdmap(std::string_view name);
+
   /// \brief Whether a pool is erasure-coded, from the client's OSDMap
   ///
   /// \throws boost::system::system_error ENOENT if the pool is not in it
