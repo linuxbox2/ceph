@@ -460,6 +460,12 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     sh("cls", "the content oracle's unit tests", format!("bin/unittest_fsio_content_oracle{gf}")),
                     sh("cls", "the CLS head test", format!("env CEPH_CONF={conf} bin/ceph_test_cls_rgw_fsio_head{gf}")),
                     sh("cls", "the neorados CLS test", format!("env CEPH_CONF={conf} bin/ceph_test_neorados_cls_rgw_fsio{gf}")),
+                    /* §4.2:  link_olh's expectation of the current version, in
+                     * cls_rgw's own suite;  its replicated variant, since the
+                     * fast-EC one's pool needs more OSDs than this vstart has
+                     * and never goes active (the check is the pool's alike) */
+                    sh("cls", "cls_rgw's link_olh expectation", format!(
+                        "env CEPH_CONF={conf} bin/ceph_test_cls_rgw --gtest_filter='*link_olh_expect_current/Replicated'")),
                 ],
                 "librgw-rados" => vec![sh("librgw-rados", "the librgw test", format!(
                     "env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}' \
