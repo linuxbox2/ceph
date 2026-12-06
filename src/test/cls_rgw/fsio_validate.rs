@@ -52,7 +52,9 @@ edition = "2021"
 //!                  ceph_test_rgw_fsio_rados, the driver's harness (RADOS)
 //!   bench          the harness's benchmarks:  reads and writes by call
 //!                  size and mode, against RGW PUT and GET;  a small file's
-//!                  session by phase, with WITH_RGW_FSIO_PHASES  (RADOS)
+//!                  session by phase, with WITH_RGW_FSIO_PHASES;  an S3
+//!                  attribute write by path, legacy, routed and guarded
+//!                  (FSIO design 3.9)                          (RADOS)
 //!   write2-rados   write2, and nfsns with every group flag    (RADOS)
 //!   gateways       invalidations between two gateways, the second a
 //!                  child process, relaxed then reliable mounts
@@ -559,7 +561,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     let extra = std::cell::RefCell::new(Vec::new());
                     let c = sh("bench", "the I/O benchmark", format!(
                         "env CEPH_CONF={conf} bin/ceph_test_rgw_fsio_rados \
-                         --gtest_also_run_disabled_tests --gtest_filter='*IoBench*:*SessionBench*'"));
+                         --gtest_also_run_disabled_tests --gtest_filter='*IoBench*:*SessionBench*:*AttrWriteBench*'"));
                     failed |= !exec(o, &c, run_dir, summary, |text| {
                         let (note, lines) = bench_report(text, root, pool);
                         *extra.borrow_mut() = lines;
@@ -869,7 +871,7 @@ fn bench_report(text: &str, root: &Path, pool: Pool) -> (String, Vec<String>) {
     let find = |cs: &[BenchCase], op: &str, bytes: u64, mode: &str| {
         cs.iter().find(|c| c.op == op && c.bytes == bytes && c.mode == mode).map(|c| c.mibs)
     };
-    let mut keys: Vec<(String, u64)> = cases.iter().filter(|c| c.op != "session")
+    let mut keys: Vec<(String, u64)> = cases.iter().filter(|c| c.op != "session" && c.op != "s3-attrs")
         .map(|c| (c.op.clone(), c.bytes)).collect();
     keys.dedup();
     let mut lines = vec![];
@@ -890,6 +892,18 @@ fn bench_report(text: &str, root: &Path, pool: Pool) -> (String, Vec<String>) {
             l += &format!(";  {:+.0}% on {d}", (best.mibs / was - 1.0) * 100.0);
         }
         lines.push(format!("{:<14} {l}", label));
+    }
+    /* FSIO design 3.9:  an S3 attribute write by path, one line, each
+     * mode's microseconds per call and its change on the earlier run */
+    let attrs: Vec<String> = cases.iter().filter(|c| c.op == "s3-attrs").map(|c| {
+        let was = before.iter().find(|b| b.op == c.op && b.mode == c.mode).map(|b| b.usec);
+        match was {
+            Some(w) if w > 0.0 => format!("{} {:.0} us ({:+.0}%)", c.mode, c.usec, (c.usec / w - 1.0) * 100.0),
+            _ => format!("{} {:.0} us", c.mode, c.usec),
+        }
+    }).collect();
+    if !attrs.is_empty() {
+        lines.push(format!("{:<14} s3-attrs:  {}", label, attrs.join(", ")));
     }
     /* plan 9g:  the sessions' phases, saved as phases.tsv;  a line per
      * mode, its session time and its three largest phases */

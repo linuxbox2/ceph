@@ -3388,6 +3388,141 @@ TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
   EXPECT_EQ("b", tag_value(*t));
 }
 
+/* the bench step's:  what an S3 attribute write costs on each path, in
+ * one FSIO bucket (§3.9;  the cost case for the routing).  200 tagging
+ * writes, three times each, the median per-write microseconds:  legacy
+ * (a directory key, set_attrs() and its ID-tag guard), routed (a file
+ * key, fsio_s3_setattrs, no guard), guarded (the same with step 4's ACL
+ * and tags);  the per-call parts alone, fsio_enabled(), the neorados I/O
+ * context by init_iocontext() and by the local lookup;  and one raw write
+ * of the head each way, the CLS method (cls) against the ID-tag guard and
+ * setxattrs set_attrs() sends (plain);  and a small PUT and DELETE with
+ * FSIO on and off.  [ bench ] s3-attrs lines;  disabled */
+TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
+{
+  using bench_clock = std::chrono::steady_clock;
+  constexpr int n = 200, reps = 3;
+  auto median = [] (std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  auto report = [] (const char* mode, double usec) {
+    std::cout << "[ bench ] s3-attrs\t0\t" << mode << '\t'
+	      << fmt::format("0.0\t{:.1f}", usec) << std::endl;
+  };
+  auto time_each = [&] (auto&& fn) {
+    std::vector<double> t;
+    for (int r = 0; r < reps; ++r) {
+      const auto t0 = bench_clock::now();
+      for (int i = 0; i < n; ++i) {
+	EXPECT_EQ(0, fn(r * n + i));	// distinct across the repetitions
+      }
+      t.push_back(std::chrono::duration<double, std::micro>(
+		    bench_clock::now() - t0).count() / n);
+    }
+    return median(t);
+  };
+  ASSERT_EQ(0, put("bench-dir/", ""));
+  ASSERT_EQ(0, put("bench-file", "x"));
+  auto tagging = [&] (const std::string& key, const rgw::sal::Attrs* guard) {
+    return [&, key, guard] (int i) {
+      auto obj = bucket->get_object(rgw_obj_key(key));
+      if (int r = obj->get_obj_attrs(null_yield, env->dpp.get()); r < 0) {
+	return r;
+      }
+      auto bl = tags(std::to_string(i));
+      rgw::sal::Attrs g;
+      if (guard) {
+	/* step 4's set, from the op's read */
+	for (const char* name : {RGW_ATTR_ACL, RGW_ATTR_TAGS}) {
+	  auto a = obj->get_attrs().find(name);
+	  g[name] = a == obj->get_attrs().end() ? ceph::buffer::list{} : a->second;
+	}
+      }
+      return obj->modify_obj_attrs(RGW_ATTR_TAGS, bl, null_yield,
+				   env->dpp.get(), rgw::sal::FLAG_LOG_OP,
+				   guard ? &g : nullptr);
+    };
+  };
+  const rgw::sal::Attrs any;
+  report("legacy", time_each(tagging("bench-dir/", nullptr)));
+  report("routed", time_each(tagging("bench-file", nullptr)));
+  report("guarded", time_each(tagging("bench-file", &any)));
+  report("fsio_enabled", time_each([&] (int) {
+    return rados()->fsio_enabled(env->dpp.get(), bucket->get_info(),
+				 null_yield) ? 0 : -1;
+  }));
+  const auto head = head_of("bench-file");
+  report("iocontext", time_each([&] (int) {
+    try {
+      (void)rgw::init_iocontext(env->dpp.get(), neo(), head.pool,
+				ceph::async::use_blocked);
+      return 0;
+    } catch (const boost::system::system_error& e) {
+      return ceph::from_error_code(e.code());
+    }
+  }));
+  report("pool_local", time_each([&] (int) {
+    neorados::IOContext ioc;
+    auto id = neo().pool_id_in_osdmap(head.pool.name);
+    if (!id) {
+      return -ENOENT;
+    }
+    ioc.set_pool(*id);
+    return 0;
+  }));
+  const neorados::Object oid{head.oid};
+  const auto ioc = ioc_of(head.pool);
+  auto exec = [&] (neorados::WriteOp op) {
+    boost::system::error_code ec;
+    neo().execute(oid, ioc, std::move(op), ceph::async::use_blocked[ec]);
+    return ceph::from_error_code(ec);
+  };
+  report("cls", time_each([&] (int i) {
+    cls_rgw_fsio_s3_setattrs_op in;
+    in.set[RGW_ATTR_TAGS] = tags(std::to_string(i));
+    in.id_tag = fmt::format("bench-cls-{}", i);
+    in.id_tag.push_back('\0');
+    in.mtime = ceph::real_clock::now();
+    neorados::WriteOp op;
+    op.set_mtime(in.mtime);
+    op.exec(neorados::cls::rgw_fsio::s3_setattrs(in));
+    return exec(std::move(op));
+  }));
+  auto tag = head_attr("bench-file", RGW_ATTR_ID_TAG).value_or(ceph::buffer::list{});
+  report("plain", time_each([&] (int i) {
+    ceph::buffer::list next;
+    next.append(fmt::format("bench-plain-{}", i));
+    next.append('\0');
+    neorados::WriteOp op;
+    op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, tag);
+    op.setxattr(RGW_ATTR_TAGS, tags(std::to_string(i)));
+    op.setxattr(RGW_ATTR_ID_TAG, next);
+    op.set_mtime(ceph::real_clock::now());
+    int r = exec(std::move(op));
+    tag = std::move(next);
+    return r;
+  }));
+  /* what users see:  a small PUT and a DELETE, with FSIO on and with it
+   * off (rados()->fsio_override), each on keys of its own */
+  auto put_del = [&] (const char* on_off) {
+    report(fmt::format("put-{}", on_off).c_str(), time_each([&] (int i) {
+      return put(fmt::format("bench-{}-{}", on_off, i), "small");
+    }));
+    report(fmt::format("delete-{}", on_off).c_str(), time_each([&] (int i) {
+      auto obj = bucket->get_object(
+	rgw_obj_key(fmt::format("bench-{}-{}", on_off, i)));
+      auto d = obj->get_delete_op();
+      d->params.bucket_owner = bucket->get_owner();
+      return d->delete_obj(env->dpp.get(), null_yield, 0);
+    }));
+  };
+  put_del("on");
+  rados()->fsio_override(false);
+  put_del("off");
+  rados()->fsio_override(std::nullopt);
+}
+
 /* the driver's step 8e:  creation (FSIO design §3.1 steps 0, 1 and 7,
  * §3.5, Z24).  A create-open of a name with no S3 object makes its head,
  * a tracking-only head marked created, and a shadow with a fresh layout;
