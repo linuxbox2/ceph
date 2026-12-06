@@ -3777,7 +3777,10 @@ fsio::s3_setattrs_in tagging_in(const xattrs_t& read)
 } // anonymous namespace
 
 /* §3.9 steps 1 and 4, shared with fsio_setattrs:  a rename's hold BUSY, no
- * head ENOENT, a versioned head left to stage 3;  each changes nothing */
+ * head ENOENT;  an OLH head naming a real version or a delete marker
+ * EINVAL (the instance form's or the OLH form's), one naming the null
+ * version written as a head (§2.5a, DECISIONS 2026-12-06);  each refusal
+ * changes nothing */
 TEST(cls_rgw_fsio_s3_setattrs, refuses_before_any_change)
 {
   const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
@@ -3791,7 +3794,28 @@ TEST(cls_rgw_fsio_s3_setattrs, refuses_before_any_change)
   EXPECT_EQ(-ENOENT, fsio::s3_setattrs(none, {}, tagging_in({}), out));
   auto v = head("C0");
   v.olh = true;
-  EXPECT_EQ(-EOPNOTSUPP, fsio::s3_setattrs(v, x, tagging_in(x), out));
+  v.olh_instance = "i1";
+  EXPECT_EQ(-EINVAL, fsio::s3_setattrs(v, x, tagging_in(x), out));
+  EXPECT_EQ("t0", v.id_tag);
+  v.olh_instance.clear();
+  v.olh_removed = true;
+  EXPECT_EQ(-EINVAL, fsio::s3_setattrs(v, x, tagging_in(x), out));
+  v.olh_removed = false;
+  v.olh_instance = "null";
+  EXPECT_EQ(0, fsio::s3_setattrs(v, x, tagging_in(x), out));
+}
+
+/* the per-object rule on the rgw_file form too:  an OLH head is a head
+ * while it names the null version */
+TEST(cls_rgw_fsio, setattrs_on_an_olh_head_by_what_it_names)
+{
+  auto h = head("C0");
+  h.olh = true;
+  h.olh_instance = "i1";
+  EXPECT_EQ(-EINVAL, fsio::setattrs(h, chmod_in(h, 0600)));
+  h.olh_instance = "null";
+  ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0100600)));
+  EXPECT_EQ(0100600u, h.attrs.identity.mode);
 }
 
 /* step 5, a routed writer (A.1):  a tracking-only head -- an object an S3

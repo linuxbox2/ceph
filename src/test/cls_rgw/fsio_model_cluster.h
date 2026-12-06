@@ -82,10 +82,24 @@ inline attrs_t records_of(const cls_rgw_fsio_head& h)
   return m;
 }
 
+/* RGW_ATTR_OLH_INFO as RGW writes it, naming what the core head says:
+ * the op layer decodes it (DECISIONS 2026-12-06) */
+inline ceph::buffer::list olh_info(const std::string& instance, bool removed)
+{
+  RGWOLHInfo oi;
+  oi.target.key.instance = instance;
+  oi.removed = removed;
+  ceph::buffer::list bl;
+  encode(oi, bl);
+  return bl;
+}
+
 /* RGW's part of a head:  its data stands in as the manifest token */
 inline Obj rgw_part(bool exists, const std::string& id_tag,
 		    const std::string& tail_tag,
-		    const ceph::buffer::list& manifest, bool olh)
+		    const ceph::buffer::list& manifest, bool olh,
+		    const std::string& olh_instance = {},
+		    bool olh_removed = false)
 {
   Obj o;
   o.exists = exists;
@@ -103,14 +117,15 @@ inline Obj rgw_part(bool exists, const std::string& id_tag,
     o.attrs[std::string(MANIFEST)] = manifest;
   }
   if (olh) {
-    o.attrs[std::string(OLH_INFO)] = str_bl("olh");
+    o.attrs[std::string(OLH_INFO)] = olh_info(olh_instance, olh_removed);
   }
   return o;
 }
 
 inline Obj head_obj(const cls_rgw_fsio_head& h)
 {
-  auto o = rgw_part(h.exists, h.id_tag, h.tail_tag, h.manifest, h.olh);
+  auto o = rgw_part(h.exists, h.id_tag, h.tail_tag, h.manifest, h.olh,
+		    h.olh_instance, h.olh_removed);
   if (o.exists) {
     if (h.tags.length()) {
       o.attrs[std::string(TAGS)] = h.tags;

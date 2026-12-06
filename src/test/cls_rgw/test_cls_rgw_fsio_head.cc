@@ -555,7 +555,9 @@ TEST_F(FsioHead, VersionedPublish)
   {
     ObjectWriteOperation op;
     buffer::list olh;
-    olh.append("olh");
+    RGWOLHInfo oi;
+    oi.target.key.instance = "i1";
+    encode(oi, olh);
     op.create(true);
     op.setxattr("user.rgw.olh.info", olh);
     ASSERT_EQ(0, ioctx.operate(head, &op));
@@ -602,7 +604,14 @@ TEST_F(FsioHead, VersionedPublish)
   /* the head as it was:  the OLH, no content, no clone */
   std::string v;
   ASSERT_LE(0, getxattr(head, "user.rgw.olh.info", &v));
-  EXPECT_EQ("olh", v);
+  {
+    buffer::list bl;
+    bl.append(v);
+    RGWOLHInfo oi;
+    auto it = bl.cbegin();
+    decode(oi, it);
+    EXPECT_EQ("i1", oi.target.key.instance) << "the OLH info kept";
+  }
   EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.idtag"));
   EXPECT_EQ("", read(head, ioctx));
   uint64_t size;

@@ -136,6 +136,10 @@ struct cls_rgw_fsio_head {
   std::optional<cls_rgw_fsio_hdr> hdr;
   std::map<uint64_t, cls_rgw_fsio_opens> opens;  // by incarnation
   bool olh = false;                    // carries RGW_ATTR_OLH_INFO (versioned)
+  /* what the OLH names (RGWOLHInfo, decoded by the op layer):  the
+   * current version's instance, or a delete marker (`olh_removed`) */
+  std::string olh_instance;
+  bool olh_removed = false;
   ceph::buffer::list tags;             // RGW_ATTR_TAGS, opaque;  empty when absent
   /* the head's lineage tag (§3.5:  user.rgw.lineage_tag, else the tail
    * tag);  none on a tracking-only head, except a created one's, which
@@ -171,6 +175,8 @@ struct cls_rgw_fsio_head {
     encode(lineage_tag, bl);
     encode(attrs, bl);
     encode(replaced, bl);
+    encode(olh_instance, bl);
+    encode(olh_removed, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -188,8 +194,16 @@ struct cls_rgw_fsio_head {
     if (struct_v >= 3) {
       decode(attrs, bl);
       decode(replaced, bl);
+      decode(olh_instance, bl);
+      decode(olh_removed, bl);
     }
     DECODE_FINISH(bl);
+  }
+  /* §2.5a:  the OLH names the null version, whose instance head is this
+   * object:  an rgw_file change is made on it as on an unversioned head */
+  bool olh_names_null() const {
+    return olh && !olh_removed &&
+      (olh_instance.empty() || olh_instance == "null");
   }
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_head)
@@ -573,8 +587,10 @@ struct setattrs_in {
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 
-/* §3.9 steps 1 and 4, and versioned heads left to stage 3:  what both
- * forms of an in-place attribute write check first */
+/* §3.9 steps 1 and 4:  what both forms of an in-place attribute write on
+ * a head check first;  an OLH head is one only while the OLH names the
+ * null version (§2.5a, the per-object rule), else the call belonged on
+ * the instance head or the OLH head (EINVAL) */
 int setattrs_check(const cls_rgw_fsio_head& h);
 
 /* §3.9:  fsio_s3_setattrs, an S3 or Swift in-place attribute writer on a

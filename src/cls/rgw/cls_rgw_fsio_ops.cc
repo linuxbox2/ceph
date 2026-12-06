@@ -86,7 +86,13 @@ int parse_head(cls_rgw_fsio_head& h, loaded& l)
       } else if (k == MANIFEST) {
 	h.manifest = v;
       } else if (k == OLH_INFO) {
+	/* §3.9:  what the OLH names, decoded here (DECISIONS 2026-12-06) */
 	h.olh = true;
+	RGWOLHInfo oi;
+	auto it = v.cbegin();
+	decode(oi, it);
+	h.olh_removed = oi.removed;
+	h.olh_instance = oi.target.key.instance;
       } else if (k == TAGS) {
 	h.tags = v;
       } else if (k.starts_with(FSIO_PREFIX)) {

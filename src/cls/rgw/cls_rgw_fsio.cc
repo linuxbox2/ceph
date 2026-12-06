@@ -2428,9 +2428,10 @@ int setattrs_check(const cls_rgw_fsio_head& h)
   if (!h.exists) {
     return -ENOENT;
   }
-  /* versioned (step 5a, the instance form):  stage 3 */
-  if (h.olh) {
-    return -EOPNOTSUPP;
+  /* versioned:  a real version current, or a delete marker, is the
+   * instance form's or the OLH form's (stage 3) */
+  if (h.olh && !h.olh_names_null()) {
+    return -EINVAL;
   }
   return 0;
 }
