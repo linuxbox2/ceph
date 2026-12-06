@@ -5005,6 +5005,54 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
     rados->fsio_race_armed = true;
     return 0;
   }
+  /* tests, in any bucket:  {bucket, name[, instance], attr, value[,
+   * count]} arms a change of attr to value and a new ID tag on the
+   * object's head, written before each of its next count head writes is
+   * sent (RGWRados::head_write_race());  {bucket, name[, instance]} alone
+   * answers whether it is still armed (out["armed"]) */
+  if (hint == "head-write-race") {
+    auto* rados = getRados();
+    const auto b = params.find("bucket");
+    const auto n = params.find("name");
+    if (b == params.end() || n == params.end()) {
+      return -EINVAL;
+    }
+    std::unique_ptr<Bucket> bucket;
+    if (int r = load_bucket(dpp, rgw_bucket(std::string(), b->second),
+			    &bucket, null_yield); r < 0) {
+      return r;
+    }
+    rgw_obj_key key(n->second);
+    if (const auto i = params.find("instance"); i != params.end()) {
+      key.instance = i->second;
+    }
+    const auto& info = bucket->get_info();
+    rgw_raw_obj raw;
+    rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &raw);
+    const auto a = params.find("attr");
+    if (a == params.end()) {
+      if (!out) {
+	return -EINVAL;
+      }
+      std::lock_guard l{rados->head_write_race_lock};
+      (*out)["armed"] = rados->head_write_races.count(raw.oid) ? "1" : "0";
+      return 0;
+    }
+    const auto v = params.find("value");
+    if (v == params.end()) {
+      return -EINVAL;
+    }
+    RGWRados::HeadWriteRace race;
+    race.attr = a->second;
+    race.value.append(v->second);
+    if (const auto c = params.find("count"); c != params.end()) {
+      race.count = std::stoi(c->second);
+    }
+    std::lock_guard l{rados->head_write_race_lock};
+    rados->head_write_races[raw.oid] = std::move(race);
+    rados->head_write_race_armed = true;
+    return 0;
+  }
   if (hint != "fsio-inspect") {
     return -ENOTSUP;
   }

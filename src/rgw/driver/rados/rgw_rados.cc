@@ -3900,6 +3900,10 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   auto& ioctx = ref.ioctx;
 
+  if (store->head_write_race_armed.load()) {	// tests
+    store->head_write_race(rctx.dpp, ref, rctx.y);
+  }
+
   tracepoint(rgw_rados, operate_enter, req_id.c_str());
   r = rgw_rados_operate(rctx.dpp, ref.ioctx, ref.obj.oid, std::move(op), rctx.y,
                         target->fsio_replaced ? librados::OPERATION_RETURNVEC : 0,
@@ -4433,6 +4437,33 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
     }
     break;
   }
+}
+
+void RGWRados::head_write_race(const DoutPrefixProvider* dpp,
+			       rgw_rados_ref& ref, optional_yield y)
+{
+  std::optional<HeadWriteRace> race;
+  {
+    std::lock_guard l{head_write_race_lock};
+    auto i = head_write_races.find(ref.obj.oid);
+    if (i == head_write_races.end()) {
+      return;
+    }
+    race = i->second;
+    if (--i->second.count <= 0) {
+      head_write_races.erase(i);
+      head_write_race_armed = !head_write_races.empty();
+    }
+  }
+  librados::ObjectWriteOperation op;
+  op.setxattr(race->attr.c_str(), race->value);
+  bufferlist tag;
+  tag.append(gen_rand_alphanumeric(cct, 32));
+  tag.append('\0');			// as RGW writes RGW_ATTR_ID_TAG
+  op.setxattr(RGW_ATTR_ID_TAG, tag);
+  int r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), y);
+  ldpp_dout_fmt(dpp, 5, "head-write-race:  {} changed before its head "
+		"write, r={}", ref.obj.oid, r);
 }
 
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)

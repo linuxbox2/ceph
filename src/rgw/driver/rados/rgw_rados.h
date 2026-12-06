@@ -2026,6 +2026,22 @@ public:
   std::map<std::string, FsioS3Race> fsio_races;
   std::atomic<bool> fsio_race_armed{false};
   uint64_t fsio_races_fired = 0;
+  /* tests (the head-write-race driver hint):  another writer's attribute
+   * change to a head, by its oid, written just before the next head write
+   * on it is sent, after that write's read -- attr set to value and a new
+   * ID tag, as any attribute change leaves it;  count writes in turn see
+   * one */
+  struct HeadWriteRace {
+    std::string attr;
+    ceph::buffer::list value;
+    int count = 1;
+  };
+  ceph::mutex head_write_race_lock =
+    ceph::make_mutex("RGWRados::head_write_race_lock");
+  std::map<std::string, HeadWriteRace> head_write_races;
+  std::atomic<bool> head_write_race_armed{false};
+  void head_write_race(const DoutPrefixProvider* dpp, rgw_rados_ref& ref,
+		       optional_yield y);
   /* fsio_enabled():  each zone placement target's pools, decided at
    * bring-up and not changed after (fsio_decide_placements()) */
   std::map<std::string, bool> fsio_placements;
