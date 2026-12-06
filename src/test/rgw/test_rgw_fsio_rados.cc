@@ -3691,6 +3691,163 @@ TEST_F(FSIORadosContentGuard, AnotherPutStillWins)
   EXPECT_EQ("other", now) << "the PUT that lost overwrote the one that won";
 }
 
+/* §3.9:  the rewriters -- rewrite_obj, the object expirer's expiry of a
+ * restored copy, the cloud transition's head write -- write a head from
+ * what they read of it, guarded on its ID tag.  A change between the read
+ * and the write (the head-write-race hint:  an attribute set and a new ID
+ * tag, as any attribute change leaves them) cancels the write, which they
+ * took for success.  Now a rewrite or an expiry reads the head again and
+ * retries, bounded;  the cloud transition, whose upload was of the content
+ * as listed, returns ECANCELED for lifecycle's next pass */
+class FSIORadosRewriters : public FSIORadosS3Attrs {
+protected:
+  static constexpr const char* RACED = "user.rgw.x-amz-meta-raced";
+
+  RGWRados* rados() {
+    return static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  }
+  void arm(const std::string& key, int count = 1,
+	   const std::string& instance = "") {
+    std::map<std::string, std::string> params{
+      {"bucket", bucket->get_name()}, {"name", key}, {"attr", RACED},
+      {"value", "1"}, {"count", std::to_string(count)}};
+    if (!instance.empty()) {
+      params["instance"] = instance;
+    }
+    ASSERT_EQ(0, env->driver->driver_hint(env->dpp.get(), "head-write-race",
+					  params, nullptr));
+  }
+  bool armed(const std::string& key, const std::string& instance = "") {
+    std::map<std::string, std::string> params{
+      {"bucket", bucket->get_name()}, {"name", key}};
+    if (!instance.empty()) {
+      params["instance"] = instance;
+    }
+    std::map<std::string, std::string> out;
+    EXPECT_EQ(0, env->driver->driver_hint(env->dpp.get(), "head-write-race",
+					  params, &out));
+    return out["armed"] == "1";
+  }
+  std::optional<std::string> raw_attr(const rgw_raw_obj& head,
+				      const std::string& name) {
+    boost::container::flat_map<std::string, ceph::buffer::list> attrs;
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		  neorados::ReadOp{}.get_xattrs(&attrs, nullptr), nullptr,
+		  ceph::async::use_blocked);
+    if (auto i = attrs.find(name); i != attrs.end()) {
+      return i->second.to_str();
+    }
+    return std::nullopt;
+  }
+  void set_raw_attr(const rgw_raw_obj& head, const std::string& name,
+		    ceph::buffer::list bl) {
+    neorados::WriteOp op;
+    op.setxattr(name, std::move(bl));
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		  std::move(op), ceph::async::use_blocked);
+  }
+  /* the head as a restore leaves a temporary copy, its restore expired */
+  void make_expired_restore(const rgw_raw_obj& head) {
+    ceph::buffer::list type, at;
+    encode(rgw::sal::RGWRestoreType::Temporary, type);
+    set_raw_attr(head, RGW_ATTR_RESTORE_TYPE, std::move(type));
+    encode(utime_t(ceph::real_clock::now()) - utime_t(60, 0), at);
+    set_raw_attr(head, RGW_ATTR_DELETE_AT, std::move(at));
+  }
+  int expire(const rgw_obj_key& key) {
+    auto obj = bucket->get_object(key);
+    return static_cast<rgw::sal::RadosObject*>(obj.get())->handle_obj_expiry(
+      env->dpp.get(), null_yield);
+  }
+  int write_cloud_tier(const rgw_obj_key& key) {
+    auto obj = bucket->get_object(key);
+    EXPECT_EQ(0, obj->load_obj_state(env->dpp.get(), null_yield));
+    RGWZoneGroupPlacementTier rt;
+    rt.tier_type = "cloud-s3";
+    rt.storage_class = "CLOUDTIER";
+    rgw::sal::RadosPlacementTier tier(
+      static_cast<rgw::sal::RadosStore*>(env->driver), rt);
+    rgw_placement_rule placement(bucket->get_placement_rule(), "CLOUDTIER");
+    return static_cast<rgw::sal::RadosObject*>(obj.get())->write_cloud_tier(
+      env->dpp.get(), null_yield, 0, &tier, false, placement, obj.get());
+  }
+};
+
+TEST_F(FSIORadosRewriters, RewriteRetriesACancel)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  const auto tail0 = raw_attr(head, RGW_ATTR_TAIL_TAG);
+  arm("obj");
+  ASSERT_EQ(0, rados()->rewrite_obj(bucket->get_info(),
+				    rgw_obj(bucket->get_key(), rgw_obj_key("obj")),
+				    env->dpp.get(), null_yield));
+  EXPECT_FALSE(armed("obj")) << "the race did not fire";
+  EXPECT_NE(tail0, raw_attr(head, RGW_ATTR_TAIL_TAG))
+    << "the rewrite was canceled and reported success";
+  EXPECT_EQ("1", raw_attr(head, RACED))
+    << "the rewrite wrote back what it read before the change";
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("abc", now);
+}
+
+TEST_F(FSIORadosRewriters, RewriteRetriesAreBounded)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  const auto tail0 = raw_attr(head, RGW_ATTR_TAIL_TAG);
+  arm("obj", RGWRados::REWRITE_MAX_CANCELED_RETRIES);
+  EXPECT_EQ(-ECANCELED,
+	    rados()->rewrite_obj(bucket->get_info(),
+				 rgw_obj(bucket->get_key(), rgw_obj_key("obj")),
+				 env->dpp.get(), null_yield));
+  EXPECT_FALSE(armed("obj")) << "fewer attempts than the bound";
+  EXPECT_EQ(tail0, raw_attr(head, RGW_ATTR_TAIL_TAG));
+}
+
+TEST_F(FSIORadosRewriters, ExpiryRetriesACancel)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  make_expired_restore(head);
+  arm("obj");
+  ASSERT_EQ(0, expire(rgw_obj_key("obj")));
+  EXPECT_FALSE(armed("obj")) << "the race did not fire";
+  EXPECT_FALSE(raw_attr(head, RGW_ATTR_RESTORE_TYPE))
+    << "the expiry was canceled and reported success:  the restored copy "
+       "stays";
+  EXPECT_FALSE(raw_attr(head, RGW_ATTR_DELETE_AT));
+  EXPECT_EQ("1", raw_attr(head, RACED))
+    << "the expiry wrote back what it read before the change";
+}
+
+TEST_F(FSIORadosRewriters, ExpiryRetriesAreBounded)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  make_expired_restore(head);
+  arm("obj", RGWRados::REWRITE_MAX_CANCELED_RETRIES);
+  EXPECT_EQ(-ECANCELED, expire(rgw_obj_key("obj")));
+  EXPECT_FALSE(armed("obj")) << "fewer attempts than the bound";
+  EXPECT_TRUE(raw_attr(head, RGW_ATTR_RESTORE_TYPE));
+}
+
+TEST_F(FSIORadosRewriters, CloudTierWriteReportsACancel)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  arm("obj");
+  EXPECT_EQ(-ECANCELED, write_cloud_tier(rgw_obj_key("obj")))
+    << "a canceled transition was counted done";
+  EXPECT_FALSE(armed("obj")) << "the race did not fire";
+  EXPECT_EQ("1", raw_attr(head, RACED));
+  EXPECT_NE("CLOUDTIER", raw_attr(head, RGW_ATTR_STORAGE_CLASS).value_or(""));
+  /* control:  unraced, it writes the cloud-tiered head */
+  EXPECT_EQ(0, write_cloud_tier(rgw_obj_key("obj")));
+  EXPECT_EQ("CLOUDTIER", raw_attr(head, RGW_ATTR_STORAGE_CLASS).value_or(""));
+}
+
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
  * set is not compared there */
 TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)

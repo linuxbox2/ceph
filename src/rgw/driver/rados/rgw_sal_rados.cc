@@ -3608,12 +3608,45 @@ int RadosObject::restore_obj_from_cloud(Bucket* bucket,
     return 0;
   }
 
+  /* the content the restore is of:  only a content write moves it */
+  bufferlist tail_tag;
+  if (auto i = attrs.find(RGW_ATTR_TAIL_TAG); i != attrs.end()) {
+    tail_tag = i->second;
+  }
+
   /* Restore object from the cloud endpoint.
    * All restore related status and attrs are set as part of object download to
    * avoid any races */
-  ret = store->getRados()->restore_obj_from_cloud(tier_ctx, *rados_ctx,
-                                bucket->get_info(), get_obj(),
-                                tier_config, days, in_progress, size, dpp, y);
+  for (int attempt = 1; ; ++attempt) {
+    ret = store->getRados()->restore_obj_from_cloud(tier_ctx, *rados_ctx,
+                                  bucket->get_info(), get_obj(),
+                                  tier_config, days, in_progress, size, dpp, y);
+    if (ret != -ECANCELED) {
+      break;
+    }
+    /* the head changed while it restored:  read it again.  Replaced or
+     * removed, it is no longer the object being restored, and neither a
+     * retry nor the reset below may write it */
+    invalidate();
+    int r = get_obj_attrs(y, dpp);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
+    bufferlist now;
+    if (auto i = get_attrs().find(RGW_ATTR_TAIL_TAG); i != get_attrs().end()) {
+      now = i->second;
+    }
+    if (r == -ENOENT || !now.contents_equal(tail_tag)) {
+      ldpp_dout(dpp, 0) << "Restoring object(" << get_key() << ") canceled:  "
+                        << "it was replaced or removed" << dendl;
+      return -ECANCELED;
+    }
+    if (attempt >= RGWRados::REWRITE_MAX_CANCELED_RETRIES) {
+      break;
+    }
+    ldpp_dout(dpp, 10) << "Restoring object(" << get_key() << ") canceled, "
+                       << "restoring it again" << dendl;
+  }
 
   if (ret < 0) { //failed to restore
     ldpp_dout(dpp, 0) << "Restoring object(" << get_key() << ") from the cloud endpoint(" << endpoint << ") failed, ret=" << ret << dendl;
@@ -3727,6 +3760,33 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
  * reset the HEAD object as cloud-transitioned.
  */
 int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield y) {
+  for (int attempt = 1; ; ++attempt) {
+    bool canceled = false;
+    int ret = expire_obj(dpp, y, &canceled);
+    if (ret < 0 || !canceled) {
+      return ret;
+    }
+    if (attempt >= RGWRados::REWRITE_MAX_CANCELED_RETRIES) {
+      ldpp_dout(dpp, 0) << "ERROR: expiring Obj:" << get_key() << " canceled "
+                        << attempt << " times" << dendl;
+      return -ECANCELED;
+    }
+    /* the head changed after its read:  read it again, and expire it if it
+     * still is expired;  the read was of the null instance in a versioned
+     * bucket */
+    invalidate();
+    if (get_key().instance.empty()) {
+      rgw_obj null_obj = get_obj();
+      null_obj.key.instance = "null";
+      rados_ctx->invalidate(null_obj);
+    }
+    ldpp_dout(dpp, 10) << "expiring Obj:" << get_key()
+                       << " canceled, reading it again" << dendl;
+  }
+}
+
+int RadosObject::expire_obj(const DoutPrefixProvider* dpp, optional_yield y,
+                            bool* canceled) {
   int ret = 0;
 
   /* once bucket versioning is enabled, the non-current entries with
@@ -3831,6 +3891,10 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
 	  }
           const req_context rctx{dpp, y, nullptr};
           ret = obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace(), false);
+          if (!ret && obj_op.meta.canceled) {
+            *canceled = true;
+            return 0;
+          }
 
           // send notification in case the temporary copy of restored obj is expired
           if (!ret) { //send notification
@@ -3934,7 +3998,12 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
   attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
 
   const req_context rctx{dpp, y, nullptr};
-  return obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace());
+  int ret = obj_op.write_meta(0, 0, attrs, rctx, head_obj->get_trace());
+  if (!ret && obj_op.meta.canceled) {
+    // the object was changed or removed after it was read
+    return -ECANCELED;
+  }
+  return ret;
 }
 
 int RadosObject::get_max_chunk_size(const DoutPrefixProvider* dpp, rgw_placement_rule placement_rule, uint64_t* max_chunk_size, uint64_t* alignment)

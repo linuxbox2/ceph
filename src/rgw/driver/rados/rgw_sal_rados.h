@@ -751,6 +751,8 @@ class RadosObject : public StoreObject {
 
   private:
     int read_attrs(const DoutPrefixProvider* dpp, RGWRados::Object::Read &read_op, optional_yield y, rgw_obj* target_obj = nullptr);
+    int expire_obj(const DoutPrefixProvider* dpp, optional_yield y,
+                   bool* canceled);
 };
 
 class RadosFSIODriver;

@@ -4468,37 +4468,52 @@ void RGWRados::head_write_race(const DoutPrefixProvider* dpp,
 
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)
 {
-  RGWObjectCtx octx(this->driver);
-  rgw::sal::Attrs attrset;
-  uint64_t obj_size;
-  ceph::real_time mtime;
-  RGWRados::Object op_target(this, dest_bucket_info, octx, obj);
-  RGWRados::Object::Read read_op(&op_target);
+  for (int attempt = 1; ; ++attempt) {
+    RGWObjectCtx octx(this->driver);
+    rgw::sal::Attrs attrset;
+    uint64_t obj_size;
+    ceph::real_time mtime;
+    RGWRados::Object op_target(this, dest_bucket_info, octx, obj);
+    RGWRados::Object::Read read_op(&op_target);
 
-  read_op.params.attrs = &attrset;
-  read_op.params.obj_size = &obj_size;
-  read_op.params.lastmod = &mtime;
+    read_op.params.attrs = &attrset;
+    read_op.params.obj_size = &obj_size;
+    read_op.params.lastmod = &mtime;
 
-  int ret = read_op.prepare(y, dpp);
-  if (ret < 0)
-    return ret;
+    int ret = read_op.prepare(y, dpp);
+    if (ret < 0)
+      return ret;
 
-  attrset.erase(RGW_ATTR_ID_TAG);
-  attrset.erase(RGW_ATTR_TAIL_TAG);
-  attrset.erase(RGW_ATTR_STORAGE_CLASS);
-  attrset.erase(RGW_ATTR_SHARE_MANIFEST);
-  attrset.erase(RGW_ATTR_BLAKE3);
+    attrset.erase(RGW_ATTR_ID_TAG);
+    attrset.erase(RGW_ATTR_TAIL_TAG);
+    attrset.erase(RGW_ATTR_STORAGE_CLASS);
+    attrset.erase(RGW_ATTR_SHARE_MANIFEST);
+    attrset.erase(RGW_ATTR_BLAKE3);
 
-  ACLOwner owner;
-  if (auto i = attrset.find(RGW_ATTR_ACL); i != attrset.end()) {
-    (void) decode_policy(dpp, i->second, &owner);
+    ACLOwner owner;
+    if (auto i = attrset.find(RGW_ATTR_ACL); i != attrset.end()) {
+      (void) decode_policy(dpp, i->second, &owner);
+    }
+
+    bool canceled = false;
+    ret = copy_obj_data(octx, owner, dest_bucket_info,
+                        dest_bucket_info.placement_rule,
+                        read_op, obj_size - 1, obj, NULL, mtime,
+                        attrset, 0, real_time(), NULL, NULL, dpp, y,
+                        0, true, &canceled, true /* guard_instance */);
+    if (ret < 0 || !canceled) {
+      return ret;
+    }
+    /* the head changed after the read:  what was written was dropped, and
+     * the rewrite is of what the head is now */
+    if (attempt >= REWRITE_MAX_CANCELED_RETRIES) {
+      ldpp_dout(dpp, 0) << __func__ << " ERROR: rewrite of " << obj
+                        << " canceled " << attempt << " times" << dendl;
+      return -ECANCELED;
+    }
+    ldpp_dout(dpp, 10) << __func__ << " rewrite of " << obj
+                       << " canceled, reading it again" << dendl;
   }
-
-  return copy_obj_data(octx, owner, dest_bucket_info,
-                       dest_bucket_info.placement_rule,
-                       read_op, obj_size - 1, obj, NULL, mtime,
-                       attrset, 0, real_time(), NULL, NULL, dpp, y,
-                       0, true, nullptr, true /* guard_instance */);
 }
 
 
@@ -6584,6 +6599,10 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                            (rgw_zone_set *)&zone_set, &canceled, rctx, log_op ? rgw::sal::FLAG_LOG_OP : 0);
   if (ret < 0) {
     return ret;
+  }
+  if (canceled) {
+    // the object was changed or removed while it was restoring
+    return -ECANCELED;
   }
 
   if (dest_obj.key.have_null_instance()) {

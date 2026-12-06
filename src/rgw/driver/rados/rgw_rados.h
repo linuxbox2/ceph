@@ -1327,6 +1327,10 @@ public:
 
   D3nDataCache* d3n_data_cache{nullptr};
 
+  /* a rewrite of an object from its own head (rewrite_obj, a restore,
+   * an expiry) whose head write was canceled -- the head changed between
+   * its read and its write -- reads it again and retries this many times */
+  static constexpr int REWRITE_MAX_CANCELED_RETRIES = 10;
   int rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y);
   int reindex_obj(rgw::sal::Driver* driver,
 		  RGWBucketInfo& dest_bucket_info,
