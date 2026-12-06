@@ -375,6 +375,14 @@ private:
     std::map<std::string, ceph::buffer::list> attrs;
     ceph::buffer::list clone_tags;
     std::optional<std::string> parent_lineage_tag;	// the shadow's (§3.5)
+    /* stage 3 (§4.2 step 3a):  the publishing identity, and the shadow's
+     * flags the publish's attributes take */
+    std::string publisher;
+    bool unpriv_written = false;
+    std::optional<ceph::real_time> last_write;
+    /* the bucket index OLH entry's current version as step 3a read it:
+     * the link's expectation (§4.2) */
+    std::optional<rgw_bucket_olh_current> expect;
     RGWAccessControlPolicy policy;
     rgw_owner bowner;
     RGWBucketSyncPolicyHandlerRef sync;
@@ -451,10 +459,28 @@ private:
   int publish_versioned(const DoutPrefixProvider* dpp,
 			const cls_rgw_fsio_intent& intent, uint64_t epoch);
   /* §4.2 steps 5-6:  the link at `epoch` and fsio_publish;  kept in
-   * `linking` for the next end_write() when either does not complete */
+   * `linking` for the next end_write() when either does not complete.
+   * With the publish's attributes (`p`, `tags`), the link expects the
+   * displaced version still current and retargets otherwise (§4.2) */
   int complete_versioned(const DoutPrefixProvider* dpp,
 			 const cls_rgw_fsio_intent& intent, uint64_t epoch,
-			 ceph::mono_time until);
+			 ceph::mono_time until, Prepared* p = nullptr,
+			 ceph::buffer::list* tags = nullptr);
+  /* stage 3 (§4.2 step 3a):  the displacement tag on the version `inst`
+   * a publish displaces -- with a new ID tag, guarded on the one read, BUSY
+   * if another publish's is there (G6) -- and its removal */
+  int displace(const DoutPrefixProvider* dpp,
+	       const cls_rgw_fsio_intent& intent, const std::string& inst);
+  void undisplace(const DoutPrefixProvider* dpp,
+		  const cls_rgw_fsio_intent& intent, const std::string& inst);
+  /* the bucket index OLH entry's current version, if it has one */
+  std::optional<rgw_bucket_olh_current> olh_current(
+    const DoutPrefixProvider* dpp);
+  /* stage 3 (§4.2 step 3a):  the published version's attributes by the
+   * attribute core, over `p->attrs`;  its tags in `tags` */
+  int versioned_publish_attrs(const DoutPrefixProvider* dpp,
+			      const std::string& displaced, Prepared* p,
+			      ceph::buffer::list* tags);
   /* W13:  a publish call retried on ERR_BUSY_RESHARDING and EAGAIN, with
    * backoff, until `until` */
   int publish_wait(const DoutPrefixProvider* dpp, ceph::mono_time until,
@@ -500,6 +526,19 @@ private:
   /* §2.4:  the writer's attribute clone f(head_oid, id), role 'd' where
    * the head segment is inline, else 'a', beside the instance head it was
    * cloned from in a versioned bucket (§4.1);  its xattrs, if asked */
+  /* stage 3 (§2.5):  the attributes of the version the handle joined, a
+   * versioned session's parent:  its instance head's, or once it was
+   * removed, its sibling's (the deferred record's clone) */
+  int joined_attrs(
+    const DoutPrefixProvider* dpp,
+    boost::container::flat_map<std::string, ceph::buffer::list>* x);
+  /* stage 3 (§4.7 rule 13, Z3):  a versioned writer's live attributes,
+   * composed here by the attribute core:  the version now current's when
+   * its content is unreplaced, else the version it joined with its
+   * session's changes from the OLH head's record */
+  int versioned_live_attrs(
+    const DoutPrefixProvider* dpp,
+    boost::container::flat_map<std::string, ceph::buffer::list>* x);
   int attr_clone(const DoutPrefixProvider* dpp, std::string* oid,
 		 neorados::IOContext* ioc,
 		 boost::container::flat_map<std::string, ceph::buffer::list>* xattrs);
@@ -628,8 +667,6 @@ private:
   int clear_setid(const DoutPrefixProvider* dpp);
   int head_change(const DoutPrefixProvider* dpp, const FSIOAttrSet& set,
 		  const std::set<std::string>& remove);
-  int session_change(const DoutPrefixProvider* dpp, const Attrs& set,
-		     const std::set<std::string>& remove);
   ceph::mutex construct_lock = ceph::make_mutex("RadosFSIOObject::construct");
   /* §4.5:  what concurrent reads and writes share (the runs held, hwm,
    * wsize, wmtime, trunc_epoch, others, dirty, unsure, last_report,

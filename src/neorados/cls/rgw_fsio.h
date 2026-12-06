@@ -198,6 +198,12 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_publish_release, in);
 }
 
+/* stage 3 (§4.2, G2):  the version a publish now displaces, recorded */
+[[nodiscard]] inline auto retarget(const cls_rgw_fsio_retarget_op& in)
+{
+  return detail::call(m::fsio_retarget, in);
+}
+
 [[nodiscard]] inline auto fenced_finalize(const cls_rgw_fsio_finalize_op& in,
                                           cls_rgw_fsio_finalize_ret* ret = nullptr,
                                           boost::system::error_code* ec = nullptr)

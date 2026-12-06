@@ -423,6 +423,17 @@ void attrs_olh_change(cls_rgw_fsio_replaced_attrs& ra,
  * set;  unversioned (no keys), as stored, merge() having folded it in */
 cls_rgw_fsio_change effective_changes(const cls_rgw_fsio_replaced_attrs& ra);
 
+/* stage 3 (§4.2 step 3a):  what an unreplaced publish applies to the
+ * displaced version's attributes:  the effective changes kept with no
+ * target, while no version was current */
+cls_rgw_fsio_change no_target_changes(const cls_rgw_fsio_replaced_attrs& ra);
+
+/* stage 3 (§4.2 step 3a):  before a versioned session's live view or
+ * publish, an unreplaced session's no-target changes applied to the
+ * displaced version's attributes (`head`);  unversioned, every change is
+ * on the head already, and this is never called */
+void attrs_versioned_no_target(attr_state& s, const cls_rgw_fsio_id& cs);
+
 /* §2.2:  every replaced-content record no live session or bound writer
  * needs any more removed (a publish, a discard, an abandon, a finalize's
  * end, a writer's leave) */

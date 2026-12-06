@@ -26,12 +26,14 @@ struct cls_rgw_fsio_intent {
   std::string instance;
   std::string token;
   uint64_t now_epoch = 0;        // ignored:  the OSD's is used (§4.2, X31)
+  std::string displaced;         // stage 3:  the version step 3a tags (F2)
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(instance, bl);
     encode(token, bl);
     encode(now_epoch, bl);
+    encode(displaced, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -39,6 +41,7 @@ struct cls_rgw_fsio_intent {
     decode(instance, bl);
     decode(token, bl);
     decode(now_epoch, bl);
+    decode(displaced, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -978,6 +981,32 @@ struct cls_rgw_fsio_cs_op {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_cs_op)
 
+/* fsio_retarget (stage 3, §4.2, G2):  the version a versioned publish now
+ * displaces, recorded before the publish tags it */
+struct cls_rgw_fsio_retarget_op {
+  cls_rgw_fsio_handle caller;
+  cls_rgw_fsio_id cs;
+  std::string displaced;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(caller, bl);
+    encode(cs, bl);
+    encode(displaced, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(caller, bl);
+    decode(cs, bl);
+    decode(displaced, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_retarget_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_retarget_op)
+
 /* fsio_fenced_finalize */
 struct cls_rgw_fsio_finalize_op {
   cls_rgw_fsio_handle finalizer;
@@ -1439,6 +1468,7 @@ constexpr auto fsio_rebind = ClsMethod<RdWrTag, ClassId>("fsio_rebind");
 constexpr auto fsio_rejoin = ClsMethod<RdWrTag, ClassId>("fsio_rejoin");
 constexpr auto fsio_publish_release =
   ClsMethod<RdWrTag, ClassId>("fsio_publish_release");
+constexpr auto fsio_retarget = ClsMethod<RdWrTag, ClassId>("fsio_retarget");
 constexpr auto fsio_fenced_finalize =
   ClsMethod<RdWrTag, ClassId>("fsio_fenced_finalize");
 constexpr auto fsio_expire = ClsMethod<RdWrTag, ClassId>("fsio_expire");

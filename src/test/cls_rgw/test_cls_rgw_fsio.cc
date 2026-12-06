@@ -4050,6 +4050,103 @@ TEST(cls_rgw_fsio, versioned_construct_records_the_joined_lineage)
   EXPECT_TRUE(h.replaced.count("L1"));
 }
 
+namespace {
+
+/* stage 3:  GW1's versioned session over I1 publishing as I2, its leave
+ * recording I1 as the version it displaces */
+cls_rgw_fsio_head publishing_over_i1(cls_rgw_fsio_id* cs)
+{
+  auto h = olh();
+  h.olh_instance = "I1";
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"},
+				  out, fx));
+  EXPECT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
+  fsio::publish_intent intent{"I2", "tok", 77, "I1"};
+  fsio::leave_out lout;
+  cls_rgw_fsio_effects lfx;
+  EXPECT_EQ(0, fsio::leave(h, GW1, next_seq(), out.bound, true, {}, lout, lfx,
+			   &intent));
+  EXPECT_TRUE(lout.publishing);
+  *cs = out.bound;
+  return h;
+}
+
+} // anonymous namespace
+
+/* stage 3 (§4.2 step 2, F2):  the leave records the version the publish
+ * displaces;  fsio_retarget replaces it, the recorded publisher alone */
+TEST(cls_rgw_fsio_versioned, retarget_records_the_displaced_version)
+{
+  cls_rgw_fsio_id cs;
+  auto h = publishing_over_i1(&cs);
+  ASSERT_EQ("I1", h.hdr->find(cs)->publishing->displaced);
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::retarget(h, GW2, cs, "I3"));
+  EXPECT_EQ("I1", h.hdr->find(cs)->publishing->displaced);
+  ASSERT_EQ(0, fsio::retarget(h, GW1, cs, "I3"));
+  EXPECT_EQ("I3", h.hdr->find(cs)->publishing->displaced);
+  EXPECT_EQ(-EINVAL, fsio::retarget(h, GW1, cls_rgw_fsio_id{999, 9}, "I4"));
+}
+
+/* step 5a rule 2:  while a publish records the version it displaces, an
+ * OLH call returns BUSY, nothing written;  a no-target one too */
+void v_busy_while_displacing()
+{
+  cls_rgw_fsio_id cs;
+  auto h = publishing_over_i1(&cs);
+  fsio::setattrs_olh_out out;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10), "I1",
+					  "l9"), out));
+  EXPECT_TRUE(h.replaced.empty());
+  h.olh_instance.clear();
+  h.olh_removed = true;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(11), ""), out));
+}
+
+TEST(cls_rgw_fsio_versioned, setattrs_olh_busy_while_displacing)
+{
+  v_busy_while_displacing();
+}
+
+TEST(cls_rgw_fsio, v_busy_while_displacing_is_detected)
+{
+  fsio::skipped_check = cls_rgw_fsio_check::V_BUSY_WHILE_DISPLACING;
+  ::testing::TestPartResultArray results;
+  {
+    ::testing::ScopedFakeTestPartResultReporter intercept(
+      ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+      &results);
+    v_busy_while_displacing();
+  }
+  fsio::skipped_check = cls_rgw_fsio_check::NONE;
+  EXPECT_GT(results.size(), 0) << "V_BUSY_WHILE_DISPLACING not detected";
+}
+
+/* §4.2 step 3a:  an unreplaced publish applies only the no-target
+ * entries;  a chown's no-target clear on a no-target mode resolved by
+ * their keys */
+TEST(cls_rgw_fsio, no_target_changes_keeps_only_no_target_entries)
+{
+  auto h = olh_with_session();
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chown_c(1000), secs(10)), out));
+  h.olh_instance.clear();
+  h.olh_removed = true;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0104755), secs(20), ""),
+				  out));
+  const auto& ra = h.replaced.at("l0");
+  const auto nt = fsio::no_target_changes(ra);
+  EXPECT_EQ(std::optional<uint32_t>(0104755), nt.mode)
+    << "the no-target chmod, after the targeted chown";
+  EXPECT_FALSE(nt.uid) << "the targeted chown is not a no-target entry";
+  EXPECT_FALSE(nt.clear_setid);
+  EXPECT_EQ(std::optional<uint32_t>(0104755),
+	    fsio::effective_changes(ra).mode);
+}
+
 /* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 or Swift in-place
  * attribute writer on a file head in an FSIO bucket */
 
@@ -4227,6 +4324,46 @@ TEST(cls_rgw_fsio, setattrs_on_an_olh_head_by_what_it_names)
   h.olh_instance = "null";
   ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0100600)));
   EXPECT_EQ(0100600u, h.attrs.identity.mode);
+}
+
+/* stage 3 (§4.2 step 3a):  a publish displacing the null version tags the
+ * OLH head, the null version's own;  both head forms return BUSY,
+ * nothing changed */
+void v_null_displaced_busy()
+{
+  auto h = head("C0");
+  h.olh = true;
+  h.olh_instance = "null";
+  h.displaced_by = "tok";
+  const auto before = h;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::setattrs(h, chmod_in(h, 0600)));
+  const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
+  fsio::s3_setattrs_out out;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::s3_setattrs(h, x, tagging_in(x), out));
+  ceph::buffer::list a, b;
+  encode(before, a);
+  encode(h, b);
+  EXPECT_TRUE(a.contents_equal(b));
+}
+
+TEST(cls_rgw_fsio_versioned, null_displaced_head_is_busy)
+{
+  v_null_displaced_busy();
+}
+
+TEST(cls_rgw_fsio, v_null_displaced_busy_is_detected)
+{
+  fsio::skipped_check = cls_rgw_fsio_check::V_NULL_DISPLACED_BUSY;
+  ::testing::TestPartResultArray results;
+  {
+    ::testing::ScopedFakeTestPartResultReporter intercept(
+      ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+      &results);
+    v_null_displaced_busy();
+  }
+  fsio::skipped_check = cls_rgw_fsio_check::NONE;
+  EXPECT_GT(results.size(), 0) << "V_NULL_DISPLACED_BUSY not detected";
 }
 
 /* step 5, a routed writer (A.1):  a tracking-only head -- an object an S3

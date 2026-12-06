@@ -352,4 +352,51 @@ cls_rgw_fsio_change effective_changes(const cls_rgw_fsio_replaced_attrs& ra)
   return c;
 }
 
+cls_rgw_fsio_change no_target_changes(const cls_rgw_fsio_replaced_attrs& ra)
+{
+  cls_rgw_fsio_replaced_attrs nt;
+  const auto& c = ra.changes;
+  auto& d = nt.changes;
+  for (const auto& [n, k] : ra.keys) {
+    if (!k.no_target) {
+      continue;
+    }
+    nt.keys[n] = k;
+    if (n == "uid") {
+      d.uid = c.uid;
+    } else if (n == "gid") {
+      d.gid = c.gid;
+    } else if (n == "mode") {
+      d.mode = c.mode;
+    } else if (n == "setid_clear") {
+      d.clear_setid = c.clear_setid;
+    } else if (n == "mtime") {
+      d.mtime = c.mtime;
+      d.mtime_set = c.mtime_set;
+      d.mtime_server = c.mtime_server;
+    } else if (n == "atime") {
+      d.atime = c.atime;
+    } else if (n.starts_with("meta:")) {
+      const auto name = n.substr(5);
+      if (auto i = c.user_meta.find(name); i != c.user_meta.end()) {
+	d.user_meta[name] = i->second;
+      }
+    }
+  }
+  return effective_changes(nt);
+}
+
+void attrs_versioned_no_target(attr_state& s, const cls_rgw_fsio_id& cs)
+{
+  const auto& sa = s.sessions.at(cs);
+  if (!sa.parent_lineage_tag ||
+      fsio_content_replaced(s.lineage_tag, s.replaced, sa.parent_lineage_tag)) {
+    return;
+  }
+  if (auto ra = s.replaced.find(*sa.parent_lineage_tag);
+      ra != s.replaced.end()) {
+    apply(s.head, no_target_changes(ra->second), true);
+  }
+}
+
 } // namespace cls_rgw_fsio

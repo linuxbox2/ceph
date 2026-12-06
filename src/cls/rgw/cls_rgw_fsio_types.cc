@@ -1010,6 +1010,25 @@ std::list<cls_rgw_fsio_cs_op> cls_rgw_fsio_cs_op::generate_test_instances()
   return o;
 }
 
+void cls_rgw_fsio_retarget_op::dump(ceph::Formatter *f) const
+{
+  encode_json("caller", caller, f);
+  encode_json("cs", cs, f);
+  encode_json("displaced", displaced, f);
+}
+
+std::list<cls_rgw_fsio_retarget_op> cls_rgw_fsio_retarget_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_retarget_op> o;
+  cls_rgw_fsio_retarget_op i;
+  i.caller = cls_rgw_fsio_handle{1, 1};
+  i.cs = cls_rgw_fsio_id{2, 7};
+  i.displaced = "i3";
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
 void cls_rgw_fsio_finalize_op::dump(ceph::Formatter *f) const
 {
   encode_json("finalizer", finalizer, f);

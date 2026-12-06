@@ -1253,6 +1253,12 @@ struct FSIOView {
   std::string content_tag;
   bool live{false};
   uint64_t live_size{0};
+  /* stage 3 (§3.9):  in a versioned bucket, the version the view is of --
+   * none for the head itself (no OLH, or the null version) -- and its
+   * content's lineage tag;  a change is made on that version, guarded on
+   * `token`, its ID tag */
+  std::string instance;
+  std::optional<std::string> lineage_tag;
 };
 
 class Object {

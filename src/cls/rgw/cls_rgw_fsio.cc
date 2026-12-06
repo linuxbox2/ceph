@@ -1688,6 +1688,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       if (intent) {
 	/* versioned:  the claim and the OSD's epoch (§4.2 step 2) */
 	e->publishing->instance = intent->instance;
+	e->publishing->displaced = intent->displaced;
 	e->publishing->token = intent->token;
 	e->publishing->olh_epoch = intent->now_epoch;
 	out.olh_epoch = intent->now_epoch;
@@ -2195,11 +2196,31 @@ int take_uncompleted(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   e->publishing->identity = *e->uncompleted_publish;
   if (intent) {
     e->publishing->instance = intent->instance;
+    e->publishing->displaced = intent->displaced;
     e->publishing->token = intent->token;
     e->publishing->olh_epoch = intent->now_epoch;
   }
   return 0;
 }
+
+namespace {
+
+/* a publishing shadow's recorded publisher alone acts on its publish:  a
+ * release, a retarget (§3, W20) */
+int check_publisher(cls_rgw_fsio_chunk_set* e,
+		    const cls_rgw_fsio_handle& caller)
+{
+  if (!e || e->state != state::PUBLISHING) {
+    return -EINVAL;
+  }
+  if ((!e->publishing || e->publishing->publisher != caller) &&
+      !FSIO_SKIP_CHECK(W20_RELEASE_CHECKS_PUBLISHER)) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
+  return 0;
+}
+
+} // anonymous namespace
 
 int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs)
@@ -2213,17 +2234,25 @@ int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (e && e->state == state::READY && !e->publishing) {
     return 0;
   }
-  if (!e || e->state != state::PUBLISHING) {
-    return -EINVAL;
-  }
-  /* §3:  only the recorded publisher releases, as fsio_publish checks
-   * (W20) */
-  if ((!e->publishing || e->publishing->publisher != caller) &&
-      !FSIO_SKIP_CHECK(W20_RELEASE_CHECKS_PUBLISHER)) {
-    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  if (int r = check_publisher(e, caller); r < 0) {
+    return r;
   }
   e->state = state::READY;
   e->publishing.reset();
+  return 0;
+}
+
+int retarget(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	     const cls_rgw_fsio_id& cs, const std::string& displaced)
+{
+  if (!h.hdr) {
+    return -EINVAL;
+  }
+  auto* e = h.hdr->find(cs);
+  if (int r = check_publisher(e, caller); r < 0) {
+    return r;
+  }
+  e->publishing->displaced = displaced;
   return 0;
 }
 
@@ -2298,6 +2327,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
       t->publishing->instance = intent->instance;
+      t->publishing->displaced = intent->displaced;
       t->publishing->token = intent->token;
       t->publishing->olh_epoch = intent->now_epoch;
     }
@@ -2406,6 +2436,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     if (intent) {
       /* versioned:  the claim, created first (§3.7 step 1) */
       t.publishing->instance = intent->instance;
+      t.publishing->displaced = intent->displaced;
       t.publishing->token = intent->token;
       t.publishing->olh_epoch = intent->now_epoch;
     }
@@ -2435,6 +2466,11 @@ int setattrs_check(const cls_rgw_fsio_head& h)
    * instance form's or the OLH form's (stage 3) */
   if (h.olh && !h.olh_names_null()) {
     return -EINVAL;
+  }
+  /* step 1, stage 3:  a versioned publish displacing the null version,
+   * this head, from its step 3a to its link (§4.2) */
+  if (h.displaced_by && !FSIO_SKIP_CHECK(V_NULL_DISPLACED_BUSY)) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
   }
   return 0;
 }
@@ -2653,6 +2689,17 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
    * head form's (§2.5a) */
   if (!h.olh || h.olh_names_null()) {
     return -EINVAL;
+  }
+  /* step 5a rule 2:  from a publish's step 3a to its step 6 -- its
+   * publishing fields recording the version it displaces -- the change
+   * would land between the publish's read of `changes` and their removal */
+  if (h.hdr && !FSIO_SKIP_CHECK(V_BUSY_WHILE_DISPLACING)) {
+    for (const auto& e : h.hdr->chunk_sets) {
+      if (e.state == state::PUBLISHING && e.publishing &&
+	  !e.publishing->displaced.empty()) {
+	return -CLS_RGW_ERR_FSIO_BUSY;
+      }
+    }
   }
   /* step 5a:  a delete marker current, no version to write the change to
    * (A.1);  the gateway names no instance, and the key is the OLH op's

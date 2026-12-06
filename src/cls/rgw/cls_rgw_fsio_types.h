@@ -201,6 +201,10 @@ struct cls_rgw_fsio_publishing {
   std::string token;
   uint64_t olh_epoch = 0;
   std::string identity;           // whose PUT the publish is (§3.5, Z14)
+  /* stage 3 (§4.2 step 2, F2):  the version step 3a tags, recorded before
+   * it is tagged, so a dead publisher's tag is found and cleared;  none
+   * when no version is current */
+  std::string displaced;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -209,6 +213,7 @@ struct cls_rgw_fsio_publishing {
     encode(token, bl);
     encode(olh_epoch, bl);
     encode(identity, bl);
+    encode(displaced, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -218,6 +223,7 @@ struct cls_rgw_fsio_publishing {
     decode(token, bl);
     decode(olh_epoch, bl);
     decode(identity, bl);
+    decode(displaced, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

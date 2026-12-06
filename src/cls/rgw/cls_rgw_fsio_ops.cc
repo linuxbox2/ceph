@@ -108,6 +108,8 @@ int parse_head(cls_rgw_fsio_head& h, loaded& l)
 	  decode(h.opens[inc], it);
 	} else if (k == REPLACED) {
 	  decode(h.replaced, it);
+	} else if (k == DISPLACED_BY) {
+	  h.displaced_by = v.to_str();
 	}
       }
     }
@@ -160,6 +162,7 @@ int load_s3_head(cls_method_context_t hctx,
       std::set<std::string> names{std::string(ID_TAG), std::string(TAIL_TAG),
 				  std::string(LINEAGE_TAG),
 				  std::string(OLH_INFO),
+				  std::string(DISPLACED_BY),	// stage 3
 				  "user.rgw.replication-trace"};
       for (const auto& [n, v] : op.expected) {
 	names.insert(n);
@@ -410,7 +413,7 @@ int check_origin(cls_method_context_t hctx, uint64_t incarnation)
 /* the ops' fields as the core's inputs */
 fsio::publish_intent to_core(const cls_rgw_fsio_intent& i)
 {
-  return {i.instance, i.token, i.now_epoch};
+  return {i.instance, i.token, i.now_epoch, i.displaced};
 }
 
 fsio::replace_in to_core(const cls_rgw_fsio_replace_op& op)
@@ -1095,6 +1098,21 @@ int rgw_fsio_publish_release(cls_method_context_t hctx, ceph::buffer::list* in,
   });
 }
 
+int rgw_fsio_retarget(cls_method_context_t hctx, ceph::buffer::list* in,
+		      ceph::buffer::list* out)
+{
+  cls_rgw_fsio_retarget_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
+    return r;
+  }
+  return on_head(hctx, {}, [&](auto& h, auto&) {
+    return fsio::retarget(h, op.caller, op.cs, op.displaced);
+  });
+}
+
 int rgw_fsio_fenced_finalize(cls_method_context_t hctx, ceph::buffer::list* in,
 			 ceph::buffer::list* out)
 {
@@ -1662,7 +1680,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[27];
+  static cls_method_handle_t h[28];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1692,4 +1710,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_stat, rgw_fsio_stat, &h[24]);
   cls.register_cxx_method(fsio_rejoin, rgw_fsio_rejoin, &h[25]);
   cls.register_cxx_method(fsio_s3_setattrs, rgw_fsio_s3_setattrs, &h[26]);
+  cls.register_cxx_method(fsio_retarget, rgw_fsio_retarget, &h[27]);
 }

@@ -227,6 +227,7 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_bilog.cc
   driver/rados/rgw_bucket_index_neo.cc
   ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_head_attrs.cc
+  ${CMAKE_SOURCE_DIR}/src/cls/rgw/cls_rgw_fsio_attrs.cc
   driver/rados/rgw_d3n_datacache.cc
   driver/rados/rgw_datalog.cc
   driver/rados/rgw_datalog_notify.cc

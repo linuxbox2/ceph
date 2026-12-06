@@ -25,6 +25,7 @@
 #include <fmt/format.h>
 
 #include "cls/rgw/cls_rgw_fsio_ops.h"
+#include "cls/rgw/cls_rgw_fsio_head_attrs.h"
 #include "cls/rgw/cls_rgw_types.h"
 #include "common/async/blocked_completion.h"
 #include "common/async/context_pool.h"
@@ -5433,6 +5434,319 @@ protected:
   }
 };
 
+/* stage 3, increments 4-6 (§3.9, §4.2):  versioned rgw_file changes
+ * through the driver, a writer's view of them, and the publish that
+ * computes the new version's attributes from them */
+class FSIORadosVersionedAttrs : public FSIORadosVersionedPublish {
+protected:
+  /* a handle's view, as a lookup gives it */
+  rgw::sal::FSIOView view_of(const std::string& key) {
+    rgw::sal::FSIOView view;
+    struct stat st{};
+    EXPECT_EQ(0, bucket->fsio()->stat_view(env->dpp.get(), rgw_obj_key(key),
+					   &st, nullptr, &view, 0));
+    return view;
+  }
+  /* an NFS chmod by name, guarded on a view:  the one a lookup gives now,
+   * or one a handle took before (a name since removed has none to give) */
+  int chmod(const std::string& key, uint32_t mode,
+	    std::optional<rgw::sal::FSIOView> view = std::nullopt) {
+    auto* fd = bucket->fsio();
+    if (!fd) {
+      return -ENOTSUP;
+    }
+    if (!view) {
+      struct stat st{};
+      view.emplace();
+      if (int r = fd->stat_view(env->dpp.get(), rgw_obj_key(key), &st,
+				nullptr, &*view, 0); r < 0) {
+	return r;
+      }
+    }
+    rgw::sal::FSIOAttrSet set;
+    set.mode = mode;
+    return fd->setattrs(env->dpp.get(), rgw_obj_key(key), set, {}, nullptr,
+			*view, nullptr, nullptr, 0);
+  }
+  /* the permission bits an object's xattrs hold, if any */
+  static std::optional<uint32_t> mode_in(
+    const std::map<std::string, ceph::buffer::list>& x) {
+    const auto a = cls_rgw_fsio::load_head_attrs(x).fields;
+    if (!a.identity.has(cls_rgw_fsio_identity::MODE)) {
+      return std::nullopt;
+    }
+    return a.identity.mode & 07777;
+  }
+  std::optional<uint32_t> mode_of(const rgw_raw_obj& raw) {
+    boost::container::flat_map<std::string, ceph::buffer::list> attrs;
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{raw.oid}, ioc_of(raw.pool),
+		  neorados::ReadOp{}.get_xattrs(&attrs, nullptr), nullptr,
+		  ceph::async::use_blocked[ec]);
+    if (ec) {
+      return std::nullopt;
+    }
+    return mode_in({attrs.begin(), attrs.end()});
+  }
+  /* put(), at a given OLH epoch:  as a multisite sync's version links */
+  int put_at(const std::string& key, const std::string& data, uint64_t epoch,
+	     std::string* instance) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    obj->gen_rand_obj_instance_name();
+    *instance = obj->get_key().instance;
+    auto writer = env->driver->get_atomic_writer(
+      env->dpp.get(), null_yield, obj.get(), owner, nullptr, epoch,
+      gen_rand_alphanumeric(g_ceph_context, 16));
+    if (int r = writer->prepare(null_yield); r < 0) {
+      return r;
+    }
+    ceph::buffer::list bl;
+    bl.append(data);
+    if (int r = writer->process(std::move(bl), 0); r < 0) {
+      return r;
+    }
+    if (int r = writer->process({}, data.size()); r < 0) {
+      return r;
+    }
+    ceph::real_time mtime;
+    rgw::sal::Attrs attrs;
+    req_context rctx{env->dpp.get(), null_yield, nullptr};
+    return writer->complete(data.size(), "", &mtime, ceph::real_time(),
+			    attrs, std::nullopt, ceph::real_time(), nullptr,
+			    nullptr, nullptr, nullptr, nullptr, rctx, 0);
+  }
+  /* the epoch the session's publish recorded at its leave */
+  uint64_t publish_epoch() {
+    auto rec = records_of(head_of("obj"), 0);
+    if (rec.hdr) {
+      for (const auto& e : rec.hdr->chunk_sets) {
+	if (e.publishing) {
+	  return e.publishing->olh_epoch;
+	}
+      }
+    }
+    return 0;
+  }
+  /* DELETE ?versionId= */
+  int remove_version(const std::string& key, const std::string& inst) {
+    auto obj = bucket->get_object(rgw_obj_key(key, inst));
+    auto del = obj->get_delete_op();
+    del->params.bucket_owner = bucket->get_owner();
+    del->params.versioning_status = bucket->get_info().versioning_status();
+    return del->delete_obj(env->dpp.get(), null_yield, 0);
+  }
+};
+
+/* §4.2 step 3a (gap 2):  a publish displacing the null version tags the
+ * head, its instance head;  a chmod by the head form is BUSY till the
+ * link, and the tag is gone after */
+TEST_F(FSIORadosVersionedAttrs, NullVersionDisplacedIsBusy)
+{
+  set_versioning(BUCKET_VERSIONED | BUCKET_VERSIONS_SUSPENDED);
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  set_versioning(BUCKET_VERSIONED);
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  int during = 0;
+  rados_fsio(w)->after_instance_write([&] { during = chmod("obj", 0600); });
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, during);
+  EXPECT_FALSE(xattr_of(head_of("obj"), "user.rgw.fsio.displaced_by"))
+    << "the displacement tag left on the head";
+  EXPECT_NE("null", olh_instance("obj"));
+}
+
+/* §3.9 step 5a, §4.2 step 3a (gap 3):  a delete marker current during
+ * the session:  the chmod is no-target, kept in the session's record;
+ * the publish tags the newest version that is not a marker, counts the
+ * content replaced, and publishes the chmod */
+TEST_F(FSIORadosVersionedAttrs, MarkerCurrentKeepsTheSessionsChmod)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto held = view_of("obj");		// as the client's handle holds it
+  ASSERT_EQ(0, remove("obj"));			// a delete marker
+  ASSERT_EQ(0, chmod("obj", 0600, held));
+  bool tagged = false;
+  rados_fsio(w)->after_instance_write([&] {
+    tagged = xattr_of(instance_of("obj", i1),
+		      "user.rgw.fsio.displaced_by").has_value();
+  });
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  EXPECT_TRUE(tagged) << "the newest version that is not a marker untagged";
+  const auto mine = rados_fsio(w)->placed_instance();
+  EXPECT_EQ(mine, olh_instance("obj"));
+  EXPECT_EQ(std::optional<uint32_t>(0600), mode_of(instance_of("obj", mine)));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"));
+}
+
+/* §2.5 (gap 4):  the version the session joined removed under it:  its
+ * attributes from the sibling the removal kept, with the session's
+ * change, in the version it publishes */
+TEST_F(FSIORadosVersionedAttrs, RemovedParentReadFromItsSibling)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  const std::string color = "user.rgw.x-amz-meta-color";
+  {
+    neorados::WriteOp op;
+    ceph::buffer::list bl;
+    bl.append(std::string("blue\0", 5));
+    op.setxattr(color, std::move(bl));
+    const auto ih = instance_of("obj", i1);
+    neo().execute(neorados::Object{ih.oid}, ioc_of(ih.pool), std::move(op),
+		  ceph::async::use_blocked);
+  }
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, put("obj", "other", &i2));
+  ASSERT_EQ(0, remove_version("obj", i1));
+  ASSERT_EQ(0, chmod("obj", 0600));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  const auto mine = olh_instance("obj");
+  ASSERT_NE(i2, mine);
+  const auto ih = instance_of("obj", mine);
+  EXPECT_EQ(std::optional<uint32_t>(0600), mode_of(ih));
+  auto c = xattr_of(ih, color);
+  ASSERT_TRUE(c) << "the removed parent's attribute lost";
+  EXPECT_EQ(std::string("blue\0", 5), c->to_str());
+}
+
+/* §3.9:  a versioned object's chmod goes to the version the OLH names,
+ * not to the OLH head */
+TEST_F(FSIORadosVersionedAttrs, ChmodGoesToTheCurrentVersion)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", "abc", &i1));
+  ASSERT_EQ(0, chmod("obj", 0640));
+  EXPECT_EQ(std::optional<uint32_t>(0640), mode_of(instance_of("obj", i1)));
+  EXPECT_FALSE(mode_of(head_of("obj"))) << "written to the OLH head";
+}
+
+/* §4.2 step 3a:  unreplaced -- the session's parent the version current --
+ * the publish takes the displaced version's attributes, the chmod made
+ * during the session among them */
+TEST_F(FSIORadosVersionedAttrs, UnreplacedSessionPublishesTheChmod)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, chmod("obj", 0640));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  const auto i2 = olh_instance("obj");
+  ASSERT_NE(i1, i2);
+  EXPECT_EQ(std::optional<uint32_t>(0640), mode_of(instance_of("obj", i2)));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"))
+    << "the displacement tag left";
+}
+
+/* §3.9, §4.2 step 3a:  replaced -- an S3 PUT linked another version
+ * during the session -- the chmod goes to that version and to the
+ * session's record;  the publish takes the version it joined with it */
+TEST_F(FSIORadosVersionedAttrs, ReplacedSessionKeepsItsChmod)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, put("obj", "other", &i2));
+  ASSERT_EQ(i2, olh_instance("obj"));
+  ASSERT_EQ(0, chmod("obj", 0600));
+  EXPECT_EQ(std::optional<uint32_t>(0600), mode_of(instance_of("obj", i2)));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  const auto i3 = olh_instance("obj");
+  ASSERT_NE(i2, i3);
+  EXPECT_EQ(std::optional<uint32_t>(0600), mode_of(instance_of("obj", i3)))
+    << "the session's change lost from its publish";
+  EXPECT_FALSE(mode_of(instance_of("obj", i1))) << "the parent changed";
+}
+
+/* Z3:  a versioned writer sees its own chmod */
+TEST_F(FSIORadosVersionedAttrs, WriterSeesItsChmod)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, chmod("obj", 0600));
+  rgw::sal::Attrs attrs;
+  ASSERT_EQ(0, w->fgetattrs(env->dpp.get(), attrs, 0));
+  EXPECT_EQ(std::optional<uint32_t>(0600),
+	    mode_in({attrs.begin(), attrs.end()}));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+}
+
+/* §3.9 step 1, §4.2 step 3a:  from the tag to the link, a chmod of the
+ * displaced version is BUSY;  the tag is gone after the publish */
+TEST_F(FSIORadosVersionedAttrs, ChmodOfTheDisplacedVersionIsBusy)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  int during = 0;
+  rados_fsio(w)->after_instance_write([&] { during = chmod("obj", 0600); });
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, during);
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"));
+}
+
+/* §4.2:  a version linked between the publish's read and its link at an
+ * older epoch than the publish's -- a multisite sync's -- fails the link's
+ * expectation;  the publish retargets onto it and is current, its tags
+ * cleared everywhere */
+TEST_F(FSIORadosVersionedAttrs, RetargetOntoAnOlderEpochsVersion)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  int put_r = -1;
+  rados_fsio(w)->after_instance_write([&] {
+    put_r = put_at("obj", "synced", publish_epoch() - 1, &i2);
+  });
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  ASSERT_EQ(0, put_r);
+  const auto mine = rados_fsio(w)->placed_instance();
+  EXPECT_EQ(mine, olh_instance("obj")) << "the publish lost its link";
+  EXPECT_EQ((std::set<std::string>{i1, i2, mine}), versions("obj"));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i2), "user.rgw.fsio.displaced_by"));
+}
+
+/* §4.2:  a later PUT's version, at a newer epoch, wins:  the publish links
+ * non-current with the attributes it was published with, holding nothing */
+TEST_F(FSIORadosVersionedAttrs, LaterVersionWinsTheLink)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, chmod("obj", 0640));
+  int put_r = -1;
+  rados_fsio(w)->after_instance_write([&] { put_r = put("obj", "later", &i2); });
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  ASSERT_EQ(0, put_r);
+  EXPECT_EQ(i2, olh_instance("obj"));
+  const auto mine = rados_fsio(w)->placed_instance();
+  EXPECT_EQ(std::optional<uint32_t>(0640), mode_of(instance_of("obj", mine)))
+    << "its published attributes rewritten";
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i2), "user.rgw.fsio.displaced_by"));
+}
+
 /* the versioned publish's instance write sets the mtime it computed,
  * the one its opaque ETag is built from, as the unversioned head write
  * does (PublishWritesItsMtime) */
@@ -6470,8 +6784,10 @@ TEST_F(FSIORadosAttrOps, FsioRecordsAreNotAttributes)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
-/* versioned:  the clone beside the version it was built from;  the new
- * version carries the attribute */
+/* versioned (stage 3):  the change goes to the version the OLH names at
+ * once, as WriterSetsOnTheObjectAtOnce's goes to the head;  the writer
+ * reads it exact, it is stored in S3's form (§4.6, R9), and the new
+ * version carries it */
 TEST_F(FSIORadosAttrOps, VersionedWriterSetsAndThePublishCarries)
 {
   ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
@@ -6479,11 +6795,14 @@ TEST_F(FSIORadosAttrOps, VersionedWriterSetsAndThePublishCarries)
   ASSERT_TRUE(w);
   const std::string name = "user.rgw.x-amz-meta-color";
   ASSERT_EQ(0, w->fsetattr(env->dpp.get(), name, bl_of("green"), 0));
+  ceph::buffer::list got;
+  ASSERT_EQ(0, w->fgetattr(env->dpp.get(), name, got, 0));
+  EXPECT_EQ("green", got.to_str());
   ASSERT_EQ(0, write(w, 0, {"Z"}));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
   auto attrs = s3_attrs("obj");
   ASSERT_TRUE(attrs.count(name));
-  EXPECT_EQ("green", attrs[name].to_str());
+  EXPECT_EQ(std::string("green\0", 6), attrs[name].to_str());
 }
 
 int main(int argc, char** argv)

@@ -114,6 +114,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_ORDER_KEY_ON_ONE_INSTANCE,         // fsio_setattrs on the OLH head, stage 3
   V_SETID_CLEAR_BY_KEYS,               // effective_changes(), stage 3
   V_NO_TARGET_TO_SESSIONS,             // fsio_setattrs on the OLH head, step 5a
+  V_BUSY_WHILE_DISPLACING,             // fsio_setattrs on the OLH head, step 5a rule 2
+  V_NULL_DISPLACED_BUSY,               // setattrs_check:  a displaced null version
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -143,6 +145,10 @@ struct cls_rgw_fsio_head {
    * current version's instance, or a delete marker (`olh_removed`) */
   std::string olh_instance;
   bool olh_removed = false;
+  /* stage 3 (§4.2 step 3a):  a versioned publish displacing the null
+   * version, whose instance head is this one, tags it here
+   * (`user.rgw.fsio.displaced_by`) */
+  std::optional<std::string> displaced_by;
   ceph::buffer::list tags;             // RGW_ATTR_TAGS, opaque;  empty when absent
   /* the head's lineage tag (§3.5:  user.rgw.lineage_tag, else the tail
    * tag);  none on a tracking-only head, except a created one's, which
@@ -180,6 +186,7 @@ struct cls_rgw_fsio_head {
     encode(replaced, bl);
     encode(olh_instance, bl);
     encode(olh_removed, bl);
+    encode(displaced_by, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -199,6 +206,7 @@ struct cls_rgw_fsio_head {
       decode(replaced, bl);
       decode(olh_instance, bl);
       decode(olh_removed, bl);
+      decode(displaced_by, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -482,6 +490,9 @@ struct publish_intent {
   std::string instance;             // chosen before the placeholder
   std::string token;                // the claim on the placeholder
   uint64_t now_epoch = 0;           // the OSD's, set by the CLS wrapper (X31)
+  /* stage 3 (§4.2 step 2, F2):  the version the publish displaces, which
+   * step 3a tags;  none when no version is current */
+  std::string displaced;
 };
 
 /* §3.4, 2026-11-25:  a writer's size report, carried by its leave */
@@ -582,6 +593,12 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 
 int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs);
+
+/* stage 3 (§4.2, G2):  a versioned publish's retarget records the version
+ * now current as the one it displaces, before it tags it;  only its
+ * recorded publisher, as for a release */
+int retarget(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	     const cls_rgw_fsio_id& cs, const std::string& displaced);
 
 /* §3.9:  fsio_setattrs on an unversioned head, an rgw_file attribute
  * change;  the op layer checks the strict mtime (step 3) */
