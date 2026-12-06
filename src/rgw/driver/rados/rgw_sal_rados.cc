@@ -3838,6 +3838,7 @@ int RadosObject::expire_obj(const DoutPrefixProvider* dpp, optional_yield y,
           using ceph::decode;
           decode(m, attr_iter->second);
           obj_op.meta.modify_tail = true;
+          obj_op.meta.guard_instance = true;
           obj_op.meta.flags = PUT_OBJ_CREATE;
           obj_op.meta.category = RGWObjCategory::CloudTiered;
           obj_op.meta.delete_at = real_time();
@@ -3945,6 +3946,7 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
 
   set_atomic(true);
   obj_op.meta.modify_tail = true;
+  obj_op.meta.guard_instance = true;
   obj_op.meta.flags = PUT_OBJ_CREATE;
   obj_op.meta.category = RGWObjCategory::CloudTiered;
   obj_op.meta.delete_at = real_time();

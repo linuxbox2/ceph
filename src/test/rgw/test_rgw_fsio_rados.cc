@@ -3848,6 +3848,36 @@ TEST_F(FSIORadosRewriters, CloudTierWriteReportsACancel)
   EXPECT_EQ("CLOUDTIER", raw_attr(head, RGW_ATTR_STORAGE_CLASS).value_or(""));
 }
 
+/* an instance head too:  the rewriters' write guards on its ID tag
+ * (guard_instance), as transition, rewrite_obj and restore already do */
+TEST_F(FSIORadosRewriters, ExpiryGuardsAnInstance)
+{
+  set_versioning(BUCKET_VERSIONED);
+  std::string inst;
+  ASSERT_EQ(0, put("obj", "abc", &inst));
+  const auto head = instance_of("obj", inst);
+  make_expired_restore(head);
+  arm("obj", 1, inst);
+  ASSERT_EQ(0, expire(rgw_obj_key("obj", inst)));
+  EXPECT_FALSE(armed("obj", inst)) << "the race did not fire";
+  EXPECT_FALSE(raw_attr(head, RGW_ATTR_RESTORE_TYPE));
+  EXPECT_EQ("1", raw_attr(head, RACED))
+    << "the expiry's unguarded write replaced the change";
+}
+
+TEST_F(FSIORadosRewriters, CloudTierWriteGuardsAnInstance)
+{
+  set_versioning(BUCKET_VERSIONED);
+  std::string inst;
+  ASSERT_EQ(0, put("obj", "abc", &inst));
+  const auto head = instance_of("obj", inst);
+  arm("obj", 1, inst);
+  EXPECT_EQ(-ECANCELED, write_cloud_tier(rgw_obj_key("obj", inst)))
+    << "the transition's unguarded write replaced the change";
+  EXPECT_FALSE(armed("obj", inst)) << "the race did not fire";
+  EXPECT_EQ("1", raw_attr(head, RACED));
+}
+
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
  * set is not compared there */
 TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)

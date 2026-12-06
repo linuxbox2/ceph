@@ -1006,7 +1006,8 @@ public:
         cls_rgw_fsio_replace_ret *fsio_published = nullptr;
         const fsio_instance_spec *fsio_instance = nullptr;
         /* an in-place rewrite of the existing head (transition, rewrite,
-         * restore):  guard on its ID tag for an instance too */
+         * restore, expiry, cloud tier):  guard on its ID tag for an
+         * instance too */
         bool guard_instance = false;
         /* FSIO_RADOS_DESIGN.md §3.9 (E6):  a client's new content (PUT,
          * POST, append, multipart complete, a copy to another key);  in
