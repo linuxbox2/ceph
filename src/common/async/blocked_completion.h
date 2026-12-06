@@ -28,8 +28,10 @@
 #include <mutex>
 #include <optional>
 
+#include <boost/asio/associated_executor.hpp>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/disposition.hpp>
+#include <boost/asio/system_executor.hpp>
 
 #include <boost/system/error_code.hpp>
 
@@ -429,6 +431,30 @@ template<typename R, disposition D, typename... Args>
 class async_result<ceph::async::use_blocked_t, R(D, Args...)>
   : public ceph::async::detail::blocked_result<D, Args...>
 {
+};
+
+/* A blocked handler only stores its result and wakes the thread waiting
+ * for it, so it runs where the operation dispatches it:  on the thread
+ * that completes the operation (an Objecter reply, on the messenger's),
+ * as librados runs its Context.  Associated with the operation's own
+ * executor instead, the dispatch became a post, and a second thread was
+ * woken to run the handler that wakes the first. */
+template<typename... Ts, typename DefaultCandidate>
+struct associated_executor<ceph::async::detail::blocked_handler<Ts...>,
+			   DefaultCandidate>
+{
+  using type = system_executor;
+
+  static type get(const ceph::async::detail::blocked_handler<Ts...>&) noexcept
+  {
+    return type{};
+  }
+
+  static type get(const ceph::async::detail::blocked_handler<Ts...>&,
+		  const DefaultCandidate&) noexcept
+  {
+    return type{};
+  }
 };
 }
 

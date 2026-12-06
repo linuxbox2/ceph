@@ -21,6 +21,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -279,4 +280,49 @@ TEST(BlockedCompletion, DefaultLess)
 		     sys::error_code{EDOM, sys::system_category()},
 		     move_only{}, 3));
   EXPECT_EQ(sys::error_code(EDOM, sys::system_category()), ec);
+}
+
+/* An operation completed on a thread of its own, dispatching on the
+ * handler's associated executor with an io_context's as the default:  a
+ * blocked handler runs there, on the completing thread, rather than being
+ * posted to the io_context for another thread to run */
+template<typename CompletionToken>
+auto complete_elsewhere(const asio::io_context::executor_type& ex,
+			std::thread& completer, std::thread::id& ran,
+			CompletionToken&& token)
+{
+  return asio::async_initiate<CompletionToken, void(sys::error_code)>(
+    [&ex, &completer, &ran](auto handler) {
+      completer = std::thread([&ex, &ran, h = std::move(handler)]() mutable {
+	auto hex = asio::get_associated_executor(h, ex);
+	asio::dispatch(hex, [&ran, h = std::move(h)]() mutable {
+	  ran = std::this_thread::get_id();
+	  std::move(h)(sys::error_code{});
+	});
+      });
+    }, token);
+}
+
+TEST(BlockedCompletion, RunsOnTheCompletingThread)
+{
+  context_thread t;
+  {
+    std::thread completer;
+    std::thread::id ran;
+    complete_elsewhere(t.get_executor(), completer, ran, async::use_blocked);
+    const auto id = completer.get_id();
+    completer.join();
+    EXPECT_TRUE(id == ran) << "the handler ran on another thread";
+  }
+  {
+    std::thread completer;
+    std::thread::id ran;
+    sys::error_code ec;
+    complete_elsewhere(t.get_executor(), completer, ran,
+		       async::use_blocked[ec]);
+    const auto id = completer.get_id();
+    completer.join();
+    EXPECT_FALSE(ec);
+    EXPECT_TRUE(id == ran) << "the handler ran on another thread";
+  }
 }
