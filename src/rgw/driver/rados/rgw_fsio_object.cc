@@ -5416,29 +5416,13 @@ int write_y(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
   }
   return ceph::from_error_code(ec);
 }
-
-int read_y(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
-	   const neorados::Object& oid, const neorados::IOContext& ioc,
-	   neorados::ReadOp op, optional_yield y)
-{
-  sys::error_code ec;
-  if (y) {
-    rados.execute(oid, ioc, std::move(op), nullptr,
-		  y.get_yield_context()[ec]);
-  } else {
-    maybe_warn_about_blocking(dpp);
-    rados.execute(oid, ioc, std::move(op), nullptr,
-		  ceph::async::use_blocked[ec]);
-  }
-  return ceph::from_error_code(ec);
-}
 } // anonymous namespace
 
 /* FSIO_RADOS_DESIGN.md §3.9 (DECISIONS 2026-12-05):  set_attrs() on a file
  * head in an unversioned FSIO bucket.  fsio_s3_setattrs compares the
  * guard set and writes the change, a new ID tag and no replication trace;
  * the index entry is prepared and completed around it as set_attrs()
- * does, the entry built from a read after the call.  ECANCELED when a
+ * does, the entry built from the state and the change.  ECANCELED when a
  * guarded value changed, CLS_RGW_ERR_FSIO_BUSY during a rename hold or
  * still racing an mtime after rgw_fsio_join_wait, ENOENT on a
  * tracking-only head with nothing written */
@@ -5491,15 +5475,22 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
   rgw_raw_obj raw;
   obj_to_raw(bucket_info.placement_rule, obj, &raw);
   auto& neo = driver->get_neorados();
+  /* the head's pool from the local map;  init_iocontext() only for one
+   * not in it, which waits for a newer map */
   neorados::IOContext ioc;
-  try {
-    if (y) {
-      ioc = rgw::init_iocontext(dpp, neo, raw.pool, y.get_yield_context());
-    } else {
-      ioc = rgw::init_iocontext(dpp, neo, raw.pool, ceph::async::use_blocked);
+  if (auto id = neo.pool_id_in_osdmap(raw.pool.name); id) {
+    ioc.set_pool(*id);
+    ioc.set_ns(raw.pool.ns);
+  } else {
+    try {
+      if (y) {
+	ioc = rgw::init_iocontext(dpp, neo, raw.pool, y.get_yield_context());
+      } else {
+	ioc = rgw::init_iocontext(dpp, neo, raw.pool, ceph::async::use_blocked);
+      }
+    } catch (const sys::system_error& e) {
+      return ceph::from_error_code(e.code());
     }
-  } catch (const sys::system_error& e) {
-    return ceph::from_error_code(e.code());
   }
   const neorados::Object oid{raw.oid};
   ldpp_dout_fmt(dpp, 10, "FSIO:  fsio_s3_setattrs on {}, {}", raw.oid,
@@ -5575,29 +5566,12 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
   if (log_op) {
     state->mtime = in.mtime;
   }
-  /* the index entry from a read after the call:  a later write's own
-   * complete has the higher epoch and wins (§3.9) */
-  boost::container::flat_map<std::string, ceph::buffer::list> fattrs;
-  uint64_t head_size = 0;
-  ceph::real_time head_mtime;
-  if (int e = read_y(dpp, neo, oid, ioc,
-		     neorados::ReadOp{}.stat(&head_size, &head_mtime)
-		       .get_xattrs(&fattrs), y); e < 0) {
-    ldpp_dout_fmt(dpp, 1, "FSIO:  the index entry of {}:  read after "
-		  "fsio_s3_setattrs:  {};  left to dir-suggest", raw.oid,
-		  cpp_strerror(-e));
-    return 0;
-  }
-  std::map<std::string, ceph::buffer::list> head_attrs(fattrs.begin(),
-						       fattrs.end());
-  uint64_t size = 0, accounted = 0;
-  std::optional<RGWObjManifest> head_manifest;
-  if (rgw_head_sizes(dpp, bucket_info.placement_rule, obj, head_attrs,
-		     head_size, &size, &accounted, &head_manifest) < 0) {
-    return 0;				// logged;  left to dir-suggest
-  }
+  /* the index entry from the state and the change, as set_attrs()
+   * builds it:  the write's epoch orders it, so a later write's own
+   * complete wins (§3.9) */
   rgw_bucket_dir_entry_meta meta;
-  rgw_index_entry_meta(head_attrs, size, accounted, head_mtime, &meta);
+  rgw_index_entry_meta(state->attrset, state->size, state->accounted_size,
+		       state->mtime, &meta);
   index.complete(dpp, ioc.get_pool(), ver, meta, log_op);
   return 0;
 }
