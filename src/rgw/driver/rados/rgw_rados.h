@@ -2033,7 +2033,8 @@ public:
   uint64_t fsio_races_fired = 0;
   /* tests (the head-write-race driver hint):  another writer's attribute
    * change to a head, by its oid, written just before the next head write
-   * on it is sent, after that write's read -- attr set to value and a new
+   * on it is sent (_do_write_meta(), and set_attrs()'s own), after that
+   * write's read -- attr set to value and a new
    * ID tag, as any attribute change leaves it;  count writes in turn see
    * one */
   struct HeadWriteRace {

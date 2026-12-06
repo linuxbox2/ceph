@@ -5008,7 +5008,8 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
   /* tests, in any bucket:  {bucket, name[, instance], attr, value[,
    * count]} arms a change of attr to value and a new ID tag on the
    * object's head, written before each of its next count head writes is
-   * sent (RGWRados::head_write_race());  {bucket, name[, instance]} alone
+   * sent, a whole head or set_attrs()'s attributes
+   * (RGWRados::head_write_race());  {bucket, name[, instance]} alone
    * answers whether it is still armed (out["armed"]) */
   if (hint == "head-write-race") {
     auto* rados = getRados();
