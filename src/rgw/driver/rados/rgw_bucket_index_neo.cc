@@ -264,6 +264,26 @@ void Update::complete(const DoutPrefixProvider* dpp, int64_t pool,
   rgw_bucket_entry_ver ver;
   ver.pool = pool;
   ver.epoch = epoch;
+  send(dpp, op, ver, meta, log_op);
+}
+
+void Update::cancel(const DoutPrefixProvider* dpp, bool log_op)
+{
+  if (!prepared) {
+    return;
+  }
+  rgw_bucket_entry_ver ver;
+  ver.pool = -1;
+  send(dpp, CLS_RGW_OP_CANCEL, ver, rgw_bucket_dir_entry_meta{}, log_op);
+  prepared = false;
+}
+
+/* the complete or cancel, on the RADOS executor;  counted until it ends,
+ * for drain_completions() */
+void Update::send(const DoutPrefixProvider* dpp, RGWModifyOp op_type,
+		  const rgw_bucket_entry_ver& ver,
+		  const rgw_bucket_dir_entry_meta& meta, bool log_op)
+{
   {
     std::lock_guard l(outstanding.m);
     ++outstanding.n;
@@ -273,15 +293,16 @@ void Update::complete(const DoutPrefixProvider* dpp, int64_t pool,
   auto cct = dpp->get_cct();
   asio::co_spawn(
     store->get_neorados().get_executor(),
-    [store = store, info = bucket_info, obj = obj, op = op, tag = optag,
+    [store = store, info = bucket_info, obj = obj, op = op_type, tag = optag,
      ver, meta, flags = bilog_flags, trace = zones_trace, log_op,
      cct]() -> asio::awaitable<void> {
       const DoutPrefix p(cct, dout_subsys, "rgw index complete (neorados): ");
       int r = co_await complete_op(&p, store, info, obj, op, tag, ver, meta,
 				   flags, trace, log_op);
       if (r < 0) {
-	ldpp_dout_fmt(&p, 0, "ERROR: the index complete of {}:  {};  left to "
-		      "dir-suggest", fmt::streamed(obj), cpp_strerror(-r));
+	ldpp_dout_fmt(&p, 0, "ERROR: the index {} of {}:  {};  left to "
+		      "dir-suggest", op == CLS_RGW_OP_CANCEL ? "cancel" :
+		      "complete", fmt::streamed(obj), cpp_strerror(-r));
       }
     },
     [](std::exception_ptr) {
@@ -290,31 +311,6 @@ void Update::complete(const DoutPrefixProvider* dpp, int64_t pool,
 	outstanding.cv.notify_all();
       }
     });
-}
-
-int Update::cancel(const DoutPrefixProvider* dpp, bool log_op,
-		   optional_yield y)
-{
-  if (!prepared) {
-    return 0;
-  }
-  rgw_bucket_entry_ver ver;
-  ver.pool = -1;
-  int r = 0;
-  if (int e = rgw::run_coro(
-	dpp, store->get_neorados().get_executor(),
-	complete_op(dpp, store, bucket_info, obj, CLS_RGW_OP_CANCEL, optag,
-		    ver, rgw_bucket_dir_entry_meta{}, bilog_flags, zones_trace,
-		    log_op),
-	r, "index cancel", y); e < 0) {
-    r = e;
-  }
-  if (r < 0) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: {}: the index cancel of {}:  {}", __func__,
-		  fmt::streamed(obj), cpp_strerror(-r));
-  }
-  prepared = false;
-  return r;
 }
 
 void drain_completions(const DoutPrefixProvider* dpp)

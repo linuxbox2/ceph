@@ -5526,7 +5526,7 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
 		  cpp_strerror(-r), ret.tracking_only ? " (tracking-only)" : "");
     /* a tracking-only head (an S3 DELETE during a session):  no log
      * record, so the deleted object is not listed again */
-    index.cancel(dpp, log_op && r != -ENOENT, y);
+    index.cancel(dpp, log_op && r != -ENOENT);
     return r == -CLS_RGW_ERR_FSIO_MTIME ? -CLS_RGW_ERR_FSIO_BUSY : r;
   }
   for (const auto& [name, bl] : in.set) {
