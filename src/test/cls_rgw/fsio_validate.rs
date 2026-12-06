@@ -64,6 +64,10 @@ edition = "2021"
 //!   live-gateways  the live checker's stage 2:  random walks across two
 //!                  gateway processes, reliable then relaxed mounts,
 //!                  relaxed proving the notifiers coalesced    (RADOS)
+//!   ganesha        two nfs-ganesha gateways through the kernel NFS
+//!                  client (script/rgw/ganesha-gateways.sh):  reliable,
+//!                  relaxed, and the conflicting-exports rule;  needs the
+//!                  ganesha ganesha-vstart.sh --rebuild installed (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but
 //!                  --marker1:  a smoke test of this branch's stale
@@ -72,7 +76,7 @@ edition = "2021"
 //! Presets:
 //!   driver   cls librgw-rados clone-to harness bench write2-rados gateways
 //!   core     cls cluster-tier model
-//!   full     every step
+//!   full     every step but ganesha
 //!
 //! Which steps a change needs is the caller's to say:  the driver runs
 //! what it is told and decides nothing about what changed.
@@ -148,10 +152,10 @@ const AWS_KEY: &str = "0555b35654ad1656d804";
 const AWS_SECRET: &str = "h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==";
 
 const STEPS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "gateways", "cluster-tier", "live", "live-gateways", "model",
-                         "nsfs-librgw"];
+                         "gateways", "cluster-tier", "live", "live-gateways", "ganesha",
+                         "model", "nsfs-librgw"];
 const RADOS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "gateways", "cluster-tier", "live", "live-gateways"];
+                         "gateways", "cluster-tier", "live", "live-gateways", "ganesha"];
 
 /// --pool:  the data pool kinds the RADOS steps run on (plan 9h)
 #[derive(Clone, Copy, PartialEq)]
@@ -228,7 +232,7 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         "cluster-tier" | "live" => 1200,
         "live-gateways" => 900,
         "bench" => 900,
-        "nsfs-librgw" | "write2-rados" | "gateways" => 300,
+        "nsfs-librgw" | "write2-rados" | "gateways" | "ganesha" => 300,
         "rados-stop" | "rados-chown" => 120,
         _ => 180,
     })
@@ -287,6 +291,7 @@ fn main() {
                     &["rgw", "ceph_test_librgw_file_write2", "ceph_test_librgw_file_nfsns"][..],
                 "gateways" => &["rgw", "ceph_test_rgw_fsio_gateways"][..],
                 "live-gateways" => &["rgw", "ceph_test_rgw_fsio_live_gateways"][..],
+                "ganesha" => &["rgw"][..],
                 _ => &[][..],
             });
         }
@@ -491,6 +496,18 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         sh("live-gateways", "the same, relaxed and coalescing", format!(
                             "{keys} FSIO_LIVE2_MODE=relaxed FSIO_LIVE2_LOG={}/live-gateways-relaxed \
                              bin/ceph_test_rgw_fsio_live_gateways", run_dir.display())),
+                    ]
+                }
+                /* two ganesha gateways and the kernel client:  each pass
+                 * starts and stops its own ganesha */
+                "ganesha" => {
+                    let pass = |mode: &str, what: &str| sh("ganesha", what, format!(
+                        "../src/script/rgw/ganesha-gateways.sh {mode} {}/ganesha-{mode}",
+                        run_dir.display()));
+                    vec![
+                        pass("reliable", "two ganesha gateways, reliable"),
+                        pass("relaxed", "the same, relaxed"),
+                        pass("conflict", "a relaxed export beside a reliable one"),
                     ]
                 }
                 "bench" => {
@@ -874,7 +891,7 @@ fn pool_names(pool: Pool, step: &str) -> Option<&'static str> {
         "cls" => Some(r"^zone\.4125\.1[_~]"),
         "cluster-tier" => Some(r"^fsiom\."),
         "librgw-rados" | "harness" | "bench" | "write2-rados" | "gateways" | "live"
-            | "live-gateways" => Some("."),
+            | "live-gateways" | "ganesha" => Some("."),
         _ => None,
     }
 }
@@ -1068,7 +1085,8 @@ fn parse_args() -> Opts {
             "driver" => steps.extend(["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
                                       "gateways"]),
             "core" => steps.extend(["cls", "cluster-tier", "model"]),
-            "full" => steps.extend(STEPS),
+            /* ganesha needs a ganesha installed:  named, never implied */
+            "full" => steps.extend(STEPS.iter().filter(|s| **s != "ganesha")),
             "-h" | "--help" => {
                 println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] STEP|PRESET...\n\
                           steps:  {}\npresets:  driver core full", STEPS.join(" "));
