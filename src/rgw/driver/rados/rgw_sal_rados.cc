@@ -58,6 +58,7 @@
 #include "rgw_rest_metadata.h"
 #include "rgw_rest_dedup.h"
 #include "rgw_rest_ratelimit.h"
+#include "rgw_rest_driver_hint.h"
 #include "rgw_rest_realm.h"
 #include "rgw_rest_user.h"
 #include "rgw_sal.h"
@@ -2902,6 +2903,11 @@ void RadosStore::register_admin_apis(RGWRESTMgr* mgr)
   mgr->register_resource("realm", new RGWRESTMgr_Realm);
   mgr->register_resource("ratelimit", new RGWRESTMgr_Ratelimit);
   mgr->register_resource("dedup", new RGWRESTMgr_Dedup);
+  /* /admin/driver/hint, as the filesystem drivers register it:  under
+   * rgw_driver_debug_apis and the driver-hint cap */
+  auto* driver_mgr = new RGWRESTMgr;
+  driver_mgr->register_resource("hint", new RGWRESTMgr_Driver_Hint);
+  mgr->register_resource("driver", driver_mgr);
 }
 
 std::unique_ptr<LuaManager> RadosStore::get_lua_manager(const std::string& luarocks_path)
