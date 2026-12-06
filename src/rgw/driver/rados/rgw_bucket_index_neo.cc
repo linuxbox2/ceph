@@ -14,6 +14,7 @@
 
 #include <fmt/ostream.h>
 
+#include "common/async/blocked_completion.h"
 #include "common/dout_fmt.h"
 #include "common/error_code.h"
 #include "neorados/cls/rgw.h"
@@ -232,17 +233,38 @@ int Update::prepare(const DoutPrefixProvider* dpp, RGWModifyOp op_type,
     append_rand_alpha(dpp->get_cct(), optag, optag, 32);
   }
   const cls_rgw_obj_key key(obj.key.get_index_key_name(), obj.key.instance);
-  auto run = [this, dpp, key]() -> asio::awaitable<int> {
-    Shard s;
-    co_return co_await guarded(
-      dpp, store, bucket_info, obj, s, [&](neorados::WriteOp& o) {
-	o.exec(nrgw::bucket_prepare(op, optag, key, obj.key.get_loc()));
-      });
+  auto make_op = [&](neorados::WriteOp& o) {
+    o.exec(nrgw::bucket_prepare(op, optag, key, obj.key.get_loc()));
   };
-  int r = 0;
-  if (int e = rgw::run_coro(dpp, store->get_neorados().get_executor(), run(),
-			    r, "index prepare", y); e < 0) {
-    r = e;
+  /* the first attempt as one call on the caller's wait:  the coroutine,
+   * with its hop to the RADOS executor and back, only for what it is
+   * for, a missing shard re-resolved or a reshard waited out */
+  Shard s;
+  int r = resolve(dpp, store, bucket_info, obj, &s);
+  if (r == 0) {
+    neorados::WriteOp o;
+    o.assert_exists();			// the shard must exist
+    o.exec(nrgw::guard_bucket_resharding(-ERR_BUSY_RESHARDING));
+    make_op(o);
+    sys::error_code ec;
+    auto& rados = store->get_neorados();
+    if (y) {
+      rados.execute(s.oid, s.ioc, std::move(o), y.get_yield_context()[ec]);
+    } else {
+      maybe_warn_about_blocking(dpp);
+      rados.execute(s.oid, s.ioc, std::move(o), ceph::async::use_blocked[ec]);
+    }
+    r = ceph::from_error_code(ec);
+  }
+  if (r == -ENOENT || r == -ERR_BUSY_RESHARDING) {
+    auto run = [this, dpp, &make_op]() -> asio::awaitable<int> {
+      Shard s;
+      co_return co_await guarded(dpp, store, bucket_info, obj, s, make_op);
+    };
+    if (int e = rgw::run_coro(dpp, store->get_neorados().get_executor(),
+			      run(), r, "index prepare", y); e < 0) {
+      r = e;
+    }
   }
   if (r < 0) {
     ldpp_dout_fmt(dpp, 1, "{}: the index prepare of {}:  {}", __func__,
