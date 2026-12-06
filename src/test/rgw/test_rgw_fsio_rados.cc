@@ -34,6 +34,7 @@
 #include "gtest/gtest.h"
 #include "include/neorados/RADOS.hpp"
 #include "neorados/cls/rgw_fsio.h"
+#include "neorados/cls/version.h"
 #include "rgw/driver/rados/rgw_fsio_hints.h"
 #include "rgw/driver/rados/rgw_fsio_object.h"
 #include "rgw/driver/rados/rgw_fsio_watch.h"
@@ -3404,7 +3405,9 @@ TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
  * of the head each way, the CLS method (cls) against the ID-tag guard and
  * setxattrs set_attrs() sends (plain), that through librados
  * (plain_rados), and the two from one coroutine, each awaited
- * (cls_coro, plain_coro);  an index prepare by each client (prepare_neo,
+ * (cls_coro, plain_coro);  cls_version's inc as the CLS method's floor
+ * (cls_floor) and the CLS method on a head with 40 more xattrs
+ * (cls_many);  an index prepare by each client (prepare_neo,
  * prepare_rados) and one invalidation
  * (notify);  and a small PUT and DELETE with FSIO on and off.  [ bench ] s3-attrs lines;  disabled */
 TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
@@ -3497,6 +3500,42 @@ TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
     op.set_mtime(in.mtime);
     op.exec(neorados::cls::rgw_fsio::s3_setattrs(in));
     return exec(std::move(op));
+  }));
+  /* the CLS method's floor:  cls_version's inc, a write method that reads
+   * and sets one xattr, on the same head */
+  report("cls_floor", time_each([&] (int) {
+    neorados::WriteOp op;
+    op.exec(neorados::cls::version::inc());
+    return exec(std::move(op));
+  }));
+  /* the CLS method on a head with 40 more xattrs, 64 bytes each:  what
+   * its load of every xattr costs */
+  ASSERT_EQ(0, put("bench-many", "x"));
+  const auto many = head_of("bench-many");
+  {
+    neorados::WriteOp op;
+    for (int k = 0; k < 40; ++k) {
+      op.setxattr(fmt::format("user.rgw.x-amz-meta-bench{}", k),
+		  bl_of(std::string(64, 'm')));
+    }
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{many.oid}, ioc_of(many.pool), std::move(op),
+		  ceph::async::use_blocked[ec]);
+    ASSERT_FALSE(ec);
+  }
+  report("cls_many", time_each([&] (int i) {
+    cls_rgw_fsio_s3_setattrs_op in;
+    in.set[RGW_ATTR_TAGS] = tags(std::to_string(i));
+    in.id_tag = fmt::format("bench-many-{}", i);
+    in.id_tag.push_back('\0');
+    in.mtime = ceph::real_clock::now();
+    neorados::WriteOp op;
+    op.set_mtime(in.mtime);
+    op.exec(neorados::cls::rgw_fsio::s3_setattrs(in));
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{many.oid}, ioc_of(many.pool), std::move(op),
+		  ceph::async::use_blocked[ec]);
+    return ceph::from_error_code(ec);
   }));
   auto tag = head_attr("bench-file", RGW_ATTR_ID_TAG).value_or(ceph::buffer::list{});
   report("plain", time_each([&] (int i) {
