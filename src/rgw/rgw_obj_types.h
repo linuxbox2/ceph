@@ -625,3 +625,30 @@ struct rgw_obj {
   }
 };
 WRITE_CLASS_ENCODER(rgw_obj)
+
+/* RGW_ATTR_OLH_INFO:  the version an OLH names.  Here, not in
+ * rgw_rados.h, so cls_rgw can decode it (FSIO_RADOS_DESIGN.md §3.9);  its
+ * encoding is inline, linking no RGW symbol into the OSD's class */
+struct RGWOLHInfo {
+  rgw_obj target;
+  bool removed;
+
+  RGWOLHInfo() : removed(false) {}
+
+  void encode(bufferlist& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(target, bl);
+    encode(removed, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(bufferlist::const_iterator& bl) {
+     DECODE_START(1, bl);
+     decode(target, bl);
+     decode(removed, bl);
+     DECODE_FINISH(bl);
+  }
+  static std::list<RGWOLHInfo> generate_test_instances();
+  void dump(Formatter *f) const;
+};
+WRITE_CLASS_ENCODER(RGWOLHInfo)

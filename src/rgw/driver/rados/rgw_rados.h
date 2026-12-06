@@ -76,30 +76,6 @@ struct get_obj_data;
 #define PUT_OBJ_EXCL        0x02
 #define PUT_OBJ_CREATE_EXCL (PUT_OBJ_CREATE | PUT_OBJ_EXCL)
 
-struct RGWOLHInfo {
-  rgw_obj target;
-  bool removed;
-
-  RGWOLHInfo() : removed(false) {}
-
-  void encode(bufferlist& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(target, bl);
-    encode(removed, bl);
-    ENCODE_FINISH(bl);
-  }
-
-  void decode(bufferlist::const_iterator& bl) {
-     DECODE_START(1, bl);
-     decode(target, bl);
-     decode(removed, bl);
-     DECODE_FINISH(bl);
-  }
-  static std::list<RGWOLHInfo> generate_test_instances();
-  void dump(Formatter *f) const;
-};
-WRITE_CLASS_ENCODER(RGWOLHInfo)
-
 struct RGWOLHPendingInfo {
   ceph::real_time time;
 
