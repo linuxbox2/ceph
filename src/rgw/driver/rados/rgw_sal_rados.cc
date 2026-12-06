@@ -4881,6 +4881,7 @@ int RadosMultipartUpload::complete(const DoutPrefixProvider *dpp,
   obj_op.meta.olh_epoch = olh_epoch;
   obj_op.meta.if_match = if_match;
   obj_op.meta.if_nomatch = if_nomatch;
+  obj_op.meta.content_guard = true;	// §3.9, E6:  a client's completion
 
   const req_context rctx{dpp, y, nullptr};
   ret = obj_op.write_meta(ofs, accounted_size, attrs, rctx, get_trace());

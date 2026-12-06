@@ -3708,6 +3708,19 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
   bool set_attr_id_tag = guard && (target->obj.key.instance.empty() || meta.guard_instance) && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
+  /* FSIO_RADOS_DESIGN.md §3.9 (E6):  in an FSIO bucket every attribute
+   * change moves the ID tag, and done_cancel below takes a failed guard
+   * for a lost race and answers 200, discarding the write;  a client's
+   * content write to an unversioned or null head guards on the tail tag it
+   * read instead, which only another content write moves (an absent one
+   * compares as empty, as the OSD compares it) */
+  if (set_attr_id_tag && meta.content_guard &&
+      (target->obj.key.instance.empty() || target->obj.key.instance == "null") &&
+      store->fsio_enabled(rctx.dpp, target->get_bucket_info(), rctx.y)) {
+    op.cmpxattr(RGW_ATTR_TAIL_TAG, LIBRADOS_CMPXATTR_OP_EQ,
+                target->state->tail_tag);
+    set_attr_id_tag = false;
+  }
   target->fsio_write_keeps_tail = meta.keep_tail;
   target->fsio_publish = meta.fsio_publish;
   if (meta.fsio_instance) {
@@ -5729,7 +5742,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     attrs.erase(RGW_ATTR_CRYPT_PREFETCH_ALIGN);
     return copy_obj_data(dest_obj_ctx, owner, dest_bucket_info, dest_placement, read_op, obj_size - 1, dest_obj,
                          mtime, real_time(), attrs, olh_epoch, delete_at, petag, dp_factory, dpp, y,
-                         astate->accounted_size);
+                         astate->accounted_size, true, nullptr, false,
+                         dest_obj != src_obj /* §3.9, E6:  not onto itself */);
   }
 
   /* This has been in for 2 years, so we can safely assume amanifest is not NULL */
@@ -5839,6 +5853,7 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   write_op.meta.delete_at = delete_at;
   write_op.meta.modify_tail = !copy_itself;
   write_op.meta.keep_tail = copy_itself;
+  write_op.meta.content_guard = !copy_itself;	// §3.9, E6
 
   ret = write_op.write_meta(obj_size, astate->accounted_size, attrs, rctx, trace);
   if (ret < 0) {
@@ -5909,7 +5924,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                uint64_t src_accounted_size,
                bool log_op,
                bool *pcanceled,
-               bool guard_instance)
+               bool guard_instance,
+               bool content_guard)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5921,6 +5937,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                                &dest_placement, owner,
                                obj_ctx, dest_obj, olh_epoch, tag, dpp, y, no_trace);
   aoproc.set_guard_instance(guard_instance);
+  aoproc.set_content_guard(content_guard);
 
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;

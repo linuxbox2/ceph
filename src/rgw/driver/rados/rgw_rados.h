@@ -1008,6 +1008,13 @@ public:
         /* an in-place rewrite of the existing head (transition, rewrite,
          * restore):  guard on its ID tag for an instance too */
         bool guard_instance = false;
+        /* FSIO_RADOS_DESIGN.md §3.9 (E6):  a client's new content (PUT,
+         * POST, append, multipart complete, a copy to another key);  in
+         * an FSIO bucket its guard on an unversioned or null head is the
+         * tail tag it read, which only a content write moves, rather than
+         * the ID tag every attribute change moves.  The rewriters leave it
+         * unset and keep the ID tag */
+        bool content_guard = false;
 
         MetaParams() : mtime(NULL), rmattrs(NULL), data(NULL), manifest(NULL), ptag(NULL),
                  remove_objs(NULL), category(RGWObjCategory::Main), flags(0),
@@ -1454,7 +1461,8 @@ public:
                uint64_t src_accounted_size = 0,
                bool log_op = true,
                bool *pcanceled = nullptr,
-               bool guard_instance = false);
+               bool guard_instance = false,
+               bool content_guard = false);
 
   int transition_obj(RGWObjectCtx& obj_ctx,
                      RGWBucketInfo& bucket_info,

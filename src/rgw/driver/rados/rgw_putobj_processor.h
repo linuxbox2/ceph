@@ -173,6 +173,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   const std::string unique_tag;
   bufferlist first_chunk; // written with the head in complete()
   bool guard_instance = false;
+  bool content_guard = false;
 
   int process_first_chunk(bufferlist&& data, rgw::sal::DataProcessor **processor) override;
  public:
@@ -193,6 +194,9 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   // rewrite (transition, rewrite, restore) must not revert a change made
   // after it read the head
   void set_guard_instance(bool g) { guard_instance = g; }
+  /* FSIO design 3.9 (E6):  a client's new content, guarded on the tail tag
+   * in an FSIO bucket;  unset for the rewriters */
+  void set_content_guard(bool g) { content_guard = g; }
 
   // prepare a trivial manifest
   int prepare(optional_yield y) override;

@@ -418,6 +418,7 @@ int AtomicObjectProcessor::complete(
   obj_op.meta.zones_trace = zones_trace;
   obj_op.meta.modify_tail = true;
   obj_op.meta.guard_instance = guard_instance;
+  obj_op.meta.content_guard = content_guard;
 
   r = read_cloudtier_info_from_attrs(attrs, obj_op.meta.category, obj_op.meta.olh_epoch, manifest);
 
@@ -832,6 +833,7 @@ int AppendObjectProcessor::complete(
     });
     attrs[RGW_ATTR_ETAG] = std::move(etag_bl);
   }
+  obj_op.meta.content_guard = true;	// §3.9, E6:  a client's append
   r = obj_op.write_meta(actual_size + cur_size,
 			accounted_size + *cur_accounted_size,
 			attrs, rctx, writer.get_trace(),

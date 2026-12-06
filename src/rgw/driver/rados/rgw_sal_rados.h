@@ -1199,7 +1199,12 @@ public:
 				  ptail_placement_rule, owner, obj_ctx,
 				  obj, olh_epoch, unique_tag,
 				  dpp, y, trace)
-  {}
+  {
+    /* the SAL's atomic writer is a client's PUT, POST or upload:  its new
+     * content guarded on the tail tag in an FSIO bucket (FSIO design 3.9,
+     * E6);  RGW's rewriters build their own processor */
+    processor.set_content_guard(true);
+  }
   ~RadosAtomicWriter() = default;
 
   // prepare to start processing object data

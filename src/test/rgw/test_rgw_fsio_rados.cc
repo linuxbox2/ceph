@@ -3610,6 +3610,87 @@ TEST_F(FSIORadosGuardSets, WriteBackWritesOnlyWhatChanged)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
+/* §3.9 (E6):  a client's PUT in an FSIO bucket guards on the content it
+ * read, the tail tag.  The PUT completes through an object whose state the
+ * op loaded first, as an op reads before it writes;  between, the head
+ * changes.  An attribute change moves the ID tag and not the tail tag:  the
+ * PUT lands, where the ID-tag guard cancelled it and done_cancel answered
+ * success with the content discarded.  Another content write moves the
+ * tail tag:  the PUT is the lost race it always was */
+class FSIORadosContentGuard : public FSIORadosS3Attrs {
+protected:
+  /* put(), through a given object */
+  int put_into(rgw::sal::Object* obj, const std::string& data) {
+    auto writer = env->driver->get_atomic_writer(
+      env->dpp.get(), null_yield, obj, owner, nullptr, 0,
+      gen_rand_alphanumeric(g_ceph_context, 16));
+    if (int r = writer->prepare(null_yield); r < 0) {
+      return r;
+    }
+    ceph::buffer::list bl;
+    bl.append(data);
+    if (int r = writer->process(std::move(bl), 0); r < 0) {
+      return r;
+    }
+    if (int r = writer->process({}, data.size()); r < 0) {
+      return r;
+    }
+    ceph::real_time mtime;
+    rgw::sal::Attrs attrs;
+    req_context rctx{env->dpp.get(), null_yield, nullptr};
+    return writer->complete(data.size(), "", &mtime, ceph::real_time(),
+			    attrs, std::nullopt, ceph::real_time(), nullptr,
+			    nullptr, nullptr, nullptr, nullptr, rctx, 0);
+  }
+};
+
+TEST_F(FSIORadosContentGuard, AnS3AttributeChangeDoesNotCancelAPut)
+{
+  ASSERT_EQ(0, put("obj", "old"));
+  auto obj = bucket->get_object(rgw_obj_key("obj"));
+  ASSERT_EQ(0, obj->load_obj_state(env->dpp.get(), null_yield));
+  const auto id0 = head_attr("obj", RGW_ATTR_ID_TAG);
+  set_tags("obj", "between");			// another request's
+  ASSERT_NE(id0, head_attr("obj", RGW_ATTR_ID_TAG));
+  ASSERT_EQ(0, put_into(obj.get(), "new"));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("new", now) << "the PUT was cancelled by an attribute change";
+}
+
+TEST_F(FSIORadosContentGuard, AnNfsAttributeChangeDoesNotCancelAPut)
+{
+  ASSERT_EQ(0, put("obj", "old"));
+  auto obj = bucket->get_object(rgw_obj_key("obj"));
+  ASSERT_EQ(0, obj->load_obj_state(env->dpp.get(), null_yield));
+  const auto id0 = head_attr("obj", RGW_ATTR_ID_TAG);
+  {
+    auto w = open("obj", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, w->fsetattr(env->dpp.get(), "user.rgw.x-amz-meta-nfs",
+			     bl_of("x"), 0));
+    ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  }
+  ASSERT_NE(id0, head_attr("obj", RGW_ATTR_ID_TAG));
+  ASSERT_EQ(0, put_into(obj.get(), "new"));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("new", now) << "the PUT was cancelled by an NFS change";
+}
+
+TEST_F(FSIORadosContentGuard, AnotherPutStillWins)
+{
+  ASSERT_EQ(0, put("obj", "old"));
+  auto obj = bucket->get_object(rgw_obj_key("obj"));
+  ASSERT_EQ(0, obj->load_obj_state(env->dpp.get(), null_yield));
+  ASSERT_EQ(0, put("obj", "other"));		// moves the tail tag
+  /* done_cancel's lost race:  success, this PUT's content not written */
+  ASSERT_EQ(0, put_into(obj.get(), "new"));
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ("other", now) << "the PUT that lost overwrote the one that won";
+}
+
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
  * set is not compared there */
 TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
