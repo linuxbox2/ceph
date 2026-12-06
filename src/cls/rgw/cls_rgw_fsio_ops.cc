@@ -7,6 +7,9 @@
  * removes those that went, applies the effects, and encodes its reply.
  * A method never reads back what it wrote (Z32). */
 
+#include <type_traits>
+#include <utility>
+
 #include <fmt/format.h>
 
 #include "objclass/objclass.h"
@@ -44,15 +47,20 @@ struct loaded {
   std::map<std::string, ceph::buffer::list> fsio;
   std::map<std::string, ceph::buffer::list> all;    // every xattr read
   cls_rgw_fsio::head_attrs attrs;		// the head's, as read
+  ceph::real_time mtime;			// the object's, as read
+  uint64_t size = 0;
 };
 
 /* one stat and one getxattrs;  an absent object loads as not existing */
 int read_attrs(cls_method_context_t hctx, bool& exists,
-	       std::map<std::string, ceph::buffer::list>& attrs)
+	       std::map<std::string, ceph::buffer::list>& attrs,
+	       ceph::real_time* mtime_out = nullptr,
+	       uint64_t* size_out = nullptr)
 {
   uint64_t size;
   ceph::real_time mtime;
-  int r = cls_cxx_stat2(hctx, &size, &mtime);
+  int r = cls_cxx_stat2(hctx, size_out ? size_out : &size,
+			mtime_out ? mtime_out : &mtime);
   if (r == -ENOENT) {
     exists = false;
     return 0;
@@ -67,7 +75,7 @@ int read_attrs(cls_method_context_t hctx, bool& exists,
 int load_head(cls_method_context_t hctx, cls_rgw_fsio_head& h, loaded& l)
 {
   auto& attrs = l.all;
-  int r = read_attrs(hctx, h.exists, attrs);
+  int r = read_attrs(hctx, h.exists, attrs, &l.mtime, &l.size);
   if (r < 0 || !h.exists) {
     return r;
   }
@@ -384,7 +392,9 @@ int decode_op(ceph::buffer::list* in, T& op, const char* fn)
   return 0;
 }
 
-/* a head method's frame:  load, the transition, store, apply */
+/* a head method's frame:  load, the transition, store, apply;  a
+ * transition that takes the loaded state as a third argument gets it
+ * (the object's size and mtime from load_head()'s stat) */
 template <typename F>
 int on_head(cls_method_context_t hctx, const std::string& marker, F&& f,
 	    bool may_create = false)
@@ -401,7 +411,13 @@ int on_head(cls_method_context_t hctx, const std::string& marker, F&& f,
     return r;
   }
   cls_rgw_fsio_effects fx;
-  if ((r = f(h, fx)) < 0) {
+  if constexpr (std::is_invocable_v<F&, cls_rgw_fsio_head&,
+				    cls_rgw_fsio_effects&, const loaded&>) {
+    r = f(h, fx, std::as_const(l));
+  } else {
+    r = f(h, fx);
+  }
+  if (r < 0) {
     return r;
   }
   if (fx.remove_head) {
@@ -454,17 +470,14 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   cls_rgw_fsio_join_ret ret;
-  int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
+  int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto& l) {
     fsio::join_in jin{op.caller, op.seq, op.writer, op.nonce, op.counter_seed,
 		      op.expired, op.instance, op.identity};
     jin.create = static_cast<fsio::create_mode>(op.create);
     jin.absent = op.absent;
     jin.creation = op.creation;
     jin.now = op.now;
-    uint64_t size = 0;
-    if (h.exists && cls_cxx_stat(hctx, &size, nullptr) == 0) {
-      jin.head_data = size > 0;
-    }
+    jin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::join_out jout;
     int r = fsio::join(h, jin, jout, fx);
     ret.bound = jout.bound;
@@ -496,13 +509,10 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   cls_rgw_fsio_construct_ret ret;
-  int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
+  int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto& l) {
     fsio::construct_in cin{op.caller, op.seq, op.cs, op.expired};
     cin.privileged = op.privileged;
-    uint64_t size = 0;
-    if (h.exists && cls_cxx_stat(hctx, &size, nullptr) == 0) {
-      cin.head_data = size > 0;
-    }
+    cin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::construct_out cout;
     int r = fsio::construct(h, cin, cout, fx);
     ret.bound = cout.bound;
@@ -541,10 +551,7 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   if (r < 0) {
     return r;
   }
-  ceph::real_time cur;
-  if (h.exists && (r = cls_cxx_stat2(hctx, nullptr, &cur)) < 0) {
-    return r;
-  }
+  const ceph::real_time cur = l.mtime;	// load_head()'s stat
   fsio::setattrs_in sin;
   sin.expected_id_tag = op.expected_id_tag;
   sin.id_tag = op.id_tag;
@@ -605,10 +612,7 @@ int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   if (r < 0) {
     return r;
   }
-  ceph::real_time cur;
-  if (h.exists && (r = cls_cxx_stat2(hctx, nullptr, &cur)) < 0) {
-    return r;
-  }
+  const ceph::real_time cur = l.mtime;	// load_head()'s stat
   fsio::s3_setattrs_in sin;
   sin.expected = std::move(op.expected);
   sin.set = std::move(op.set);
@@ -1434,10 +1438,7 @@ int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
     }
   }
   if (fsio_view) {
-    uint64_t size;
-    if (int r = cls_cxx_stat2(hctx, &size, &ret.head_mtime); r < 0) {
-      return r;
-    }
+    ret.head_mtime = l.mtime;		// load_head()'s stat
     ret.id_tag = h.id_tag;
     ret.tail_tag = h.tail_tag;
     /* as the view's attributes would leave them */
