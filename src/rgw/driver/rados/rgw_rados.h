@@ -854,9 +854,9 @@ public:
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
-    /* the head's replacement in a head write:  FSIO's in an FSIO-enabled
-     * bucket, else remove_rgw_head_obj();  a DELETE names the ID tag it
-     * read (Z7) */
+    /* the head's replacement in a head write:  FSIO's for a head in the
+     * bucket's own namespace of an FSIO-enabled bucket, else
+     * remove_rgw_head_obj();  a DELETE names the ID tag it read (Z7) */
     void replace_head(const DoutPrefixProvider *dpp, librados::ObjectWriteOperation& op,
                       optional_yield y, head_op kind = head_op::SUPERSEDE,
                       const std::string* delete_id_tag = nullptr);

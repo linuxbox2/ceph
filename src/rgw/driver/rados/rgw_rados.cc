@@ -7678,6 +7678,13 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
                                     optional_yield y, head_op kind,
                                     const std::string* delete_id_tag)
 {
+  /* FSIO's heads are in the bucket's own namespace:  an object in another
+   * (a multipart upload's meta object, its parts) is never one, and is
+   * replaced as RGW replaces it, absent or not */
+  if (!obj.key.ns.empty() && !fsio_publish) {
+    store->remove_rgw_head_obj(op);
+    return;
+  }
   if (!store->fsio_enabled(dpp, bucket_info, y)) {
     if (fsio_publish) {
       /* §3.5:  a publish is FSIO's alone;  failed by the class, which

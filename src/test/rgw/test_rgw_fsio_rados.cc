@@ -2244,6 +2244,29 @@ TEST_F(FSIORadosGCVersioned, RejoinFollowsANewVersion)
 
 /* §3, Z22:  a leave applied but its reply lost leaves nothing of the
  * handle's on the head, so its presence hint goes */
+/* FSIO replaces a head in the bucket's own namespace only:  a multipart
+ * upload's meta object, in its namespace and absent until its
+ * initiation, is created as RGW creates it, so the upload is found */
+TEST_F(FSIORados, MultipartUploadIsFoundAfterItsInitiation)
+{
+  ASSERT_TRUE(bucket->have_fsio());
+  /* as RGWInitMultipart:  an empty upload id, which init() draws */
+  auto up = bucket->get_multipart_upload("mpu", std::string{});
+  rgw::sal::Attrs attrs;
+  rgw_placement_rule rule = bucket->get_placement_rule();
+  ACLOwner o = owner;
+  ASSERT_EQ(0, up->init(env->dpp.get(), null_yield, o, rule, attrs));
+  auto found = bucket->get_multipart_upload("mpu", up->get_upload_id());
+  rgw_placement_rule* got = nullptr;
+  EXPECT_EQ(0, found->get_info(env->dpp.get(), null_yield, &got))
+    << "the upload's meta object was not written";
+  int next = 0;
+  bool truncated = false;
+  EXPECT_EQ(0, found->list_parts(env->dpp.get(), g_ceph_context, 1000, 0,
+				 &next, &truncated, null_yield));
+  EXPECT_EQ(0, found->abort(env->dpp.get(), g_ceph_context, null_yield));
+}
+
 TEST_F(FSIORados, ReaderCloseHeardTwiceDropsItsHint)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
