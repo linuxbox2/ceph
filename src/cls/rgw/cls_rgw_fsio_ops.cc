@@ -692,6 +692,12 @@ int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
     encode(ret, *out);
     return -ENOENT;
   }
+  /* the guard set's mtime (§3.9):  a write computed from the head as of
+   * a given mtime, nothing done when it has moved;  after the checks and
+   * the guarded values, as a conflict on any of them is */
+  if (op.expected_mtime && *op.expected_mtime != cur) {
+    return -ECANCELED;
+  }
   /* step 3:  a logged write's mtime strictly increases;  the gateway
    * resends at the current + 1 ns */
   if (op.log_op && op.mtime <= cur) {

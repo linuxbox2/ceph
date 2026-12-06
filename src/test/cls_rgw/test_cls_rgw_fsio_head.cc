@@ -1450,6 +1450,46 @@ TEST_F(FsioHead, S3SetattrsReadsByNameWithoutAHeader)
   EXPECT_EQ(cls_rgw_fsio_view_token::kind::published, hret.token->k);
 }
 
+/* fsio_s3_setattrs's guarded mtime (§3.9):  GET's replication status
+ * writes COMPLETED only if the head is as is_sync_completed() saw it;  a
+ * moved mtime fails -ECANCELED, nothing written;  unlogged, the write
+ * moves no mtime of its own */
+TEST_F(FsioHead, S3SetattrsGuardsTheMtime)
+{
+  std::string key;
+  const auto head = make_head(key);
+  auto send = [&](const cls_rgw_fsio_s3_setattrs_op& in) {
+    buffer::list inbl, out;
+    encode(in, inbl);
+    int rval = 0;
+    ObjectWriteOperation op;
+    auto ts = ceph::real_clock::to_timespec(ceph::real_time{});
+    op.mtime2(&ts);
+    op.exec(cls::rgw::method::fsio_s3_setattrs, inbl, &out, &rval);
+    return ioctx.operate(head, &op, OPERATION_RETURNVEC);
+  };
+  uint64_t size = 0;
+  struct timespec cur;
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  const auto seen = ceph::real_clock::from_timespec(cur);
+  cls_rgw_fsio_s3_setattrs_op in;
+  in.set["user.rgw.amz-replication-status"].append("COMPLETED");
+  in.id_tag = "t1";
+  in.log_op = false;
+  in.expected_mtime = seen - std::chrono::seconds(1);	// moved since
+  EXPECT_EQ(-ECANCELED, send(in));
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.amz-replication-status"));
+  std::string v;
+  ASSERT_LE(0, getxattr(head, "user.rgw.idtag", &v));
+  EXPECT_EQ("t0", v) << "a canceled write moved the ID tag";
+  in.expected_mtime = seen;
+  ASSERT_EQ(0, send(in));
+  ASSERT_LE(0, getxattr(head, "user.rgw.amz-replication-status", &v));
+  EXPECT_EQ("COMPLETED", v);
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  EXPECT_EQ(seen, ceph::real_clock::from_timespec(cur));
+}
+
 /* fsio_stat (§4.7 rule 15, D6 rule 11, Z3, 2026-12-04):  after an S3
  * DELETE a live session survives, the name's view is the session, with
  * the deleted object's attributes, which the DELETE took off the head */

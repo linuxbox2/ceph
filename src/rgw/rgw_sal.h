@@ -1204,6 +1204,27 @@ class Bucket {
  * and the old version of the object is still accessible.  If an unversioned object
  * is written to, it is replaced, and the old data is not accessible.
  */
+/** An attribute write's guard set (FSIO_RADOS_DESIGN.md §3.9):  the values
+ *  the write was computed from, as its op read them, an absent one empty;
+ *  and the object's mtime, when the write depends on it.  A conflict
+ *  returns -ECANCELED;  a driver that has no such comparison ignores it */
+struct AttrGuard {
+  Attrs values;
+  std::optional<ceph::real_time> mtime;
+
+  /** the names' values as `read` has them */
+  static AttrGuard of(const Attrs& read,
+		      std::initializer_list<std::string_view> names) {
+    AttrGuard g;
+    for (auto n : names) {
+      auto i = read.find(std::string(n));
+      g.values[std::string(n)] =
+	i == read.end() ? ceph::buffer::list{} : i->second;
+    }
+    return g;
+  }
+};
+
 /** An rgw_file attribute change (FSIO_RADOS_DESIGN.md §3.9, §7), field by
  *  field:  each optional set when given;  `xattrs` by RGW attribute name,
  *  each value the client's exact bytes, the driver storing its own form
@@ -1628,21 +1649,19 @@ class Object {
                                  uint32_t flags = rgw::sal::FLAG_LOG_OP) = 0;
     /** Delete attributes for this object */
     virtual int delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y) = 0;
-    /** The same three, guarded on `guard`:  the values the write was
-     * computed from, as the op read them, an absent one empty.  A conflict
-     * returns -ECANCELED.  FSIO on RADOS compares them on a file head in
-     * an FSIO bucket (FSIO_RADOS_DESIGN.md §3.9);  a driver that has no
-     * such comparison ignores the guard */
+    /** The same three, guarded on `guard` (AttrGuard).  FSIO on RADOS
+     * compares it on a file head in an FSIO bucket (FSIO_RADOS_DESIGN.md
+     * §3.9);  a driver that has no such comparison ignores it */
     virtual int set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags,
-                              const Attrs* guard) {
+                              const AttrGuard* guard) {
       return set_obj_attrs(dpp, setattrs, delattrs, y, flags);
     }
     virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val, optional_yield y, const DoutPrefixProvider* dpp,
-                                 uint32_t flags, const Attrs* guard) {
+                                 uint32_t flags, const AttrGuard* guard) {
       return modify_obj_attrs(attr_name, attr_val, y, dpp, flags);
     }
     virtual int delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y,
-                                 const Attrs* guard) {
+                                 const AttrGuard* guard) {
       return delete_obj_attrs(dpp, attr_name, y);
     }
     /** Check to see if this object has expired */

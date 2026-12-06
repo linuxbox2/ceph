@@ -358,6 +358,10 @@ struct cls_rgw_fsio_s3_setattrs_op {
    * mtime and moves none */
   bool log_op = true;
   ceph::real_time mtime;
+  /* the guard set's mtime, for a write that depends on it (GET's
+   * replication status, which is_sync_completed() compared):  any other
+   * fails ECANCELED */
+  std::optional<ceph::real_time> expected_mtime;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -368,6 +372,7 @@ struct cls_rgw_fsio_s3_setattrs_op {
     encode(id_tag, bl);
     encode(log_op, bl);
     encode(mtime, bl);
+    encode(expected_mtime, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -379,6 +384,7 @@ struct cls_rgw_fsio_s3_setattrs_op {
     decode(id_tag, bl);
     decode(log_op, bl);
     decode(mtime, bl);
+    decode(expected_mtime, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

@@ -4952,6 +4952,59 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
     }
     return 0;
   }
+  /* §3.9, step 4's race tests:  {bucket, name, attr, value} arms a
+   * one-shot change of attr to value on the name's head, written by the
+   * next routed S3 attribute write on it after the op's read;  {bucket,
+   * name} alone answers whether the name's change is still armed
+   * (out["armed"]), so a test sees its own fire;  with neither,
+   * out["fired"] is how many have fired */
+  if (hint == "fsio-s3-race") {
+    auto* rados = getRados();
+    const auto a = params.find("attr");
+    const auto b = params.find("bucket");
+    const auto n = params.find("name");
+    if (b == params.end() && n == params.end() && a == params.end()) {
+      if (!out) {
+	return -EINVAL;
+      }
+      std::lock_guard l{rados->fsio_race_lock};
+      (*out)["fired"] = std::to_string(rados->fsio_races_fired);
+      return 0;
+    }
+    if (b == params.end() || n == params.end()) {
+      return -EINVAL;
+    }
+    std::unique_ptr<Bucket> bucket;
+    if (int r = load_bucket(dpp, rgw_bucket(std::string(), b->second),
+			    &bucket, null_yield); r < 0) {
+      return r;
+    }
+    if (!bucket->have_fsio()) {
+      return -ENOTSUP;
+    }
+    const auto& info = bucket->get_info();
+    rgw_raw_obj raw;
+    rados->obj_to_raw(info.placement_rule,
+		      rgw_obj(info.bucket, rgw_obj_key(n->second)), &raw);
+    if (a == params.end()) {
+      if (!out) {
+	return -EINVAL;
+      }
+      std::lock_guard l{rados->fsio_race_lock};
+      (*out)["armed"] = rados->fsio_races.count(raw.oid) ? "1" : "0";
+      return 0;
+    }
+    const auto v = params.find("value");
+    if (v == params.end()) {
+      return -EINVAL;
+    }
+    RGWRados::FsioS3Race race{a->second, {}};
+    race.value.append(v->second);
+    std::lock_guard l{rados->fsio_race_lock};
+    rados->fsio_races[raw.oid] = std::move(race);
+    rados->fsio_race_armed = true;
+    return 0;
+  }
   if (hint != "fsio-inspect") {
     return -ENOTSUP;
   }
@@ -5423,15 +5476,15 @@ int write_y(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
  * guard set and writes the change, a new ID tag and no replication trace;
  * the index entry is prepared and completed around it as set_attrs()
  * does, the entry built from the state and the change.  ECANCELED when a
- * guarded value changed, CLS_RGW_ERR_FSIO_BUSY during a rename hold or
- * still racing an mtime after rgw_fsio_join_wait, ENOENT on a
+ * guarded value or the guarded mtime changed, during a rename hold, or
+ * still racing an mtime after rgw_fsio_join_wait;  ENOENT on a
  * tracking-only head with nothing written */
 int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
 			       RGWObjectCtx* octx, RGWBucketInfo& bucket_info,
 			       const rgw_obj& src_obj,
 			       std::map<std::string, bufferlist>& attrs,
 			       std::map<std::string, bufferlist>* rmattrs,
-			       const std::map<std::string, bufferlist>* guard,
+			       const rgw::sal::AttrGuard* guard,
 			       optional_yield y, bool log_op)
 {
   const rgw_obj obj(bucket_info.bucket, rgw_obj_key(src_obj.key.name));
@@ -5450,14 +5503,24 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
   }
   cls_rgw_fsio_s3_setattrs_op in;
   if (guard) {
-    in.expected = *guard;
+    in.expected = guard->values;
+    in.expected_mtime = guard->mtime;
   }
   /* as set_attrs():  an empty value is not written, and a name both
-   * removed and set is set */
+   * removed and set is set.  §3.9:  a writer that writes back what it read
+   * (Swift POST's prepare_add_del_attrs(), restore's expiry update) writes
+   * only what it changed:  a value as the op's read found it is not sent,
+   * so FSIO's records and the unix fields, written back unchanged, are not
+   * a routed writer's */
   for (const auto& [name, bl] : attrs) {
-    if (bl.length()) {
-      in.set[name] = bl;
+    if (!bl.length()) {
+      continue;
     }
+    if (auto i = state->attrset.find(name);
+	i != state->attrset.end() && i->second.contents_equal(bl)) {
+      continue;
+    }
+    in.set[name] = bl;
   }
   if (rmattrs) {
     for (const auto& [name, bl] : *rmattrs) {
@@ -5501,6 +5564,24 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
   }
   in.id_tag = index.tag();
   in.id_tag.push_back('\0');		// as RGW writes RGW_ATTR_ID_TAG
+  /* tests:  another writer's change, after the op's read (fsio-s3-race) */
+  if (fsio_race_armed.load()) {
+    std::optional<FsioS3Race> race;
+    {
+      std::lock_guard l{fsio_race_lock};
+      if (auto i = fsio_races.find(raw.oid); i != fsio_races.end()) {
+	race = std::move(i->second);
+	fsio_races.erase(i);
+	fsio_race_armed = !fsio_races.empty();
+	++fsio_races_fired;
+      }
+    }
+    if (race) {
+      neorados::WriteOp op;
+      op.setxattr(race->attr, std::move(race->value));
+      (void)write_y(dpp, neo, oid, ioc, std::move(op), y, nullptr);
+    }
+  }
   /* step 3:  resent at the head's mtime + 1 ns, the guard set re-checked
    * by every send, no re-read */
   const auto until = ceph::mono_clock::now() +
@@ -5527,7 +5608,13 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
     /* a tracking-only head (an S3 DELETE during a session):  no log
      * record, so the deleted object is not listed again */
     index.cancel(dpp, log_op && r != -ENOENT);
-    return r == -CLS_RGW_ERR_FSIO_MTIME ? -CLS_RGW_ERR_FSIO_BUSY : r;
+    /* §3.9 (DECISIONS 2026-12-06):  a rename hold, and an mtime still
+     * racing after rgw_fsio_join_wait, are the op's conflict as a changed
+     * guarded value is:  each op maps -ECANCELED as it always has */
+    if (r == -CLS_RGW_ERR_FSIO_BUSY || r == -CLS_RGW_ERR_FSIO_MTIME) {
+      return -ECANCELED;
+    }
+    return r;
   }
   for (const auto& [name, bl] : in.set) {
     if (name != RGW_ATTR_DELETE_AT) {
@@ -5535,7 +5622,8 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
     }
     try {
       ceph::real_time ts;
-      decode(ts, bl);
+      auto it = bl.cbegin();		// a malformed value throws
+      decode(ts, it);
       rgw_obj_index_key obj_key;
       obj.key.get_index_key(&obj_key);
       obj_expirer->hint_add(dpp, ts, obj.bucket.tenant, obj.bucket.name,

@@ -71,7 +71,9 @@ edition = "2021"
 //!   s3-rados       S3's in-place attribute writers through radosgw
 //!                  (FSIO design 3.9):  vstart's radosgw restarted to
 //!                  read the fsio feature, s3-tests-rs's tagging, acl,
-//!                  copy and object_lock tests against it, then its log:
+//!                  copy and object_lock tests against it, its guard-set
+//!                  races (fsio_guard_race, through the fsio-s3-race
+//!                  driver hint, rgw_admin), then its log:
 //!                  at least one fsio_s3_setattrs, and every one on its
 //!                  request's coroutine, none blocking.  Needs
 //!                  S3TESTS_RS (the suite's directory) and S3TEST_CONF
@@ -95,7 +97,9 @@ edition = "2021"
 //!
 //! `--filter PATTERN` runs only the gtest tests matching `*PATTERN*`, with
 //! each suite's INIT and SHUTDOWN, in the steps whose tests are gtest
-//! binaries taking a filter:  cls, librgw-rados, harness.  A reproduction
+//! binaries taking a filter:  cls, librgw-rados, harness;  for s3-rados
+//! it selects the s3-tests-rs tests whose names match (a regex, with
+//! rgw_admin) in place of the subset and the races.  A reproduction
 //! of one test:  `fsio_validate.rs --filter RewriteVersionUnderAReader
 //! librgw-rados`.  The nsfs suites cannot take one (their main() rebuilds
 //! its argument string after gtest strips its own), nor can the model.
@@ -538,26 +542,48 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                 "s3-rados" => {
                     let (suite, s3conf) = o.s3tests.clone().expect("checked by parse_args");
                     let rgwlog = run_dir.join("s3-rados-radosgw.log").display().to_string();
-                    vec![
+                    let mut v = vec![
                         sh("s3-rados", "vstart's radosgw restarted, the fsio feature read", format!(
                             "pid=$(cat out/radosgw.8000.pid 2>/dev/null) && [ -n \"$pid\" ] && kill $pid; \
                              for i in $(seq 30); do kill -0 $pid 2>/dev/null || break; sleep 1; done; \
-                             bin/radosgw -c ceph.conf --log-file={rgwlog} --debug-rgw=10 --debug-ms=0 --rgw_multipart_min_part_size=32 \
+                             bin/radosgw -c ceph.conf --log-file={rgwlog} --debug-rgw=10 --debug-ms=0 --rgw_multipart_min_part_size=32 --rgw_driver_debug_apis=true \
                              --admin-socket=out/radosgw.8000.asok --pid-file=out/radosgw.8000.pid \
                              -n client.rgw.8000 '--rgw_frontends=beast port=8000' \
                              && for i in $(seq 60); do curl -s -o /dev/null http://localhost:8000 && exit 0; sleep 1; done; \
                              echo 'radosgw did not answer on port 8000'; exit 1")),
-                        Cmd { step: "s3-rados", what: "s3-tests-rs:  tagging, acl, copy, object_lock".into(),
-                              tag: pool.tag(), cwd: suite, sudo: false,
+                        /* --filter:  the suite's tests whose names match,
+                         * with rgw_admin, in place of the subset and the
+                         * races */
+                        match &o.filter {
+                            Some(f) => Cmd { step: "s3-rados", what: format!("s3-tests-rs:  {f}"),
+                                tag: pool.tag(), cwd: suite.clone(), sudo: false,
+                                argv: vec!["sh".into(), "-c".into(), format!(
+                                    "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \
+                                     --features rgw_admin -E 'test(/{f}/)' 2>&1 | tee /tmp/s3test-parallel.log")] },
+                            None => Cmd { step: "s3-rados", what: "s3-tests-rs:  tagging, acl, copy, object_lock".into(),
+                                tag: pool.tag(), cwd: suite.clone(), sudo: false,
+                                argv: vec!["sh".into(), "-c".into(), format!(
+                                    "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \
+                                     -E '{S3_ROUTED}' 2>&1 | tee /tmp/s3test-parallel.log")] },
+                        },
+                        /* FSIO design 3.9:  each routed writer's guard set,
+                         * raced through the fsio-s3-race driver hint */
+                        Cmd { step: "s3-rados", what: "s3-tests-rs:  the guard sets raced".into(),
+                              tag: pool.tag(), cwd: o.s3tests.as_ref().unwrap().0.clone(), sudo: false,
                               argv: vec!["sh".into(), "-c".into(), format!(
-                                  "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \
-                                   -E '{S3_ROUTED}' 2>&1 | tee /tmp/s3test-parallel.log")] },
+                                  "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \\
+                                   --features rgw_admin -E 'test(fsio_guard_race::)' 2>&1 \\
+                                   | tee -a /tmp/s3test-parallel.log")] },
                         sh("s3-rados", "the routed calls, each on its request's coroutine", format!(
                             "n=$(grep -ac \"fsio_s3_setattrs on .*, on the request's coroutine\" {rgwlog}); \
                              b=$(grep -ac 'fsio_s3_setattrs on .*, blocking' {rgwlog}); \
                              echo \"$n on the request's coroutine, $b blocking\"; \
                              [ \"$n\" -gt 0 ] && [ \"$b\" -eq 0 ]")),
-                    ]
+                    ];
+                    if o.filter.is_some() {
+                        v.retain(|c| c.what != "s3-tests-rs:  the guard sets raced");
+                    }
+                    v
                 }
                 "bench" => {
                     let extra = std::cell::RefCell::new(Vec::new());
@@ -1205,8 +1231,8 @@ fn parse_args() -> Opts {
     let mut ordered: Vec<&'static str> = STEPS.iter().copied().filter(|s| steps.contains(s)).collect();
     ordered.dedup();
     if filter.is_some() {
-        if let Some(s) = ordered.iter().find(|s| !["cls", "librgw-rados", "harness"].contains(s)) {
-            die(&format!("--filter applies to cls, librgw-rados and harness, not {s}"));
+        if let Some(s) = ordered.iter().find(|s| !["cls", "librgw-rados", "harness", "s3-rados"].contains(s)) {
+            die(&format!("--filter applies to cls, librgw-rados, harness and s3-rados, not {s}"));
         }
     }
     let src = PathBuf::from(capture(Path::new("."), &["git", "rev-parse", "--show-toplevel"]));

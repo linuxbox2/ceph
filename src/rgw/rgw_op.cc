@@ -38,6 +38,7 @@
 
 #include "rgw_zone.h"
 #include "rgw_op.h"
+#include "rgw_unix_fields.h"
 #include "rgw_rest.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h"
@@ -1063,7 +1064,15 @@ void handle_replication_status_header(
       bufferlist bl;
       bl.append("COMPLETED");
       setattrs[RGW_ATTR_OBJ_REPLICATION_STATUS] = bl;
-      int ret = s->object->set_obj_attrs(dpp, &setattrs, &rmattrs, y, 0);
+      /* FSIO design 3.9:  guarded on the PENDING it read and the mtime
+       * is_sync_completed() compared:  a change between moves the mtime,
+       * and COMPLETED would be recorded for a state no peer has;  a
+       * conflict skips the write, best-effort as before */
+      auto guard = rgw::sal::AttrGuard::of(attrs,
+					   {RGW_ATTR_OBJ_REPLICATION_STATUS});
+      guard.mtime = obj_mtime;
+      int ret = s->object->set_obj_attrs(dpp, &setattrs, &rmattrs, y, 0,
+					 &guard);
       s->object->set_atomic(false);
       if (ret < 0) {
         ldpp_dout(dpp, 0) << "ERROR: failed to set object replication status to COMPLETED ret=" << ret << dendl;
@@ -1556,7 +1565,12 @@ void RGWPutObjTags::execute(optional_yield y)
   }
 
   s->object->set_atomic(true);
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_TAGS, tags_bl, y, this);
+  /* FSIO design 3.9:  guarded on what the op read, the ACL its permission
+   * check used and the tags a policy may test */
+  const auto guard = rgw::sal::AttrGuard::of(s->object->get_attrs(),
+					     {RGW_ATTR_ACL, RGW_ATTR_TAGS});
+  op_ret = s->object->modify_obj_attrs(RGW_ATTR_TAGS, tags_bl, y, this,
+				       rgw::sal::FLAG_LOG_OP, &guard);
   if (op_ret == -ECANCELED){
     op_ret = -ERR_TAG_CONFLICT;
   }
@@ -1608,7 +1622,10 @@ void RGWDeleteObjTags::execute(optional_yield y)
     return;
   }
 
-  op_ret = s->object->delete_obj_attrs(this, RGW_ATTR_TAGS, y);
+  /* FSIO design 3.9:  as RGWPutObjTags */
+  const auto guard = rgw::sal::AttrGuard::of(s->object->get_attrs(),
+					     {RGW_ATTR_ACL, RGW_ATTR_TAGS});
+  op_ret = s->object->delete_obj_attrs(this, RGW_ATTR_TAGS, y, &guard);
 }
 
 int RGWGetBucketTags::verify_permission(optional_yield y)
@@ -5952,7 +5969,22 @@ void RGWPutMetadataObject::execute(optional_yield y)
     }
   }
 
-  op_ret = s->object->set_obj_attrs(this, &attrs, &rmattrs, s->yield, rgw::sal::FLAG_LOG_OP);
+  /* FSIO design 3.9, A.8 (DECISIONS 2026-12-06):  in an FSIO bucket the
+   * S3 Files POSIX metadata is not Swift POST's to remove;  the write is
+   * guarded on what the op read:  the ACL, the tags a policy may test, the
+   * expiry its is_expired() gate read and the retention and legal hold */
+  if (s->bucket->have_fsio()) {
+    namespace uf = rgw::unix_fields;
+    for (auto k : {uf::FILE_OWNER, uf::FILE_GROUP, uf::FILE_PERMISSIONS}) {
+      rmattrs.erase(std::string(k));
+    }
+  }
+  const auto guard = rgw::sal::AttrGuard::of(
+    s->object->get_attrs(),
+    {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
+     RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD});
+  op_ret = s->object->set_obj_attrs(this, &attrs, &rmattrs, s->yield,
+				    rgw::sal::FLAG_LOG_OP, &guard);
 }
 
 int RGWRestoreObj::init_processing(optional_yield y)
@@ -7175,8 +7207,12 @@ void RGWPutACLs::execute(optional_yield y)
 
   if (!rgw::sal::Object::empty(s->object.get())) {
     s->object->set_atomic(true);
+    /* FSIO design 3.9:  guarded on the ACL and tags the op read */
+    const auto guard = rgw::sal::AttrGuard::of(s->object->get_attrs(),
+					       {RGW_ATTR_ACL, RGW_ATTR_TAGS});
     //if instance is empty, we should modify the latest object
-    op_ret = s->object->modify_obj_attrs(RGW_ATTR_ACL, bl, s->yield, this);
+    op_ret = s->object->modify_obj_attrs(RGW_ATTR_ACL, bl, s->yield, this,
+					 rgw::sal::FLAG_LOG_OP, &guard);
   } else {
     map<string,bufferlist> attrs = s->bucket_attrs;
     attrs[RGW_ATTR_ACL] = bl;
@@ -10024,7 +10060,13 @@ void RGWPutObjRetention::execute(optional_yield y)
     return;
   }
 
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl, s->yield, this);
+  /* FSIO design 3.9:  guarded on the ACL, the tags and the retention the
+   * op's checks read */
+  const auto guard = rgw::sal::AttrGuard::of(
+    s->object->get_attrs(),
+    {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_OBJECT_RETENTION});
+  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_RETENTION, bl, s->yield,
+				       this, rgw::sal::FLAG_LOG_OP, &guard);
 
   return;
 }
@@ -10149,7 +10191,12 @@ void RGWPutObjLegalHold::execute(optional_yield y) {
   bufferlist bl;
   obj_legal_hold.encode(bl);
   //if instance is empty, we should modify the latest object
-  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_LEGAL_HOLD, bl, s->yield, this);
+  /* FSIO design 3.9:  guarded on the ACL and tags the op read */
+  const auto guard = rgw::sal::AttrGuard::of(s->object->get_attrs(),
+					     {RGW_ATTR_ACL, RGW_ATTR_TAGS});
+  op_ret = s->object->modify_obj_attrs(RGW_ATTR_OBJECT_LEGAL_HOLD, bl,
+				       s->yield, this, rgw::sal::FLAG_LOG_OP,
+				       &guard);
   return;
 }
 

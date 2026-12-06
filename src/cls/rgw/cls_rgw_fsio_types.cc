@@ -557,6 +557,9 @@ void cls_rgw_fsio_s3_setattrs_op::dump(ceph::Formatter *f) const
   encode_json("id_tag", id_tag, f);
   encode_json("log_op", log_op, f);
   encode_json("mtime", mtime, f);
+  if (expected_mtime) {
+    encode_json("expected_mtime", *expected_mtime, f);
+  }
 }
 
 std::list<cls_rgw_fsio_s3_setattrs_op> cls_rgw_fsio_s3_setattrs_op::generate_test_instances()
@@ -570,6 +573,7 @@ std::list<cls_rgw_fsio_s3_setattrs_op> cls_rgw_fsio_s3_setattrs_op::generate_tes
   i.id_tag = "t1";
   i.log_op = false;
   i.mtime = ceph::real_time(std::chrono::seconds(6));
+  i.expected_mtime = ceph::real_time(std::chrono::seconds(5));
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

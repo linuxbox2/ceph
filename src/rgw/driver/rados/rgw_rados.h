@@ -297,6 +297,7 @@ class RGWGetDirHeader_CB;
 class RGWGetUserHeader_CB;
 namespace rgw { namespace sal {
   class RadosStore;
+  struct AttrGuard;
   class MPRadosSerializer;
   class LCRadosSerializer;
 } }
@@ -694,7 +695,7 @@ public:
                        RGWBucketInfo& bucket_info, const rgw_obj& obj,
                        std::map<std::string, bufferlist>& attrs,
                        std::map<std::string, bufferlist>* rmattrs,
-                       const std::map<std::string, bufferlist>* guard,
+                       const rgw::sal::AttrGuard* guard,
                        optional_yield y, bool log_op);
   /* §6.5, --purge-fsio:  collects what FSIO kept out of GC under each
    * FSIO open hint naming the bucket, strips FSIO's records from the
@@ -1529,14 +1530,14 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
    */
   int set_attr(const DoutPrefixProvider *dpp, RGWObjectCtx* ctx, RGWBucketInfo& bucket_info, const rgw_obj& obj, const char *name, bufferlist& bl, optional_yield y);
 
-  /* guard:  FSIO_RADOS_DESIGN.md §3.9, the values the write was computed
-   * from, compared on a file head in an FSIO bucket;  ignored elsewhere */
+  /* guard:  FSIO_RADOS_DESIGN.md §3.9, compared on a file head in an FSIO
+   * bucket;  ignored elsewhere */
   int set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* ctx, RGWBucketInfo& bucket_info, const rgw_obj& obj,
                         std::map<std::string, bufferlist>& attrs,
                         std::map<std::string, bufferlist>* rmattrs,
                         optional_yield y,
                         bool log_op,
-                        const std::map<std::string, bufferlist>* guard = nullptr);
+                        const rgw::sal::AttrGuard* guard = nullptr);
 
   int get_obj_state(const DoutPrefixProvider *dpp, RGWObjectCtx *rctx,
                     RGWBucketInfo& bucket_info, const rgw_obj& obj,
@@ -2006,6 +2007,17 @@ public:
   std::atomic<uint64_t> fsio_next_handle{1};
   std::optional<bool> gc_manifest_for_test;
   std::optional<bool> fsio_for_test;
+  /* tests (the fsio-s3-race driver hint):  a change to a head, by its oid,
+   * written by the next fsio_s3_setattrs on it after the op's read and
+   * before its call -- another writer's, racing the guard set */
+  struct FsioS3Race {
+    std::string attr;
+    ceph::buffer::list value;
+  };
+  ceph::mutex fsio_race_lock = ceph::make_mutex("RGWRados::fsio_race_lock");
+  std::map<std::string, FsioS3Race> fsio_races;
+  std::atomic<bool> fsio_race_armed{false};
+  uint64_t fsio_races_fired = 0;
   /* fsio_enabled():  each zone placement target's pools, decided at
    * bring-up and not changed after (fsio_decide_placements()) */
   std::map<std::string, bool> fsio_placements;

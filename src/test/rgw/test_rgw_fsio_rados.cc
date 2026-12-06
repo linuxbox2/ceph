@@ -8,6 +8,7 @@
  * the op. */
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <atomic>
@@ -3204,16 +3205,16 @@ protected:
   }
   /* S3's tagging write:  guarded on the tags it read */
   int put_tags(const std::string& key, const std::string& v,
-	       const rgw::sal::Attrs& guard,
+	       const rgw::sal::AttrGuard& guard,
 	       uint32_t flags = rgw::sal::FLAG_LOG_OP) {
     auto obj = bucket->get_object(rgw_obj_key(key));
     auto bl = tags(v);
     return obj->modify_obj_attrs(RGW_ATTR_TAGS, bl, null_yield,
 				 env->dpp.get(), flags, &guard);
   }
-  static rgw::sal::Attrs read_tags(const std::optional<ceph::buffer::list>& t) {
-    rgw::sal::Attrs g;
-    g[RGW_ATTR_TAGS] = t ? *t : ceph::buffer::list{};
+  static rgw::sal::AttrGuard read_tags(const std::optional<ceph::buffer::list>& t) {
+    rgw::sal::AttrGuard g;
+    g.values[RGW_ATTR_TAGS] = t ? *t : ceph::buffer::list{};
     return g;
   }
   /* the index entry's mtime, once the asynchronous complete lands */
@@ -3382,13 +3383,240 @@ TEST_F(FSIORadosS3Attrs, TrackingOnlyHeadIsNotFound)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
+/* §3.9 (step 4):  each routed writer's guard set, as rgw_op.cc and
+ * rgw_restore.cc build it from the op's read.  A change to any one input
+ * between the read and the write fails the write with -ECANCELED, nothing
+ * written;  read again, it lands.  A writer's set is normative:  these are
+ * the names the call sites pass */
+struct RoutedWriter {
+  const char* name;
+  std::vector<const char*> guarded;
+  uint32_t flags;
+  /* the write, as its call site makes it */
+  std::function<int(rgw::sal::Object*, const DoutPrefixProvider*,
+		    const rgw::sal::AttrGuard&)> write;
+};
+
+class FSIORadosGuardSets : public FSIORadosS3Attrs {
+protected:
+  static std::vector<RoutedWriter> writers() {
+    auto modify = [](const char* attr) {
+      return [attr](rgw::sal::Object* o, const DoutPrefixProvider* dpp,
+		    const rgw::sal::AttrGuard& g) {
+	ceph::buffer::list bl;
+	bl.append(fmt::format("new-{}", attr));
+	return o->modify_obj_attrs(attr, bl, null_yield, dpp,
+				   rgw::sal::FLAG_LOG_OP, &g);
+      };
+    };
+    return {
+      {"PutObjectTagging", {RGW_ATTR_ACL, RGW_ATTR_TAGS}, 0,
+       modify(RGW_ATTR_TAGS)},
+      {"DeleteObjectTagging", {RGW_ATTR_ACL, RGW_ATTR_TAGS}, 0,
+       [](rgw::sal::Object* o, const DoutPrefixProvider* dpp,
+	  const rgw::sal::AttrGuard& g) {
+	 return o->delete_obj_attrs(dpp, RGW_ATTR_TAGS, null_yield, &g);
+       }},
+      {"PutObjectAcl", {RGW_ATTR_ACL, RGW_ATTR_TAGS}, 0, modify(RGW_ATTR_ACL)},
+      {"PutObjectRetention",
+       {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_OBJECT_RETENTION}, 0,
+       modify(RGW_ATTR_OBJECT_RETENTION)},
+      {"PutObjectLegalHold", {RGW_ATTR_ACL, RGW_ATTR_TAGS}, 0,
+       modify(RGW_ATTR_OBJECT_LEGAL_HOLD)},
+      {"Swift POST",
+       {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
+	RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD}, 0,
+       [](rgw::sal::Object* o, const DoutPrefixProvider* dpp,
+	  const rgw::sal::AttrGuard& g) {
+	 rgw::sal::Attrs set, rm;
+	 set["user.rgw.x-amz-meta-swift"].append("posted");
+	 return o->set_obj_attrs(dpp, &set, &rm, null_yield,
+				 rgw::sal::FLAG_LOG_OP, &g);
+       }},
+      {"GET replication status", {RGW_ATTR_OBJ_REPLICATION_STATUS}, 0,
+       [](rgw::sal::Object* o, const DoutPrefixProvider* dpp,
+	  const rgw::sal::AttrGuard& g) {
+	 rgw::sal::Attrs set, rm;
+	 set[RGW_ATTR_OBJ_REPLICATION_STATUS].append("COMPLETED");
+	 return o->set_obj_attrs(dpp, &set, &rm, null_yield, 0, &g);
+       }},
+      {"restore status", {RGW_ATTR_RESTORE_STATUS, RGW_ATTR_RESTORE_TYPE}, 0,
+       [](rgw::sal::Object* o, const DoutPrefixProvider* dpp,
+	  const rgw::sal::AttrGuard& g) {
+	 ceph::buffer::list bl;
+	 bl.append("new-status");
+	 return o->modify_obj_attrs(RGW_ATTR_RESTORE_STATUS, bl, null_yield,
+				    dpp, 0, &g);
+       }},
+    };
+  }
+  /* a value for a guarded name, encoded as RGW writes it (RGW decodes
+   * some on the write path:  the ACL's owner, the expiry, the restore
+   * fields);  `n` makes each one distinct */
+  static ceph::buffer::list value_of(std::string_view name, int n) {
+    using ceph::encode;
+    ceph::buffer::list bl;
+    if (name == RGW_ATTR_ACL) {
+      RGWAccessControlPolicy p;
+      ACLOwner o;
+      o.id = rgw_user{"", fmt::format("fsio-race-{}", n)};
+      p.get_owner() = o;
+      encode(p, bl);
+    } else if (name == RGW_ATTR_DELETE_AT) {
+      /* far ahead:  the expirer has nothing to do */
+      encode(ceph::real_time(std::chrono::hours(24 * 365 * 100 + n)), bl);
+    } else if (name == RGW_ATTR_RESTORE_STATUS) {
+      encode(n % 2 ? rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress
+		   : rgw::sal::RGWRestoreStatus::CloudRestored, bl);
+    } else if (name == RGW_ATTR_RESTORE_TYPE) {
+      encode(n % 2 ? rgw::sal::RGWRestoreType::Temporary
+		   : rgw::sal::RGWRestoreType::Permanent, bl);
+    } else {
+      bl.append(fmt::format("v{}-{}", n, name));
+    }
+    return bl;
+  }
+  void set_value(const std::string& key, const char* name, int n) {
+    if (std::string_view(name) == RGW_ATTR_TAGS) {
+      set_tags(key, fmt::format("t{}", n));
+      return;
+    }
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto bl = value_of(name, n);
+    ASSERT_EQ(0, obj->modify_obj_attrs(name, bl, null_yield, env->dpp.get()));
+  }
+  /* an object with a value for every guarded name */
+  void make(const std::string& key) {
+    ASSERT_EQ(0, put(key, "content"));
+    for (const char* n : {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
+			  RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD,
+			  RGW_ATTR_OBJ_REPLICATION_STATUS,
+			  RGW_ATTR_RESTORE_STATUS, RGW_ATTR_RESTORE_TYPE}) {
+      set_value(key, n, 0);
+    }
+  }
+  /* the op's read, and the guard its call site builds from it */
+  rgw::sal::AttrGuard read(rgw::sal::Object* o, const RoutedWriter& w) {
+    EXPECT_EQ(0, o->get_obj_attrs(null_yield, env->dpp.get()));
+    std::initializer_list<std::string_view> none{};
+    auto g = rgw::sal::AttrGuard::of(o->get_attrs(), none);
+    for (auto n : w.guarded) {
+      auto i = o->get_attrs().find(n);
+      g.values[n] = i == o->get_attrs().end() ? ceph::buffer::list{} : i->second;
+    }
+    return g;
+  }
+};
+
+TEST_F(FSIORadosGuardSets, EachInputRacedCancels)
+{
+  int k = 0;
+  for (const auto& w : writers()) {
+    for (const char* input : w.guarded) {
+      const auto key = fmt::format("race-{}", k++);
+      make(key);
+      auto obj = bucket->get_object(rgw_obj_key(key));
+      const auto g = read(obj.get(), w);
+      const auto id0 = head_attr(key, RGW_ATTR_ID_TAG);
+      /* another writer's change to this input, after the read */
+      set_value(key, input, 1);
+      const auto id1 = head_attr(key, RGW_ATTR_ID_TAG);
+      EXPECT_EQ(-ECANCELED, w.write(obj.get(), env->dpp.get(), g))
+	<< w.name << ", " << input << " changed";
+      EXPECT_EQ(id1, head_attr(key, RGW_ATTR_ID_TAG))
+	<< w.name << ":  a canceled write moved the ID tag";
+      EXPECT_NE(id0, id1);
+      /* the op again:  a fresh read, and the write lands */
+      auto again = bucket->get_object(rgw_obj_key(key));
+      const auto g2 = read(again.get(), w);
+      EXPECT_EQ(0, w.write(again.get(), env->dpp.get(), g2)) << w.name;
+    }
+  }
+}
+
+/* A.2:  an NFS attribute change between the read and the write moves the
+ * ID tag and no guarded input:  every routed writer lands */
+TEST_F(FSIORadosGuardSets, AnNfsChangeBetweenLandsForEachWriter)
+{
+  int k = 0;
+  for (const auto& w : writers()) {
+    const auto key = fmt::format("nfs-{}", k++);
+    make(key);
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    const auto g = read(obj.get(), w);
+    auto fh = open(key, true);
+    ASSERT_TRUE(fh);
+    ASSERT_EQ(0, fh->fsetattr(env->dpp.get(), "user.rgw.x-amz-meta-nfs",
+			      bl_of("x"), 0));
+    EXPECT_EQ(0, w.write(obj.get(), env->dpp.get(), g)) << w.name;
+    ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+  }
+}
+
+/* GET's replication status:  guarded on the mtime is_sync_completed()
+ * compared;  a change between moves it, and COMPLETED is not recorded */
+TEST_F(FSIORadosGuardSets, ReplicationStatusGuardsTheMtime)
+{
+  const auto w = writers()[6];
+  ASSERT_EQ(std::string("GET replication status"), w.name);
+  make("repl");
+  auto obj = bucket->get_object(rgw_obj_key("repl"));
+  auto g = read(obj.get(), w);
+  g.mtime = rados_mtime(head_of("repl"));
+  set_head_attr("repl", "user.rgw.x-amz-meta-between", "x");	// moves it
+  EXPECT_EQ(-ECANCELED, w.write(obj.get(), env->dpp.get(), g));
+  auto st = head_attr("repl", RGW_ATTR_OBJ_REPLICATION_STATUS);
+  ASSERT_TRUE(st);
+  EXPECT_NE("COMPLETED", st->to_str());
+  auto again = bucket->get_object(rgw_obj_key("repl"));
+  auto g2 = read(again.get(), w);
+  g2.mtime = rados_mtime(head_of("repl"));
+  EXPECT_EQ(0, w.write(again.get(), env->dpp.get(), g2));
+  st = head_attr("repl", RGW_ATTR_OBJ_REPLICATION_STATUS);
+  ASSERT_TRUE(st);
+  EXPECT_EQ("COMPLETED", st->to_str());
+}
+
+/* §3.9:  a writer that writes back everything it read -- Swift POST's
+ * prepare_add_del_attrs(), restore's expiry update -- writes only what it
+ * changed:  the ID tag, the unix fields and FSIO's records it copies back
+ * unchanged are not sent, so the write lands and changes only its own */
+TEST_F(FSIORadosGuardSets, WriteBackWritesOnlyWhatChanged)
+{
+  make("back");
+  /* an open writer:  FSIO's header and records on the head while it is
+   * read and written back */
+  auto w = open("back", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, w->fsetattr(env->dpp.get(), "user.rgw.x-amz-meta-nfs",
+			   bl_of("x"), 0));
+  auto obj = bucket->get_object(rgw_obj_key("back"));
+  ASSERT_EQ(0, obj->get_obj_attrs(null_yield, env->dpp.get()));
+  auto attrs = obj->get_attrs();
+  ASSERT_TRUE(attrs.count(RGW_ATTR_ID_TAG));
+  bool reserved = false;
+  for (const auto& [n, v] : attrs) {
+    reserved |= n.starts_with("user.rgw.unix") || n.starts_with("user.rgw.fsio.");
+  }
+  ASSERT_TRUE(reserved) << "no FSIO record or unix field to copy back";
+  attrs[RGW_ATTR_DELETE_AT] = bl_of("new-expiry");
+  const auto guard = rgw::sal::AttrGuard::of(obj->get_attrs(),
+					     {RGW_ATTR_RESTORE_STATUS});
+  ASSERT_EQ(0, obj->set_obj_attrs(env->dpp.get(), &attrs, nullptr, null_yield,
+				  0, &guard));
+  auto d = head_attr("back", RGW_ATTR_DELETE_AT);
+  ASSERT_TRUE(d);
+  EXPECT_EQ("new-expiry", d->to_str());
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+}
+
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
  * set is not compared there */
 TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
 {
   ASSERT_EQ(0, put("dir/", ""));
-  rgw::sal::Attrs guard;
-  guard[RGW_ATTR_TAGS] = tags("never");
+  rgw::sal::AttrGuard guard;
+  guard.values[RGW_ATTR_TAGS] = tags("never");
   ASSERT_EQ(0, put_tags("dir/", "b", guard));
   auto t = head_attr("dir/", RGW_ATTR_TAGS);
   ASSERT_TRUE(t);
@@ -3436,27 +3664,22 @@ TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
   };
   ASSERT_EQ(0, put("bench-dir/", ""));
   ASSERT_EQ(0, put("bench-file", "x"));
-  auto tagging = [&] (const std::string& key, const rgw::sal::Attrs* guard) {
+  auto tagging = [&] (const std::string& key, const void* guard) {
     return [&, key, guard] (int i) {
       auto obj = bucket->get_object(rgw_obj_key(key));
       if (int r = obj->get_obj_attrs(null_yield, env->dpp.get()); r < 0) {
 	return r;
       }
       auto bl = tags(std::to_string(i));
-      rgw::sal::Attrs g;
-      if (guard) {
-	/* step 4's set, from the op's read */
-	for (const char* name : {RGW_ATTR_ACL, RGW_ATTR_TAGS}) {
-	  auto a = obj->get_attrs().find(name);
-	  g[name] = a == obj->get_attrs().end() ? ceph::buffer::list{} : a->second;
-	}
-      }
+      /* step 4's set, from the op's read */
+      const auto g = rgw::sal::AttrGuard::of(obj->get_attrs(),
+					     {RGW_ATTR_ACL, RGW_ATTR_TAGS});
       return obj->modify_obj_attrs(RGW_ATTR_TAGS, bl, null_yield,
 				   env->dpp.get(), rgw::sal::FLAG_LOG_OP,
 				   guard ? &g : nullptr);
     };
   };
-  const rgw::sal::Attrs any;
+  const int any = 0;
   report("legacy", time_each(tagging("bench-dir/", nullptr)));
   report("routed", time_each(tagging("bench-file", nullptr)));
   report("guarded", time_each(tagging("bench-file", &any)));

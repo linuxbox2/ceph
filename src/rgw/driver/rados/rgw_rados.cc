@@ -9001,7 +9001,7 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         map<string, bufferlist>* rmattrs,
                         optional_yield y,
                         bool log_op,
-                        const map<string, bufferlist>* guard)
+                        const rgw::sal::AttrGuard* guard)
 {
   /* FSIO_RADOS_DESIGN.md §3.9 (DECISIONS 2026-12-05):  a file head in an
    * unversioned FSIO bucket;  directories, and versioned buckets until

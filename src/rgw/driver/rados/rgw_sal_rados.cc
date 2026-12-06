@@ -3285,7 +3285,7 @@ int RadosObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, A
 }
 
 int RadosObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags,
-                               const Attrs* guard)
+                               const AttrGuard* guard)
 {
   Attrs empty;
   const bool log_op = flags & rgw::sal::FLAG_LOG_OP;
@@ -3319,7 +3319,7 @@ int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, o
 }
 
 int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, optional_yield y, const DoutPrefixProvider* dpp, uint32_t flags,
-                                  const Attrs* guard)
+                                  const AttrGuard* guard)
 {
   rgw_obj target = get_obj();
   rgw_obj save = get_obj();
@@ -3350,7 +3350,7 @@ int RadosObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* att
 }
 
 int RadosObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y,
-                                  const Attrs* guard)
+                                  const AttrGuard* guard)
 {
   Attrs rmattr;
   bufferlist bl;

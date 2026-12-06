@@ -604,7 +604,26 @@ int Restore::set_cloud_restore_status(const DoutPrefixProvider* dpp,
   using ceph::encode;
   encode(restore_status, bl);
 
-  ret = pobj->modify_obj_attrs(RGW_ATTR_RESTORE_STATUS, bl, y, dpp, false);
+  /* FSIO design 3.9:  guarded on the restore status the caller read, and
+   * when it read RestoreAlreadyInProgress the restore type:  the write
+   * runs only because of that read */
+  auto guard = rgw::sal::AttrGuard::of(pobj->get_attrs(),
+				       {RGW_ATTR_RESTORE_STATUS});
+  if (auto i = pobj->get_attrs().find(RGW_ATTR_RESTORE_STATUS);
+      i != pobj->get_attrs().end()) {
+    try {
+      rgw::sal::RGWRestoreStatus st;
+      auto it = i->second.cbegin();
+      using ceph::decode;
+      decode(st, it);
+      if (st == rgw::sal::RGWRestoreStatus::RestoreAlreadyInProgress) {
+	guard = rgw::sal::AttrGuard::of(
+	  pobj->get_attrs(), {RGW_ATTR_RESTORE_STATUS, RGW_ATTR_RESTORE_TYPE});
+      }
+    } catch (const ceph::buffer::error&) {
+    }
+  }
+  ret = pobj->modify_obj_attrs(RGW_ATTR_RESTORE_STATUS, bl, y, dpp, 0, &guard);
 
   return ret;
 }
@@ -672,8 +691,11 @@ int Restore::update_cloud_restore_exp_date(rgw::sal::Bucket* pbucket,
 
   pobj->set_atomic(true);
 
-
-  ret = pobj->set_obj_attrs(dpp, &attrs, nullptr, y, 0);
+  /* FSIO design 3.9:  guarded on the restore status read above
+   * (CloudRestored, which this update is only for) */
+  const auto guard = rgw::sal::AttrGuard::of(
+    pobj->get_attrs(), {RGW_ATTR_RESTORE_STATUS});
+  ret = pobj->set_obj_attrs(dpp, &attrs, nullptr, y, 0, &guard);
 
   if (ret < 0) {
     ldpp_dout(dpp, 0) << "ERROR: failed to update restore expiry date ret=" << ret << dendl;
