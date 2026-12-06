@@ -3759,6 +3759,39 @@ protected:
     return static_cast<rgw::sal::RadosObject*>(obj.get())->handle_obj_expiry(
       env->dpp.get(), null_yield);
   }
+  void TearDown() override {
+    rados()->fsio_override(std::nullopt);
+    FSIORadosS3Attrs::TearDown();
+  }
+  /* an object ACL owned by name, with a public read grant if asked */
+  static ceph::buffer::list acl_of(const std::string& name,
+				   bool public_read = false) {
+    RGWAccessControlPolicy policy;
+    policy.create_default(rgw_user{"", name}, name);
+    if (public_read) {
+      ACLGrant g;
+      g.set_group(ACL_GROUP_ALL_USERS, RGW_PERM_READ);
+      policy.get_acl().add_grant(g);
+    }
+    ceph::buffer::list bl;
+    encode(policy, bl);
+    return bl;
+  }
+  RGWAccessControlPolicy acl_at(const rgw_raw_obj& head) {
+    RGWAccessControlPolicy policy;
+    const auto v = raw_attr(head, RGW_ATTR_ACL);
+    EXPECT_TRUE(v);
+    ceph::buffer::list bl;
+    bl.append(v.value_or(""));
+    auto it = bl.cbegin();
+    policy.decode(it);
+    return policy;
+  }
+  int chown(const std::string& key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    return obj->chown(env->dpp.get(), rgw_user{"", "new-owner"}, "new-owner",
+		      null_yield);
+  }
   int write_cloud_tier(const rgw_obj_key& key) {
     auto obj = bucket->get_object(key);
     EXPECT_EQ(0, obj->load_obj_state(env->dpp.get(), null_yield));
@@ -3876,6 +3909,35 @@ TEST_F(FSIORadosRewriters, CloudTierWriteGuardsAnInstance)
     << "the transition's unguarded write replaced the change";
   EXPECT_FALSE(armed("obj", inst)) << "the race did not fire";
   EXPECT_EQ("1", raw_attr(head, RACED));
+}
+
+/* a bucket chown (and a user rename) rewrites each object's ACL from the
+ * one it read:  a change between cancels the write, which failed the whole
+ * chown at that object.  Now the object is read again and the chown
+ * retried, bounded.  With FSIO off, set_attrs()'s ID-tag guard */
+TEST_F(FSIORadosRewriters, ChownRetriesACancel)
+{
+  rados()->fsio_override(false);
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  set_raw_attr(head, RGW_ATTR_ACL, acl_of("old-owner"));
+  arm("obj");
+  ASSERT_EQ(0, chown("obj")) << "the chown failed at a raced object";
+  EXPECT_FALSE(armed("obj")) << "the race did not fire";
+  EXPECT_EQ(rgw_owner(rgw_user{"", "new-owner"}), acl_at(head).get_owner().id);
+  EXPECT_EQ("1", raw_attr(head, RACED));
+}
+
+TEST_F(FSIORadosRewriters, ChownRetriesAreBounded)
+{
+  rados()->fsio_override(false);
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  set_raw_attr(head, RGW_ATTR_ACL, acl_of("old-owner"));
+  arm("obj", RGWRados::REWRITE_MAX_CANCELED_RETRIES);
+  EXPECT_EQ(-ECANCELED, chown("obj"));
+  EXPECT_FALSE(armed("obj")) << "fewer attempts than the bound";
+  EXPECT_EQ(rgw_owner(rgw_user{"", "old-owner"}), acl_at(head).get_owner().id);
 }
 
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard

@@ -3466,46 +3466,58 @@ int RadosObject::chown(const DoutPrefixProvider* dpp,
                        const std::string& new_owner_name,
                        optional_yield y)
 {
-  int r = get_obj_attrs(y, dpp);
-  if (r < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: failed to read object attrs " << get_name() << cpp_strerror(-r) << dendl;
-    return r;
+  for (int attempt = 1; ; ++attempt) {
+    int r = get_obj_attrs(y, dpp);
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: failed to read object attrs " << get_name() << cpp_strerror(-r) << dendl;
+      return r;
+    }
+
+    const auto& aiter = get_attrs().find(RGW_ATTR_ACL);
+    if (aiter == get_attrs().end()) {
+      ldpp_dout(dpp, 0) << "ERROR: no acls found for object " << get_name() << dendl;
+      return -EINVAL;
+    }
+
+    bufferlist& bl = aiter->second;
+    RGWAccessControlPolicy policy;
+    ACLOwner owner;
+    auto bliter = bl.cbegin();
+    try {
+      policy.decode(bliter);
+      owner = policy.get_owner();
+    } catch (buffer::error& err) {
+      ldpp_dout(dpp, 0) << "ERROR: decode policy failed" << err.what()
+        << dendl;
+      return -EIO;
+    }
+
+    chown_acl(new_owner, new_owner_name, policy);
+
+    bl.clear();
+    encode(policy, bl);
+
+    set_atomic(true);
+    map<string, bufferlist> attrs;
+    attrs[RGW_ATTR_ACL] = bl;
+    r = set_obj_attrs(dpp, &attrs, nullptr, y, rgw::sal::FLAG_LOG_OP);
+    if (r == -ECANCELED &&
+        attempt < RGWRados::REWRITE_MAX_CANCELED_RETRIES) {
+      /* the object changed after the read (a tagging or ACL write):
+       * read it again and change the ACL as it is now, rather than
+       * failing the whole bucket's chown at this object */
+      ldpp_dout(dpp, 10) << "chown of " << get_name()
+                         << " canceled, reading it again" << dendl;
+      invalidate();
+      continue;
+    }
+    if (r < 0) {
+      ldpp_dout(dpp, 0) << "ERROR: modify attr failed " << cpp_strerror(-r) << dendl;
+      return r;
+    }
+
+    return 0;
   }
-
-  const auto& aiter = get_attrs().find(RGW_ATTR_ACL);
-  if (aiter == get_attrs().end()) {
-    ldpp_dout(dpp, 0) << "ERROR: no acls found for object " << get_name() << dendl;
-    return -EINVAL;
-  }
-
-  bufferlist& bl = aiter->second;
-  RGWAccessControlPolicy policy;
-  ACLOwner owner;
-  auto bliter = bl.cbegin();
-  try {
-    policy.decode(bliter);
-    owner = policy.get_owner();
-  } catch (buffer::error& err) {
-    ldpp_dout(dpp, 0) << "ERROR: decode policy failed" << err.what()
-      << dendl;
-    return -EIO;
-  }
-
-  chown_acl(new_owner, new_owner_name, policy);
-
-  bl.clear();
-  encode(policy, bl);
-
-  set_atomic(true);
-  map<string, bufferlist> attrs;
-  attrs[RGW_ATTR_ACL] = bl;
-  r = set_obj_attrs(dpp, &attrs, nullptr, y, rgw::sal::FLAG_LOG_OP);
-  if (r < 0) {
-    ldpp_dout(dpp, 0) << "ERROR: modify attr failed " << cpp_strerror(-r) << dendl;
-    return r;
-  }
-
-  return 0;
 }
 
 std::unique_ptr<MPSerializer> RadosObject::get_serializer(const DoutPrefixProvider *dpp, optional_yield y, const std::string& lock_name)
