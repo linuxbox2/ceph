@@ -1572,6 +1572,7 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   /* FSIO design §4.3:  the incarnation watches the liveness objects before
    * the gateway serves anything */
   if (svc.zone->get_zonegroup().supports(rgw::zone_features::fsio)) {
+    fsio_decide_placements(dpp);
     fsio_watch = std::make_shared<rgw::fsio::Watch>(driver->get_neorados());
     ret = fsio_watch->start(dpp, svc.zone->get_zone_params().control_pool,
 			    cct->_conf->rgw_num_control_oids);
@@ -2813,6 +2814,9 @@ int RGWRados::create_vector_bucket(const DoutPrefixProvider* dpp,
  * FSIO's own names (§2.7, E2) */
 bool RGWRados::fsio_zone_enabled(const DoutPrefixProvider *dpp)
 {
+  if (fsio_for_test) {
+    return *fsio_for_test;
+  }
   if (!svc.zone->get_zonegroup().supports(rgw::zone_features::fsio)) {
     ldpp_dout_fmt(dpp, 10, "FSIO: off:  the zonegroup lacks the fsio feature");
     return false;
@@ -2827,25 +2831,11 @@ bool RGWRados::fsio_zone_enabled(const DoutPrefixProvider *dpp)
   return true;
 }
 
-bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
-                            const RGWBucketInfo& info, optional_yield y)
+/* the pools of a placement, and a bucket's explicit ones:  each the
+ * check below */
+static std::vector<rgw_pool> fsio_pools(const RGWZonePlacementInfo& placement,
+                                        const rgw_bucket* explicit_of)
 {
-  if (!fsio_zone_enabled(dpp)) {
-    return false;
-  }
-  if (info.bucket.marker.find('~') != std::string::npos) {
-    ldpp_dout_fmt(dpp, 1, "FSIO: off for bucket {}:  its marker contains '~'",
-		  info.bucket);
-    return false;
-  }
-  const auto& rule = info.placement_rule.name.empty() ?
-    svc.zone->get_zonegroup().default_placement : info.placement_rule;
-  RGWZonePlacementInfo placement;
-  if (!svc.zone->get_zone_params().get_placement(rule.name, &placement)) {
-    ldpp_dout_fmt(dpp, 10, "FSIO: off for bucket {}:  no placement {}",
-		  info.bucket, rule.name);
-    return false;
-  }
   std::vector<rgw_pool> pools{placement.index_pool, placement.data_extra_pool};
   for (const auto& [name, sc] : placement.storage_classes.get_all()) {
     if (sc.data_pool) {
@@ -2854,12 +2844,26 @@ bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
   }
   /* RGWZoneParams::get_head_data_pool():  an explicit data pool takes
    * every object of the bucket, heads and tails, whatever its rule */
-  const auto& ep = info.bucket.explicit_placement;
-  for (const auto* p : {&ep.data_pool, &ep.data_extra_pool, &ep.index_pool}) {
-    if (!p->empty()) {
-      pools.push_back(*p);
+  if (explicit_of) {
+    const auto& ep = explicit_of->explicit_placement;
+    for (const auto* p : {&ep.data_pool, &ep.data_extra_pool, &ep.index_pool}) {
+      if (!p->empty()) {
+        pools.push_back(*p);
+      }
     }
   }
+  return pools;
+}
+
+/* every pool not Crimson, and if erasure-coded, with overwrites;  a pool
+ * not created yet passes.  `who` names the bucket or placement for the
+ * log.  Each pool is looked up with a wait for the latest map on a miss:
+ * a monitor round trip, so done once per placement at bring-up
+ * (fsio_placements) and per call only for explicit placement */
+bool RGWRados::fsio_pools_supported(const DoutPrefixProvider *dpp,
+                                    const std::vector<rgw_pool>& pools,
+                                    std::string_view who, optional_yield y)
+{
   auto& neo = driver->get_neorados();
   for (const auto& pool : pools) {
     if (pool.name.empty()) {
@@ -2870,8 +2874,8 @@ bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
       continue;                // not created yet:  RGW creates it replicated
     }
     if (id < 0) {
-      ldpp_dout_fmt(dpp, 10, "FSIO: off for bucket {}:  pool {} lookup "
-		    "returned {}", info.bucket, pool.to_str(), id);
+      ldpp_dout_fmt(dpp, 10, "FSIO: off for {}:  pool {} lookup "
+		    "returned {}", who, pool.to_str(), id);
       return false;
     }
     /* neorados is its own client:  a pool RGW just created may not be
@@ -2898,18 +2902,66 @@ bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
       bad = ec ? std::nullopt : unsupported();
     }
     if (!bad) {
-      ldpp_dout_fmt(dpp, 10, "FSIO: off for bucket {}:  pool {} not in "
-		    "neorados's OSDMap", info.bucket, pool.to_str());
+      ldpp_dout_fmt(dpp, 10, "FSIO: off for {}:  pool {} not in "
+		    "neorados's OSDMap", who, pool.to_str());
       return false;
     }
     if (*bad) {
-      ldpp_dout_fmt(dpp, 10, "FSIO: off for bucket {}:  pool {} is "
-		    "Crimson, or EC without ec_overwrites", info.bucket,
+      ldpp_dout_fmt(dpp, 10, "FSIO: off for {}:  pool {} is "
+		    "Crimson, or EC without ec_overwrites", who,
 		    pool.to_str());
       return false;
     }
   }
   return true;
+}
+
+/* §7:  each placement target of the zone, decided once at bring-up, as
+ * its pools are zone configuration:  a pool created later takes effect at
+ * the next start, as any change to the zone's placement */
+void RGWRados::fsio_decide_placements(const DoutPrefixProvider *dpp)
+{
+  for (const auto& [id, placement] :
+         svc.zone->get_zone_params().placement_pools) {
+    const bool ok = fsio_pools_supported(dpp, fsio_pools(placement, nullptr),
+                                         fmt::format("placement {}", id),
+                                         null_yield);
+    fsio_placements.emplace(id, ok);
+    ldpp_dout_fmt(dpp, 10, "FSIO: placement {}:  {}", id,
+                  ok ? "served" : "not served");
+  }
+}
+
+bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
+                            const RGWBucketInfo& info, optional_yield y)
+{
+  if (!fsio_zone_enabled(dpp)) {
+    return false;
+  }
+  if (info.bucket.marker.find('~') != std::string::npos) {
+    ldpp_dout_fmt(dpp, 1, "FSIO: off for bucket {}:  its marker contains '~'",
+		  info.bucket);
+    return false;
+  }
+  const auto& rule = info.placement_rule.name.empty() ?
+    svc.zone->get_zonegroup().default_placement : info.placement_rule;
+  const auto& ep = info.bucket.explicit_placement;
+  const bool explicit_pools = !ep.data_pool.empty() ||
+    !ep.data_extra_pool.empty() || !ep.index_pool.empty();
+  if (!explicit_pools) {
+    if (auto d = fsio_placements.find(rule.name); d != fsio_placements.end()) {
+      return d->second;
+    }
+  }
+  /* explicit placement, or a placement the zone did not have at bring-up */
+  RGWZonePlacementInfo placement;
+  if (!svc.zone->get_zone_params().get_placement(rule.name, &placement)) {
+    ldpp_dout_fmt(dpp, 10, "FSIO: off for bucket {}:  no placement {}",
+		  info.bucket, rule.name);
+    return false;
+  }
+  return fsio_pools_supported(dpp, fsio_pools(placement, &info.bucket),
+                              fmt::format("bucket {}", info.bucket), y);
 }
 
 bool RGWRados::obj_to_raw(const rgw_placement_rule& placement_rule, const rgw_obj& obj, rgw_raw_obj *raw_obj)

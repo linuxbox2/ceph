@@ -675,9 +675,15 @@ public:
    * use fsio_replace_head only where this holds */
   bool fsio_enabled(const DoutPrefixProvider *dpp, const RGWBucketInfo& info,
                     optional_yield y);
+  /* its pools' part, decided once per placement target at bring-up */
+  bool fsio_pools_supported(const DoutPrefixProvider *dpp,
+                            const std::vector<rgw_pool>& pools,
+                            std::string_view who, optional_yield y);
+  void fsio_decide_placements(const DoutPrefixProvider *dpp);
   /* its zone-wide part:  the fsio zonegroup feature and the OSDs'
-   * release floor */
+   * release floor;  a test may stand in for it, as for gc-manifest */
   bool fsio_zone_enabled(const DoutPrefixProvider *dpp);
+  void fsio_override(std::optional<bool> on) { fsio_for_test = on; }
   /* FSIO_RADOS_DESIGN.md §6.5:  -ENOTEMPTY while an FSIO open hint names
    * the bucket, in a bucket that serves FSIO */
   int fsio_check_no_hints(const DoutPrefixProvider *dpp,
@@ -1999,6 +2005,10 @@ public:
   /* §2.2, Z4:  each FSIO view of an object a handle of its own */
   std::atomic<uint64_t> fsio_next_handle{1};
   std::optional<bool> gc_manifest_for_test;
+  std::optional<bool> fsio_for_test;
+  /* fsio_enabled():  each zone placement target's pools, decided at
+   * bring-up and not changed after (fsio_decide_placements()) */
+  std::map<std::string, bool> fsio_placements;
   /* §2.7:  the FSIO open hints' shards, in the log pool */
   neorados::IOContext& fsio_hint_ioc() { return log_pool_neo_ctx; }
 
