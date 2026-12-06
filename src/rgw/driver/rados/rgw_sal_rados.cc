@@ -3479,6 +3479,9 @@ int RadosObject::chown(const DoutPrefixProvider* dpp,
       return -EINVAL;
     }
 
+    /* FSIO_RADOS_DESIGN.md §3.9:  routed in an FSIO bucket, the write
+     * guards on the ACL it read */
+    const auto guard = AttrGuard::of(get_attrs(), {RGW_ATTR_ACL});
     bufferlist& bl = aiter->second;
     RGWAccessControlPolicy policy;
     ACLOwner owner;
@@ -3500,7 +3503,7 @@ int RadosObject::chown(const DoutPrefixProvider* dpp,
     set_atomic(true);
     map<string, bufferlist> attrs;
     attrs[RGW_ATTR_ACL] = bl;
-    r = set_obj_attrs(dpp, &attrs, nullptr, y, rgw::sal::FLAG_LOG_OP);
+    r = set_obj_attrs(dpp, &attrs, nullptr, y, rgw::sal::FLAG_LOG_OP, &guard);
     if (r == -ECANCELED &&
         attempt < RGWRados::REWRITE_MAX_CANCELED_RETRIES) {
       /* the object changed after the read (a tagging or ACL write):

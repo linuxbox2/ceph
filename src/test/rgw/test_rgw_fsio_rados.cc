@@ -3940,6 +3940,32 @@ TEST_F(FSIORadosRewriters, ChownRetriesAreBounded)
   EXPECT_EQ(rgw_owner(rgw_user{"", "old-owner"}), acl_at(head).get_owner().id);
 }
 
+/* §3.9:  in an FSIO bucket the chown's routed write guards on the ACL it
+ * read (fsio-s3-race:  an ACL with a public grant lands after the read).
+ * Unguarded, it wrote back the ACL it read, the grant lost;  guarded, it
+ * is canceled, reads the raced ACL and chowns that */
+TEST_F(FSIORadosRewriters, ChownGuardsTheAclItRead)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  set_raw_attr(head, RGW_ATTR_ACL, acl_of("old-owner"));
+  std::map<std::string, std::string> out;
+  ASSERT_EQ(0, env->driver->driver_hint(
+    env->dpp.get(), "fsio-s3-race",
+    {{"bucket", bucket->get_name()}, {"name", "obj"},
+     {"attr", RGW_ATTR_ACL}, {"value", acl_of("old-owner", true).to_str()}},
+    nullptr));
+  ASSERT_EQ(0, chown("obj"));
+  ASSERT_EQ(0, env->driver->driver_hint(
+    env->dpp.get(), "fsio-s3-race",
+    {{"bucket", bucket->get_name()}, {"name", "obj"}}, &out));
+  EXPECT_EQ("0", out["armed"]) << "the race did not fire";
+  const auto acl = acl_at(head);
+  EXPECT_EQ(rgw_owner(rgw_user{"", "new-owner"}), acl.get_owner().id);
+  EXPECT_EQ(2u, acl.get_acl().get_grant_map().size())
+    << "the chown wrote back the ACL it read over the raced one";
+}
+
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
  * set is not compared there */
 TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
