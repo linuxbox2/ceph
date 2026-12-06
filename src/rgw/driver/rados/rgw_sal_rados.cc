@@ -3275,6 +3275,12 @@ int RadosObject::read_attrs(const DoutPrefixProvider* dpp, RGWRados::Object::Rea
 
 int RadosObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags)
 {
+  return set_obj_attrs(dpp, setattrs, delattrs, y, flags, nullptr);
+}
+
+int RadosObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags,
+                               const Attrs* guard)
+{
   Attrs empty;
   const bool log_op = flags & rgw::sal::FLAG_LOG_OP;
   return store->getRados()->set_attrs(dpp, rados_ctx,
@@ -3282,7 +3288,7 @@ int RadosObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, A
 			get_obj(),
 			setattrs ? *setattrs : empty,
 			delattrs ? delattrs : nullptr,
-			y, log_op);
+			y, log_op, guard);
 }
 
 int RadosObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
@@ -3303,6 +3309,12 @@ int RadosObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* dpp)
 
 int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, optional_yield y, const DoutPrefixProvider* dpp, uint32_t flags)
 {
+  return modify_obj_attrs(attr_name, attr_val, y, dpp, flags, nullptr);
+}
+
+int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, optional_yield y, const DoutPrefixProvider* dpp, uint32_t flags,
+                                  const Attrs* guard)
+{
   rgw_obj target = get_obj();
   rgw_obj save = get_obj();
   RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());
@@ -3319,7 +3331,7 @@ int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, o
 
   Attrs mattr;
   mattr[attr_name] = attr_val;
-  r = set_obj_attrs(dpp, &mattr, nullptr, y, flags);
+  r = set_obj_attrs(dpp, &mattr, nullptr, y, flags, guard);
   /* Restore target */
   state.obj = save;
 
@@ -3328,12 +3340,18 @@ int RadosObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val, o
 
 int RadosObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y)
 {
+  return delete_obj_attrs(dpp, attr_name, y, nullptr);
+}
+
+int RadosObject::delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y,
+                                  const Attrs* guard)
+{
   Attrs rmattr;
   bufferlist bl;
 
   set_atomic(true);
   rmattr[attr_name] = bl;
-  return set_obj_attrs(dpp, nullptr, &rmattr, y, rgw::sal::FLAG_LOG_OP);
+  return set_obj_attrs(dpp, nullptr, &rmattr, y, rgw::sal::FLAG_LOG_OP, guard);
 }
 
 bool RadosObject::is_expired() {

@@ -8948,8 +8948,19 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         map<string, bufferlist>& attrs,
                         map<string, bufferlist>* rmattrs,
                         optional_yield y,
-                        bool log_op)
+                        bool log_op,
+                        const map<string, bufferlist>* guard)
 {
+  /* FSIO_RADOS_DESIGN.md §3.9 (DECISIONS 2026-12-05):  a file head in an
+   * unversioned FSIO bucket;  directories, and versioned buckets until
+   * their stage, keep the ID-tag guard below */
+  if (src_obj.key.ns.empty() && !bucket_info.versioned() &&
+      (src_obj.key.instance.empty() || src_obj.key.instance == "null") &&
+      !src_obj.key.name.ends_with('/') && fsio_enabled(dpp, bucket_info, y)) {
+    return fsio_s3_setattrs(dpp, octx, bucket_info, src_obj, attrs, rmattrs,
+                            guard, y, log_op);
+  }
+
   rgw_obj obj = src_obj;
   if (obj.key.instance == "null") {
     obj.key.instance.clear();

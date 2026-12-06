@@ -1115,6 +1115,27 @@ int FilterObject::delete_obj_attrs(const DoutPrefixProvider* dpp,
   return next->delete_obj_attrs(dpp, attr_name, y);
 }
 
+int FilterObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs,
+				Attrs* delattrs, optional_yield y, uint32_t flags,
+				const Attrs* guard)
+{
+  return next->set_obj_attrs(dpp, setattrs, delattrs, y, flags, guard);
+}
+
+int FilterObject::modify_obj_attrs(const char* attr_name, bufferlist& attr_val,
+				   optional_yield y, const DoutPrefixProvider* dpp,
+				   uint32_t flags, const Attrs* guard)
+{
+  return next->modify_obj_attrs(attr_name, attr_val, y, dpp, flags, guard);
+}
+
+int FilterObject::delete_obj_attrs(const DoutPrefixProvider* dpp,
+				   const char* attr_name, optional_yield y,
+				   const Attrs* guard)
+{
+  return next->delete_obj_attrs(dpp, attr_name, y, guard);
+}
+
 bool FilterObject::is_expired()
 {
   return next->is_expired();

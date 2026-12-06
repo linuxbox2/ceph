@@ -11,13 +11,13 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/asio/use_future.hpp>
 
 #include <fmt/ostream.h>
 
 #include "common/dout_fmt.h"
 #include "common/error_code.h"
 #include "neorados/cls/rgw.h"
+#include "rgw/async_utils.h"
 #include "rgw_bilog.h"
 #include "rgw_datalog.h"
 #include "rgw_rados.h"
@@ -224,7 +224,8 @@ Update::Update(rgw::sal::RadosStore* store, const RGWBucketInfo& bucket_info,
 {
 }
 
-int Update::prepare(const DoutPrefixProvider* dpp, RGWModifyOp op_type)
+int Update::prepare(const DoutPrefixProvider* dpp, RGWModifyOp op_type,
+		    optional_yield y)
 {
   op = op_type;
   if (optag.empty()) {
@@ -238,8 +239,11 @@ int Update::prepare(const DoutPrefixProvider* dpp, RGWModifyOp op_type)
 	o.exec(nrgw::bucket_prepare(op, optag, key, obj.key.get_loc()));
       });
   };
-  int r = asio::co_spawn(store->get_neorados().get_executor(), run(),
-			 asio::use_future).get();
+  int r = 0;
+  if (int e = rgw::run_coro(dpp, store->get_neorados().get_executor(), run(),
+			    r, "index prepare", y); e < 0) {
+    r = e;
+  }
   if (r < 0) {
     ldpp_dout_fmt(dpp, 1, "{}: the index prepare of {}:  {}", __func__,
 		  fmt::streamed(obj),
@@ -288,18 +292,23 @@ void Update::complete(const DoutPrefixProvider* dpp, int64_t pool,
     });
 }
 
-int Update::cancel(const DoutPrefixProvider* dpp, bool log_op)
+int Update::cancel(const DoutPrefixProvider* dpp, bool log_op,
+		   optional_yield y)
 {
   if (!prepared) {
     return 0;
   }
   rgw_bucket_entry_ver ver;
   ver.pool = -1;
-  int r = asio::co_spawn(
-    store->get_neorados().get_executor(),
-    complete_op(dpp, store, bucket_info, obj, CLS_RGW_OP_CANCEL, optag, ver,
-		rgw_bucket_dir_entry_meta{}, bilog_flags, zones_trace, log_op),
-    asio::use_future).get();
+  int r = 0;
+  if (int e = rgw::run_coro(
+	dpp, store->get_neorados().get_executor(),
+	complete_op(dpp, store, bucket_info, obj, CLS_RGW_OP_CANCEL, optag,
+		    ver, rgw_bucket_dir_entry_meta{}, bilog_flags, zones_trace,
+		    log_op),
+	r, "index cancel", y); e < 0) {
+    r = e;
+  }
   if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: {}: the index cancel of {}:  {}", __func__,
 		  fmt::streamed(obj), cpp_strerror(-r));

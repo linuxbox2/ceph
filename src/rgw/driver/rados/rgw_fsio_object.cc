@@ -25,6 +25,7 @@
 #include "common/random_string.h"
 #include "include/random.h"
 #include "neorados/cls/rgw_fsio.h"
+#include "rgw/async_utils.h"
 #include "rgw_acl_s3.h"
 #include "rgw_aio_throttle.h"
 #include "cls/rgw/cls_rgw_fsio_head_attrs.h"
@@ -32,6 +33,7 @@
 #include "rgw_bucket_sync.h"
 #include "rgw_fsio_hints.h"
 #include "rgw_obj_manifest.h"
+#include "rgw_object_expirer_core.h"
 #include "rgw_object_ownership.h"
 #include "rgw_perf_counters.h"
 #include "rgw_rados.h"
@@ -5397,3 +5399,205 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 }
 
 } // namespace rgw::sal
+
+namespace {
+/* a neorados call that waits on the request's coroutine when it has one,
+ * as radosgw's front end gives it, and blocks otherwise */
+int write_y(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+	    const neorados::Object& oid, const neorados::IOContext& ioc,
+	    neorados::WriteOp op, optional_yield y, uint64_t* ver)
+{
+  sys::error_code ec;
+  if (y) {
+    rados.execute(oid, ioc, std::move(op), y.get_yield_context()[ec], ver);
+  } else {
+    maybe_warn_about_blocking(dpp);
+    rados.execute(oid, ioc, std::move(op), ceph::async::use_blocked[ec], ver);
+  }
+  return ceph::from_error_code(ec);
+}
+
+int read_y(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+	   const neorados::Object& oid, const neorados::IOContext& ioc,
+	   neorados::ReadOp op, optional_yield y)
+{
+  sys::error_code ec;
+  if (y) {
+    rados.execute(oid, ioc, std::move(op), nullptr,
+		  y.get_yield_context()[ec]);
+  } else {
+    maybe_warn_about_blocking(dpp);
+    rados.execute(oid, ioc, std::move(op), nullptr,
+		  ceph::async::use_blocked[ec]);
+  }
+  return ceph::from_error_code(ec);
+}
+} // anonymous namespace
+
+/* FSIO_RADOS_DESIGN.md §3.9 (DECISIONS 2026-12-05):  set_attrs() on a file
+ * head in an unversioned FSIO bucket.  fsio_s3_setattrs compares the
+ * guard set and writes the change, a new ID tag and no replication trace;
+ * the index entry is prepared and completed around it as set_attrs()
+ * does, the entry built from a read after the call.  ECANCELED when a
+ * guarded value changed, CLS_RGW_ERR_FSIO_BUSY during a rename hold or
+ * still racing an mtime after rgw_fsio_join_wait, ENOENT on a
+ * tracking-only head with nothing written */
+int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
+			       RGWObjectCtx* octx, RGWBucketInfo& bucket_info,
+			       const rgw_obj& src_obj,
+			       std::map<std::string, bufferlist>& attrs,
+			       std::map<std::string, bufferlist>* rmattrs,
+			       const std::map<std::string, bufferlist>* guard,
+			       optional_yield y, bool log_op)
+{
+  const rgw_obj obj(bucket_info.bucket, rgw_obj_key(src_obj.key.name));
+  RGWObjectCtx local(driver);
+  if (!octx) {
+    octx = &local;
+  }
+  RGWObjState* state = nullptr;
+  RGWObjManifest* manifest = nullptr;
+  if (int r = get_obj_state(dpp, octx, bucket_info, obj, &state, &manifest,
+			    false, y); r < 0) {
+    return r;
+  }
+  if (!state->exists) {
+    return -ENOENT;
+  }
+  cls_rgw_fsio_s3_setattrs_op in;
+  if (guard) {
+    in.expected = *guard;
+  }
+  /* as set_attrs():  an empty value is not written, and a name both
+   * removed and set is set */
+  for (const auto& [name, bl] : attrs) {
+    if (bl.length()) {
+      in.set[name] = bl;
+    }
+  }
+  if (rmattrs) {
+    for (const auto& [name, bl] : *rmattrs) {
+      if (!in.set.contains(name)) {
+	in.remove.insert(name);
+      }
+    }
+  }
+  in.log_op = log_op;
+  /* step 3:  a logged change moves the mtime by 1 ns, as set_attrs()
+   * does;  an unlogged one moves none */
+  if (log_op) {
+    in.mtime = state->mtime + std::chrono::nanoseconds(1);
+  }
+  rgw_raw_obj raw;
+  obj_to_raw(bucket_info.placement_rule, obj, &raw);
+  auto& neo = driver->get_neorados();
+  neorados::IOContext ioc;
+  try {
+    if (y) {
+      ioc = rgw::init_iocontext(dpp, neo, raw.pool, y.get_yield_context());
+    } else {
+      ioc = rgw::init_iocontext(dpp, neo, raw.pool, ceph::async::use_blocked);
+    }
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  const neorados::Object oid{raw.oid};
+  ldpp_dout_fmt(dpp, 10, "FSIO:  fsio_s3_setattrs on {}, {}", raw.oid,
+		y ? "on the request's coroutine" : "blocking");
+  rgwrados::index::Update index(driver, bucket_info, obj);
+  if (int r = index.prepare(dpp, CLS_RGW_OP_ADD, y); r < 0) {
+    return r;
+  }
+  in.id_tag = index.tag();
+  in.id_tag.push_back('\0');		// as RGW writes RGW_ATTR_ID_TAG
+  /* step 3:  resent at the head's mtime + 1 ns, the guard set re-checked
+   * by every send, no re-read */
+  const auto until = ceph::mono_clock::now() +
+    cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_join_wait");
+  uint64_t ver = 0;
+  int r;
+  cls_rgw_fsio_s3_setattrs_ret ret;
+  for (;;) {
+    ret = {};
+    sys::error_code cec;
+    neorados::WriteOp op;
+    op.set_mtime(in.mtime);
+    op.exec(neorados::cls::rgw_fsio::s3_setattrs(in, &ret, &cec));
+    r = write_y(dpp, neo, oid, ioc, std::move(op), y, &ver);
+    if (r == -CLS_RGW_ERR_FSIO_MTIME && ceph::mono_clock::now() < until) {
+      in.mtime = ret.mtime + std::chrono::nanoseconds(1);
+      continue;
+    }
+    break;
+  }
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 10, "FSIO:  fsio_s3_setattrs on {}:  {}{}", raw.oid,
+		  cpp_strerror(-r), ret.tracking_only ? " (tracking-only)" : "");
+    /* a tracking-only head (an S3 DELETE during a session):  no log
+     * record, so the deleted object is not listed again */
+    index.cancel(dpp, log_op && r != -ENOENT, y);
+    return r == -CLS_RGW_ERR_FSIO_MTIME ? -CLS_RGW_ERR_FSIO_BUSY : r;
+  }
+  for (const auto& [name, bl] : in.set) {
+    if (name != RGW_ATTR_DELETE_AT) {
+      continue;
+    }
+    try {
+      ceph::real_time ts;
+      decode(ts, bl);
+      rgw_obj_index_key obj_key;
+      obj.key.get_index_key(&obj_key);
+      obj_expirer->hint_add(dpp, ts, obj.bucket.tenant, obj.bucket.name,
+			    obj.bucket.bucket_id, obj_key);
+    } catch (const buffer::error&) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: failed to decode {} attr",
+		    RGW_ATTR_DELETE_AT);
+    }
+  }
+  /* §4.4, A.5:  every attribute change reaches the other gateways */
+  fsio_notify_change(obj.bucket, obj.key.name, ret.token);
+  /* as set_attrs() leaves the object's state */
+  if (rmattrs) {
+    for (const auto& [name, bl] : *rmattrs) {
+      state->attrset.erase(name);
+    }
+  }
+  state->attrset.erase(RGW_ATTR_OBJ_REPLICATION_TRACE);
+  for (const auto& [name, bl] : attrs) {
+    state->attrset[name] = bl;
+  }
+  state->obj_tag.clear();
+  state->obj_tag.append(in.id_tag);
+  if (auto i = state->attrset.find(RGW_ATTR_ID_TAG);
+      i != state->attrset.end()) {
+    i->second = state->obj_tag;
+  }
+  if (log_op) {
+    state->mtime = in.mtime;
+  }
+  /* the index entry from a read after the call:  a later write's own
+   * complete has the higher epoch and wins (§3.9) */
+  boost::container::flat_map<std::string, ceph::buffer::list> fattrs;
+  uint64_t head_size = 0;
+  ceph::real_time head_mtime;
+  if (int e = read_y(dpp, neo, oid, ioc,
+		     neorados::ReadOp{}.stat(&head_size, &head_mtime)
+		       .get_xattrs(&fattrs), y); e < 0) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the index entry of {}:  read after "
+		  "fsio_s3_setattrs:  {};  left to dir-suggest", raw.oid,
+		  cpp_strerror(-e));
+    return 0;
+  }
+  std::map<std::string, ceph::buffer::list> head_attrs(fattrs.begin(),
+						       fattrs.end());
+  uint64_t size = 0, accounted = 0;
+  std::optional<RGWObjManifest> head_manifest;
+  if (rgw_head_sizes(dpp, bucket_info.placement_rule, obj, head_attrs,
+		     head_size, &size, &accounted, &head_manifest) < 0) {
+    return 0;				// logged;  left to dir-suggest
+  }
+  rgw_bucket_dir_entry_meta meta;
+  rgw_index_entry_meta(head_attrs, size, accounted, head_mtime, &meta);
+  index.complete(dpp, ioc.get_pool(), ver, meta, log_op);
+  return 0;
+}

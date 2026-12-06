@@ -682,6 +682,14 @@ public:
    * the bucket, in a bucket that serves FSIO */
   int fsio_check_no_hints(const DoutPrefixProvider *dpp,
                           const RGWBucketInfo& info, optional_yield y);
+  /* §3.9:  set_attrs() on a file head in an unversioned FSIO bucket,
+   * through fsio_s3_setattrs (rgw_fsio_object.cc) */
+  int fsio_s3_setattrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx,
+                       RGWBucketInfo& bucket_info, const rgw_obj& obj,
+                       std::map<std::string, bufferlist>& attrs,
+                       std::map<std::string, bufferlist>* rmattrs,
+                       const std::map<std::string, bufferlist>* guard,
+                       optional_yield y, bool log_op);
   /* §6.5, --purge-fsio:  collects what FSIO kept out of GC under each
    * FSIO open hint naming the bucket, strips FSIO's records from the
    * head, then drops the hints;  live content is left to the purge */
@@ -1515,11 +1523,14 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
    */
   int set_attr(const DoutPrefixProvider *dpp, RGWObjectCtx* ctx, RGWBucketInfo& bucket_info, const rgw_obj& obj, const char *name, bufferlist& bl, optional_yield y);
 
+  /* guard:  FSIO_RADOS_DESIGN.md §3.9, the values the write was computed
+   * from, compared on a file head in an FSIO bucket;  ignored elsewhere */
   int set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* ctx, RGWBucketInfo& bucket_info, const rgw_obj& obj,
                         std::map<std::string, bufferlist>& attrs,
                         std::map<std::string, bufferlist>* rmattrs,
                         optional_yield y,
-                        bool log_op);
+                        bool log_op,
+                        const std::map<std::string, bufferlist>* guard = nullptr);
 
   int get_obj_state(const DoutPrefixProvider *dpp, RGWObjectCtx *rctx,
                     RGWBucketInfo& bucket_info, const rgw_obj& obj,

@@ -28,8 +28,8 @@ edition = "2021"
 //! `fsio-ec-data`, checks its two flags with the mon, and makes it the
 //! default placement's STANDARD data pool, so every bucket's heads and
 //! tails are on it (its index and extra pools stay replicated).  The
-//! tests read the zone when they start;  vstart's own gateway is not
-//! restarted, since no step talks to it.  The pool's objects are listed
+//! tests read the zone when they start;  vstart's own gateway is
+//! restarted only by `s3-rados`, the one step that talks to it.  The pool's objects are listed
 //! before the steps, and after each step that uses it a check that the
 //! step added names of its own:  `cls` under its tests' marker,
 //! `cluster-tier` under `fsiom.`, the driver steps and `live` any (a bucket's
@@ -64,6 +64,14 @@ edition = "2021"
 //!   live-gateways  the live checker's stage 2:  random walks across two
 //!                  gateway processes, reliable then relaxed mounts,
 //!                  relaxed proving the notifiers coalesced    (RADOS)
+//!   s3-rados       S3's in-place attribute writers through radosgw
+//!                  (FSIO design 3.9):  vstart's radosgw restarted to
+//!                  read the fsio feature, s3-tests-rs's tagging, acl,
+//!                  copy and object_lock tests against it, then its log:
+//!                  at least one fsio_s3_setattrs, and every one on its
+//!                  request's coroutine, none blocking.  Needs
+//!                  S3TESTS_RS (the suite's directory) and S3TEST_CONF
+//!                  (its config, port 8000)                    (RADOS)
 //!   ganesha        two nfs-ganesha gateways through the kernel NFS
 //!                  client (script/rgw/ganesha-gateways.sh):  reliable,
 //!                  relaxed, and the conflicting-exports rule;  needs the
@@ -76,7 +84,7 @@ edition = "2021"
 //! Presets:
 //!   driver   cls librgw-rados clone-to harness bench write2-rados gateways
 //!   core     cls cluster-tier model
-//!   full     every step but ganesha
+//!   full     every step but ganesha and s3-rados
 //!
 //! Which steps a change needs is the caller's to say:  the driver runs
 //! what it is told and decides nothing about what changed.
@@ -152,10 +160,14 @@ const AWS_KEY: &str = "0555b35654ad1656d804";
 const AWS_SECRET: &str = "h7GhxuBLTrlhVUyxSPUKUV8r/2EI4ngqJxD7iBdBYLhwluN30JaT3Q==";
 
 const STEPS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "gateways", "cluster-tier", "live", "live-gateways", "ganesha",
-                         "model", "nsfs-librgw"];
+                         "gateways", "cluster-tier", "live", "live-gateways", "s3-rados",
+                         "ganesha", "model", "nsfs-librgw"];
 const RADOS: &[&str] = &["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
-                         "gateways", "cluster-tier", "live", "live-gateways", "ganesha"];
+                         "gateways", "cluster-tier", "live", "live-gateways", "s3-rados",
+                         "ganesha"];
+
+/// s3-rados:  the suite's tests of the routed writers (FSIO design 3.9)
+const S3_ROUTED: &str = "test(tagging::) | test(acl::) | test(copy::) | test(object_lock::)";
 
 /// --pool:  the data pool kinds the RADOS steps run on (plan 9h)
 #[derive(Clone, Copy, PartialEq)]
@@ -215,6 +227,8 @@ struct Opts {
     ramdisk: bool,
     vstart_debug: bool,
     pools: Vec<Pool>,
+    /// s3-rados:  the suite's directory and its config
+    s3tests: Option<(PathBuf, String)>,
 }
 
 /// --ramdisk:  the RADOS cluster's dev directory
@@ -233,6 +247,7 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         "live-gateways" => 900,
         "bench" => 900,
         "nsfs-librgw" | "write2-rados" | "gateways" | "ganesha" => 300,
+        "s3-rados" => 900,
         "rados-stop" | "rados-chown" => 120,
         _ => 180,
     })
@@ -292,6 +307,7 @@ fn main() {
                 "gateways" => &["rgw", "ceph_test_rgw_fsio_gateways"][..],
                 "live-gateways" => &["rgw", "ceph_test_rgw_fsio_live_gateways"][..],
                 "ganesha" => &["rgw"][..],
+                "s3-rados" => &["radosgw"][..],
                 _ => &[][..],
             });
         }
@@ -510,6 +526,35 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         pass("conflict", "a relaxed export beside a reliable one"),
                     ]
                 }
+                /* FSIO design 3.9:  S3's attribute writers through radosgw.
+                 * vstart's gateway started before the fsio feature was
+                 * enabled, so it is restarted, its log the run's;  with
+                 * the suite's small parts allowed, as rgw-vstart.sh
+                 * starts its gateways */
+                "s3-rados" => {
+                    let (suite, s3conf) = o.s3tests.clone().expect("checked by parse_args");
+                    let rgwlog = run_dir.join("s3-rados-radosgw.log").display().to_string();
+                    vec![
+                        sh("s3-rados", "vstart's radosgw restarted, the fsio feature read", format!(
+                            "pid=$(cat out/radosgw.8000.pid 2>/dev/null) && [ -n \"$pid\" ] && kill $pid; \
+                             for i in $(seq 30); do kill -0 $pid 2>/dev/null || break; sleep 1; done; \
+                             bin/radosgw -c ceph.conf --log-file={rgwlog} --debug-rgw=10 --debug-ms=0 --rgw_multipart_min_part_size=32 \
+                             --admin-socket=out/radosgw.8000.asok --pid-file=out/radosgw.8000.pid \
+                             -n client.rgw.8000 '--rgw_frontends=beast port=8000' \
+                             && for i in $(seq 60); do curl -s -o /dev/null http://localhost:8000 && exit 0; sleep 1; done; \
+                             echo 'radosgw did not answer on port 8000'; exit 1")),
+                        Cmd { step: "s3-rados", what: "s3-tests-rs:  tagging, acl, copy, object_lock".into(),
+                              tag: pool.tag(), cwd: suite, sudo: false,
+                              argv: vec!["sh".into(), "-c".into(), format!(
+                                  "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \
+                                   -E '{S3_ROUTED}' 2>&1 | tee /tmp/s3test-parallel.log")] },
+                        sh("s3-rados", "the routed calls, each on its request's coroutine", format!(
+                            "n=$(grep -ac \"fsio_s3_setattrs on .*, on the request's coroutine\" {rgwlog}); \
+                             b=$(grep -ac 'fsio_s3_setattrs on .*, blocking' {rgwlog}); \
+                             echo \"$n on the request's coroutine, $b blocking\"; \
+                             [ \"$n\" -gt 0 ] && [ \"$b\" -eq 0 ]")),
+                    ]
+                }
                 "bench" => {
                     let extra = std::cell::RefCell::new(Vec::new());
                     let c = sh("bench", "the I/O benchmark", format!(
@@ -583,7 +628,9 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                 _ => vec![],
             };
             for c in &cmds {
-                failed |= !exec(o, c, run_dir, summary, expected_count);
+                failed |= !exec(o, c, run_dir, summary, |t| {
+                    expected_count(t).or_else(|| nextest_summary(t)).or_else(|| routed_count(t))
+                });
             }
             /* the step tested what it says:  it left objects of its own
              * in the data pool, names not there before it ran */
@@ -901,6 +948,17 @@ fn last_number(text: &str) -> Option<&str> {
     text.lines().rev().map(str::trim).find(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// cargo nextest's closing line:  "N tests run:  X passed, Y failed"
+fn nextest_summary(text: &str) -> Option<String> {
+    text.lines().rev().map(str::trim).find(|l| l.starts_with("Summary ["))
+        .and_then(|l| l.split_once(']')).map(|(_, rest)| rest.trim().to_string())
+}
+
+/// s3-rados's log check:  "N on the request's coroutine, M blocking"
+fn routed_count(text: &str) -> Option<String> {
+    text.lines().rev().map(str::trim).find(|l| l.ends_with(" blocking")).map(str::to_string)
+}
+
 fn new_objects(text: &str) -> Option<String> {
     last_number(text).map(|n| format!("{n} new objects"))
 }
@@ -1085,8 +1143,9 @@ fn parse_args() -> Opts {
             "driver" => steps.extend(["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
                                       "gateways"]),
             "core" => steps.extend(["cls", "cluster-tier", "model"]),
-            /* ganesha needs a ganesha installed:  named, never implied */
-            "full" => steps.extend(STEPS.iter().filter(|s| **s != "ganesha")),
+            /* ganesha needs a ganesha installed, s3-rados the suite:
+             * named, never implied */
+            "full" => steps.extend(STEPS.iter().filter(|s| !["ganesha", "s3-rados"].contains(*s))),
             "-h" | "--help" => {
                 println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] STEP|PRESET...\n\
                           steps:  {}\npresets:  driver core full", STEPS.join(" "));
@@ -1124,8 +1183,23 @@ fn parse_args() -> Opts {
     if reuse && pools.len() > 1 {
         die("--reuse keeps one cluster:  name one pool kind");
     }
+    let s3tests = if ordered.contains(&"s3-rados") {
+        let suite = std::env::var("S3TESTS_RS").unwrap_or_else(|_| die(
+            "s3-rados needs S3TESTS_RS, the s3-tests-rs directory (its Cargo.toml)"));
+        let conf = std::env::var("S3TEST_CONF").unwrap_or_else(|_| die(
+            "s3-rados needs S3TEST_CONF, the suite's config, naming port 8000"));
+        if !Path::new(&suite).join("Cargo.toml").exists() {
+            die(&format!("S3TESTS_RS:  no Cargo.toml in {suite}"));
+        }
+        if !Path::new(&conf).exists() {
+            die(&format!("S3TEST_CONF:  {conf} does not exist"));
+        }
+        Some((PathBuf::from(suite), conf))
+    } else {
+        None
+    };
     Opts { dry_run, build, build_dir, src, steps: ordered, filter, timeout, reuse, tests, progress,
-           debug_rgw, clone_latency, ramdisk, vstart_debug, pools }
+           debug_rgw, clone_latency, ramdisk, vstart_debug, pools, s3tests }
 }
 
 fn capture(cwd: &Path, argv: &[&str]) -> String {

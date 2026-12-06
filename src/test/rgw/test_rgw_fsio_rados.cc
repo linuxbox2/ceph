@@ -3185,6 +3185,209 @@ TEST_F(FSIORadosAttrs, ReaderReadsAcrossAnAttributeChange)
   ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
 }
 
+/* §3.9 (DECISIONS 2026-12-05):  S3's in-place attribute writers on a file
+ * head in an unversioned FSIO bucket go through fsio_s3_setattrs, guarded
+ * on the values the write was computed from */
+class FSIORadosS3Attrs : public FSIORadosAttrs {
+protected:
+  static ceph::buffer::list bl_of(const std::string& v) {
+    ceph::buffer::list bl;
+    bl.append(v);
+    return bl;
+  }
+  /* S3's tagging write:  guarded on the tags it read */
+  int put_tags(const std::string& key, const std::string& v,
+	       const rgw::sal::Attrs& guard,
+	       uint32_t flags = rgw::sal::FLAG_LOG_OP) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto bl = tags(v);
+    return obj->modify_obj_attrs(RGW_ATTR_TAGS, bl, null_yield,
+				 env->dpp.get(), flags, &guard);
+  }
+  static rgw::sal::Attrs read_tags(const std::optional<ceph::buffer::list>& t) {
+    rgw::sal::Attrs g;
+    g[RGW_ATTR_TAGS] = t ? *t : ceph::buffer::list{};
+    return g;
+  }
+  /* the index entry's mtime, once the asynchronous complete lands */
+  std::optional<ceph::real_time> listed_mtime(const std::string& key,
+					      ceph::real_time want) {
+    for (int i = 0; i < 50; ++i) {
+      rgw::sal::Bucket::ListParams params;
+      params.prefix = key;
+      rgw::sal::Bucket::ListResults res;
+      EXPECT_EQ(0, bucket->list(env->dpp.get(), params, 1000, res, null_yield));
+      std::optional<ceph::real_time> got;
+      for (const auto& e : res.objs) {
+	if (e.key.name == key) {
+	  got = e.meta.mtime;
+	}
+      }
+      if (!got || *got == want) {
+	return got;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return want - std::chrono::nanoseconds(1);	// never landed
+  }
+  bool listed(const std::string& key) {
+    rgw::sal::Bucket::ListParams params;
+    params.prefix = key;
+    rgw::sal::Bucket::ListResults res;
+    EXPECT_EQ(0, bucket->list(env->dpp.get(), params, 1000, res, null_yield));
+    for (const auto& e : res.objs) {
+      if (e.key.name == key) {
+	return true;
+      }
+    }
+    return false;
+  }
+};
+
+/* A.1:  the write lands while the tags are as read;  once they have
+ * changed, a write guarded on the old ones returns ECANCELED and changes
+ * nothing, not even the ID tag */
+TEST_F(FSIORadosS3Attrs, GuardedOnWhatItRead)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  set_tags("obj", "a");
+  const auto read = read_tags(head_attr("obj", RGW_ATTR_TAGS));
+  ASSERT_EQ(0, put_tags("obj", "b", read));
+  auto t = head_attr("obj", RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("b", tag_value(*t));
+  const auto id = head_attr("obj", RGW_ATTR_ID_TAG);
+  EXPECT_EQ(-ECANCELED, put_tags("obj", "c", read)) << "a stale guard";
+  t = head_attr("obj", RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("b", tag_value(*t));
+  EXPECT_EQ(id, head_attr("obj", RGW_ATTR_ID_TAG)) << "a canceled write moved "
+    "the ID tag";
+}
+
+/* A.2:  an NFS attribute change between the read and the write moves the
+ * ID tag but no guarded value, so the write lands, and keeps it */
+TEST_F(FSIORadosS3Attrs, AnNfsChangeBetweenDoesNotConflict)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  set_tags("obj", "a");
+  const auto read = read_tags(head_attr("obj", RGW_ATTR_TAGS));
+  const auto id0 = head_attr("obj", RGW_ATTR_ID_TAG);
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  const std::string name = "user.rgw.x-amz-meta-color";
+  ASSERT_EQ(0, w->fsetattr(env->dpp.get(), name, bl_of("blue"), 0));
+  ASSERT_NE(id0, head_attr("obj", RGW_ATTR_ID_TAG)) << "the NFS change kept "
+    "the ID tag:  no race to test";
+  EXPECT_EQ(0, put_tags("obj", "b", read));
+  auto t = head_attr("obj", RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("b", tag_value(*t));
+  auto c = head_attr("obj", name);
+  ASSERT_TRUE(c) << "the S3 write dropped the NFS change";
+  EXPECT_EQ(std::string("blue\0", 5), c->to_str());
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+}
+
+/* §3.9 step 3, as set_attrs():  a logged change moves the mtime by 1 ns,
+ * drops the replication trace, takes a new ID tag and writes no unix
+ * field;  the index entry follows */
+TEST_F(FSIORadosS3Attrs, LoggedMovesTheMtimeOneNanosecond)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  const auto head = head_of("obj");
+  neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		neorados::WriteOp{}.setxattr(RGW_ATTR_OBJ_REPLICATION_TRACE,
+					     bl_of("peer")),
+		ceph::async::use_blocked);
+  const auto m0 = rados_mtime(head);
+  const auto id0 = head_attr("obj", RGW_ATTR_ID_TAG);
+  ASSERT_EQ(0, put_tags("obj", "b", read_tags(std::nullopt)));
+  const auto m1 = rados_mtime(head);
+  EXPECT_EQ(m0 + std::chrono::nanoseconds(1), m1);
+  EXPECT_FALSE(head_attr("obj", RGW_ATTR_OBJ_REPLICATION_TRACE));
+  EXPECT_NE(id0, head_attr("obj", RGW_ATTR_ID_TAG));
+  boost::container::flat_map<std::string, ceph::buffer::list> all;
+  neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		neorados::ReadOp{}.get_xattrs(&all, nullptr), nullptr,
+		ceph::async::use_blocked);
+  for (const auto& [k, v] : all) {
+    EXPECT_FALSE(k.starts_with("user.rgw.unix")) << k;
+  }
+  EXPECT_EQ(std::optional<ceph::real_time>(m1), listed_mtime("obj", m1));
+}
+
+/* an unlogged change (GET's replication status, restore's) moves none */
+TEST_F(FSIORadosS3Attrs, UnloggedLeavesTheMtime)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  const auto head = head_of("obj");
+  const auto m0 = rados_mtime(head);
+  ASSERT_EQ(0, put_tags("obj", "b", read_tags(std::nullopt), 0));
+  EXPECT_EQ(m0, rados_mtime(head));
+  auto t = head_attr("obj", RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("b", tag_value(*t));
+}
+
+/* step 3:  a write computed from a cached state whose mtime another change
+ * has since moved is resent at the current mtime + 1 ns, not canceled */
+TEST_F(FSIORadosS3Attrs, StaleMtimeIsResent)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  auto stale = bucket->get_object(rgw_obj_key("obj"));
+  ASSERT_EQ(0, stale->load_obj_state(env->dpp.get(), null_yield));
+  const auto head = head_of("obj");
+  set_head_attr("obj", "user.rgw.x-amz-meta-between", "x");
+  const auto m1 = rados_mtime(head);
+  rgw::sal::Attrs set;
+  set[RGW_ATTR_TAGS] = tags("b");
+  const auto guard = read_tags(std::nullopt);
+  ASSERT_EQ(0, stale->set_obj_attrs(env->dpp.get(), &set, nullptr, null_yield,
+				    rgw::sal::FLAG_LOG_OP, &guard));
+  EXPECT_EQ(m1 + std::chrono::nanoseconds(1), rados_mtime(head));
+  auto t = head_attr("obj", RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("b", tag_value(*t));
+}
+
+/* A.1:  a tracking-only head (an S3 DELETE during a session) returns
+ * ENOENT, writes nothing, and leaves the deleted object unlisted */
+TEST_F(FSIORadosS3Attrs, TrackingOnlyHeadIsNotFound)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 0, {"Z"}));
+  {
+    auto obj = bucket->get_object(rgw_obj_key("obj"));
+    auto d = obj->get_delete_op();
+    d->params.bucket_owner = bucket->get_owner();
+    ASSERT_EQ(0, d->delete_obj(env->dpp.get(), null_yield, 0));	// S3 DELETE
+  }
+  ASSERT_FALSE(head_attr("obj", RGW_ATTR_ID_TAG)) << "not tracking-only";
+  ASSERT_TRUE(records_of(head_of("obj"), 0).hdr) << "no head left";
+  ASSERT_FALSE(listed("obj"));
+  EXPECT_EQ(-ENOENT, put_tags("obj", "b", read_tags(std::nullopt)));
+  EXPECT_FALSE(head_attr("obj", RGW_ATTR_TAGS));
+  EXPECT_FALSE(head_attr("obj", RGW_ATTR_ID_TAG));
+  EXPECT_FALSE(listed("obj")) << "the deleted object listed again";
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+}
+
+/* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
+ * set is not compared there */
+TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
+{
+  ASSERT_EQ(0, put("dir/", ""));
+  rgw::sal::Attrs guard;
+  guard[RGW_ATTR_TAGS] = tags("never");
+  ASSERT_EQ(0, put_tags("dir/", "b", guard));
+  auto t = head_attr("dir/", RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("b", tag_value(*t));
+}
+
 /* the driver's step 8e:  creation (FSIO design §3.1 steps 0, 1 and 7,
  * §3.5, Z24).  A create-open of a name with no S3 object makes its head,
  * a tracking-only head marked created, and a shadow with a fresh layout;

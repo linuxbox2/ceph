@@ -1628,6 +1628,23 @@ class Object {
                                  uint32_t flags = rgw::sal::FLAG_LOG_OP) = 0;
     /** Delete attributes for this object */
     virtual int delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y) = 0;
+    /** The same three, guarded on `guard`:  the values the write was
+     * computed from, as the op read them, an absent one empty.  A conflict
+     * returns -ECANCELED.  FSIO on RADOS compares them on a file head in
+     * an FSIO bucket (FSIO_RADOS_DESIGN.md §3.9);  a driver that has no
+     * such comparison ignores the guard */
+    virtual int set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattrs, Attrs* delattrs, optional_yield y, uint32_t flags,
+                              const Attrs* guard) {
+      return set_obj_attrs(dpp, setattrs, delattrs, y, flags);
+    }
+    virtual int modify_obj_attrs(const char* attr_name, bufferlist& attr_val, optional_yield y, const DoutPrefixProvider* dpp,
+                                 uint32_t flags, const Attrs* guard) {
+      return modify_obj_attrs(attr_name, attr_val, y, dpp, flags);
+    }
+    virtual int delete_obj_attrs(const DoutPrefixProvider* dpp, const char* attr_name, optional_yield y,
+                                 const Attrs* guard) {
+      return delete_obj_attrs(dpp, attr_name, y);
+    }
     /** Check to see if this object has expired */
     virtual bool is_expired() = 0;
     /** Create a randomized instance ID for this object */
