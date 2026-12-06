@@ -3714,6 +3714,120 @@ TEST_F(FSIORadosS3Attrs, DISABLED_S3OpCostBench)
   rados()->fsio_override(std::nullopt);
 }
 
+/* the bench step's:  each call's latency, neorados against librados, for
+ * the routed write's two waited calls (its index prepare and the head
+ * write), so their tails can be compared, not only their means.  Ten
+ * rounds;  in each, 200 calls of every mode in turn.  [ lat ] lines:
+ * mode, p50, p90, p99, p99.9 and max in microseconds, and the calls;
+ * disabled */
+TEST_F(FSIORadosS3Attrs, DISABLED_ClientLatency)
+{
+  using bench_clock = std::chrono::steady_clock;
+  constexpr int n = 200, rounds = 10;
+  ASSERT_EQ(0, put("lat-file", "x"));
+  const auto head = head_of("lat-file");
+  const neorados::Object oid{head.oid};
+  const auto ioc = ioc_of(head.pool);
+  librados::IoCtx lioc;
+  ASSERT_EQ(0, rados()->get_rados_handle()->ioctx_create2(ioc.get_pool(),
+							   lioc));
+  auto store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  /* the write set_attrs() sends:  the ID-tag guard, the tags, a new tag */
+  auto tag = head_attr("lat-file", RGW_ATTR_ID_TAG).value_or(ceph::buffer::list{});
+  auto next_tag = [&] (const char* who, int i) {
+    ceph::buffer::list b;
+    b.append(fmt::format("lat-{}-{}", who, i));
+    b.append('\0');
+    return b;
+  };
+  auto neo_op = [&] (int i) {
+    auto next = next_tag("neo", i);
+    neorados::WriteOp op;
+    op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, tag);
+    op.setxattr(RGW_ATTR_TAGS, tags(std::to_string(i)));
+    op.setxattr(RGW_ATTR_ID_TAG, next);
+    op.set_mtime(ceph::real_clock::now());
+    tag = std::move(next);
+    return op;
+  };
+  std::map<std::string, std::vector<double>> us;
+  auto timed = [&] (const std::string& mode, auto&& call) {
+    for (int i = 0; i < n; ++i) {
+      const auto t0 = bench_clock::now();
+      ASSERT_EQ(0, call(i)) << mode;
+      us[mode].push_back(std::chrono::duration<double, std::micro>(
+			   bench_clock::now() - t0).count());
+    }
+  };
+  int seq = 0;
+  for (int r = 0; r < rounds; ++r) {
+    timed("write-neo", [&] (int) {
+      boost::system::error_code ec;
+      neo().execute(oid, ioc, neo_op(seq++), ceph::async::use_blocked[ec]);
+      return ceph::from_error_code(ec);
+    });
+    {
+      /* one coroutine for the block, each call's time taken inside it */
+      std::vector<double> t;
+      const int errors = boost::asio::co_spawn(
+	neo().get_executor(),
+	[&]() -> boost::asio::awaitable<int> {
+	  int e = 0;
+	  for (int i = 0; i < n; ++i) {
+	    const auto t0 = bench_clock::now();
+	    auto [ec] = co_await neo().execute(
+	      oid, ioc, neo_op(seq++),
+	      boost::asio::as_tuple(boost::asio::use_awaitable));
+	    t.push_back(std::chrono::duration<double, std::micro>(
+			  bench_clock::now() - t0).count());
+	    e += !!ec;
+	  }
+	  co_return e;
+	}(), boost::asio::use_future).get();
+      ASSERT_EQ(0, errors);
+      auto& v = us["write-neo-coro"];
+      v.insert(v.end(), t.begin(), t.end());
+    }
+    timed("write-rados", [&] (int) {
+      auto next = next_tag("rados", seq++);
+      librados::ObjectWriteOperation op;
+      op.cmpxattr(RGW_ATTR_ID_TAG, LIBRADOS_CMPXATTR_OP_EQ, tag);
+      op.setxattr(RGW_ATTR_TAGS, tags("r"));
+      op.setxattr(RGW_ATTR_ID_TAG, next);
+      struct timespec ts = ceph::real_clock::to_timespec(ceph::real_clock::now());
+      op.mtime2(&ts);
+      int rr = lioc.operate(head.oid, &op);
+      tag = std::move(next);
+      return rr;
+    });
+    timed("prepare-neo", [&] (int) {
+      rgwrados::index::Update index(
+	store, bucket->get_info(),
+	rgw_obj(bucket->get_key(), rgw_obj_key(fmt::format("lat-pn-{}", seq++))));
+      return index.prepare(env->dpp.get(), CLS_RGW_OP_ADD, null_yield);
+    });
+    timed("prepare-rados", [&] (int) {
+      RGWRados::Bucket bop(rados(), bucket->get_info());
+      RGWRados::Bucket::UpdateIndex index(
+	&bop, rgw_obj(bucket->get_key(),
+		      rgw_obj_key(fmt::format("lat-pr-{}", seq++))));
+      std::string write_tag;
+      return index.prepare(env->dpp.get(), CLS_RGW_OP_ADD, &write_tag,
+			   null_yield);
+    });
+  }
+  for (auto& [mode, v] : us) {
+    std::sort(v.begin(), v.end());
+    auto at = [&] (double q) {
+      return v[std::min(v.size() - 1, size_t(q * v.size()))];
+    };
+    std::cout << "[ lat ] " << mode
+	      << fmt::format("\t{:.0f}\t{:.0f}\t{:.0f}\t{:.0f}\t{:.0f}\t{}",
+			     at(0.5), at(0.9), at(0.99), at(0.999), v.back(),
+			     v.size()) << std::endl;
+  }
+}
+
 /* the driver's step 8e:  creation (FSIO design §3.1 steps 0, 1 and 7,
  * §3.5, Z24).  A create-open of a name with no S3 object makes its head,
  * a tracking-only head marked created, and a shadow with a fresh layout;

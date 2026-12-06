@@ -55,7 +55,8 @@ edition = "2021"
 //!                  session by phase, with WITH_RGW_FSIO_PHASES;  an S3
 //!                  attribute write by path, legacy, routed and guarded
 //!                  (FSIO design 3.9);  S3's operations with FSIO on
-//!                  and off                                    (RADOS)
+//!                  and off;  each call's latency on neorados and on
+//!                  librados, as distributions                 (RADOS)
 //!   write2-rados   write2, and nfsns with every group flag    (RADOS)
 //!   gateways       invalidations between two gateways, the second a
 //!                  child process, relaxed then reliable mounts
@@ -562,7 +563,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     let extra = std::cell::RefCell::new(Vec::new());
                     let c = sh("bench", "the I/O benchmark", format!(
                         "env CEPH_CONF={conf} bin/ceph_test_rgw_fsio_rados \
-                         --gtest_also_run_disabled_tests --gtest_filter='*IoBench*:*SessionBench*:*AttrWriteBench*:*S3OpCostBench*'"));
+                         --gtest_also_run_disabled_tests --gtest_filter='*IoBench*:*SessionBench*:*AttrWriteBench*:*S3OpCostBench*:*ClientLatency*'"));
                     failed |= !exec(o, &c, run_dir, summary, |text| {
                         let (note, lines) = bench_report(text, root, pool);
                         *extra.borrow_mut() = lines;
@@ -923,6 +924,14 @@ fn bench_report(text: &str, root: &Path, pool: Pool) -> (String, Vec<String>) {
         lines.push(format!("{:<14} s3-op {:<11}:  on {:.0} us{}, off {:.0} us{};  {:+.0} us ({:+.1}%)",
                            label, name, c.usec, spread(c), off.usec, spread(off),
                            c.usec - off.usec, (c.usec / off.usec - 1.0) * 100.0));
+    }
+    /* the two clients' latency distributions:  a line per mode */
+    for l in text.lines().filter_map(|l| l.trim().strip_prefix("[ lat ]")) {
+        let f: Vec<&str> = l.trim().split('\t').collect();
+        if f.len() == 7 {
+            lines.push(format!("{:<14} lat {:<15}:  p50 {} us, p90 {}, p99 {}, p99.9 {}, max {}  ({} calls)",
+                               label, f[0], f[1], f[2], f[3], f[4], f[5], f[6]));
+        }
     }
     /* plan 9g:  the sessions' phases, saved as phases.tsv;  a line per
      * mode, its session time and its three largest phases */
