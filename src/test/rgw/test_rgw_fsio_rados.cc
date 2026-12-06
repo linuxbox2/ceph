@@ -16,6 +16,11 @@
 #include <string>
 #include <vector>
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
+
 #include <fmt/format.h>
 
 #include "cls/rgw/cls_rgw_fsio_ops.h"
@@ -33,6 +38,7 @@
 #include "rgw/driver/rados/rgw_fsio_object.h"
 #include "rgw/driver/rados/rgw_fsio_watch.h"
 #include "rgw/driver/rados/rgw_obj_manifest.h"
+#include "rgw/driver/rados/rgw_bucket_index_neo.h"
 #include "rgw/driver/rados/rgw_rados.h"
 #include "rgw/driver/rados/rgw_sal_rados.h"
 #include "rgw/driver/rados/rgw_tools.h"
@@ -3396,8 +3402,11 @@ TEST_F(FSIORadosS3Attrs, DirectoryKeepsSetAttrs)
  * and tags);  the per-call parts alone, fsio_enabled(), the neorados I/O
  * context by init_iocontext() and by the local lookup;  and one raw write
  * of the head each way, the CLS method (cls) against the ID-tag guard and
- * setxattrs set_attrs() sends (plain);  and a small PUT and DELETE with
- * FSIO on and off.  [ bench ] s3-attrs lines;  disabled */
+ * setxattrs set_attrs() sends (plain), that through librados
+ * (plain_rados), and the two from one coroutine, each awaited
+ * (cls_coro, plain_coro);  an index prepare by each client (prepare_neo,
+ * prepare_rados) and one invalidation
+ * (notify);  and a small PUT and DELETE with FSIO on and off.  [ bench ] s3-attrs lines;  disabled */
 TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
 {
   using bench_clock = std::chrono::steady_clock;
@@ -3503,6 +3512,100 @@ TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
     tag = std::move(next);
     return r;
   }));
+  /* the same two writes from one coroutine on the RADOS executor, each
+   * call awaited in turn, the thread blocked once for the loop:  as
+   * radosgw's front end waits, without use_blocked's handoff per call */
+  auto coro_each = [&] (auto make_op) {
+    std::vector<double> t;
+    for (int r = 0; r < reps; ++r) {
+      const auto t0 = bench_clock::now();
+      int errors = boost::asio::co_spawn(
+	neo().get_executor(),
+	[&, r]() -> boost::asio::awaitable<int> {
+	  int e = 0;
+	  for (int i = 0; i < n; ++i) {
+	    auto [ec] = co_await neo().execute(
+	      oid, ioc, make_op(r * n + i),
+	      boost::asio::as_tuple(boost::asio::use_awaitable));
+	    e += !!ec;
+	  }
+	  co_return e;
+	}(), boost::asio::use_future).get();
+      EXPECT_EQ(0, errors);
+      t.push_back(std::chrono::duration<double, std::micro>(
+		    bench_clock::now() - t0).count() / n);
+    }
+    return median(t);
+  };
+  report("cls_coro", coro_each([&] (int i) {
+    cls_rgw_fsio_s3_setattrs_op in;
+    in.set[RGW_ATTR_TAGS] = tags(std::to_string(i));
+    in.id_tag = fmt::format("bench-cc-{}", i);
+    in.id_tag.push_back('\0');
+    in.mtime = ceph::real_clock::now();
+    neorados::WriteOp op;
+    op.set_mtime(in.mtime);
+    op.exec(neorados::cls::rgw_fsio::s3_setattrs(in));
+    return op;
+  }));
+  tag = head_attr("bench-file", RGW_ATTR_ID_TAG).value_or(ceph::buffer::list{});
+  report("plain_coro", coro_each([&] (int i) {
+    ceph::buffer::list next;
+    next.append(fmt::format("bench-pc-{}", i));
+    next.append('\0');
+    neorados::WriteOp op;
+    op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, tag);
+    op.setxattr(RGW_ATTR_TAGS, tags(std::to_string(i)));
+    op.setxattr(RGW_ATTR_ID_TAG, next);
+    op.set_mtime(ceph::real_clock::now());
+    tag = std::move(next);
+    return op;
+  }));
+  /* the same write through librados, RGW's own client:  the two clients'
+   * round trips compared */
+  librados::IoCtx lioc;
+  ASSERT_EQ(0, rados()->get_rados_handle()->ioctx_create2(ioc.get_pool(),
+							   lioc));
+  report("plain_rados", time_each([&] (int i) {
+    ceph::buffer::list next;
+    next.append(fmt::format("bench-rados-{}", i));
+    next.append('\0');
+    librados::ObjectWriteOperation op;
+    op.cmpxattr(RGW_ATTR_ID_TAG, LIBRADOS_CMPXATTR_OP_EQ, tag);
+    op.setxattr(RGW_ATTR_TAGS, tags(std::to_string(i)));
+    op.setxattr(RGW_ATTR_ID_TAG, next);
+    struct timespec ts = ceph::real_clock::to_timespec(ceph::real_clock::now());
+    op.mtime2(&ts);
+    int r = lioc.operate(head.oid, &op);
+    tag = std::move(next);
+    return r;
+  }));
+  /* the routed write's RGW-side parts:  an index prepare through the
+   * neorados helper against RGW's own, each the one waited index op of a
+   * write (the complete and the cancel are sent without waiting, the
+   * pending entries left to dir-suggest);  and one invalidation to the
+   * other gateways */
+  report("prepare_neo", time_each([&] (int i) {
+    /* a key of its own:  prepares left pending on one entry would grow
+     * its pending list, each prepare slower than the last */
+    rgwrados::index::Update index(
+      static_cast<rgw::sal::RadosStore*>(env->driver), bucket->get_info(),
+      rgw_obj(bucket->get_key(), rgw_obj_key(fmt::format("prep-neo-{}", i))));
+    return index.prepare(env->dpp.get(), CLS_RGW_OP_ADD, null_yield);
+  }));
+  report("prepare_rados", time_each([&] (int i) {
+    RGWRados::Bucket bop(rados(), bucket->get_info());
+    RGWRados::Bucket::UpdateIndex index(
+      &bop, rgw_obj(bucket->get_key(),
+		    rgw_obj_key(fmt::format("prep-rados-{}", i))));
+    std::string write_tag;
+    return index.prepare(env->dpp.get(), CLS_RGW_OP_ADD, &write_tag,
+			 null_yield);
+  }));
+  report("notify", time_each([&] (int) {
+    rados()->fsio_notify_change(bucket->get_key(), "bench-file", std::nullopt);
+    return 0;
+  }));
   /* what users see:  a small PUT and a DELETE, with FSIO on and with it
    * off (rados()->fsio_override), each on keys of its own */
   auto put_del = [&] (const char* on_off) {
@@ -3520,6 +3623,94 @@ TEST_F(FSIORadosS3Attrs, DISABLED_AttrWriteBench)
   put_del("on");
   rados()->fsio_override(false);
   put_del("off");
+  rados()->fsio_override(std::nullopt);
+}
+
+/* the bench step's:  how much FSIO slows S3's operations.  Each with FSIO
+ * on and off (rados()->fsio_override), the two interleaved in six
+ * alternating blocks of 40 calls, on keys of their own:  each mode's
+ * median block, in microseconds per call, and the spread of its blocks.
+ * [ bench ] s3-op lines, mode "<op>-on" or "<op>-off";  disabled */
+TEST_F(FSIORadosS3Attrs, DISABLED_S3OpCostBench)
+{
+  using bench_clock = std::chrono::steady_clock;
+  constexpr int n = 40, blocks = 6;
+  const std::string small = pattern(4 * 1024, 5);
+  const std::string large = pattern(8 * MiB, 6);
+  auto del = [&] (const std::string& key) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto d = obj->get_delete_op();
+    d->params.bucket_owner = bucket->get_owner();
+    return d->delete_obj(env->dpp.get(), null_yield, 0);
+  };
+  /* each op:  its setup on a key (untimed), then the timed call */
+  struct Op {
+    const char* name;
+    std::function<int(const std::string&)> setup, call;
+  };
+  const std::vector<Op> ops = {
+    {"put-new", nullptr, [&] (auto& k) { return put(k, small); }},
+    {"put-over", [&] (auto& k) { return put(k, small); },
+		 [&] (auto& k) { return put(k, small); }},
+    {"put-new-8m", nullptr, [&] (auto& k) { return put(k, large); }},
+    {"put-over-8m", [&] (auto& k) { return put(k, large); },
+		    [&] (auto& k) { return put(k, large); }},
+    {"get", [&] (auto& k) { return put(k, small); },
+	    [&] (auto& k) { std::string d; return get(k, &d); }},
+    {"head", [&] (auto& k) { return put(k, small); },
+	     [&] (auto& k) {
+	       auto obj = bucket->get_object(rgw_obj_key(k));
+	       return obj->load_obj_state(env->dpp.get(), null_yield);
+	     }},
+    {"delete", [&] (auto& k) { return put(k, small); }, del},
+    {"delete-8m", [&] (auto& k) { return put(k, large); }, del},
+    {"tagging", [&] (auto& k) { return put(k, small); },
+		[&] (auto& k) {
+		  /* as RGWPutObjTags:  the op's read, then the write */
+		  auto obj = bucket->get_object(rgw_obj_key(k));
+		  if (int r = obj->get_obj_attrs(null_yield, env->dpp.get());
+		      r < 0) {
+		    return r;
+		  }
+		  auto bl = tags("v");
+		  return obj->modify_obj_attrs(RGW_ATTR_TAGS, bl, null_yield,
+					       env->dpp.get());
+		}},
+    {"mp-init", nullptr, [&] (auto& k) {
+       auto up = bucket->get_multipart_upload(k, std::string{});
+       rgw::sal::Attrs attrs;
+       rgw_placement_rule rule = bucket->get_placement_rule();
+       ACLOwner o = owner;
+       return up->init(env->dpp.get(), null_yield, o, rule, attrs);
+     }},
+  };
+  for (const auto& op : ops) {
+    std::map<bool, std::vector<double>> per_block;
+    for (int b = 0; b < 2 * blocks; ++b) {
+      const bool on = (b % 2 == 0) == ((b / 2) % 2 == 0);	// on off off on ...
+      rados()->fsio_override(on);
+      std::vector<std::string> keys;
+      for (int i = 0; i < n; ++i) {
+	keys.push_back(fmt::format("cost-{}-{}-{}", op.name, b, i));
+	if (op.setup) {
+	  ASSERT_EQ(0, op.setup(keys.back())) << op.name;
+	}
+      }
+      const auto t0 = bench_clock::now();
+      for (const auto& k : keys) {
+	ASSERT_EQ(0, op.call(k)) << op.name;
+      }
+      per_block[on].push_back(std::chrono::duration<double, std::micro>(
+				bench_clock::now() - t0).count() / n);
+    }
+    for (auto& [on, v] : per_block) {
+      std::sort(v.begin(), v.end());
+      std::cout << "[ bench ] s3-op\t0\t" << op.name << (on ? "-on" : "-off")
+		<< fmt::format("\t0.0\t{:.1f}", v[v.size() / 2])
+		<< fmt::format("\t{:.1f}\t{:.1f}", v.front(), v.back())
+		<< std::endl;
+    }
+  }
   rados()->fsio_override(std::nullopt);
 }
 

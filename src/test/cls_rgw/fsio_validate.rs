@@ -54,7 +54,8 @@ edition = "2021"
 //!                  size and mode, against RGW PUT and GET;  a small file's
 //!                  session by phase, with WITH_RGW_FSIO_PHASES;  an S3
 //!                  attribute write by path, legacy, routed and guarded
-//!                  (FSIO design 3.9)                          (RADOS)
+//!                  (FSIO design 3.9);  S3's operations with FSIO on
+//!                  and off                                    (RADOS)
 //!   write2-rados   write2, and nfsns with every group flag    (RADOS)
 //!   gateways       invalidations between two gateways, the second a
 //!                  child process, relaxed then reliable mounts
@@ -561,7 +562,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     let extra = std::cell::RefCell::new(Vec::new());
                     let c = sh("bench", "the I/O benchmark", format!(
                         "env CEPH_CONF={conf} bin/ceph_test_rgw_fsio_rados \
-                         --gtest_also_run_disabled_tests --gtest_filter='*IoBench*:*SessionBench*:*AttrWriteBench*'"));
+                         --gtest_also_run_disabled_tests --gtest_filter='*IoBench*:*SessionBench*:*AttrWriteBench*:*S3OpCostBench*'"));
                     failed |= !exec(o, &c, run_dir, summary, |text| {
                         let (note, lines) = bench_report(text, root, pool);
                         *extra.borrow_mut() = lines;
@@ -821,17 +822,20 @@ struct BenchCase {
     mode: String,
     mibs: f64,
     usec: f64,
+    /// s3-op:  the fastest and slowest of its blocks
+    spread: Option<(f64, f64)>,
 }
 
 fn bench_cases(text: &str) -> Vec<BenchCase> {
     text.lines().filter_map(|l| {
         let f: Vec<&str> = l.trim().strip_prefix("[ bench ]")?.trim().split('\t').collect();
-        if f.len() != 5 {
+        if f.len() != 5 && f.len() != 7 {
             return None;
         }
         Some(BenchCase {
             op: f[0].into(), bytes: f[1].parse().ok()?, mode: f[2].into(),
             mibs: f[3].parse().ok()?, usec: f[4].parse().ok()?,
+            spread: if f.len() == 7 { Some((f[5].parse().ok()?, f[6].parse().ok()?)) } else { None },
         })
     }).collect()
 }
@@ -852,7 +856,11 @@ fn bench_report(text: &str, root: &Path, pool: Pool) -> (String, Vec<String>) {
     }
     let mut tsv = String::from("op\tbytes\tmode\tMiB/s\tusec/call\n");
     for c in &cases {
-        tsv += &format!("{}\t{}\t{}\t{:.1}\t{:.1}\n", c.op, c.bytes, c.mode, c.mibs, c.usec);
+        tsv += &format!("{}\t{}\t{}\t{:.1}\t{:.1}", c.op, c.bytes, c.mode, c.mibs, c.usec);
+        if let Some((lo, hi)) = c.spread {
+            tsv += &format!("\t{lo:.1}\t{hi:.1}");
+        }
+        tsv += "\n";
     }
     let _ = std::fs::write(run_dir.join("bench.tsv"), &tsv);
     /* the newest earlier run directory with a bench.tsv of this kind:
@@ -871,7 +879,8 @@ fn bench_report(text: &str, root: &Path, pool: Pool) -> (String, Vec<String>) {
     let find = |cs: &[BenchCase], op: &str, bytes: u64, mode: &str| {
         cs.iter().find(|c| c.op == op && c.bytes == bytes && c.mode == mode).map(|c| c.mibs)
     };
-    let mut keys: Vec<(String, u64)> = cases.iter().filter(|c| c.op != "session" && c.op != "s3-attrs")
+    let mut keys: Vec<(String, u64)> = cases.iter()
+        .filter(|c| c.op != "session" && c.op != "s3-attrs" && c.op != "s3-op")
         .map(|c| (c.op.clone(), c.bytes)).collect();
     keys.dedup();
     let mut lines = vec![];
@@ -904,6 +913,16 @@ fn bench_report(text: &str, root: &Path, pool: Pool) -> (String, Vec<String>) {
     }).collect();
     if !attrs.is_empty() {
         lines.push(format!("{:<14} s3-attrs:  {}", label, attrs.join(", ")));
+    }
+    /* FSIO's cost to S3's operations:  a line per operation, FSIO on and
+     * off, the difference, and each mode's spread over its blocks */
+    for c in cases.iter().filter(|c| c.op == "s3-op" && c.mode.ends_with("-on")) {
+        let name = c.mode.trim_end_matches("-on");
+        let Some(off) = cases.iter().find(|o| o.op == "s3-op" && o.mode == format!("{name}-off")) else { continue };
+        let spread = |b: &BenchCase| b.spread.map_or(String::new(), |(lo, hi)| format!(" [{lo:.0}-{hi:.0}]"));
+        lines.push(format!("{:<14} s3-op {:<11}:  on {:.0} us{}, off {:.0} us{};  {:+.0} us ({:+.1}%)",
+                           label, name, c.usec, spread(c), off.usec, spread(off),
+                           c.usec - off.usec, (c.usec / off.usec - 1.0) * 100.0));
     }
     /* plan 9g:  the sessions' phases, saved as phases.tsv;  a line per
      * mode, its session time and its three largest phases */
