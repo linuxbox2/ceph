@@ -168,7 +168,7 @@ public:
 
   /* §4.6:  re-arm the conditional setid clear (the handle's own setattr
    * set a setid bit, or it was invalidated) */
-  void arm_setid_clear() override { clear_due = true; }
+  void arm_setid_clear() override { should_clear_setid = true; }
 
   const cls_rgw_fsio_handle& handle() const { return h; }
   const cls_rgw_fsio_id& bound() const { return cs; }
@@ -703,7 +703,7 @@ private:
   void notify_session(const cls_rgw_fsio_id& session);
   /* §4.6:  the conditional setid clear is due at the next unprivileged
    * write:  the first write found a bit, or the handle was re-armed */
-  std::atomic<bool> clear_due{false};
+  std::atomic<bool> should_clear_setid{false};
   int clear_setid(const DoutPrefixProvider* dpp);
   int head_change(const DoutPrefixProvider* dpp, const FSIOAttrSet& set,
 		  const std::set<std::string>& remove);

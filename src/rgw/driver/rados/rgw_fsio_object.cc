@@ -1761,9 +1761,9 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
     return r;
   }
   /* §4.6:  before the write replies, as POSIX requires */
-  if (!privileged && clear_due.exchange(false)) {
+  if (!privileged && should_clear_setid.exchange(false)) {
     if (int r = clear_setid(dpp); r < 0) {
-      clear_due = true;
+      should_clear_setid = true;
       return r;
     }
   }
@@ -2432,7 +2432,7 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     }
   }
   if (ret.setid) {
-    clear_due = true;
+    should_clear_setid = true;
   }
   if (ret.view_switched) {
     notify_session(ret.bound);
@@ -2555,7 +2555,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
    * clear when the head's mode has a bit for it -- this write, or a later
    * one when this one is privileged (pwritev()) */
   if (ret.setid) {
-    clear_due = true;
+    should_clear_setid = true;
   }
   if (ret.view_switched) {
     notify_session(ret.bound);
