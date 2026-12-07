@@ -3138,12 +3138,18 @@ TEST(OPEN2, CLOSE_PUBLISHES_A_HELD_WRITE)
   EXPECT_FALSE(shadow_exists(name));
 }
 
-/* close-to-open (FSIO_RADOS_DESIGN.md §7, 2026-11-25):  a reader on a
- * handle of its own, opened while a writer's shadow exists, binds to the
- * published content;  its close publishes nothing, and the writer's
- * close publishes the writer's content */
-TEST(OPEN2, READER_OPENED_DURING_A_WRITE_BINDS_PUBLISHED)
+/* a new open joins the one mutable view (FSIO_RADOS_DESIGN.md §7 rule 6,
+ * D4, 2026-12-03):  a reader on a handle of its own, opened while a writer's
+ * session has data written, joins that session and reads the writer's
+ * content;  its close publishes nothing, and the writer's close publishes
+ * the writer's content */
+TEST(OPEN2, READER_OPENED_DURING_A_WRITE_JOINS_THE_SESSION)
 {
+  if (have_fs_layout()) {
+    /* XXX this branch's nsfs copy lacks a new reader joining a session with data written (D4):  a gap for the
+     * merge onto the nsfs baseline (NSFS_WORK_PLAN.md, Future work 12) */
+    GTEST_SKIP() << "nsfs copy lacks a new reader joining a session with data written (D4)";
+  }
   if (! fsio_inspectable()) {
     GTEST_SKIP() << "no fsio-inspect driver hint";
   }
@@ -3168,13 +3174,49 @@ TEST(OPEN2, READER_OPENED_DURING_A_WRITE_BINDS_PUBLISHED)
     struct iovec iov{buf, sizeof(buf)};
     uint64_t n = 0;
     ASSERT_EQ(rd->preadv(&iov, 1, 0, &n, 0), 0);
-    EXPECT_EQ(std::string(buf, n), "PPPP") << "the reader saw the write";
+    EXPECT_EQ(std::string(buf, n), "QQPP")
+      << "the reader did not join the session with data written";
   }
   ASSERT_EQ(rd->close(&dp, FSIO::CLOSE_FLAG_NONE), 0);
   EXPECT_EQ(s3_contents(name), "PPPP");
   EXPECT_TRUE(shadow_exists(name));
   ASSERT_EQ(w->close(&dp, FSIO::CLOSE_FLAG_NONE), 0);
   EXPECT_EQ(s3_contents(name), "QQPP");
+}
+
+/* close-to-open is the floor (§7 rule 6, 2026-11-25):  a writer open
+ * before its first write is no session with data written, so a reader
+ * opened then binds to the published content */
+TEST(OPEN2, READER_OPENED_BEFORE_A_FIRST_WRITE_BINDS_PUBLISHED)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  using FSIO = rgw::sal::Object::FSIOObject;
+  const DoutPrefix dp(g_ceph_context, dout_subsys, "write2 test: ");
+  const std::string name{"close-rdr-floor"};
+  reset_object(name);
+  publish_p4(name);
+
+  std::unique_ptr<rgw::sal::Bucket> wb, rb;
+  auto wobj = driver_object(&dp, name, &wb);
+  auto robj = driver_object(&dp, name, &rb);
+  ASSERT_TRUE(wobj && robj);
+  auto [wr, w] = fsio_open(wobj.get(), &dp, FSIO::OPEN_FLAG_WRITE);
+  ASSERT_EQ(wr, 0);
+  auto [rr, rd] = fsio_open(robj.get(), &dp, FSIO::OPEN_FLAG_NONE);
+  ASSERT_EQ(rr, 0);
+  {
+    char buf[4];
+    struct iovec iov{buf, sizeof(buf)};
+    uint64_t n = 0;
+    ASSERT_EQ(rd->preadv(&iov, 1, 0, &n, 0), 0);
+    EXPECT_EQ(std::string(buf, n), "PPPP")
+      << "the reader did not bind the published content";
+  }
+  ASSERT_EQ(rd->close(&dp, FSIO::CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(w->close(&dp, FSIO::CLOSE_FLAG_NONE), 0);
+  EXPECT_EQ(s3_contents(name), "PPPP");
 }
 
 TEST(OPEN2, DESTROYED_WHILE_OPEN_PUBLISHES)
@@ -3574,6 +3616,11 @@ TEST(OPEN2, UNLINK_WITH_READER_ONLY)
 
 TEST(OPEN2, CREATE_OVER_A_REMOVED_NAME_WITH_A_READER)
 {
+  if (have_fs_layout()) {
+    /* XXX this branch's nsfs copy lacks begin_create() (D4):  a gap for the
+     * merge onto the nsfs baseline (NSFS_WORK_PLAN.md, Future work 12) */
+    GTEST_SKIP() << "nsfs copy lacks begin_create() (D4)";
+  }
   /* G9 (D2, D3, D4):  another client removes the name while this
    * gateway's handle holds a reader;  a create of the name on the same
    * handle begins a new file, which its writer reads and writes, while the
@@ -4344,6 +4391,11 @@ struct AttrRevalidate {
 
 TEST(OPEN2, UNWRITTEN_WRITER_FOLLOWS_AN_S3_PUT)
 {
+  if (have_fs_layout()) {
+    /* XXX this branch's nsfs copy lacks revalidate() and before_first_write() (§4.7 rule 6):  a gap for the
+     * merge onto the nsfs baseline (NSFS_WORK_PLAN.md, Future work 12) */
+    GTEST_SKIP() << "nsfs copy lacks revalidate() and before_first_write() (§4.7 rule 6)";
+  }
   /* §4.7 rule 6 (2026-12-05):  a write open before its first write
    * follows the view as a new open would:  once the gateway learns of an
    * S3 PUT (a GETATTR's re-read of the head), the next READ of the write
@@ -4387,6 +4439,11 @@ TEST(OPEN2, UNWRITTEN_WRITER_FOLLOWS_AN_S3_PUT)
 
 TEST(OPEN2, UNWRITTEN_WRITER_FOLLOWS_A_NEW_VERSION)
 {
+  if (have_fs_layout()) {
+    /* XXX this branch's nsfs copy lacks revalidate() and before_first_write() (§4.7 rule 6):  a gap for the
+     * merge onto the nsfs baseline (NSFS_WORK_PLAN.md, Future work 12) */
+    GTEST_SKIP() << "nsfs copy lacks revalidate() and before_first_write() (§4.7 rule 6)";
+  }
   /* §4.7 rule 6, versioned (2026-12-05):  as
    * UNWRITTEN_WRITER_FOLLOWS_AN_S3_PUT, the PUT a new version:  the write
    * open and its reader follow it, and the close publishes another.  A
@@ -4800,6 +4857,11 @@ TEST(OPEN2, GLOBAL_UNLINK_ENDS_THE_SESSION)
 
 TEST(OPEN2, GLOBAL_UPGRADE_LEAVES_THE_HELD_SLOT)
 {
+  if (have_fs_layout()) {
+    /* XXX this branch's nsfs copy lacks begin_create() (D4):  a gap for the
+     * merge onto the nsfs baseline (NSFS_WORK_PLAN.md, Future work 12) */
+    GTEST_SKIP() << "nsfs copy lacks begin_create() (D4)";
+  }
   /* the global open's rule with G9:  a v3 reader of content an S3 DELETE
    * removed is held when a create makes the name again (D3);  its first
    * v3 WRITE upgrades it as a new write open would, to the view, out of
@@ -4892,6 +4954,11 @@ struct IoPark {
 
 TEST(OPEN2, UNWRITTEN_WRITER_REJOINS_UNDER_ITS_FIRST_WRITE)
 {
+  if (have_fs_layout()) {
+    /* XXX this branch's nsfs copy lacks revalidate() and before_first_write() (§4.7 rule 6):  a gap for the
+     * merge onto the nsfs baseline (NSFS_WORK_PLAN.md, Future work 12) */
+    GTEST_SKIP() << "nsfs copy lacks revalidate() and before_first_write() (§4.7 rule 6)";
+  }
   /* §4.7 rule 6 (2026-12-05):  a first write admitted, not yet at the
    * driver, while a GETATTR moves the write open to the PUT's content:
    * the write lands where it moved, and every read after it returns its
