@@ -1,0 +1,36 @@
+# A versioned writer's GETATTR showed the version the OLH names, not its
+# session's live attributes (§4.7 rule 13, Z3):  after an S3 PUT linked
+# a new version over the one the session joined, GETATTR showed mode
+# 04755 where the session's view, its chown applied, has 0755.  Found by
+# live-1k-2m-v-s3, 2026-12-06;  the stat composes the session's live
+# view, as fgetattrs() does.  Kept as a regression, expected clean.
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1 FSIO_LIVE_VERSIONED=1
+setattr B 0 gid 1000 mode 04755
+open A 0 1 w
+open A 0 2 r
+setxattr A 0 color v3
+close A 0 1
+setattr A 0 gid 2000 atime 1200000084500000000 mtime 1200000376000000000
+open A 0 3 w
+close A 0 3
+close A 0 2
+setxattr B 0 color v9
+open B 0 4 w
+open B 0 5 r
+write B 0 4 1 AB
+setxattr A 0 color v13
+close B 0 4
+setattr A 0 uid 1001
+setattr B 0 uid 2000 mode 0755
+open B 0 6 w
+write B 0 6 7 UVW
+rmxattr B 0 color
+setattr A 0 mode 04755
+close B 0 5
+write B 0 6 0 CDEF
+open B 0 7 w
+s3put 0 s24
+write B 0 7 4 DEFG
+write B 0 7 4 CDEFG
+setattr B 0 gid 1000 atime 1200000507500000000 mtime 1200000696000000000

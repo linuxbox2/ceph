@@ -479,6 +479,11 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
   const auto until = ceph::mono_clock::now() + wait;
   auto backoff = std::chrono::milliseconds(50);
   static constexpr int tries = 10;	// of S3 writes landing in between
+  /* (a), 2026-12-07:  a reader joining while the handle's write session
+   * is built leaves the count on the version that session joined, which
+   * its clone and its publish read;  the reader then reads what its
+   * writer reads (open()) */
+  const bool pinned = !writer && writing && constructed && counted;
   for (int t = 0; t < tries; ) {
     neorados::WriteOp op;
     std::string instance;
@@ -502,7 +507,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       } else {
 	absent = true;
       }
-      if (counted) {
+      if (counted && !pinned) {
 	if (int u = ocnt_remove(dpp); u < 0) {
 	  return u;
 	}
@@ -514,19 +519,31 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
     } else if (r == 0 && !is_null(olh.instance)) {
       /* §2.5:  count on the instance the OLH names;  a relink since the
        * last try moved it, so the old count comes off first */
-      if (counted && inst != olh.instance) {
-	if (int u = ocnt_remove(dpp); u < 0) {
-	  return u;
+      std::string soid = inst_oid;
+      neorados::IOContext sioc = inst_ioc;
+      if (pinned) {
+	if (inst != olh.instance) {
+	  if (int e = instance_obj(olh.instance, &soid, &sioc); e < 0) {
+	    return e;
+	  }
 	}
-      }
-      if (!counted) {
-	inst = olh.instance;
-	if (int c = ocnt_add(dpp); c < 0) {
-	  return c;
+      } else {
+	if (counted && inst != olh.instance) {
+	  if (int u = ocnt_remove(dpp); u < 0) {
+	    return u;
+	  }
 	}
+	if (!counted) {
+	  inst = olh.instance;
+	  if (int c = ocnt_add(dpp); c < 0) {
+	    return c;
+	  }
+	}
+	soid = inst_oid;
+	sioc = inst_ioc;
       }
-      instance = inst;
-      if (int s = read_source(dpp, inst_oid, inst_ioc, src); s < 0) {
+      instance = olh.instance;
+      if (int s = read_source(dpp, soid, sioc, src); s < 0) {
 	return s;
       }
       /* §6.2:  declined before the join, so it leaves no state */
@@ -540,6 +557,15 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       /* unversioned, or the null version (§2.5a), joined as a head is */
       if (r == 0) {
 	instance = "null";
+	/* the null version is the head's:  a count on an instance this
+	 * handle joined before (a rejoin, a second open after a version
+	 * became the null one) comes off, as for a delete marker, so the
+	 * handle's joined version is not left naming it */
+	if (counted && !pinned) {
+	  if (int u = ocnt_remove(dpp); u < 0) {
+	    return u;
+	  }
+	}
       }
       int s = read_source(dpp, head_oid, head_ioc, src);
       if (s < 0 && s != -ENOENT) {
@@ -929,8 +955,39 @@ int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
   }
   auto b = store->get_bucket(info);
   auto obj = b->get_object(key);
-  return static_cast<RadosObject*>(obj.get())->stat_fsio_view(
-    dpp, st, attrs, view, session, flags);
+  if (int r = static_cast<RadosObject*>(obj.get())->stat_fsio_view(
+	dpp, st, attrs, view, session, flags);
+      r < 0 || !info.versioned()) {
+    return r;
+  }
+  /* rule 13, Z3:  versioned, fsio_stat gives no session view, and the
+   * version the OLH names need not be the one the session joined:  the
+   * session's live attributes, as fgetattrs() composes them */
+  boost::container::flat_map<std::string, ceph::buffer::list> x;
+  if (int r = versioned_live_attrs(dpp, &x); r < 0) {
+    return r;
+  }
+  const std::map<std::string, ceph::buffer::list> xa(x.begin(), x.end());
+  struct stat ls = *st;
+  uint8_t present = 0;
+  cls_rgw_fsio::nfs_stat(cls_rgw_fsio::load_head_attrs(xa),
+			 xa.count(std::string(rgw::unix_fields::ATTR_TYPE)),
+			 ceph::real_clock::from_timespec(st->st_mtim), &ls,
+			 &present);
+  st->st_mode = ls.st_mode;
+  st->st_uid = ls.st_uid;
+  st->st_gid = ls.st_gid;
+  st->st_atim = ls.st_atim;
+  st->st_ctim = ls.st_ctim;		// mtime:  the session's hint
+  if (view) {
+    view->has_uid = present & cls_rgw_fsio_identity::UID;
+    view->has_gid = present & cls_rgw_fsio_identity::GID;
+    view->has_mode = present & cls_rgw_fsio_identity::MODE;
+  }
+  if (attrs) {
+    *attrs = xa;
+  }
+  return 0;
 }
 
 int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
@@ -1915,6 +1972,34 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     if (!writing) {
       binding = Binding::PUBLISHED;
     }
+    /* (a), 2026-12-07:  versioned, the reader of a handle whose write
+     * session is built, counted on no version of its own, reads what its
+     * writer reads (W12, R6):  bound to the session's shadow */
+    if (info.versioned() && writing && constructed && cs != wcs) {
+      cls_rgw_fsio_rebind_ret rb;
+      int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+	cls_rgw_fsio_rebind_op rin;
+	rin.caller = h;
+	rin.seq = seq + 1;
+	rin.from = cs;
+	rin.to = wcs;
+	rin.readers = 1;
+	op.exec(neorados::cls::rgw_fsio::rebind(rin, &rb));
+      });
+      if (r < 0) {
+	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_rebind of {} to {}:  {}",
+		      cs.to_str(), wcs.to_str(), cpp_strerror(-r));
+	return r;
+      }
+      cs = wcs;
+      reader_on_shadow = false;
+      if (rb.drained) {
+	if (int d = drain(dpp, *rb.drained); d < 0) {
+	  return d;
+	}
+      }
+      return 0;
+    }
     /* §3.1, 2026-11-25:  a name being created has only its shadow,
      * which the reader reads as a follower does;  and D4:  a new open
      * joins the session with data written, another gateway's too, which
@@ -2538,8 +2623,10 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 	current |= c.id == wcs && c.state == cls_rgw_fsio_cs_state::PUBLISHED;
       }
     }
-    if (via_olh && !is_null(olh.instance) && olh.instance != inst) {
-      current = false;		// the OLH names another version
+    /* the OLH names another version:  an instance not the one counted,
+     * or the null version while an instance is counted */
+    if (via_olh && (is_null(olh.instance) ? counted : olh.instance != inst)) {
+      current = false;
     }
     if (current && (!reading || cs == wcs)) {
       return 0;
@@ -2900,7 +2987,21 @@ int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
   for (const auto& c : hdr.chunk_sets) {
     if (c.id == cs && c.state == cls_rgw_fsio_cs_state::PUBLISHED &&
 	!reader_on_shadow) {
-      return 0;
+      /* versioned:  each version keeps its published entry, so the one
+       * bound is still the view only while the OLH names its version;  a
+       * delete marker current keeps the reader on its content (rule 8) */
+      if (!info.versioned() || !c.instance) {
+	return 0;
+      }
+      Olh olh;
+      if (int r = read_olh(dpp, &olh); r < 0 || olh.removed ||
+	  olh.instance == *c.instance ||
+	  (is_null(olh.instance) && is_null(*c.instance))) {
+	return 0;
+      }
+      ldpp_dout_fmt(dpp, 10, "FSIO:  a reader of {} version {} moves to {}",
+		    key.name, *c.instance, olh.instance);
+      break;
     }
   }
   /* it moved -- or the session it followed was published or ended:  the
@@ -3620,11 +3721,21 @@ int RadosFSIOObject::fgetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
 {
   boost::container::flat_map<std::string, ceph::buffer::list> x;
   /* stage 3:  a versioned writer's session, joined on a version */
-  const bool session = info.versioned() && writing && constructed && counted;
+  const bool session = info.versioned() && writing && constructed;
+  /* versioned, no session of its own (a reader, a writer before its
+   * first write):  the version the OLH names, whose attributes every
+   * change writes at once (§3.9), not the one its open is bound to;  with
+   * a delete marker current, the bound one's */
+  VersionTarget vt;
+  const bool current = !session && counted && info.versioned() &&
+    resolve_version(dpp, store, info, key.name, &vt) == 0 &&
+    vt.kind != VersionTarget::Kind::MARKER && !vt.xattrs.empty();
   if (session) {
     if (int r = versioned_live_attrs(dpp, &x); r < 0) {
       return r;
     }
+  } else if (current) {
+    x = std::move(vt.xattrs);
   } else if (counted) {
     sys::error_code ec;
     store->get_neorados().execute(
@@ -3686,7 +3797,19 @@ int RadosFSIOObject::joined_attrs(
 {
   x->clear();
   if (!counted) {
-    return -ENOENT;
+    /* versioned, joined on the null version:  the head's own */
+    if (!info.versioned()) {
+      return -ENOENT;
+    }
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{head_oid}, head_ioc, neorados::ReadOp{}.get_xattrs(x),
+      nullptr, ceph::async::use_blocked[ec]);
+    if (ec || !x->count(RGW_ATTR_ID_TAG)) {
+      x->clear();
+      return -ENOENT;
+    }
+    return 0;
   }
   sys::error_code ec;
   store->get_neorados().execute(
@@ -3722,8 +3845,8 @@ int RadosFSIOObject::versioned_live_attrs(
 {
   /* the version the writer joined:  its session's parent */
   boost::container::flat_map<std::string, ceph::buffer::list> px;
-  if (int r = joined_attrs(dpp, &px); r < 0) {
-    return r;
+  if (int r = joined_attrs(dpp, &px); r < 0 && r != -ENOENT) {
+    return r;			// ENOENT:  a creation, no version joined
   }
   VersionTarget cur;
   if (int r = resolve_version(dpp, store, info, key.name, &cur); r < 0) {
@@ -3770,6 +3893,14 @@ int RadosFSIOObject::versioned_live_attrs(
   s.sessions[wcs].parent_lineage_tag = parent;
   cls_rgw_fsio::attrs_versioned_no_target(s, wcs);
   const auto live = cls_rgw_fsio::attrs_live(s, wcs);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  {}'s live view on {}:  joined {} ({} "
+		"xattrs, lineage {}), current {} (lineage {}), records {}, "
+		"replaced {}", key.name, wcs.to_str(), inst, px.size(),
+		parent.value_or("none"),
+		cur.kind == VersionTarget::Kind::MARKER ? std::string("marker")
+							: cur.instance,
+		cur.lineage_tag.value_or("none"), s.replaced.size(),
+		live.replaced);
   /* the source's own xattrs, the composed attributes over them */
   *x = live.replaced && !px.empty() ? px : cur.xattrs;
   const auto base = cls_rgw_fsio::load_head_attrs(
@@ -4785,6 +4916,11 @@ int RadosFSIOObject::versioned_publish_attrs(const DoutPrefixProvider* dpp,
   /* the tags the instance write's post op writes (§3.5, C1) */
   *tags = out.attrs.tags;
   p->attrs.erase(RGW_ATTR_TAGS);
+  /* a session joined on the null version cloned the OLH head's xattrs:
+   * the OLH's own are not the version's */
+  std::erase_if(p->attrs, [](const auto& kv) {
+    return kv.first.starts_with(RGW_ATTR_OLH_PREFIX);
+  });
   ldpp_dout_fmt(dpp, 10, "FSIO:  the versioned publish of {} over {}:  "
 		"replaced {}, parent {}, joined read {} ({} xattrs), displaced "
 		"read {} ({} xattrs, lineage {}), records {}, mode {}",
@@ -4811,6 +4947,8 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
     return r;
   }
   const rgw_obj obj(info.bucket, rgw_obj_key(key.name, intent.instance));
+  ldpp_dout_fmt(dpp, 10, "FSIO:  {}'s session {} links {}", key.name,
+		wcs.to_str(), intent.instance);
   /* 5:  the link at the recorded epoch, retried, never released;  a
    * version removed before it leaves a phantom entry, unlinked (Z34) */
   /* whether the instance head is still the version it wrote */
@@ -5780,6 +5918,12 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
     if (int r = fsio_setattrs_on(dpp, store, info,
 				 rgw_obj_key(name, vt.instance), std::move(i),
 				 &tag, &mtime); r < 0) {
+      if (r == -EINVAL) {
+	ldpp_dout_fmt(dpp, 10, "FSIO:  {}'s version {}:  xattrs {}", name,
+		      vt.instance,
+		      xattr_names(std::map<std::string, ceph::buffer::list>(
+				    vt.xattrs.begin(), vt.xattrs.end())));
+      }
       return r;
     }
     if (t == 0) {

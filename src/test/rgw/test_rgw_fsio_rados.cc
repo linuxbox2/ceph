@@ -5667,6 +5667,30 @@ TEST_F(FSIORadosVersionedAttrs, RemovedParentReadFromItsSibling)
   EXPECT_EQ(std::string("blue\0", 5), c->to_str());
 }
 
+/* §4.7 rule 7, D1, versioned (2026-12-06, found by the live checker):  a
+ * reader of a version moves to the version an S3 PUT linked at its next
+ * revalidate, as an unversioned reader moves to the new object;  its
+ * count goes with it */
+TEST_F(FSIORadosVersionedAttrs, ReaderFollowsANewVersion)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '1'), &i1));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ("11", read(fh, 0, 2));
+  ASSERT_EQ(0, put("obj", std::string(9 << 20, '2'), &i2));
+  EXPECT_EQ("11", read(fh, 0, 2)) << "moved before the gateway learned";
+  ASSERT_EQ(0, fh->revalidate(env->dpp.get(), 0));
+  EXPECT_EQ("22", read(fh, 0, 2)) << "the reader stayed on the old version";
+  const auto h = rados_fsio(fh)->handle();
+  auto c2 = ocnt_of(instance_of("obj", i2));
+  ASSERT_TRUE(c2);
+  EXPECT_TRUE(c2->holders.count(h)) << "not counted on the new version";
+  auto c1 = ocnt_of(instance_of("obj", i1));
+  EXPECT_TRUE(!c1 || !c1->holders.count(h)) << "still counted on the old";
+  ASSERT_EQ(0, fh->close(env->dpp.get(), 0));
+}
+
 /* R5, versioned (found by the live checker, 2026-12-06):  a self-copy
  * links a new version under a new tail, carrying the lineage, so a writer
  * joined on the old one is not replaced by it:  its publish keeps the new

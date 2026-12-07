@@ -45,10 +45,21 @@
  * (2026-12-03, built 2026-12-04):  the readers move to the new object at
  * their next READ once the gateway learns of it.
  *
+ * Versioned (stage 3, FSIO_LIVE_VERSIONED):  the bucket's versioning
+ * enabled before the walk, the attribute oracle's versioned rules from
+ * its first event:  NFS changes go to the version the OLH names, an S3
+ * PUT and a self-copy link a version, a publish links its own.  S3
+ * DELETE is not a step:  the content oracle's DELETE is unversioned (a
+ * delete marker, and a version removal reviving an older one, are the
+ * model's and the harness's).  Writes are privileged:  a versioned
+ * session's unprivileged clear is not built (the CLS instance form
+ * returns EINVAL for it).
+ *
  * Configuration, in the environment:
  *   FSIO_LIVE_WALKS    walks (20)          FSIO_LIVE_SEED    seed (1)
  *   FSIO_LIVE_KEYS     keys per walk (1)   FSIO_LIVE_S3      S3 ops (0)
  *   FSIO_LIVE_CREATE   keys start absent, creates among the opens (0)
+ *   FSIO_LIVE_VERSIONED  the bucket versioned (0)
  *   FSIO_LIVE_STEPS    a walk's steps before its quiesce, MIN-MAX (20-40)
  *   FSIO_LIVE_SECONDS  a time cap
  *   FSIO_LIVE_PREFIX   a vector:  its steps replayed as one walk
@@ -296,6 +307,7 @@ public:
   int keys = 1;
   bool s3 = false;
   bool create = false;
+  bool versioned = false;
   std::string uid;			// the mount's user:  S3's owner, the publisher
 
   int setup(librgw_t h, const std::string& uid, const std::string& akey,
@@ -317,6 +329,18 @@ public:
       return r;
     }
     rgw_fh_rele(mounts[0].fs, bfh, RGW_FH_RELE_FLAG_NONE);
+    if (versioned) {
+      auto b = sal_bucket();
+      if (!b) {
+	return -EIO;
+      }
+      b->get_info().flags |= BUCKET_VERSIONED;
+      if (int r = b->put_info(&dp, false, ceph::real_time(), null_yield);
+	  r < 0) {
+	std::cerr << "versioning " << bucket << ":  " << r << "\n";
+	return r;
+      }
+    }
     if (int r = rgw_lookup(mounts[0].fs, mounts[0].fs->root_fh,
 			   bucket.c_str(), &mounts[0].bucket, nullptr, 0,
 			   RGW_LOOKUP_FLAG_NONE); r < 0) {
@@ -560,6 +584,9 @@ public:
 
     int start() {
       for (int k = 0; k < L.keys; ++k) {
+	if (L.versioned) {
+	  ao::apply(at[k], ao::Versioning{});
+	}
 	if (!L.create) {
 	  const std::string seed = fmt::format("{}{}", "seed", k);
 	  step_start = wall();
@@ -615,7 +642,13 @@ public:
 	}
       } else if (a.sessions.contains(PENDING)) {
 	if (writing && !before.shadows.contains(*writing)) {
-	  /* built:  the session is the new shadow's */
+	  /* built:  the session is the new shadow's.  Versioned, the
+	   * writer followed the view first (§4.7 rule 6):  every step's
+	   * observation is a GETATTR, by which the gateway learned of any
+	   * version linked since the open */
+	  if (L.versioned) {
+	    ao::apply(a, ao::Rejoin{PENDING});
+	  }
 	  auto nh = a.sessions.extract(PENDING);
 	  nh.key() = *writing;
 	  a.sessions.insert(std::move(nh));
@@ -1342,8 +1375,8 @@ public:
 		w.bytes.push_back(char(base + i > (m == 0 ? 'z' : 'Z') ?
 				       base : base + i));
 	      }
-	      /* about a third without CAP_FSETID (Q4) */
-	      w.unpriv = coin(1.0 / 3);
+	      /* about a third without CAP_FSETID (Q4);  versioned, none */
+	      w.unpriv = !L.versioned && coin(1.0 / 3);
 	      c.push_back({2.0, w});
 	    }
 	    Step cl = s;
@@ -1401,7 +1434,9 @@ public:
 	  Step d = p;
 	  d.op = "s3delete";
 	  d.bytes.clear();
-	  c.push_back({0.15, d});
+	  if (!L.versioned) {
+	    c.push_back({0.15, d});
+	  }
 	  if (co::s3_get(st[k])) {
 	    Step x = d;
 	    x.op = "s3copyself";
@@ -1481,6 +1516,7 @@ int main(int argc, char** argv)
   L.keys = std::max(1, env_int("FSIO_LIVE_KEYS", 1));
   L.s3 = env_int("FSIO_LIVE_S3", 0);
   L.create = env_int("FSIO_LIVE_CREATE", 0);
+  L.versioned = env_int("FSIO_LIVE_VERSIONED", 0);
   L.uid = uid;
   if (L.setup(h, uid, akey, skey) < 0) {
     librgw_shutdown(h);

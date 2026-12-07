@@ -1,0 +1,26 @@
+# A versioned session joined on the null version, which a self-copy
+# with no version id wrote onto the OLH head, cloned the head's xattrs,
+# the OLH's own among them;  its publish wrote them onto the new
+# instance, and the next change to that version returned EINVAL (an
+# instance head holding OLH state).  Found by live-1k-2m-v-s3,
+# 2026-12-07;  a versioned publish drops the OLH's xattrs.  Kept as a
+# regression, expected clean.
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1 FSIO_LIVE_VERSIONED=1
+open B 0 1 r
+open B 0 2 r
+setxattr B 0 shape v2
+close B 0 1
+close B 0 2
+setattr B 0 mode 04755
+s3copyself 0
+open B 0 3 w trunc
+setxattr B 0 shape v8
+write B 0 3 1 O
+write B 0 3 0 L
+setsize A 0 0
+close B 0 3
+setsize A 0 1
+truncate A 0 4
+open A 0 4 r
+setattr B 0 gid 2000 mode 04755 mtime 1200000859500000000

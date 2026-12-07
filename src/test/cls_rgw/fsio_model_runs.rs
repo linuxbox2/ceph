@@ -938,6 +938,10 @@ fn live() -> Vec<Run> {
          * before it stay as they were */
         ("live-1k-2m-create-s3", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_CREATE", "1"),
                                    ("FSIO_LIVE_S3", "1")]),
+        /* stage 3 (2026-12-06):  a versioned key, S3 PUTs linking
+         * versions;  last, so the seeds before it stay */
+        ("live-1k-2m-v-s3", &[("FSIO_LIVE_KEYS", "1"), ("FSIO_LIVE_S3", "1"),
+                              ("FSIO_LIVE_VERSIONED", "1")]),
     ];
     configs
         .iter()

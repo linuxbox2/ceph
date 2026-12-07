@@ -1,0 +1,15 @@
+# A versioned writer before its first write follows the view (§4.7 rule
+# 6):  after an S3 PUT linked a version, the gateway, at the GETATTR,
+# moved the write open to it, so its session's parent is that version
+# and its view that version's attributes.  Found by live-1k-2m-v-s3,
+# 2026-12-06:  the oracle had not been told of the rejoin.  Kept as a
+# regression, expected clean.
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1 FSIO_LIVE_VERSIONED=1
+setattr B 0 atime 1200000242000000000 mtime 1200000534500000000
+setattr B 0 uid 1000 mode 02745 mtime 1200000694000000000
+setxattr B 0 shape v2
+truncate B 0 4
+open A 0 1 w
+s3put 0 s5
+write A 0 1 5 abcd

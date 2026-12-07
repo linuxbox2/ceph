@@ -529,6 +529,11 @@ void apply_versioned(State& s, const Event& e, Published* published)
     se.publishing_now = pa->now;
   } else if (const auto* d = std::get_if<Discard>(&e)) {
     s.sessions.erase(d->session);
+  } else if (const auto* rj = std::get_if<Rejoin>(&e)) {
+    if (auto i = s.sessions.find(rj->session);
+	i != s.sessions.end() && !i->second.built) {
+      rebase(s, i->second);
+    }
   } else if (const auto* b = std::get_if<Build>(&e)) {
     s.sessions[b->session].built = true;
   } else if (const auto* a = std::get_if<Abandon>(&e)) {
@@ -568,6 +573,15 @@ void apply(State& s, const Event& e, Published* published)
       }
     }
     sync(s);
+    return;
+  }
+  if (const auto* rj = std::get_if<Rejoin>(&e)) {
+    /* unversioned, the build moves it to the current content anyway */
+    if (auto i = s.sessions.find(rj->session);
+	i != s.sessions.end() && !i->second.built && s.exists) {
+      i->second.replaced = false;
+      i->second.view = Attrs{};
+    }
     return;
   }
   if (std::get_if<RemoveVersion>(&e) || std::get_if<PublishAttrs>(&e) ||

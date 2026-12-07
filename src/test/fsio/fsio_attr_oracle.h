@@ -155,6 +155,12 @@ using VersionId = std::string;
  * version */
 struct Versioning {};
 
+/* §4.7 rule 6:  a write open before its first write follows the view, at
+ * the GETATTR or READ by which its gateway learns of a change:  its
+ * session, not yet built, moves to the current content (versioned, the
+ * version the OLH names);  built, it stays */
+struct Rejoin { SessionId session; };
+
 /* §3.9:  a versioned change's OLH call, after its instance call on
  * `written`:  into each live session whose content that version's lineage
  * replaces, or whose `replaced` is set, which it sets.  The client is
@@ -255,7 +261,7 @@ using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
 			   S3Tagging, S3PutAcl, SwiftPost, S3Delete, Rewrite,
 			   Publish, Discard, Removed, Build, Abandon,
 			   Versioning, RemoveVersion, PublishAttrs,
-			   SessionsChange>;
+			   SessionsChange, Rejoin>;
 using Log = std::vector<Event>;
 
 /* --- the fold --- */

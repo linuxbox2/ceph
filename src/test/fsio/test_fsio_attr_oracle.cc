@@ -756,6 +756,13 @@ TEST(FSIOAttrOracleVersioned, UnwrittenSessionBuildsOnItsJoinedVersion)
   auto q = publish(rj, rj.size() - 1);
   EXPECT_FALSE(q.replaced);
   EXPECT_EQ(2000u, q.attrs.identity.uid);
+  /* the same writer, its gateway having learned of bob's version before
+   * its first write (a GETATTR):  rule 6's rejoin */
+  Log rl{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
+	 Join{1, 1, true}, bob_put(20), Rejoin{1}, DataWrite{1, 1, true, 30}};
+  auto r = publish_last(rl, "bob");
+  EXPECT_FALSE(r.replaced);
+  EXPECT_EQ(2000u, r.attrs.identity.uid);
 }
 
 /* another session's publish links a version of another lineage:  the

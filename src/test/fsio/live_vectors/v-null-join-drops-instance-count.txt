@@ -1,0 +1,39 @@
+# A versioned writer that joined an instance, then followed the view to
+# the null version (a copy onto the name with no version id writes the
+# null version), kept its count on the instance:  its session's parent
+# was that instance, not the null version its changes went to.  Found by
+# live-1k-2m-v-s3, 2026-12-06;  joining the null version takes an
+# earlier count off.  Kept as a regression, expected clean.
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1 FSIO_LIVE_VERSIONED=1
+setattr B 0 atime 1200000255500000000
+s3copyself 0
+setattr B 0 gid 1000 mode 0644 atime 1200000517000000000
+open A 0 1 w
+setxattr A 0 color v4
+setxattr B 0 shape v5
+write A 0 1 5 fgh
+close A 0 1
+open B 0 2 r
+open B 0 3 r
+s3copyself 0
+setxattr A 0 shape v11
+setsize A 0 7
+s3put 0 s13
+open A 0 4 w
+write A 0 4 2 lmnop
+close A 0 4
+close B 0 3
+open A 0 5 w
+s3copyself 0
+open B 0 6 r
+close B 0 2
+setxattr A 0 color v22
+open A 0 7 w
+write A 0 7 4 ghij
+close B 0 6
+setattr B 0 uid 2000 mode 0600 atime 1200000420500000000
+write A 0 7 4 abcde
+write A 0 7 7 abcde
+close A 0 7
+s3put 0 s30

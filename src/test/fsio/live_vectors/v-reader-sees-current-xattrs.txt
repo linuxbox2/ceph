@@ -1,0 +1,20 @@
+# A versioned handle's xattrs from the version its reader is bound to:
+# after a self-copy linked a new version and a setxattr changed it, a
+# GETATTR's xattrs on a handle with read opens showed the old version's.
+# Found by live-1k-2m-v-s3, 2026-12-06;  a handle with no session of its
+# own reads the version the OLH names.  Kept as a regression, expected
+# clean.
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1 FSIO_LIVE_VERSIONED=1
+setattr B 0 atime 1200000255500000000
+s3copyself 0
+setattr B 0 gid 1000 mode 0644 atime 1200000517000000000
+open A 0 1 w
+setxattr A 0 color v4
+setxattr B 0 shape v5
+write A 0 1 5 fgh
+close A 0 1
+open B 0 2 r
+open B 0 3 r
+s3copyself 0
+setxattr A 0 shape v11

@@ -1,0 +1,21 @@
+# A reader opened on a handle whose versioned write session was built,
+# after another version was linked, moved the handle's one instance
+# count to the version the OLH named;  the session's attribute clone is
+# keyed on the version it joined, so its publish found no clone and the
+# close returned EIO.  Found by live-1k-2m-v-s3, 2026-12-07;  the reader
+# leaves the count where the session needs it and binds to the
+# session's shadow (option (a)).  Kept as a regression, expected clean.
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_S3=1 FSIO_LIVE_VERSIONED=1
+open A 0 1 w
+open A 0 2 w trunc
+write A 0 1 6 rst
+write A 0 2 0 ijklm
+close A 0 1
+open B 0 3 w
+s3put 0 s6
+open A 0 4 r
+write B 0 3 4 GH
+close B 0 3
+write A 0 2 2 k
+close A 0 2
