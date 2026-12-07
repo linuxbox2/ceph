@@ -1151,8 +1151,12 @@ namespace rgw {
 			 uint64_t* change)
   {
     int r = getattr_stat(rgw_fh, st);
-    if (r == 0 && change) {
-      *change = rgw_fh->fsio_change();
+    if (r == 0) {
+      lock_guard guard(rgw_fh->mtx);
+      const uint64_t c = rgw_fh->fsio_report(st);
+      if (change) {
+	*change = c;
+      }
     }
     return r;
   }
@@ -2933,6 +2937,7 @@ namespace rgw {
        * follow the truncation */
       if (write_open && (posix_flags & O_TRUNC) && f->fsio_hdl) {
         int rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
+        local_change();
         if (!!rc) {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to truncate shadow", __func__,
 			obj_name);
@@ -3269,7 +3274,9 @@ namespace rgw {
     if (want_write == open->is_write_open()) {
       /* same access class;  O_TRUNC is still honoured for a writer */
       if (want_write && (posix_flags & O_TRUNC) && f->fsio_hdl) {
-        return f->fsio_hdl->ftruncate(&dp, 0, 0);
+        int rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
+        local_change();
+        return rc;
       }
       return 0;
     }
@@ -3287,6 +3294,7 @@ namespace rgw {
       }
       if ((posix_flags & O_TRUNC) && f->fsio_hdl) {
         int rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
+        local_change();
         if (!! rc) {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to truncate shadow on write upgrade",
 			__func__, object_name());
@@ -3414,13 +3422,16 @@ namespace rgw {
           }
         }
         if (want_write && (posix_flags & O_TRUNC) && f->fsio_hdl) {
-          if (int rc = f->fsio_hdl->ftruncate(&dp, 0, 0); rc < 0) {
+          int rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
+          local_change();
+          if (rc < 0) {
             return rc;
           }
         }
         if (args && args->attr_mask) {
           /* the record exists, so its attributes are a setattr */
           create_stat(args->attrs, args->attr_mask);
+          local_change();
           if (args->attr_mask & RGW_SETATTR_SIZE) {
             if (f->fsio_hdl) {
               if (int rc = f->fsio_hdl->ftruncate(&dp, args->attrs->st_size, 0);
@@ -3994,6 +4005,8 @@ namespace rgw {
               if (!!publish_rc) {
                 ldpp_dout_fmt(&dp, 0, "{} {} failed to publish fsio handle ",
 			      __func__, object_name());
+              } else {
+                record_alias();		// A.5
               }
             }
             /* write_unix_attrs() cached the session's view;  the publish
@@ -4032,6 +4045,8 @@ namespace rgw {
           if (!! rc) {
             ldpp_dout_fmt(&dp, 0, "{} {} failed to close via fsio handle ",
 			  __func__, object_name());
+          } else if (f->fsio_hdl->last_publish()) {
+            record_alias();		// A.5:  this close published
           }
           /* reset fsio handles so re-opens see correct state */
           f->fsio_hdl.reset();
@@ -4198,6 +4213,60 @@ namespace rgw {
       set_times(now);
     }
   }
+
+  void RGWFileHandle::record_alias()
+  {
+      auto* f = std::get_if<file>(&variant_type);
+      if (! f || ! f->fsio_hdl) {
+	return;
+      }
+      /* the view's mtime is the head this handle last observed:
+       * write_unix_attrs() marks the view stale before the publish, so
+       * the next change reads it again, and leaves the mtime;  one never
+       * read is zero, and no publish's prior is */
+      auto p = f->fsio_hdl->last_publish();
+      if (p && p->sole_writer && p->prior == f->fsio_view.mtime &&
+	  f->reported.change != 0 &&
+	  f->reported.local_changes == local_changes.load()) {
+	f->alias = file::Alias{p->published, f->reported};
+      } else {
+	f->alias.reset();
+      }
+      ldout_fmt(fs->get_context(), 10,
+		"FSIO:  {}'s alias {}:  publish {}, sole {}, prior {}, "
+		"observed {}, reported {}, changed since {}", object_name(),
+		f->alias ? "recorded" : "none", !!p,
+		p && p->sole_writer,
+		p ? p->prior.time_since_epoch().count() : 0,
+		f->fsio_view.mtime.time_since_epoch().count(),
+		f->reported.change,
+		f->reported.local_changes != local_changes.load());
+    }
+
+  uint64_t RGWFileHandle::fsio_report(struct stat* st)
+  {
+      uint64_t c = fsio_change(FLAG_LOCKED);
+      auto* f = std::get_if<file>(&variant_type);
+      if (! f || c == 0) {
+	return c;
+      }
+      if (f->alias) {
+	if (f->fsio_view.mtime == f->alias->published) {
+	  c = f->alias->last.change;
+	  st->st_mtim = f->alias->last.mtime;
+	  st->st_ctim = f->alias->last.ctime;
+	} else {
+	  ldout_fmt(fs->get_context(), 10,
+		    "FSIO:  {}'s alias dropped:  head {}, published {}",
+		    object_name(), f->fsio_view.mtime.time_since_epoch().count(),
+		    f->alias->published.time_since_epoch().count());
+	  f->alias.reset();
+	}
+      }
+      f->reported = file::Reported{c, st->st_mtim, st->st_ctim,
+				   local_changes.load()};
+      return c;
+    }
 
   void RGWFileHandle::fsio_changed(
     const std::optional<cls_rgw_fsio_view_token>& token)
@@ -5099,6 +5168,7 @@ int rgw_setattr(struct rgw_fs *rgw_fs,
   }
 
   int rc = fs->setattr(rgw_fh, st, mask, flags);
+  rgw_fh->local_change();
   fs->fsio_barrier();
   return rc;
 }
@@ -5120,6 +5190,7 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
   }
 
   int rc = rgw_fh->truncate(size);
+  rgw_fh->local_change();
   rgw_fh->get_fs()->fsio_barrier();
   return rc;
 }
@@ -5532,6 +5603,7 @@ int rgw_write(struct rgw_fs *rgw_fs,
     rc = rgw_fh->writev(open, &iov, 1, offset, &nwritten,
 			RGW_WRITE_FLAG_NONE);
     *bytes_written = nwritten;
+    rgw_fh->local_change();
     rgw_fh->get_fs()->fsio_barrier();	// a first write's view switch
     return rc;
   }
@@ -5570,6 +5642,7 @@ int rgw_writev2(rgw_open_fd open_fd,
    * finalized global one is opened again by writev() */
   int rc = rgw_fh->writev(open, iov, iov_cnt, offset, bytes_written, flags,
 			  ctx);
+  rgw_fh->local_change();
   rgw_fh->get_fs()->fsio_barrier();	// a first write's view switch
   return rc;
 }
@@ -5657,6 +5730,7 @@ int rgw_setxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   }
 
   int rc = fs->setxattrs(rgw_fh, attrs, flags);
+  rgw_fh->local_change();
   fs->fsio_barrier();
   return rc;
 }
@@ -5672,6 +5746,7 @@ int rgw_rmxattrs(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   }
 
   int rc = fs->rmxattrs(rgw_fh, attrs, flags);
+  rgw_fh->local_change();
   fs->fsio_barrier();
   return rc;
 }

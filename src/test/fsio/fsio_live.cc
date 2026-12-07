@@ -516,6 +516,22 @@ public:
     std::vector<ao::State> at;		// the attribute oracle, per key
     /* per key:  a self-copy's ctime, stage 2's, not yet overwritten */
     std::vector<bool> copy_ctime;
+    /* §4.6, A.5:  per key, the times its last GETATTR returned, on any
+     * client (A, B and OBS are clients of one mount, so one handle);  and
+     * the publish alias the handle may hold:  those times, while the head
+     * shows what the publish left.  The checker observes after every
+     * step, so the last report is never older than a change before the
+     * publish;  the alias is admitted, not required (librgw also requires
+     * the head it last observed) */
+    struct Seen {
+      int64_t mtime = 0, ctime = 0;
+    };
+    struct Alias {
+      Seen times;
+      ao::Shown head;
+    };
+    std::vector<std::optional<Seen>> seen;
+    std::vector<std::optional<Alias>> alias;
     /* the attribute oracle's times, an event's index;  each index's
      * bracket on this process's clock, in ns:  the step's start, and the
      * time the event was taken, after its call returned */
@@ -554,6 +570,8 @@ public:
       st.resize(L.keys);
       at.resize(L.keys);
       copy_ctime.resize(L.keys);
+      seen.resize(L.keys);
+      alias.resize(L.keys);
       slots.resize(L.keys);
     }
 
@@ -713,6 +731,10 @@ public:
 	if (sh.written || (sh.created && current)) {
 	  ao::apply(a, ao::Publish{id, L.uid, tick()});
 	  copy_ctime[k] = false;
+	  alias[k].reset();
+	  if (sh.written && seen[k]) {
+	    alias[k] = Alias{*seen[k], ao::shown(a)};
+	  }
 	} else {
 	  ao::apply(a, ao::Discard{id});
 	}
@@ -999,7 +1021,7 @@ public:
 
     /* the gateway writes the object (rule 13:  a write open, or a kept
      * binding), or a session with data written is live:  the writer's own
-     * view is the overlay's (A.5, not built), and the head's view carries
+     * view is the overlay's (A.5), and the head's view carries
      * the session's report */
     static bool live_data(const co::State& c) {
       if (auto h = c.handles.find(GW);
@@ -1052,13 +1074,24 @@ public:
 
     /* GETATTR's times, against the head's view */
     void check_times(const std::string& who, int k, const struct stat& sb) {
+      const Seen got{ns_of(sb.st_mtim), ns_of(sb.st_ctim)};
+      seen[k] = got;
       if (live_data(st[k]) || !co::exists(st[k])) {
 	return;
       }
       const ao::Shown want = ao::shown(at[k]);
-      check_time(who + " GETATTR", "mtime", want.mtime, ns_of(sb.st_mtim));
-      if (!copy_ctime[k]) {
-	check_time(who + " GETATTR", "ctime", want.ctime, ns_of(sb.st_ctim));
+      auto& al = alias[k];
+      if (al && al->head != want) {
+	al.reset();			// the head moved:  librgw drops it
+      }
+      if (al && got.mtime == al->times.mtime &&
+	  (copy_ctime[k] || got.ctime == al->times.ctime)) {
+	/* the publisher's own report, aliased */
+      } else {
+	check_time(who + " GETATTR", "mtime", want.mtime, got.mtime);
+	if (!copy_ctime[k]) {
+	  check_time(who + " GETATTR", "ctime", want.ctime, got.ctime);
+	}
       }
       check_time(who + " GETATTR", "atime", want.atime, ns_of(sb.st_atim));
     }

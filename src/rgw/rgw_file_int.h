@@ -338,6 +338,21 @@ namespace rgw {
       /* §3.9:  the view its last stat, lookup or change gave it, which an
        * attribute change is guarded on;  under the handle's mtx */
       rgw::sal::FSIOView fsio_view;
+      /* §4.6, A.5:  the change value, mtime and ctime getattr last
+       * reported;  and the publish alias:  while the head's mtime is the
+       * one this handle's own publish set, those values as the session
+       * last reported them.  Under the handle's mtx */
+      struct Reported {
+	uint64_t change = 0;
+	struct timespec mtime{}, ctime{};
+	uint64_t local_changes = 0;	// the handle's count when reported
+      };
+      Reported reported;
+      struct Alias {
+	ceph::real_time published;
+	Reported last;
+      };
+      std::optional<Alias> alias;
       /* D3:  the held slot:  readers kept on removed content when a create
        * made the name again (G9), through a held binding of fsio_hdl,
        * until the name is published again (D2:  `moves`, set by a head
@@ -388,6 +403,11 @@ namespace rgw {
 
     uint16_t depth;
     uint32_t flags;
+
+    /* A.5:  changes made through this gateway (writes, truncates,
+     * attribute changes), counted after each is made;  an alias is
+     * recorded only if none was made since getattr last reported */
+    std::atomic<uint64_t> local_changes{0};
 
     ceph::buffer::list etag;
     ceph::buffer::list acls;
@@ -1007,6 +1027,21 @@ namespace rgw {
       }
       return 2 * static_cast<uint64_t>(std::chrono::duration_cast<
 	std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    }
+
+    /* §4.6, A.5:  after a publish this handle made:  the alias, when its
+     * publisher was the session's only writer and the head before it was
+     * the one this handle last observed, so no other change is hidden.
+     * Under mtx */
+    void record_alias();
+    /* §4.6, A.5:  getattr's report:  the change value, aliased while the
+     * head's mtime is still its own publish's, with the times reported
+     * with it;  any other head drops the alias;  what is reported kept.
+     * Under mtx, the view just read */
+    uint64_t fsio_report(struct stat* st);
+
+    void local_change() {
+      local_changes.fetch_add(1, std::memory_order_acq_rel);
     }
 
     /* §4.6:  what the driver shows of an FSIO-served file:  its size,

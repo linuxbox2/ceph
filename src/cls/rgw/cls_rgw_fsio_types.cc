@@ -78,6 +78,8 @@ void cls_rgw_fsio_shadow::dump(ceph::Formatter *f) const
   encode_json("constructor", constructor, f);
   encode_json("data_written", data_written, f);
   encode_json("unpriv_written", unpriv_written, f);
+  encode_json("sole_writer", sole_writer, f);
+  encode_json("many_writers", many_writers, f);
 }
 
 std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
@@ -95,6 +97,8 @@ std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
   i.constructor = cls_rgw_fsio_handle{10, 1};
   i.data_written = true;
   i.unpriv_written = true;
+  i.sole_writer = cls_rgw_fsio_handle{10, 1};
+  i.many_writers = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1227,6 +1231,8 @@ void cls_rgw_fsio_replace_ret::dump(ceph::Formatter *f) const
   encode_json("keep_tail", keep_tail, f);
   encode_json("born_drained", born_drained, f);
   encode_json("drained", drained, f);
+  encode_json("prior_mtime", prior_mtime, f);
+  encode_json("sole_writer", sole_writer, f);
 }
 
 std::list<cls_rgw_fsio_replace_ret> cls_rgw_fsio_replace_ret::generate_test_instances()

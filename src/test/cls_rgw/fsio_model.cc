@@ -1606,6 +1606,9 @@ struct World {
   /* ghost:  drained chunk set -> the action that set its drained, which
    * a leak's message names */
   std::map<fid_t, std::string> drain_origin;
+  /* ghost (A.5):  per shadow, the handles a data write was acknowledged
+   * to:  a publish's sole-writer bit holds only when no other is here */
+  std::map<fid_t, std::set<cls_rgw_fsio_handle>> data_writers;
 
   /* a gateway passes a fresh nonce with every fsio_join, used only if
    * the call creates the header (§2.2, §3.1):  the next one is available, and taken
@@ -1716,6 +1719,7 @@ struct World {
       encode(osession, bl); encode(next_osession, bl); encode(clock, bl);
     }
     encode(drain_origin, bl);
+    encode(data_writers, bl);
     return bl.to_str();
   }
 
@@ -1745,6 +1749,10 @@ struct World {
   }
   std::string head_tok() const { return head_real() ? tok(head.manifest) : ""; }
 };
+
+/* A.5:  a publish's sole-writer bit against the ghost (defined below) */
+std::optional<std::string> sole_writer_check(World& w, const Gw& g,
+					     const fid_t& cs, bool sole);
 
 struct Action {
   std::string name;
@@ -2648,11 +2656,20 @@ void fail_actions(const Gw& g, size_t gi, std::vector<Action>& acts)
 
 /* the writer's report, rebasing on a stale reply (§3.3):  from the
  * current epoch and the size returned */
+/* a report's write time, as the gateway sends its last write's (zero
+ * if it never wrote):  any nonzero time, the model keeping no clock here;
+ * with attributes the write path reports with the model's clock */
+ceph::real_time report_mtime(const Gw& g)
+{
+  return !cfg.attrs && g.did_write ? fsio_attr::rt(1) : ceph::real_time{};
+}
+
 std::optional<std::string> report_size(World& w, Gw& g, const fid_t& cs)
 {
   auto before = w.head;
   fsio::hint_out out;
-  if (m_hint_size(w.head, hd(g), cs, g.hwm_epoch, g.hwm, out) < 0) {
+  if (m_hint_size(w.head, hd(g), cs, g.hwm_epoch, g.hwm, out,
+		  report_mtime(g)) < 0) {
     return std::nullopt;
   }
   if (auto v = frozen_check(before, w.head, cs, "fsio_hint")) {
@@ -2872,6 +2889,9 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    apply_clones(w, fx, old);
+	    if (auto v = sole_writer_check(w, g, g.step_cs, out.sole_writer)) {
+	      return v;
+	    }
 	    auto s = sname(g.step_cs);
 	    w.head.exists = true;
 	    w.head.manifest = tok_bl(s);
@@ -3503,6 +3523,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    ++w.acked[o.storage];
 	    w.data_acked.insert(o.storage);
+	    w.data_writers[o.cs].insert(hd(g));
 	    if (cfg.sizes) {
 	      /* §3.3:  writer k extends the file to 10k, in the shadow's
 	       * current truncate epoch, whatever epoch it has seen */
@@ -3718,7 +3739,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  /* end_write():  its size report rides the leave (§3.4, 2026-11-25) */
 	  std::optional<fsio::size_report> rep;
 	  if (cfg.sizes && o.writer && !refused && g.owe_report) {
-	    rep = fsio::size_report{g.hwm_epoch, g.hwm, {}};
+	    rep = fsio::size_report{g.hwm_epoch, g.hwm, report_mtime(g)};
 	  }
 	  int lr = counted_leave(w.head, g, o.cs, o.writer, w.dead_for(g), out,
 				 fx, nullptr, false, refused,
@@ -3968,6 +3989,30 @@ void give_back_draws(World& w, Gw& g)
   --w.next_i;
   --w.next_tag;
   --w.next_epoch;
+}
+
+/* A.5 (DECISIONS 2026-12-07):  a publish's reply says its publisher was
+ * the only handle that wrote the shadow only when no other handle had a
+ * data write acknowledged on it;  the ghost goes with the publish */
+std::optional<std::string> sole_writer_check(World& w, const Gw& g,
+					     const fid_t& cs, bool sole)
+{
+  auto i = w.data_writers.find(cs);
+  std::optional<std::string> v;
+  if (sole && i != w.data_writers.end()) {
+    for (const auto& h : i->second) {
+      if (h != hd(g)) {
+	v = fmt::format("gw{}'s publish of {} says it was the only writer, "
+			"but {}.{} wrote", glabel(g), sname(cs), h.incarnation,
+			h.handle);
+	break;
+      }
+    }
+  }
+  if (i != w.data_writers.end()) {
+    w.data_writers.erase(i);
+  }
+  return v;
 }
 
 /* §4.2 step 2:  the version a publish displaces:  the one the OLH names,
@@ -5092,6 +5137,9 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    apply_remove_head(w, fx);
+	    if (auto v = sole_writer_check(w, g, g.step_cs, out.sole_writer)) {
+	      return v;
+	    }
 	    if (out.drained) {
 	      if (g.step_drained && *g.step_drained != *out.drained) {
 		send_drains(w, {*g.step_drained});	// its leave's, first
@@ -5555,6 +5603,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    ++w.acked[o.storage];
 	    w.data_acked.insert(o.storage);
+	    w.data_writers[o.cs].insert(hd(g));
 	    return std::nullopt;
 	  }});
     }
@@ -8696,6 +8745,8 @@ TEST(FSIOModel, Explore)
       {"V_STALE_TAG_CLEARED", cls_rgw_fsio_check::V_STALE_TAG_CLEARED},
       {"V_EXPIRER_UNDISPLACES_AFTER_FINALIZE",
        cls_rgw_fsio_check::V_EXPIRER_UNDISPLACES_AFTER_FINALIZE},
+      {"ALIAS_SOLE_WRITER_BY_HANDLE",
+       cls_rgw_fsio_check::ALIAS_SOLE_WRITER_BY_HANDLE},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},

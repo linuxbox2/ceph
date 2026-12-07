@@ -541,6 +541,19 @@ void applied(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c, uint64_t seq)
   }
 }
 
+/* §4.6, A.5 (DECISIONS 2026-12-07):  the handle that wrote, recorded on
+ * the shadow by each call that sets data_written */
+void wrote(cls_rgw_fsio_shadow& sh, const cls_rgw_fsio_handle& caller)
+{
+  if (FSIO_SKIP_CHECK(ALIAS_SOLE_WRITER_BY_HANDLE)) {
+    if (!sh.sole_writer) {
+      sh.sole_writer = caller;		// the first writer counted the only one
+    }
+    return;
+  }
+  sh.wrote(caller);
+}
+
 int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	      cls_rgw_fsio_effects& fx);
 int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
@@ -1437,6 +1450,7 @@ int hint(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
        * a construct built the shadow (a create's did not) */
       if (!ceph::real_clock::is_zero(mtime)) {
 	sh.data_written = true;
+	wrote(sh, caller);
       }
     } else {
       out.stale = true;
@@ -1475,6 +1489,7 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   sh.size_hint = size;
   sh.mtime_hint = mtime;
   sh.data_written = true;		// §4.1:  a size change is a data write
+  wrote(sh, caller);
   ++sh.trunc_epoch;
   sh.trunc_low = sh.trunc_low ? std::min(*sh.trunc_low, size) : size;
   out.trunc_epoch = sh.trunc_epoch;
@@ -1574,6 +1589,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	sh.mtime_hint = std::max(sh.mtime_hint, report->mtime);
 	if (!ceph::real_clock::is_zero(report->mtime)) {
 	  sh.data_written = true;	// as fsio_hint's report
+	  wrote(sh, caller);
 	}
       } else {
 	out.stale = true;
@@ -1900,6 +1916,8 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
     return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   const auto sh_id = sh->id;
+  out.sole_writer = !in.complete && sh->shadow &&
+    sh->shadow->only_writer(in.caller);	// A.5
   hdr.created = false;               // the name is an S3 object (Z24, 8i)
   sh->state = state::PUBLISHED;
   sh->manifest_at = at::INSTANCE;
@@ -1982,6 +2000,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
     const auto sh_id = sh->id;
+    out.sole_writer = sh->shadow && sh->shadow->only_writer(in.caller);	// A.5
     /* §3.5, C1:  the tags kept must be the tags the publisher evaluated;
      * a tag write since its read fails the publish, which reads again */
     auto keep = fsio_publish_tags(h.lineage_tag, h.tags, h.replaced,

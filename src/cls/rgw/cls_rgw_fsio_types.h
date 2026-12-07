@@ -147,6 +147,21 @@ struct cls_rgw_fsio_shadow {
    * its last data write is mtime_hint */
   bool data_written = false;
   bool unpriv_written = false;
+  /* §4.6, A.5 (DECISIONS 2026-12-07):  the handles that wrote data, as the
+   * calls that set data_written record them:  the first, and whether
+   * another did too;  a publish's alias needs the publisher the only one */
+  std::optional<cls_rgw_fsio_handle> sole_writer;
+  bool many_writers = false;
+  void wrote(const cls_rgw_fsio_handle& h) {
+    if (!sole_writer) {
+      sole_writer = h;
+    } else if (*sole_writer != h) {
+      many_writers = true;
+    }
+  }
+  bool only_writer(const cls_rgw_fsio_handle& h) const {
+    return sole_writer && *sole_writer == h && !many_writers;
+  }
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(5, 2, bl);
@@ -161,6 +176,8 @@ struct cls_rgw_fsio_shadow {
     encode(constructor, bl);
     encode(data_written, bl);
     encode(unpriv_written, bl);
+    encode(sole_writer, bl);
+    encode(many_writers, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -187,6 +204,8 @@ struct cls_rgw_fsio_shadow {
     if (struct_v >= 5) {
       decode(data_written, bl);
       decode(unpriv_written, bl);
+      decode(sole_writer, bl);
+      decode(many_writers, bl);
     }
     DECODE_FINISH(bl);
   }

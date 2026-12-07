@@ -122,6 +122,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_EXPIRER_COMPLETES_RETARGET,        // the model:  the expirer's completion computes
   V_JOIN_KEYS_UNCONSTRUCTED,           // join, setattrs_olh:  a writer before its first write
   V_STALE_TAG_CLEARED,                 // setattrs:  a dead publish's tag removed, not BUSY
+  ALIAS_SOLE_WRITER_BY_HANDLE,         // hint, truncate, leave:  every handle that wrote recorded
   V_EXPIRER_UNDISPLACES_AFTER_FINALIZE, // the model:  the tag cleared once the publisher is dead
 };
 
@@ -599,6 +600,8 @@ struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain
   bool born_drained = false;        // PUBLISH:  the replaced content named only by the hint
   std::optional<cls_rgw_fsio_id> drained;
+  /* PUBLISH (A.5):  the publisher the only handle that wrote the shadow */
+  bool sole_writer = false;
 };
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx);

@@ -3040,6 +3040,50 @@ TEST_F(FSIORadosAttrs, WritersOverlay)
     << "the overlay outlived the session";
 }
 
+/* §4.6, A.5:  a publish records its alias's inputs:  the head's mtime it
+ * published, the head's before it, and whether its publisher was the only
+ * handle that wrote;  a handle that wrote and closed first clears the bit,
+ * one that opened to write and never wrote does not */
+TEST_F(FSIORadosAttrs, PublishRecordsTheAliasInputs)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  {
+    auto w = open("obj", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 0, {"A"}));
+    const auto before = rados_mtime(head_of("obj"));
+    ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+    auto p = w->last_publish();
+    ASSERT_TRUE(p);
+    EXPECT_TRUE(p->sole_writer);
+    EXPECT_EQ(before, p->prior);
+    EXPECT_EQ(rados_mtime(head_of("obj")), p->published);
+  }
+  {
+    auto w1 = open("obj", true);
+    auto w2 = open("obj", true);
+    ASSERT_TRUE(w1 && w2);
+    ASSERT_EQ(0, write(w1, 0, {"B"}));
+    ASSERT_EQ(0, write(w2, 1, {"C"}));
+    ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
+    ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
+    auto p = w1->last_publish();
+    ASSERT_TRUE(p);
+    EXPECT_FALSE(p->sole_writer) << "another handle wrote and closed first";
+  }
+  {
+    auto w1 = open("obj", true);
+    auto w2 = open("obj", true);
+    ASSERT_TRUE(w1 && w2);
+    ASSERT_EQ(0, write(w1, 0, {"D"}));
+    ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
+    ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
+    auto p = w1->last_publish();
+    ASSERT_TRUE(p);
+    EXPECT_TRUE(p->sole_writer) << "a writer that never wrote counted";
+  }
+}
+
 /* §3.5, X14:  the owner and ACL a PUT by the writer without ACL headers
  * gets, under each ownership setting */
 TEST_F(FSIORadosAttrs, PublishOwnerFollowsObjectWriter)
@@ -5991,6 +6035,27 @@ TEST_F(FSIORadosVersionedPublish, VersionedPublishWritesItsMtime)
   const auto want = etag_mtime_ns(e->to_str());
   ASSERT_NE(0u, want) << e->to_str();
   EXPECT_EQ(want, ns_of(rados_mtime(ih)));
+}
+
+/* §4.6, A.5:  a versioned publish's alias inputs:  the head before it is
+ * the version it displaced, read after step 3a;  the head it published,
+ * the new version */
+TEST_F(FSIORadosVersionedPublish, PublishRecordsTheDisplacedMtime)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1), &i1));
+  const auto displaced = rados_mtime(instance_of("obj", i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 0, {"A"}));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  const auto i2 = olh_instance("obj");
+  ASSERT_NE(i1, i2);
+  auto p = w->last_publish();
+  ASSERT_TRUE(p);
+  EXPECT_TRUE(p->sole_writer);
+  EXPECT_EQ(displaced, p->prior);
+  EXPECT_EQ(rados_mtime(instance_of("obj", i2)), p->published);
 }
 
 /* a publish makes a new version, which the OLH names;  the old version

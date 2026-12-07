@@ -1242,6 +1242,16 @@ struct FSIOAttrSet {
  *  yet published) and the head's mtime, on which a change is guarded and
  *  its mtime follows;  and the identity fields the object has, the
  *  caller's defaults applying to the rest */
+/* §4.6, A.5:  a handle's last publish, for its gateway's alias:  the head's
+ * mtime it published (the version's, versioned), the head's before it (the
+ * version it displaced), and whether its publisher was the only handle
+ * that wrote the session */
+struct FSIOPublished {
+  ceph::real_time published;
+  ceph::real_time prior;
+  bool sole_writer = false;
+};
+
 struct FSIOView {
   std::string token;
   ceph::real_time mtime;
@@ -1358,6 +1368,11 @@ class Object {
        * outside a session, and from a driver that keeps none */
       virtual ceph::real_time change_overlay() const {
 	return {};
+      }
+      /* A.5:  the last publish this handle made, until its next write
+       * session;  none from a driver that keeps none */
+      virtual std::optional<FSIOPublished> last_publish() const {
+	return std::nullopt;
       }
       /* this handle's last write open returned while read opens remain:
        * the driver publishes if no writer remains, and the handle stays

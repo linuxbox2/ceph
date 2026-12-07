@@ -1,0 +1,19 @@
+# §4.6, A.5 (2026-12-07):  the publish alias is the handle's, and A, B and
+# OBS are clients of one mount:  after B's creation session publishes over
+# an S3 delete, the observer's GETATTR shows the times the handle last
+# reported (OBS's own, after B's last write), not the publish's
+# found by live-1k-2m-create-s3, 2026-12-07, the oracle keeping an alias per
+# client
+# replay: walk
+# env: FSIO_LIVE_KEYS=1 FSIO_LIVE_CREATE=1 FSIO_LIVE_S3=1
+open B 0 1 w create excl
+open A 0 2 w create excl
+s3put 0 s2
+open A 0 3 r
+close A 0 3
+setxattr B 0 color v5
+open B 0 4 r
+s3delete 0
+write B 0 1 4 TUV unpriv
+close B 0 4
+close B 0 1

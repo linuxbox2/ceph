@@ -2100,6 +2100,10 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
       seg_moved.reset();
     }
     observe_head(src.mtime);
+    {
+      std::lock_guard l{state_lock};
+      published.reset();		// A.5:  a new session's
+    }
     writing = true;
     binding = Binding::PUBLISHED;
     return drained ? drain(dpp, *drained) : 0;
@@ -4374,7 +4378,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
 		  wcs.to_str(), head_oid,
 		  (published ? "published" : "not published"));
     if (published) {
-      log_publish(dpp, {}, &p);
+      log_publish(dpp, {}, &p);		// no reply:  no alias (A.5)
     }
     return published ? 0 : -EAGAIN;
   }
@@ -4392,6 +4396,10 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
     collect_leaf(dpp, r);
   }
   log_publish(dpp, {}, &p);
+  {
+    std::lock_guard l{state_lock};
+    published = FSIOPublished{mtime, ret.prior_mtime, ret.sole_writer};
+  }
   if (ret.drained) {
     drain(dpp, *ret.drained);
     publish_hint(dpp, false, r);
@@ -4896,8 +4904,17 @@ int RadosFSIOObject::versioned_publish_attrs(const DoutPrefixProvider* dpp,
     if (int r = instance_obj(displaced, &oid, &ioc); r < 0) {
       return r;
     }
-    if (read(oid, ioc, &dx) < 0) {
+    sys::error_code ec;
+    ceph::real_time dm;
+    neorados::ReadOp op;
+    op.get_xattrs(&dx);
+    op.stat(nullptr, &dm);
+    store->get_neorados().execute(neorados::Object{oid}, ioc, std::move(op),
+				  nullptr, ceph::async::use_blocked[ec]);
+    if (ec) {
       dx.clear();
+    } else {
+      p->displaced_mtime = dm;
     }
   }
   std::map<std::string, cls_rgw_fsio_replaced_attrs> records;
@@ -5210,6 +5227,10 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH, intent.instance,
 		h);
   log_publish(dpp, intent.instance, p);
+  if (p) {
+    std::lock_guard l{state_lock};
+    published = FSIOPublished{p->mtime, p->displaced_mtime, ret.sole_writer};
+  }
   if (ret.drained) {
     drain(dpp, *ret.drained);
   }

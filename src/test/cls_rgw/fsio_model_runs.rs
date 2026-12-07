@@ -758,6 +758,12 @@ fn skip_table() -> Vec<Check> {
         ("V_EXPIRER_COMPLETES_RETARGET", ver, V_ATTRS_WW_CRASH, true),
         /* the expirer clears the dead publisher's tag only after its
          * fenced finalize (a sample walk found it, 2026-12-07) */
+        /* A.5:  every handle that wrote recorded on the shadow, so a
+         * publish's sole-writer bit holds (kept as a vector) */
+        ("ALIAS_SOLE_WRITER_BY_HANDLE", unv,
+         &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_SIZES", "1"), ("FSIO_MODEL_S3_OPS", "0"),
+           ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
         ("V_EXPIRER_UNDISPLACES_AFTER_FINALIZE", ver,
          &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
            ("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"),

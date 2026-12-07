@@ -1474,6 +1474,12 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   cls_rgw_fsio_replace_ret ret{rout.keep_tail, rout.born_drained, rout.drained};
+  /* A.5:  for a publish, the head's mtime before it and whether its
+   * publisher was the only writer:  the alias's two conditions */
+  if (in_core.mode == fsio::replace_mode::PUBLISH) {
+    ret.prior_mtime = l.mtime;
+    ret.sole_writer = rout.sole_writer;
+  }
   /* §4.4:  a supersede's or a publish's new tail tag is the head write's,
    * later in the op:  a published view carries no token, "changed" */
   ret.token = fsio::view_token(h);

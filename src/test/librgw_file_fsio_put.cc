@@ -461,8 +461,8 @@ TEST(FsioPut, ChangeValueIsTheHeadsMtimeDoubled) {
 }
 
 /* §4.6, A.5:  while the gateway writes, each write moves the change value
- * it reports (the writer's overlay), a getattr alone does not, and the
- * publish moves it past every value the session reported */
+ * it reports (the writer's overlay), and a getattr alone does not;  what
+ * its own publish reports is AliasKeepsTheWritersChangeValue's */
 TEST(FsioPut, ChangeValueMovesWithEachWrite) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
@@ -498,7 +498,71 @@ TEST(FsioPut, ChangeValueMovesWithEachWrite) {
   EXPECT_GT(c2, c1);
   EXPECT_EQ(c2, change()) << "a getattr alone moved it";
   ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
-  EXPECT_GT(change(), c2) << "the publish did not move it past the session";
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §4.6, A.5:  the publish alias:  after a write and close, the writer's
+ * gateway reports the change value the session last reported, so its
+ * client keeps its cache;  any later change drops the alias;  a write or
+ * attribute change after the last report rules it out, the publish then
+ * moving the change value past it */
+TEST(FsioPut, AliasKeepsTheWritersChangeValue) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the change value is FSIO's";
+  }
+  const auto name = fmt::format("alias-{}", getpid());
+  put(name, 'a');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  auto change = [&] {
+    uint64_t c = 0;
+    EXPECT_EQ(0, rgw_getattr2(fs, fh, &st, &c, RGW_GETATTR_FLAG_NONE));
+    return c;
+  };
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  struct iovec iov{const_cast<char*>("x"), 1};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  const auto last = change();
+  const auto last_mtime = st.st_mtim;
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  EXPECT_EQ(last, change()) << "the writer's own publish moved its change";
+  EXPECT_EQ(last_mtime.tv_sec, st.st_mtim.tv_sec);
+  EXPECT_EQ(last_mtime.tv_nsec, st.st_mtim.tv_nsec);
+  /* another change drops it */
+  st.st_mode = 0600;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE,
+			   RGW_SETATTR_FLAG_NONE));
+  EXPECT_NE(last, change());
+  /* changed after the last report:  no alias */
+  auto unreported = [&](auto&& change_it) {
+    rgw_open_fd fd = nullptr;
+    ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+    struct iovec iov{const_cast<char*>("y"), 1};
+    uint64_t n = 0;
+    ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+    const auto reported = change();
+    change_it(fd);
+    ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+    EXPECT_GT(change(), reported) << "the alias hid a change";
+  };
+  unreported([&](rgw_open_fd fd) {
+    struct iovec iov{const_cast<char*>("z"), 1};
+    uint64_t n = 0;
+    ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 1, &n, RGW_WRITE_FLAG_NONE));
+  });
+  unreported([&](rgw_open_fd) {
+    struct stat s{};
+    s.st_mode = 0640;
+    ASSERT_EQ(0, rgw_setattr(fs, fh, &s, RGW_SETATTR_MODE,
+			     RGW_SETATTR_FLAG_NONE));
+  });
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 

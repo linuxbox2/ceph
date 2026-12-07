@@ -1292,6 +1292,10 @@ struct cls_rgw_fsio_replace_ret {
    * view, or none for a removal;  a supersede or a publish leaving the new
    * object the view carries none here, its tail tag being the writer's */
   std::optional<cls_rgw_fsio_view_token> token;
+  /* a publish (A.5):  the head's RADOS mtime before it, and whether its
+   * publisher was the only handle that wrote the shadow */
+  ceph::real_time prior_mtime;
+  bool sole_writer = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1299,6 +1303,8 @@ struct cls_rgw_fsio_replace_ret {
     encode(born_drained, bl);
     encode(drained, bl);
     encode(token, bl);
+    encode(prior_mtime, bl);
+    encode(sole_writer, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1307,6 +1313,8 @@ struct cls_rgw_fsio_replace_ret {
     decode(born_drained, bl);
     decode(drained, bl);
     decode(token, bl);
+    decode(prior_mtime, bl);
+    decode(sole_writer, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

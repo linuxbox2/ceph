@@ -116,6 +116,10 @@ public:
     std::lock_guard l{state_lock};
     return overlay;
   }
+  std::optional<FSIOPublished> last_publish() const override {
+    std::lock_guard l{state_lock};
+    return published;
+  }
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
    * completes;  until it lands the freeze is released and -ENOTSUP */
@@ -375,6 +379,9 @@ private:
    * the owner, the sync policy */
   struct Prepared {
     RGWObjManifest m;
+    /* versioned (A.5):  the displaced version's RADOS mtime, read after
+     * step 3a, while its tag holds off every change to it */
+    ceph::real_time displaced_mtime;
     uint64_t size = 0;
     std::map<std::string, ceph::buffer::list> attrs;
     ceph::buffer::list clone_tags;
@@ -653,6 +660,9 @@ private:
    * head's mtime as last observed.  Under state_lock */
   ceph::real_time overlay;
   ceph::real_time observed_head;
+  /* A.5:  the last publish this handle made, until its next write session.
+   * Under state_lock */
+  std::optional<FSIOPublished> published;
   /* a data write:  max(overlay, head) + 1 ns.  Under state_lock */
   void overlay_on_write_locked() {
     overlay = std::max(overlay, observed_head) + std::chrono::nanoseconds(1);
