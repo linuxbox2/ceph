@@ -187,7 +187,7 @@ protected:
     rop.cs = j.bound;
     rop.runs = {{0, 0}};
     EXPECT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		      (cls_rgw_fsio_flags_ret*)nullptr));
+		      static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
     cls_rgw_fsio_leave_op lop;
     lop.caller = GW1;
     lop.seq = 13;
@@ -405,7 +405,7 @@ TEST_F(FsioHead, RemoveCountedVersionKeepsItsTail)
   cls_rgw_fsio_ocnt_op add;
   add.holder = GW1;
   ASSERT_EQ(0, call(ih, cls::rgw::method::fsio_ocnt_add, add,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   ObjectWriteOperation op;
   buffer::list out;
   int rval = 0;
@@ -525,7 +525,7 @@ TEST_F(FsioHead, RewriteCountedVersionKeepsItsTail)
   cls_rgw_fsio_ocnt_op add;
   add.holder = GW1;
   ASSERT_EQ(0, call(ih, cls::rgw::method::fsio_ocnt_add, add,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   ObjectWriteOperation op;
   buffer::list out, d2, t2, m2;
   int rval = 0;
@@ -624,7 +624,7 @@ TEST_F(FsioHead, VersionedPublish)
   rop.cs = j.bound;
   rop.runs = {{0, 0}};
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
   lop.seq = 13;
@@ -919,7 +919,7 @@ TEST_F(FsioHead, CreateMakesACreatedHead)
   rop.caller = GW1;
   rop.cs = ret.bound;
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   cls_rgw_fsio_join_ret r2, rr, rw;
   EXPECT_EQ(-EEXIST, create(2, true, GW2, 1, &r2));
   ASSERT_EQ(0, create(0, false, GW2, 1, &rr));
@@ -953,7 +953,7 @@ TEST_F(FsioHead, HandoffAndTakeUncompleted)
   const auto head = make_head(key);
   const auto s = write_and_close(head);	// publishing, GW1's
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_publish_release,
-		    cls_rgw_fsio_cs_op{GW1, s}, (cls_rgw_fsio_flags_ret*)nullptr));
+		    cls_rgw_fsio_cs_op{GW1, s}, static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
   lop.seq = 14;
@@ -1002,7 +1002,7 @@ TEST_F(FsioHead, ReleasedThenDiscarded)
   const auto head = make_head(key);
   const auto s = write_and_close(head);	// publishing, GW1's
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_publish_release,
-		    cls_rgw_fsio_cs_op{GW1, s}, (cls_rgw_fsio_flags_ret*)nullptr));
+		    cls_rgw_fsio_cs_op{GW1, s}, static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
   lop.seq = 14;
@@ -1072,13 +1072,13 @@ TEST_F(FsioHead, PublishingRecordNamesTheIdentity)
   rop.cs = j.bound;
   rop.runs = {{0, 0}};
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   cls_rgw_fsio_identity_op iop;
   iop.caller = GW1;
   iop.cs = j.bound;
   iop.identity = "carol";
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_writer_identity, iop,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   cls_rgw_fsio_leave_op lop;
   lop.caller = GW1;
   lop.seq = 23;
@@ -1114,7 +1114,7 @@ TEST_F(FsioHead, JoinReplyCarriesTheShadow)
   rop.size = 42;
   rop.mtime = ceph::real_time(std::chrono::seconds(9));
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   const auto w2 = join(head, 32, true, GW2);
   EXPECT_EQ(w1.bound, w2.bound);
   EXPECT_FALSE(w2.construct);
@@ -1147,7 +1147,7 @@ TEST_F(FsioHead, LeaveCarriesTheSizeReport)
     rop.cs = cs;
     rop.runs = {{0, 0}};
     ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		      (cls_rgw_fsio_flags_ret*)nullptr));
+		      static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   };
   auto leave = [this] (const std::string& head, const cls_rgw_fsio_id& cs,
 		       uint64_t seq, std::optional<cls_rgw_fsio_size_report> rep,
@@ -1715,7 +1715,7 @@ TEST_F(FsioHead, StatShowsARemovedNamesSessionWithItsParentsAttributes)
   rop.cs = j.bound;
   rop.runs = {{0, 0}};
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		    (cls_rgw_fsio_flags_ret*)nullptr));
+		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   {
     ObjectWriteOperation op;
     buffer::list out;

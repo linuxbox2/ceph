@@ -4109,9 +4109,9 @@ TEST(OPEN2, SAL_RESOLVES_UNPUBLISHED_SHADOW)
    * handle of the same incarnation sees refreshed only by a truncate or
    * the close (FSIO_RADOS_DESIGN.md §7), never more than was written */
   if (have_fs_layout()) {
-    ASSERT_EQ(st.st_size, (off_t) a4.length());
+    ASSERT_EQ(st.st_size, static_cast<off_t>(a4.length()));
   } else {
-    ASSERT_LE(st.st_size, (off_t) a4.length());
+    ASSERT_LE(st.st_size, static_cast<off_t>(a4.length()));
   }
 
   ASSERT_EQ(o2h->close(get<1>(ofw)), 0);

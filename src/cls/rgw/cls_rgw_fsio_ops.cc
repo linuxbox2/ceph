@@ -403,8 +403,9 @@ int check_origin(cls_method_context_t hctx, uint64_t incarnation)
   if (!origin.name.is_client() ||
       origin.name.num() != static_cast<int64_t>(incarnation)) {
     CLS_LOG(1, "fsio:  caller incarnation %llu is not the op's origin "
-	    "(type %d, num %lld)", (unsigned long long)incarnation,
-	    (int)origin.name.type(), (long long)origin.name.num());
+	    "(type %d, num %lld)", static_cast<unsigned long long>(incarnation),
+	    static_cast<int>(origin.name.type()),
+	    static_cast<long long>(origin.name.num()));
     return -EPERM;
   }
   return 0;

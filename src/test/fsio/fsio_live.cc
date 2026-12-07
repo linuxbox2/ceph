@@ -558,7 +558,7 @@ public:
     }
 
     ~Walk() {
-      for (int k = 0; k < (int)slots.size(); ++k) {
+      for (int k = 0; k < static_cast<int>(slots.size()); ++k) {
 	for (int m = 0; m < WORKING; ++m) {
 	  auto& s = slots[k][m];
 	  for (auto& [o, op] : s.opens) {

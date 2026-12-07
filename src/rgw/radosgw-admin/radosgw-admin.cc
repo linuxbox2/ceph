@@ -4043,7 +4043,7 @@ int main(int argc, const char **argv)
       }
     } else if (ceph_argparse_binary_flag(args, i, &delete_child_objects, NULL, "--purge-objects", (char*)NULL)) {
       // do nothing
-    } else if (ceph_argparse_binary_flag(args, i, &purge_fsio, NULL, "--purge-fsio", (char*)NULL)) {
+    } else if (ceph_argparse_binary_flag(args, i, &purge_fsio, NULL, "--purge-fsio", static_cast<char*>(nullptr))) {
       // do nothing
     } else if (ceph_argparse_binary_flag(args, i, &pretty_format, NULL, "--pretty-format", (char*)NULL)) {
       // do nothing

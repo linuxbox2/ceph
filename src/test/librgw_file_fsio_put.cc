@@ -1348,19 +1348,19 @@ int main(int argc, char* argv[])
   }
   std::string val;
   for (auto i = args.begin(); i != args.end();) {
-    if (ceph_argparse_flag(args, i, "--fsio-off", (char*)nullptr)) {
+    if (ceph_argparse_flag(args, i, "--fsio-off", static_cast<char*>(nullptr))) {
       fsio_off = true;
-    } else if (ceph_argparse_witharg(args, i, &val, "--data-pool", (char*)nullptr)) {
+    } else if (ceph_argparse_witharg(args, i, &val, "--data-pool", static_cast<char*>(nullptr))) {
       data_pool = val;
-    } else if (ceph_argparse_witharg(args, i, &val, "--gc-pool", (char*)nullptr)) {
+    } else if (ceph_argparse_witharg(args, i, &val, "--gc-pool", static_cast<char*>(nullptr))) {
       gc_pool = val;
-    } else if (ceph_argparse_witharg(args, i, &val, "--gc-ns", (char*)nullptr)) {
+    } else if (ceph_argparse_witharg(args, i, &val, "--gc-ns", static_cast<char*>(nullptr))) {
       gc_ns = val;
-    } else if (ceph_argparse_witharg(args, i, &val, "--gc-shards", (char*)nullptr)) {
+    } else if (ceph_argparse_witharg(args, i, &val, "--gc-shards", static_cast<char*>(nullptr))) {
       gc_shards = std::stoi(val);
-    } else if (ceph_argparse_witharg(args, i, &val, "--hint-shards", (char*)nullptr)) {
+    } else if (ceph_argparse_witharg(args, i, &val, "--hint-shards", static_cast<char*>(nullptr))) {
       hint_shards = std::stoi(val);
-    } else if (ceph_argparse_witharg(args, i, &val, "--uid", (char*)nullptr)) {
+    } else if (ceph_argparse_witharg(args, i, &val, "--uid", static_cast<char*>(nullptr))) {
       uid = val;
     } else {
       ++i;

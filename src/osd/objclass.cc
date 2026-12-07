@@ -143,7 +143,8 @@ int cls_cxx_clone_to(cls_method_context_t hctx, const std::string& dest,
                      const std::vector<std::string>& drop_attr_prefixes,
                      const std::map<std::string, ceph::buffer::list>& set_attrs)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx =
+    reinterpret_cast<PrimaryLogPG::OpContext **>(hctx);
   vector<OSDOp> ops(1);
   ops[0].op.op = CEPH_OSD_OP_CLONE_TO;
   clone_to_op_t cto{dest, drop_attr_prefixes, set_attrs};
@@ -344,7 +345,8 @@ int cls_cxx_setxattr(cls_method_context_t hctx, const char *name,
 
 int cls_cxx_rmxattr(cls_method_context_t hctx, const char *name)
 {
-  PrimaryLogPG::OpContext **pctx = (PrimaryLogPG::OpContext **)hctx;
+  PrimaryLogPG::OpContext **pctx =
+    reinterpret_cast<PrimaryLogPG::OpContext **>(hctx);
   vector<OSDOp> nops(1);
   OSDOp& op = nops[0];
 

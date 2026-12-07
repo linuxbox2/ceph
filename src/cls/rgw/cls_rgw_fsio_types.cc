@@ -1330,7 +1330,7 @@ std::list<cls_rgw_fsio_stat_op> cls_rgw_fsio_stat_op::generate_test_instances()
 
 void cls_rgw_fsio_stat_ret::dump(ceph::Formatter *f) const
 {
-  encode_json("view", (int)view, f);
+  encode_json("view", static_cast<int>(view), f);
   encode_json("hinted", hinted, f);
   encode_json("size_hint", size_hint, f);
   encode_json("mtime_hint", mtime_hint, f);

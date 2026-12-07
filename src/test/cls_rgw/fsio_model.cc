@@ -230,7 +230,7 @@ struct Hint {
   auto operator<=>(const Hint&) const = default;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
-    encode((uint8_t)kind, bl); encode((uint8_t)target, bl);
+    encode(static_cast<uint8_t>(kind), bl); encode(static_cast<uint8_t>(target), bl);
     encode(instance, bl); encode(incarnation, bl); encode(handle, bl);
     encode(r, bl);
   }
@@ -307,7 +307,7 @@ struct Resend {
   std::optional<std::string> parent_lineage;   // construct, versioned
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
-    encode((uint8_t)kind, bl); encode(writer, bl);   // seq:  the handle's
+    encode(static_cast<uint8_t>(kind), bl); encode(writer, bl);   // seq:  the handle's
     encode(nonce, bl); encode(expired, bl); encode(instance, bl);
     encode(cs, bl); encode(to, bl); encode(size, bl); encode(kept, bl);
     encode(readers, bl); encode(privileged, bl); encode(parent_lineage, bl);
@@ -396,7 +396,7 @@ struct Gw {
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(inc, bl); encode(handle, bl); encode(alive, bl);
-    encode((uint32_t)opens.size(), bl);
+    encode(static_cast<uint32_t>(opens.size()), bl);
     for (auto& o : opens) o.encode(bl);
     encode(did_read, bl); encode(did_write, bl); encode(did_io, bl);
     encode(did_follow, bl); encode(did_crash, bl); encode(zombie, bl);
@@ -407,7 +407,7 @@ struct Gw {
     encode(lost_check, bl); encode(lost_nonce, bl); encode(did_lose_join, bl);
     encode(closed_on, bl); encode(kept, bl);
     encode(lost_to, bl); encode(did_lose_rebind, bl); encode(did_lose_trunc, bl);
-    encode((uint8_t)step, bl); encode(step_cs, bl); encode(step_r, bl);
+    encode(static_cast<uint8_t>(step), bl); encode(step_cs, bl); encode(step_r, bl);
     encode(step_born, bl); encode(step_drained, bl); encode(step_tags, bl);
     encode(did_handoff, bl); encode(did_setattr, bl); encode(polh, bl);
     encode(owe_head_hint, bl); encode(owe_ih_hint, bl);
@@ -1650,7 +1650,7 @@ struct World {
     encode(s3_budget, bl); encode(del_phase, bl); encode(del_tag, bl);
     encode(del_tok, bl); encode(unlinked, bl);
     encode(tag_phase, bl); encode(tag_read, bl);
-    encode((uint8_t)ex, bl); encode(ex_to, bl);
+    encode(static_cast<uint8_t>(ex), bl); encode(ex_to, bl);
     encode(ex_from, bl); encode(ex_inc, bl); encode(ex_crashes, bl);
     encode(acked, bl); encode(data_acked, bl); encode(base, bl);
     encode(recloned, bl);
@@ -1661,14 +1661,14 @@ struct World {
     encode(rcontent, bl); encode(ex_tags, bl);
     encode(next_c, bl); encode(next_r, bl); encode(next_tag, bl);
     encode(next_nonce, bl);
-    encode((uint32_t)versions.size(), bl);
+    encode(static_cast<uint32_t>(versions.size()), bl);
     for (auto& [i, v] : versions) {
       encode(i, bl);
       v.encode(bl);
     }
     encode(olh_cur, bl); encode(olh_epoch, bl); encode(next_i, bl);
     encode(ex_inst, bl); encode(ex_token, bl); encode(ex_aborted, bl);
-    encode((uint32_t)hints.size(), bl);
+    encode(static_cast<uint32_t>(hints.size()), bl);
     for (const auto& h : hints) h.encode(bl);
     encode(graced, bl); encode(suspended, bl); encode(creates, bl);
     encode(next_epoch, bl);
@@ -1706,7 +1706,7 @@ struct World {
     if (cfg.attrs) {
       encode(fsio_attr::to_core(oattrs.head), bl); encode(oattrs.exists, bl);
       encode(oattrs.lineage, bl); encode(oattrs.next_lineage, bl);
-      encode((uint32_t)oattrs.sessions.size(), bl);
+      encode(static_cast<uint32_t>(oattrs.sessions.size()), bl);
       for (const auto& [id, se] : oattrs.sessions) {
 	encode(id, bl); encode(se.replaced, bl);
 	encode(fsio_attr::to_core(se.view), bl);
@@ -1963,7 +1963,7 @@ void attr_join(World& w, const Gw& g, const fid_t& cs)
   if (!cfg.attrs) {
     return;
   }
-  oa::apply(w.oattrs, oa::Join{osid(w, cs), (oa::HandleId)g.inc, true});
+  oa::apply(w.oattrs, oa::Join{osid(w, cs), static_cast<oa::HandleId>(g.inc), true});
 }
 
 std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
@@ -1999,7 +1999,7 @@ std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
 			 r);
     }
   }
-  oa::apply(w.oattrs, oa::DataWrite{osid(w, cs), (oa::HandleId)g.inc,
+  oa::apply(w.oattrs, oa::DataWrite{osid(w, cs), static_cast<oa::HandleId>(g.inc),
 				    privileged, now, now - 1, reported});
   return attr_check(w, fmt::format("a write to {}", sname(cs)));
 }
@@ -2994,7 +2994,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    g.step = NONE;
-	    fsio::join_in in{hd(g), g.lost_seq, (bool)g.lost_writer,
+	    fsio::join_in in{hd(g), g.lost_seq, static_cast<bool>(g.lost_writer),
 			     g.lost_nonce, 10, w.dead_for(g)};
 	    fsio::join_out out;
 	    cls_rgw_fsio_effects fx;
@@ -3022,7 +3022,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		for (const auto& [id, c] : h->second.chunk_sets) {
 		  uint32_t local = 0;
 		  for (const auto& o : g.opens) {
-		    local += o.cs == id && o.writer == (bool)g.lost_writer;
+		    local += o.cs == id && o.writer == static_cast<bool>(g.lost_writer);
 		  }
 		  /* §4.1:  a move's or a closed writer's reader count is no
 		   * open of its own */
@@ -7289,7 +7289,7 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 				"fsio_truncate", "fsio_construct",
 				"fsio_rejoin"};
   acts.push_back({fmt::format("gw{} resend {}", glabel(g),
-			      names[(int)g.resend->kind]),
+			      names[static_cast<int>(g.resend->kind)]),
       [gi](World& w) -> std::optional<std::string> {
 	auto& g = w.gws[gi];
 	const auto r = *g.resend;
@@ -7818,7 +7818,7 @@ std::optional<std::string> check_end(const World& w)
     std::string what;
     if (w.head.hdr) {
       for (const auto& e : w.head.hdr->chunk_sets) {
-	what += fmt::format(" {}:{}{}{}", sname(e.id), (int)e.state,
+	what += fmt::format(" {}:{}{}{}", sname(e.id), static_cast<int>(e.state),
 			    e.drained ? " drained" : "",
 			    e.is_shadow() ? " shadow" : "");
 	if (auto o = w.drain_origin.find(e.id); o != w.drain_origin.end()) {
@@ -8161,7 +8161,7 @@ struct Explorer {
     std::string s = fmt::format("[fsio-model] after {}:\n  chunk sets:", step);
     if (w.head.hdr) {
       for (const auto& e : w.head.hdr->chunk_sets) {
-	s += fmt::format(" {}={}", sname(e.id), (int)e.state);
+	s += fmt::format(" {}={}", sname(e.id), static_cast<int>(e.state));
 	if (cfg.attrs && e.shadow) {
 	  s += fmt::format("[p {} d{:d} u{:d}]",
 			   e.shadow->parent_lineage_tag.value_or("-"),
@@ -8706,7 +8706,7 @@ TEST(FSIOModel, Explore)
     const auto w0 = initial(roles, env_int("FSIO_MODEL_S3_OPS", 2));
     const int only = env_int("FSIO_MODEL_WALK", -1);
     for (uint64_t i = only >= 0 ? only : 0;
-	 i < (only >= 0 ? (uint64_t)only + 1 : (uint64_t)nw); ++i) {
+	 i < (only >= 0 ? static_cast<uint64_t>(only) + 1 : static_cast<uint64_t>(nw)); ++i) {
       if (x.stop_at_first && !x.found.empty()) break;
       if (x.out_of_time()) break;
       x.walk(w0, seed, i);
