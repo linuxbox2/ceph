@@ -95,6 +95,8 @@ void add_rgw_frontend_counters(PerfCountersBuilder *pcb) {
                     "Average time span to complete successful reshards");
   pcb->add_u64_counter(l_rgw_fsio_destroyed_open, "fsio_destroyed_open",
                        "FSIO objects destroyed while open, closed by their destructor");
+  pcb->add_u64_counter(l_rgw_fsio_publish_log_failed, "fsio_publish_log_failed",
+                       "FSIO publishes whose bucket logging record failed");
 }
 
 void add_rgw_op_counters(PerfCountersBuilder *lpcb) {

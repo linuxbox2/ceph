@@ -23,6 +23,7 @@
 #include <boost/asio/use_future.hpp>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "cls/rgw/cls_rgw_fsio_head_attrs.h"
@@ -45,7 +46,9 @@
 #include "rgw/driver/rados/rgw_rados.h"
 #include "rgw/driver/rados/rgw_sal_rados.h"
 #include "rgw/driver/rados/rgw_tools.h"
+#include "common/split.h"
 #include "rgw/rgw_acl.h"
+#include "rgw/rgw_bucket_logging.h"
 #include "rgw/rgw_common.h"
 #include "rgw/rgw_hex.h"
 #include "rgw/rgw_object_ownership.h"
@@ -6990,6 +6993,189 @@ TEST_F(FSIORadosAttrOps, VersionedWriterSetsAndThePublishCarries)
   auto attrs = s3_attrs("obj");
   ASSERT_TRUE(attrs.count(name));
   EXPECT_EQ(std::string("green\0", 6), attrs[name].to_str());
+}
+
+/* §4.2, bucket logging (A.1, round 25;  DECISIONS 2026-12-07):  in a
+ * bucket with Journal-mode logging, an rgw_file change to S3-visible keys
+ * writes a record before it, a logging failure failing the change;  a
+ * publish writes REST.PUT.OBJECT after it, a logging failure counted */
+class FSIORadosLogging : public FSIORadosAttrs {
+protected:
+  std::unique_ptr<rgw::sal::Bucket> log_bucket;
+  rgw::bucketlogging::configuration conf;
+
+  std::unique_ptr<rgw::sal::User> user;
+
+  void SetUp() override {
+    FSIORadosAttrs::SetUp();
+    /* the log bucket's owner must exist:  a record reads its quota */
+    user = env->driver->get_user(std::get<rgw_user>(owner.id));
+    user->get_info().display_name = owner.display_name;
+    ASSERT_EQ(0, user->store_user(env->dpp.get(), null_yield, false));
+    rgw_bucket b;
+    b.name = "fsio-log-" + gen_rand_alphanumeric_lower(g_ceph_context, 12);
+    env->driver->load_bucket(env->dpp.get(), b, &log_bucket, null_yield);
+    ASSERT_NE(nullptr, log_bucket);
+    rgw::sal::Bucket::CreateParams params;
+    params.owner = owner.id;
+    params.zonegroup_id = env->site.get_zonegroup().get_id();
+    params.placement_rule = env->site.get_zonegroup().default_placement;
+    params.zone_placement = rgw::find_zone_placement(
+      env->dpp.get(), env->site.get_zone_params(), params.placement_rule);
+    ASSERT_EQ(0, log_bucket->create(env->dpp.get(), params, null_yield));
+    allow_logging(true);
+    conf.enabled = true;
+    conf.target_bucket = log_bucket->get_name();
+    conf.target_prefix = "log/";
+    conf.obj_roll_time = 3600;
+    conf.logging_type = rgw::bucketlogging::LoggingType::Journal;
+    rgw::sal::Attrs a;
+    encode(conf, a[RGW_ATTR_BUCKET_LOGGING]);
+    ASSERT_EQ(0, bucket->merge_and_store_attrs(env->dpp.get(), a, null_yield));
+  }
+  void TearDown() override {
+    FSIORadosAttrs::TearDown();
+    if (log_bucket) {
+      log_bucket->remove(env->dpp.get(), true, null_yield);
+    }
+    if (user) {
+      user->remove_user(env->dpp.get(), null_yield);
+    }
+  }
+  /* the log bucket's policy:  the logging service may put objects, or no
+   * policy, so every record fails EACCES */
+  void allow_logging(bool allow) {
+    rgw::sal::Attrs a = log_bucket->get_attrs();
+    if (allow) {
+      const auto policy = fmt::format(
+	R"({{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",)"
+	R"("Principal":{{"Service":"{}"}},"Action":"s3:PutObject",)"
+	R"("Resource":"arn:aws:s3:::{}/log/*"}}]}})",
+	rgw::bucketlogging::service_principal, log_bucket->get_name());
+      a[RGW_ATTR_IAM_POLICY].clear();
+      a[RGW_ATTR_IAM_POLICY].append(policy);
+    } else {
+      a.erase(RGW_ATTR_IAM_POLICY);
+    }
+    log_bucket->set_attrs(a);
+    ASSERT_EQ(0, log_bucket->put_info(env->dpp.get(), false, ceph::real_time(),
+				      null_yield));
+  }
+  /* the records written so far:  the pending log object committed, then
+   * read back from the log bucket */
+  std::vector<std::string> records() {
+    std::string name;
+    RGWObjVersionTracker objv;
+    std::unique_ptr<rgw::sal::Bucket> lb;
+    EXPECT_EQ(0, env->driver->load_bucket(env->dpp.get(), log_bucket->get_key(),
+					  &lb, null_yield));
+    const int r = lb->get_logging_object_name(name, conf.target_prefix,
+					      null_yield, env->dpp.get(), &objv);
+    if (r == -ENOENT) {
+      return {};
+    }
+    EXPECT_EQ(0, r);
+    std::string committed;
+    EXPECT_EQ(0, rgw::bucketlogging::rollover_logging_object(
+		conf, lb, name, env->dpp.get(),
+		env->driver->get_zone()->get_zonegroup().get_api_name(),
+		bucket.get(), null_yield, true, &objv, false, &committed));
+    auto obj = lb->get_object(rgw_obj_key(committed));
+    auto rop = obj->get_read_op();
+    EXPECT_EQ(0, rop->prepare(null_yield, env->dpp.get()));
+    ceph::buffer::list bl;
+    EXPECT_LE(0, rop->read(0, obj->get_size() - 1, bl, null_yield,
+			   env->dpp.get()));
+    std::vector<std::string> out;
+    for (auto l : ceph::split(bl.to_str(), "\n")) {
+      out.emplace_back(l);
+    }
+    return out;
+  }
+  int change(const std::string& key, const rgw::sal::FSIOAttrSet& set) {
+    auto* fd = bucket->fsio();
+    struct stat st{};
+    rgw::sal::FSIOView view;
+    if (int r = fd->stat_view(env->dpp.get(), rgw_obj_key(key), &st, nullptr,
+			      &view, 0); r < 0) {
+      return r;
+    }
+    return fd->setattrs(env->dpp.get(), rgw_obj_key(key), set, {}, nullptr,
+			view, nullptr, nullptr, 0);
+  }
+  uint32_t mode(const std::string& key) {
+    struct stat st{};
+    rgw::sal::FSIOView view;
+    EXPECT_EQ(0, bucket->fsio()->stat_view(env->dpp.get(), rgw_obj_key(key),
+					   &st, nullptr, &view, 0));
+    return st.st_mode & 07777;
+  }
+  static ceph::buffer::list bl_of(const std::string& v) {
+    ceph::buffer::list bl;
+    bl.append(v);
+    return bl;
+  }
+  static bool has(const std::vector<std::string>& recs, const std::string& op,
+		  const std::string& key) {
+    return std::any_of(recs.begin(), recs.end(), [&](const auto& l) {
+      return l.find(" " + op + " " + key + " ") != std::string::npos;
+    });
+  }
+};
+
+TEST_F(FSIORadosLogging, ChangeToS3VisibleKeysIsLogged)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  rgw::sal::FSIOAttrSet m;
+  m.mode = 0640;
+  ASSERT_EQ(0, change("obj", m));
+  rgw::sal::FSIOAttrSet x;
+  x.xattrs[RGW_ATTR_META_PREFIX "color"] = bl_of("blue");
+  ASSERT_EQ(0, change("obj", x));
+  rgw::sal::FSIOAttrSet t;
+  t.mtime = ceph::real_clock::now();
+  ASSERT_EQ(0, change("obj", t));
+  const auto recs = records();
+  EXPECT_TRUE(has(recs, "NFS.SETATTR", "obj")) << fmt::format("{}", recs);
+  EXPECT_TRUE(has(recs, "NFS.SETXATTR", "obj")) << fmt::format("{}", recs);
+  EXPECT_EQ(2u, std::count_if(recs.begin(), recs.end(),
+			      [](const auto& l) { return !l.empty(); }))
+    << "a time-only change logged:  " << fmt::format("{}", recs);
+}
+
+TEST_F(FSIORadosLogging, PublishIsLogged)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 0, {"Z"}));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  const auto recs = records();
+  EXPECT_TRUE(has(recs, "REST.PUT.OBJECT", fmt::format("obj {}", MiB)))
+    << fmt::format("{}", recs);
+}
+
+TEST_F(FSIORadosLogging, LoggingFailureFailsTheChange)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  const auto before = mode("obj");
+  allow_logging(false);
+  rgw::sal::FSIOAttrSet m;
+  m.mode = before == 0600 ? 0640 : 0600;
+  EXPECT_EQ(-EACCES, change("obj", m));
+  EXPECT_EQ(before, mode("obj")) << "the change applied without its record";
+}
+
+TEST_F(FSIORadosLogging, PublishLoggingFailureIsCounted)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  allow_logging(false);
+  const auto failed = perfcounter->get(l_rgw_fsio_publish_log_failed);
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 0, {"Z"}));
+  EXPECT_EQ(0, w->close(env->dpp.get(), 0)) << "the publish was denied";
+  EXPECT_EQ(failed + 1, perfcounter->get(l_rgw_fsio_publish_log_failed));
 }
 
 int main(int argc, char** argv)

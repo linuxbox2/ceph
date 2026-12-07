@@ -438,6 +438,10 @@ private:
    * then holds nothing of the write */
   int handoff(const DoutPrefixProvider* dpp);
 
+  /* §4.2 (DECISIONS 2026-12-07):  a completed publish's Journal-mode
+   * logging record, from what it published, else its object as read */
+  void log_publish(const DoutPrefixProvider* dpp, const std::string& instance,
+		   const Prepared* p);
   /* §4.2, versioned:  an instance head's object, by its instance */
   int instance_obj(const std::string& instance, std::string* oid,
 		   neorados::IOContext* ioc);

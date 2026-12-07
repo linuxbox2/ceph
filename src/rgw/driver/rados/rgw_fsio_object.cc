@@ -30,6 +30,8 @@
 #include "rgw_aio_throttle.h"
 #include "cls/rgw/cls_rgw_fsio_head_attrs.h"
 #include "rgw_bucket_index_neo.h"
+#include "rgw_bucket_logging.h"
+#include "rgw_bucket_logging_types.h"
 #include "rgw_bucket_sync.h"
 #include "rgw_fsio_hints.h"
 #include "rgw_obj_manifest.h"
@@ -97,6 +99,10 @@ std::optional<std::string> stale_tag_of(
   const DoutPrefixProvider* dpp, RadosStore* store, const RGWBucketInfo& info,
   const std::string& name,
   const boost::container::flat_map<std::string, ceph::buffer::list>& x);
+int fsio_log_journal(const DoutPrefixProvider* dpp, RadosStore* store,
+		     Bucket* bucket, const rgw_obj_key& key,
+		     const std::string& op, const std::string& etag,
+		     uint64_t size);
 
 /* §4.5:  one call's chunk operations in flight together, at most a window
  * of them;  it completes when the last does, keeping the error of the
@@ -4335,6 +4341,9 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
     ldpp_dout_fmt(dpp, 1, "FSIO:  the publish of {} on {} had no reply:  {}",
 		  wcs.to_str(), head_oid,
 		  (published ? "published" : "not published"));
+    if (published) {
+      log_publish(dpp, {}, &p);
+    }
     return published ? 0 : -EAGAIN;
   }
   if (w < 0) {
@@ -4350,6 +4359,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
   if (ret.born_drained) {
     collect_leaf(dpp, r);
   }
+  log_publish(dpp, {}, &p);
   if (ret.drained) {
     drain(dpp, *ret.drained);
     publish_hint(dpp, false, r);
@@ -4933,6 +4943,43 @@ int RadosFSIOObject::versioned_publish_attrs(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+void RadosFSIOObject::log_publish(const DoutPrefixProvider* dpp,
+				  const std::string& instance,
+				  const Prepared* p)
+{
+  std::unique_ptr<Bucket> bucket;
+  int r = store->load_bucket(dpp, info.bucket, &bucket, null_yield);
+  if (r == 0 && !bucket->get_attrs().count(RGW_ATTR_BUCKET_LOGGING)) {
+    return;
+  }
+  if (r == 0) {
+    const rgw_obj_key k(key.name, instance);
+    std::string etag;
+    uint64_t size = 0;
+    if (p) {
+      if (auto e = p->attrs.find(RGW_ATTR_ETAG); e != p->attrs.end()) {
+	etag = e->second.to_str();
+      }
+      size = p->size;
+    } else if (auto o = bucket->get_object(k);
+	       o->load_obj_state(dpp, null_yield, true) == 0) {
+      if (auto e = o->get_attrs().find(RGW_ATTR_ETAG);
+	  e != o->get_attrs().end()) {
+	etag = e->second.to_str();
+      }
+      size = o->get_size();
+    }
+    r = fsio_log_journal(dpp, store, bucket.get(), k, "REST.PUT.OBJECT", etag,
+			 size);
+  }
+  /* the publish's writes were acknowledged:  it cannot be denied */
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the logging record for the publish "
+		  "of {} on {}:  {}", wcs.to_str(), head_oid, r);
+    perfcounter->inc(l_rgw_fsio_publish_log_failed);
+  }
+}
+
 int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
 					const cls_rgw_fsio_intent& intent_in,
 					uint64_t epoch, ceph::mono_time until,
@@ -5130,6 +5177,7 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   }
   instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH, intent.instance,
 		h);
+  log_publish(dpp, intent.instance, p);
   if (ret.drained) {
     drain(dpp, *ret.drained);
   }
@@ -5978,6 +6026,49 @@ int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
       set.xattrs.empty() && remove.empty()) {
     return 0;
   }
+  /* §4.2 (A.1, round 25):  a change to S3-visible keys -- the identity's
+   * S3 Files keys, user metadata -- writes a Journal-mode logging record
+   * first, the object as it is now;  a logging failure fails the change.
+   * Time fields are not S3-visible;  a creation has no S3 object yet */
+  const bool identity = set.uid || set.gid || set.mode;
+  const auto meta = [](const std::string& k) {
+    return k.starts_with(RGW_ATTR_META_PREFIX);
+  };
+  const bool user_meta =
+    std::any_of(set.xattrs.begin(), set.xattrs.end(),
+		[&](const auto& kv) { return meta(kv.first); }) ||
+    std::any_of(remove.begin(), remove.end(), meta);
+  if ((identity || user_meta) && !(flags & SETATTRS_CREATION) &&
+      bucket->get_attrs().count(RGW_ATTR_BUCKET_LOGGING)) {
+    rgw_obj_key cur(key.name);
+    bool target = true;
+    if (info.versioned()) {
+      VersionTarget vt;
+      if (int r = resolve_version(dpp, store, info, key.name, &vt); r < 0) {
+	return r;
+      }
+      target = vt.kind != VersionTarget::Kind::MARKER;
+      if (vt.kind == VersionTarget::Kind::INSTANCE) {
+	cur.instance = vt.instance;
+      }
+    }
+    auto obj = bucket->get_object(cur);
+    if (target && obj->load_obj_state(dpp, null_yield, true) == 0 &&
+	obj->exists()) {
+      auto e = obj->get_attrs().find(RGW_ATTR_ETAG);
+      const auto etag = e == obj->get_attrs().end() ? std::string{}
+						    : e->second.to_str();
+      if (int r = fsio_log_journal(dpp, store, bucket, cur,
+				   identity ? "NFS.SETATTR" : "NFS.SETXATTR",
+				   etag, obj->get_size());
+	  r < 0) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  the logging record for {}'s change:  {}",
+		      key.name, r);
+	/* the logging bucket's quota check returns RGW's own code */
+	return r == -ERR_QUOTA_EXCEEDED ? -EDQUOT : r;
+      }
+    }
+  }
   cls_rgw_fsio_setattrs_op in;
   in.change = fsio_change_of(set, remove);
   in.creation = flags & SETATTRS_CREATION;
@@ -6197,6 +6288,28 @@ int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
     rados->fsio_notify_change(info.bucket, name, std::nullopt);
   }
   return r;
+}
+
+/* §4.2, bucket logging (A.1;  DECISIONS 2026-12-07):  an FSIO record in
+ * Journal mode, as an S3 op's:  the object as named (an instance in a
+ * versioned bucket), its size and ETag;  nothing for a bucket without a
+ * logging configuration */
+int fsio_log_journal(const DoutPrefixProvider* dpp, RadosStore* store,
+		     Bucket* bucket, const rgw_obj_key& key,
+		     const std::string& op, const std::string& etag,
+		     uint64_t size)
+{
+  if (!bucket->get_attrs().count(RGW_ATTR_BUCKET_LOGGING)) {
+    return 0;
+  }
+  auto obj = bucket->get_object(key);
+  rgw::bucketlogging::record_input in;
+  in.bucket = bucket;
+  in.time = ceph::coarse_real_clock::now();
+  in.version_id = key.instance;
+  return rgw::bucketlogging::log_record(
+    store, rgw::bucketlogging::LoggingType::Journal, obj.get(), in, op, etag,
+    size, dpp, null_yield, false, false);
 }
 
 int resolve_version(const DoutPrefixProvider* dpp, RadosStore* store,
