@@ -122,6 +122,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_EXPIRER_COMPLETES_RETARGET,        // the model:  the expirer's completion computes
   V_JOIN_KEYS_UNCONSTRUCTED,           // join, setattrs_olh:  a writer before its first write
   V_STALE_TAG_CLEARED,                 // setattrs:  a dead publish's tag removed, not BUSY
+  V_EXPIRER_UNDISPLACES_AFTER_FINALIZE, // the model:  the tag cleared once the publisher is dead
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

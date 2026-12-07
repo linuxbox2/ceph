@@ -756,6 +756,12 @@ fn skip_table() -> Vec<Check> {
         ("V_REWRITE_KEEPS_DISPLACED", ver, V_ATTRS_WW, true),
         ("V_BUSY_WHILE_DISPLACING", ver, V_ATTRS_WW, true),
         ("V_EXPIRER_COMPLETES_RETARGET", ver, V_ATTRS_WW_CRASH, true),
+        /* the expirer clears the dead publisher's tag only after its
+         * fenced finalize (a sample walk found it, 2026-12-07) */
+        ("V_EXPIRER_UNDISPLACES_AFTER_FINALIZE", ver,
+         &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
+           ("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"),
+           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1")], true),
         /* the joined-but-unconstructed writer keyed by its join (a walk
          * found it:  crashes and zombies) */
         ("V_JOIN_KEYS_UNCONSTRUCTED", ver,

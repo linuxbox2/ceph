@@ -31,10 +31,10 @@ expirer grace 1
 gw2 publish-release S1.12
 gw2 unplace-aborted I2
 gw2 publish-hint
-gw2 placeholder I3
+gw2 placeholder I2
 gw2 close-leave S1.12
 gw2 publish-read S1.12
 gw2 displace (none)
 gw2 publish-attrs S1.12
-gw2 instance-write I3
-gw2 link I3
+gw2 instance-write I2
+gw2 link I2

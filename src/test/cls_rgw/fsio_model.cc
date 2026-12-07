@@ -3921,6 +3921,55 @@ cls_rgw_fsio_instance_head* version_ih(World& w, const std::string& inst)
   return &v->second.ih;
 }
 
+/* a publish released after its displacement returned BUSY, retried by
+ * its idle timer:  the instance id, token and epoch it drew go back when
+ * nothing names them and nothing drew after them, so the retry is the
+ * state it was (the real gateway draws new ones;  their values carry
+ * nothing a retry depends on).  Without this, a retry while another
+ * publish holds its tag is a path drawing new ids without end, which the
+ * search cannot tell from a livelock */
+void give_back_draws(World& w, Gw& g)
+{
+  const auto& inst = g.pub_instance;
+  if (w.versions.count(inst) || w.olh_cur == inst || w.ex_inst == inst ||
+      w.ex_aborted == inst || w.oversion.count(inst)) {
+    return;
+  }
+  for (const auto& h : w.hints) {
+    if (h.instance == inst) {
+      return;
+    }
+  }
+  /* a displacement tag holds a claim token */
+  if (w.head.displaced_by == g.pub_token) {
+    return;
+  }
+  for (const auto& [i, v] : w.versions) {
+    if (v.ih.displaced_by == g.pub_token || v.claim == g.pub_token) {
+      return;
+    }
+  }
+  if (w.head.hdr) {
+    for (const auto& e : w.head.hdr->chunk_sets) {
+      if ((e.instance && *e.instance == inst) ||
+	  (e.publishing && (e.publishing->instance == inst ||
+			    e.publishing->token == g.pub_token))) {
+	return;
+      }
+    }
+  }
+  auto num = [](const std::string& id) {
+    return std::stoull(id.substr(1));
+  };
+  if (w.next_i != num(inst) + 1 || w.next_tag != num(g.pub_token) + 1 ||
+      w.next_epoch != g.pub_epoch + 1) {
+    return;
+  }
+  --w.next_i;
+  --w.next_tag;
+  --w.next_epoch;
+}
+
 /* §4.2 step 2:  the version a publish displaces:  the one the OLH names,
  * or with a delete marker current the newest that is not one */
 std::string displaced_now(const World& w)
@@ -4398,6 +4447,22 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	     * OLH head after (DECISIONS 2026-12-06) */
 	    if (v.ih.displaced_by && !live_tag(w, *v.ih.displaced_by)) {
 	      in.stale_tag = v.ih.displaced_by;
+	    }
+	    if (std::getenv("FSIO_MODEL_TRACE_ATTRS")) {
+	      std::string pubs;
+	      if (w.head.hdr) {
+		for (const auto& e : w.head.hdr->chunk_sets) {
+		  if (e.publishing) {
+		    pubs += fmt::format(" {}:{}/{}", sname(e.id),
+					e.publishing->instance,
+					e.publishing->token);
+		  }
+		}
+	      }
+	      std::cerr << fmt::format("[change_instance] gw{} on {}:  tag {} "
+				       "stale {} publishing{}\n", glabel(g),
+				       inst, v.ih.displaced_by.value_or("-"),
+				       in.stale_tag.value_or("-"), pubs);
 	    }
 	    const int r = m_setattrs_instance(inst, v.ih, in);
 	    if (r == -CLS_RGW_ERR_FSIO_BUSY && v.ih.displaced_by &&
@@ -5335,6 +5400,9 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	      w.hints.erase(publish_ih(g.pub_instance, hd(g)));
 	      g.pub_incs.clear();
+	      if (g.pub_retry) {
+		give_back_draws(w, g);
+	      }
 	      g.step = g.pub_retry ? V_PUB_HINT : NONE;
 	      g.pub_retry = 0;
 	      return std::nullopt;
@@ -6686,14 +6754,17 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 				  sname(w0.ex_from)),
 	  [](World& w) -> std::optional<std::string> {
 	    fid_t to;
-	    /* stage 3:  the dead publisher's tag, which its publishing
-	     * fields name until the finalize replaces them, cleared so routed
-	     * S3 writers, which do not find it dead, need not wait on it
-	     * (a change from NFS would remove it, DECISIONS 2026-12-06) */
+	    /* stage 3:  the publisher's tag, which its publishing fields name
+	     * until the finalize replaces them;  read before the call */
+	    std::optional<std::pair<std::string, std::string>> tag;
 	    if (const auto* e = w.head.hdr ? w.head.hdr->find(w.ex_from) : nullptr;
 		cfg.vattrs && e && e->publishing) {
-	      undisplace(w, e->publishing->displaced.value_or(""),
-			 e->publishing->token);
+	      tag.emplace(e->publishing->displaced.value_or(""),
+			  e->publishing->token);
+	    }
+	    if (tag && FSIO_SKIP_CHECK(V_EXPIRER_UNDISPLACES_AFTER_FINALIZE)) {
+	      undisplace(w, tag->first, tag->second);
+	      tag.reset();
 	    }
 	    fsio::publish_intent intent{w.ex_inst, w.ex_token, w.next_epoch};
 	    if (m_fenced_finalize(w.head, xh(w.ex_inc), w.ex_from, w.dead(), to,
@@ -6705,6 +6776,15 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	      w.hints.erase(publish_ih(w.ex_inst, xh(w.ex_inc)));
 	      w.ex = EX_IDLE;
 	      return std::nullopt;
+	    }
+	    /* the finalize replaced the fields, its claim aborted first (V1):
+	     * the publisher is dead, and its tag cleared so routed S3
+	     * writers, which do not find it dead, need not wait on it (a
+	     * change from NFS would remove it, DECISIONS 2026-12-06).  Not
+	     * before:  a finalize that returns CONFLICT leaves a publisher
+	     * that can still link, its tag holding */
+	    if (tag) {
+	      undisplace(w, tag->first, tag->second);
 	    }
 	    ++w.next_epoch;
 	    adopt_to(w, to);
@@ -8193,6 +8273,23 @@ struct Explorer {
     for (const auto& q : w.gcq) {
       s += fmt::format(" [{}]", fmt::join(q, ","));
     }
+    /* stage 3:  the displacement tags, and the head's publishing claims */
+    if (cfg.versioned) {
+      s += "\n  tags:";
+      for (const auto& [i, v] : w.versions) {
+	if (v.ih.displaced_by) {
+	  s += fmt::format(" {}<{}", i, *v.ih.displaced_by);
+	}
+      }
+      if (w.head.hdr) {
+	for (const auto& e : w.head.hdr->chunk_sets) {
+	  if (e.publishing) {
+	    s += fmt::format("  {}:{}/{}", sname(e.id), e.publishing->instance,
+			     e.publishing->token);
+	  }
+	}
+      }
+    }
     /* the versions' open counts, the hints, each gateway's counted set */
     s += "\n  open counts:";
     for (const auto& [i, v] : w.versions) {
@@ -8597,6 +8694,8 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::V_EXPIRER_COMPLETES_RETARGET},
       {"V_JOIN_KEYS_UNCONSTRUCTED", cls_rgw_fsio_check::V_JOIN_KEYS_UNCONSTRUCTED},
       {"V_STALE_TAG_CLEARED", cls_rgw_fsio_check::V_STALE_TAG_CLEARED},
+      {"V_EXPIRER_UNDISPLACES_AFTER_FINALIZE",
+       cls_rgw_fsio_check::V_EXPIRER_UNDISPLACES_AFTER_FINALIZE},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},

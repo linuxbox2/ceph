@@ -1,0 +1,40 @@
+# V_EXPIRER_UNDISPLACES_AFTER_FINALIZE:  stage 3 (found by
+# sample-v-attrs-ww-create-marker, 2026-12-07).  The expirer decides a
+# fenced finalize of gw1's session while gw1 is partitioned;  the zombie
+# gw1 then leaves with its own claim (I3), and its publish tags I2 and
+# reads its attributes.  The expirer's fenced finalize returns CONFLICT,
+# I3's claim never aborted (V1), so gw1 can still write and link I3.
+# Skipped, the expirer clears gw1's tag before the call, and gw1's own
+# chmod lands on I2 after its step 3a read:  lost from the version it
+# links.  The expirer clears the tag only once the finalize succeeds.
+# skip: V_EXPIRER_UNDISPLACES_AFTER_FINALIZE
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_VSTART=marker FSIO_MODEL_CREATE=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1
+gw1 read-olh-write (exclusive)
+gw1 open-write 
+gw1 ready S1.10
+gw2 chmod 4711 (no target)
+gw1 partition
+s3 put
+gw2 read-olh-write
+gw2 setattrs-olh (no target)
+gw1 chown 0 (I2)
+gw1 close-write S1.10
+gw1 publish-hint
+gw1 resend fsio_join
+gw2 ocnt-add I2
+gw2 open-write I2
+gw2 resend fsio_join
+expirer decide-finalize S1.10
+gw1 placeholder I3
+gw1 close-leave S1.10
+gw1 publish-read S1.10
+gw2 construct C1
+expirer publish-hint for S1.10
+gw2 construct-gc S1.14
+gw2 construct-leave S1.14
+gw1 displace I2
+gw1 setattrs-olh I2
+gw1 publish-attrs S1.10
+expirer placeholder I4
+expirer fenced-finalize S1.10
+gw1 chmod 4755 (I2)
