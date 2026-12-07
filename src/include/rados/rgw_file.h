@@ -392,6 +392,17 @@ int rgw_getattr(struct rgw_fs *rgw_fs,
 		uint32_t flags);
 
 /*
+   rgw_getattr, and the object's change value:  for a file FSIO serves,
+   twice its head's RADOS mtime in ns (the current version's, versioned),
+   so always even;  compared for equality only.  0 where librgw has none
+   (a directory, a file FSIO does not serve):  the caller derives its own.
+   change may be NULL.
+*/
+int rgw_getattr2(struct rgw_fs *rgw_fs,
+		 struct rgw_file_handle *fh, struct stat *st,
+		 uint64_t *change, uint32_t flags);
+
+/*
    set unix attributes for object
 */
 #define RGW_SETATTR_FLAG_NONE      0x0000
@@ -489,6 +500,10 @@ typedef void* rgw_open_fd;
       as a create, and it saves a following rgw_getattr() since these were
       just written.
 
+  change_out
+      Set it to receive the change value with them, as rgw_getattr2()
+      returns it;  NULL if you do not want it.
+
   acl, acl_len, acl_encoding
       Reserved.  A non-empty ACL is refused with -ENOTSUP rather than
       ignored, because a caller which believes it set one must not be told
@@ -502,6 +517,7 @@ struct rgw_open_args
   uint32_t attr_mask;    /* RGW_SETATTR_* describing which of *attrs to use */
   struct stat* attrs;    /* IN:  attributes to apply;  NULL if attr_mask==0 */
   struct stat* attrs_out; /* OUT: resulting attributes;  NULL if not wanted */
+  uint64_t* change_out;  /* OUT: the change value, as rgw_getattr2's;  NULL if not wanted */
   void* acl;             /* reserved -- must be NULL */
   uint32_t acl_len;      /* reserved -- must be 0 */
   uint32_t acl_encoding; /* reserved -- must be RGW_ACL_ENCODING_NONE */

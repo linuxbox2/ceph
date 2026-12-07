@@ -416,6 +416,50 @@ TEST(FsioPut, AttributesHideFsioRecords) {
   }
 }
 
+/* §4.6:  librgw's change value for a file FSIO serves is twice its
+ * head's RADOS mtime in ns, so always even, and moves with every change;
+ * a directory has none (0), the caller deriving its own */
+TEST(FsioPut, ChangeValueIsTheHeadsMtimeDoubled) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the change value is FSIO's";
+  }
+  const auto name = fmt::format("change-{}", getpid());
+  put(name, 'a');
+  const auto head = head_of(name);
+  ASSERT_FALSE(head.empty());
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  auto head_change = [&] {
+    uint64_t size;
+    struct timespec ts{};
+    EXPECT_EQ(0, data.stat2(head, &size, &ts));
+    return 2 * (uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec));
+  };
+  uint64_t c1 = 0;
+  ASSERT_EQ(0, rgw_getattr2(fs, fh, &st, &c1, RGW_GETATTR_FLAG_NONE));
+  EXPECT_NE(0u, c1);
+  EXPECT_EQ(0u, c1 % 2);
+  EXPECT_EQ(head_change(), c1);
+  /* a chmod moves the head's mtime, and the value with it */
+  st.st_mode = 0600;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE,
+			   RGW_SETATTR_FLAG_NONE));
+  uint64_t c2 = 0;
+  ASSERT_EQ(0, rgw_getattr2(fs, fh, &st, &c2, RGW_GETATTR_FLAG_NONE));
+  EXPECT_NE(c1, c2);
+  EXPECT_EQ(head_change(), c2);
+  /* a directory:  none */
+  uint64_t cd = 1;
+  ASSERT_EQ(0, rgw_getattr2(fs, bucket_fh, &st, &cd, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0u, cd);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 /* an overwrite with no FSIO open:  no leaf clone, the old tail to GC */
 TEST(FsioPut, OverwriteWithNoReader) {
   if (!ready) {

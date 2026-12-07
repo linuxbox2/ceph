@@ -985,6 +985,24 @@ namespace rgw {
       set_times(real_clock::to_timespec(t));
     }
 
+    /* §4.6:  the change value of an FSIO-served file, twice the head's
+     * RADOS mtime in ns (the current instance head's, versioned) as the
+     * view last read it, so it is always even and mdcache's fabricated
+     * change + 1 never equals a real one;  0 with no view, the caller
+     * deriving its own.  Under mtx, or with FLAG_LOCKED */
+    uint64_t fsio_change(uint32_t cflags = 0) {
+      std::unique_lock guard(mtx, std::defer_lock);
+      if (! (cflags & FLAG_LOCKED)) {
+	guard.lock();
+      }
+      auto* f = std::get_if<file>(&variant_type);
+      if (! f || ! f->fsio_view.valid) {
+	return 0;
+      }
+      return 2 * static_cast<uint64_t>(std::chrono::duration_cast<
+	std::chrono::nanoseconds>(f->fsio_view.mtime.time_since_epoch()).count());
+    }
+
     /* §4.6:  what the driver shows of an FSIO-served file:  its size,
      * times, and the identity fields the object has;  the view kept for
      * its changes.  Under mtx */
@@ -1695,7 +1713,10 @@ namespace rgw {
       return fh;
     }
 
-    int getattr(RGWFileHandle* rgw_fh, struct stat* st);
+    /* the stat, and the change value (RGWFileHandle::fsio_change()) */
+    int getattr(RGWFileHandle* rgw_fh, struct stat* st,
+		uint64_t* change = nullptr);
+    int getattr_stat(RGWFileHandle* rgw_fh, struct stat* st);
 
     /* §3.9, §7:  an rgw_file attribute change, guarded on the handle's
      * view:  through the open file's FSIO handle when it has one, else the

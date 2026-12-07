@@ -1147,7 +1147,17 @@ namespace rgw {
     return mkr;
   } /* RGWLibFS::symlink */
 
-  int RGWLibFS::getattr(RGWFileHandle* rgw_fh, struct stat* st)
+  int RGWLibFS::getattr(RGWFileHandle* rgw_fh, struct stat* st,
+			 uint64_t* change)
+  {
+    int r = getattr_stat(rgw_fh, st);
+    if (r == 0 && change) {
+      *change = rgw_fh->fsio_change();
+    }
+    return r;
+  }
+
+  int RGWLibFS::getattr_stat(RGWFileHandle* rgw_fh, struct stat* st)
   {
     switch(rgw_fh->fh.fh_type) {
     case RGW_FS_TYPE_FILE:
@@ -2987,6 +2997,9 @@ namespace rgw {
     if (args && args->attrs_out) {
       (void) stat(args->attrs_out, FLAG_LOCKED);
     }
+    if (args && args->change_out) {
+      *args->change_out = fsio_change(FLAG_LOCKED);
+    }
 
     return 0;
   } /* RGWFileHandle::do_open(...) */
@@ -3420,6 +3433,9 @@ namespace rgw {
         }
         if (args && args->attrs_out) {
           (void) stat(args->attrs_out, FLAG_LOCKED);
+        }
+        if (args && args->change_out) {
+          *args->change_out = fsio_change(FLAG_LOCKED);
         }
         if (want_write) {
           arm_stateless_timer();
@@ -5052,6 +5068,20 @@ int rgw_getattr(struct rgw_fs *rgw_fs,
   }
 
   return fs->getattr(rgw_fh, st);
+}
+
+int rgw_getattr2(struct rgw_fs *rgw_fs,
+		 struct rgw_file_handle *fh, struct stat *st,
+		 uint64_t *change, uint32_t flags)
+{
+  RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
+  RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh) {
+    /* bad handle */
+    return -EINVAL;
+  }
+
+  return fs->getattr(rgw_fh, st, change);
 }
 
 /*
