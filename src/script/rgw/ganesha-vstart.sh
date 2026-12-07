@@ -32,6 +32,12 @@
 #   --extra-export M    A second export of "/" (Export_Id 78, pseudo
 #                       /extra) with FSIO_Delivery M:  differing from the
 #                       first's, librgw's conflicting-exports rule fails it
+#   --gtest BIN         Run BIN, a ganesha gtest suite (src/gtest), on this
+#                       configuration in place of ganesha.nfsd:  in the
+#                       foreground, its status the script's;  it serves
+#                       the port itself while it runs
+#   --gdb               With --gtest, run it under gdb -batch, printing
+#                       every thread's backtrace where it stops
 #   --instance N        A further ganesha on this host (default 0):  port
 #                       2049+N, NFSv4 only, no NLM or RQUOTA, its own
 #                       server owner and recovery root, its files under
@@ -82,6 +88,8 @@ while [[ $# -gt 0 ]]; do
 		--protocols)  PROTOCOLS="$2"; shift 2 ;;
 		--fsio-delivery) FSIO_DELIVERY="$2"; shift 2 ;;
 		--extra-export) EXTRA_EXPORT="$2"; shift 2 ;;
+		--gtest)      GTEST="$2"; shift 2 ;;
+		--gdb)        GDB=true; shift ;;
 		--instance)   INSTANCE="$2"; shift 2 ;;
 		--no-fsio)    FSIO=false; shift ;;
 		--daemon)     DAEMON=true; shift ;;
@@ -383,6 +391,19 @@ run touch "$GLOG" "$RLOG"
 run chown "$OWNER" "$GDIR" "$CONF" "$GLOG" "$RLOG"
 
 # --- start ---
+
+if [[ -n "${GTEST:-}" ]]; then
+	echo "==> logs:  $GLOG  $RLOG"
+	echo "==> running $GTEST on export 77"
+	GT=(env LD_LIBRARY_PATH="$LIBPATH" "$GTEST" --config "$CONF"
+	    --logfile "$GLOG" --export 77)
+	if ${GDB:-false}; then
+		GT=(gdb -batch -ex "handle SIGUSR1 SIGUSR2 SIGPIPE nostop noprint pass" \
+		    -ex run -ex "thread apply all bt" --args "${GT[@]}")
+	fi
+	run "${GT[@]}"
+	exit $?
+fi
 
 CMD=(env LD_LIBRARY_PATH="$LIBPATH" "$NFSD" -f "$CONF" -L "$GLOG" -p "$PIDFILE")
 

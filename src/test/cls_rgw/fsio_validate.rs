@@ -11,7 +11,8 @@ edition = "2021"
 //!                    [--filter PATTERN] [--timeout SECS] [--reuse]
 //!                    [--tests] [--progress] [--debug-rgw LEVEL]
 //!                    [--clone-latency] [--ramdisk] [--no-vstart-debug]
-//!                    [--pool KIND[,KIND...]] STEP|PRESET...
+//!                    [--pool KIND[,KIND...]] [--ganesha-build DIR]
+//!                    STEP|PRESET...
 //!
 //! `--ramdisk` puts the RADOS cluster's mon and OSD data in
 //! `/dev/shm/fsio-validate-dev`, a 32G BlueStore block file, removed when
@@ -80,7 +81,10 @@ edition = "2021"
 //!                  (its config, port 8000)                    (RADOS)
 //!   ganesha        two nfs-ganesha gateways through the kernel NFS
 //!                  client (script/rgw/ganesha-gateways.sh):  reliable,
-//!                  relaxed, and the conflicting-exports rule;  needs the
+//!                  relaxed, the conflicting-exports rule, and FSAL_RGW's
+//!                  xattr permission checks, with ganesha's gtest
+//!                  test_xattr_access from --ganesha-build DIR (the
+//!                  nfs-ganesha build, configured USE_GTEST=ON);  needs the
 //!                  ganesha ganesha-vstart.sh --rebuild installed (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but
@@ -237,6 +241,8 @@ struct Opts {
     pools: Vec<Pool>,
     /// s3-rados:  the suite's directory and its config
     s3tests: Option<(PathBuf, String)>,
+    /// ganesha:  the nfs-ganesha build directory, for its gtest
+    ganesha_build: Option<PathBuf>,
 }
 
 /// --ramdisk:  the RADOS cluster's dev directory
@@ -538,6 +544,11 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         pass("reliable", "two ganesha gateways, reliable"),
                         pass("relaxed", "the same, relaxed"),
                         pass("conflict", "a relaxed export beside a reliable one"),
+                        sh("ganesha", "FSAL_RGW's xattr permission checks", format!(
+                            "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh xattr-access \
+                             {}/ganesha-xattr-access",
+                            o.ganesha_build.as_ref().expect("checked by parse_args").display(),
+                            run_dir.display())),
                     ]
                 }
                 /* FSIO design 3.9:  S3's attribute writers through radosgw.
@@ -1185,6 +1196,7 @@ fn parse_args() -> Opts {
     let mut ramdisk = false;
     let mut vstart_debug = true;
     let mut pools: Vec<Pool> = Vec::new();
+    let mut ganesha_build: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1197,6 +1209,8 @@ fn parse_args() -> Opts {
             "--clone-latency" => clone_latency = true,
             "--ramdisk" => ramdisk = true,
             "--no-vstart-debug" => vstart_debug = false,
+            "--ganesha-build" => ganesha_build = Some(PathBuf::from(
+                args.next().unwrap_or_else(|| die("--ganesha-build needs a directory")))),
             "--pool" => {
                 let v = args.next().unwrap_or_else(|| die("--pool needs a kind:  replicated, ec, fastec or all"));
                 for k in v.split(',') {
@@ -1221,7 +1235,7 @@ fn parse_args() -> Opts {
              * named, never implied */
             "full" => steps.extend(STEPS.iter().filter(|s| !["ganesha", "s3-rados"].contains(*s))),
             "-h" | "--help" => {
-                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] STEP|PRESET...\n\
+                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] STEP|PRESET...\n\
                           steps:  {}\npresets:  driver core full", STEPS.join(" "));
                 std::process::exit(0);
             }
@@ -1272,8 +1286,21 @@ fn parse_args() -> Opts {
     } else {
         None
     };
+    /* ganesha's xattr pass runs the build's gtest:  named, or the step
+     * cannot run */
+    if ordered.contains(&"ganesha") {
+        match &ganesha_build {
+            None => die("ganesha needs --ganesha-build DIR, the nfs-ganesha build directory \
+                         (configured with USE_GTEST=ON)"),
+            Some(d) if !d.join("gtest/fsal_api/test_xattr_access").exists() =>
+                die(&format!("--ganesha-build:  no gtest/fsal_api/test_xattr_access in {}",
+                             d.display())),
+            _ => {}
+        }
+    }
+    let ganesha_build = ganesha_build.map(|d| d.canonicalize().unwrap_or(d));
     Opts { dry_run, build, build_dir, src, steps: ordered, filter, timeout, reuse, tests, progress,
-           debug_rgw, clone_latency, ramdisk, vstart_debug, pools, s3tests }
+           debug_rgw, clone_latency, ramdisk, vstart_debug, pools, s3tests, ganesha_build }
 }
 
 fn capture(cwd: &Path, argv: &[&str]) -> String {
