@@ -3004,6 +3004,42 @@ TEST_F(FSIORadosAttrs, WriterRecordsItsIdentity)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
+/* §4.6, A.5:  the writer's overlay:  each data write moves it, past the
+ * head;  a view read with the head unchanged does not;  its own change
+ * moves it at least to the new head;  the publish's mtime passes it, and
+ * it ends with the session */
+TEST_F(FSIORadosAttrs, WritersOverlay)
+{
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
+  const auto head0 = rados_mtime(head_of("obj"));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  EXPECT_TRUE(ceph::real_clock::is_zero(w->change_overlay()))
+    << "an overlay before any write";
+  ASSERT_EQ(0, write(w, 0, {"A"}));
+  const auto o1 = w->change_overlay();
+  EXPECT_GT(o1, head0);
+  ASSERT_EQ(0, write(w, 1, {"B"}));
+  const auto o2 = w->change_overlay();
+  EXPECT_GT(o2, o1);
+  struct stat st{};
+  rgw::sal::FSIOView view;
+  ASSERT_EQ(0, w->stat_view(env->dpp.get(), &st, nullptr, &view, 0));
+  EXPECT_EQ(o2, w->change_overlay()) << "an unchanged head moved it";
+  rgw::sal::FSIOAttrSet set;
+  set.mode = 0600;
+  ASSERT_EQ(0, w->fsetattrs(env->dpp.get(), set, {}, nullptr, view, nullptr,
+			    nullptr, 0));
+  const auto o3 = w->change_overlay();
+  EXPECT_GT(o3, o2);
+  EXPECT_GE(o3, rados_mtime(head_of("obj")));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  EXPECT_GT(rados_mtime(head_of("obj")), o3)
+    << "the publish's mtime is not past the overlay";
+  EXPECT_TRUE(ceph::real_clock::is_zero(w->change_overlay()))
+    << "the overlay outlived the session";
+}
+
 /* §3.5, X14:  the owner and ACL a PUT by the writer without ACL headers
  * gets, under each ownership setting */
 TEST_F(FSIORadosAttrs, PublishOwnerFollowsObjectWriter)

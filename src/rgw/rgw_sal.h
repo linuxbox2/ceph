@@ -1351,6 +1351,14 @@ class Object {
       virtual bool before_first_write() const {
 	return false;
       }
+      /* §4.6, A.5:  the writer's overlay:  during the handle's write
+       * session a time that only increases, moved by each data write and
+       * by each head change the handle applies or observes;  the change
+       * value its gateway reports is the later of it and the head's.  Zero
+       * outside a session, and from a driver that keeps none */
+      virtual ceph::real_time change_overlay() const {
+	return {};
+      }
       /* this handle's last write open returned while read opens remain:
        * the driver publishes if no writer remains, and the handle stays
        * a reader */

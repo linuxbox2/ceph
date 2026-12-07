@@ -987,9 +987,10 @@ namespace rgw {
 
     /* §4.6:  the change value of an FSIO-served file, twice the head's
      * RADOS mtime in ns (the current instance head's, versioned) as the
-     * view last read it, so it is always even and mdcache's fabricated
-     * change + 1 never equals a real one;  0 with no view, the caller
-     * deriving its own.  Under mtx, or with FLAG_LOCKED */
+     * view last read it, or the writer's overlay while later (A.5), so it
+     * is always even and mdcache's fabricated change + 1 never equals a
+     * real one;  0 with no view, the caller deriving its own.  Under mtx,
+     * or with FLAG_LOCKED */
     uint64_t fsio_change(uint32_t cflags = 0) {
       std::unique_lock guard(mtx, std::defer_lock);
       if (! (cflags & FLAG_LOCKED)) {
@@ -999,8 +1000,13 @@ namespace rgw {
       if (! f || ! f->fsio_view.valid) {
 	return 0;
       }
+      /* A.5:  a writing handle's overlay, when later than the head */
+      auto t = f->fsio_view.mtime;
+      if (f->fsio_hdl) {
+	t = std::max(t, f->fsio_hdl->change_overlay());
+      }
       return 2 * static_cast<uint64_t>(std::chrono::duration_cast<
-	std::chrono::nanoseconds>(f->fsio_view.mtime.time_since_epoch()).count());
+	std::chrono::nanoseconds>(t.time_since_epoch()).count());
     }
 
     /* §4.6:  what the driver shows of an FSIO-served file:  its size,

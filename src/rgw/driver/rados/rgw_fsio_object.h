@@ -112,6 +112,10 @@ public:
   bool before_first_write() const override {
     return writing && !constructed;
   }
+  ceph::real_time change_overlay() const override {
+    std::lock_guard l{state_lock};
+    return overlay;
+  }
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
    * completes;  until it lands the freeze is released and -ENOTSUP */
@@ -645,6 +649,22 @@ private:
   ceph::real_time wmtime;	// its last write's
   ceph::real_time rmtime;	// the bound content's
   ceph::real_time wmtime_hint;	// the shadow's, as the join saw it
+  /* §4.6, A.5:  the writer's overlay, zero outside a write session;  the
+   * head's mtime as last observed.  Under state_lock */
+  ceph::real_time overlay;
+  ceph::real_time observed_head;
+  /* a data write:  max(overlay, head) + 1 ns.  Under state_lock */
+  void overlay_on_write_locked() {
+    overlay = std::max(overlay, observed_head) + std::chrono::nanoseconds(1);
+  }
+  /* a head mtime the handle applied or observed:  a new one moves the
+   * overlay to max(overlay + 1 ns, head) */
+  void observe_head(ceph::real_time head);
+  /* the end of the write session */
+  void overlay_end() {
+    std::lock_guard l{state_lock};
+    overlay = {};
+  }
   ceph::mono_time last_report;
   uint64_t n_extends = 0;
   std::map<rgw_pool, neorados::IOContext> iocs;

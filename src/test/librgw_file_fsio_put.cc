@@ -460,6 +460,48 @@ TEST(FsioPut, ChangeValueIsTheHeadsMtimeDoubled) {
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* §4.6, A.5:  while the gateway writes, each write moves the change value
+ * it reports (the writer's overlay), a getattr alone does not, and the
+ * publish moves it past every value the session reported */
+TEST(FsioPut, ChangeValueMovesWithEachWrite) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the change value is FSIO's";
+  }
+  const auto name = fmt::format("overlay-{}", getpid());
+  put(name, 'a');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  auto change = [&] {
+    uint64_t c = 0;
+    EXPECT_EQ(0, rgw_getattr2(fs, fh, &st, &c, RGW_GETATTR_FLAG_NONE));
+    return c;
+  };
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  const auto c0 = change();
+  /* through the open:  a per-open handle takes no handle-level write */
+  auto write = [&](uint64_t off, const char* b) {
+    struct iovec iov{const_cast<char*>(b), 1};
+    uint64_t n = 0;
+    return rgw_writev(fd, &iov, 1, off, &n, RGW_WRITE_FLAG_NONE);
+  };
+  ASSERT_EQ(0, write(0, "x"));
+  const auto c1 = change();
+  EXPECT_GT(c1, c0);
+  ASSERT_EQ(0, write(1, "y"));
+  const auto c2 = change();
+  EXPECT_GT(c2, c1);
+  EXPECT_EQ(c2, change()) << "a getattr alone moved it";
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  EXPECT_GT(change(), c2) << "the publish did not move it past the session";
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 /* an overwrite with no FSIO open:  no leaf clone, the old tail to GC */
 TEST(FsioPut, OverwriteWithNoReader) {
   if (!ready) {

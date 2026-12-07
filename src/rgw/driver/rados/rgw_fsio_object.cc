@@ -945,6 +945,18 @@ std::string xattr_names(const std::map<std::string, ceph::buffer::list>& x)
 }
 } // anonymous namespace
 
+void RadosFSIOObject::observe_head(ceph::real_time head)
+{
+  std::lock_guard l{state_lock};
+  if (head == observed_head || ceph::real_clock::is_zero(head)) {
+    return;
+  }
+  observed_head = head;
+  if (!ceph::real_clock::is_zero(overlay)) {
+    overlay = std::max(overlay + std::chrono::nanoseconds(1), head);
+  }
+}
+
 int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
 			       struct stat* st, Attrs* attrs, FSIOView* view,
 			       uint32_t flags)
@@ -961,10 +973,13 @@ int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
   }
   auto b = store->get_bucket(info);
   auto obj = b->get_object(key);
-  if (int r = static_cast<RadosObject*>(obj.get())->stat_fsio_view(
-	dpp, st, attrs, view, session, flags);
-      r < 0 || !info.versioned()) {
-    return r;
+  int sr = static_cast<RadosObject*>(obj.get())->stat_fsio_view(
+    dpp, st, attrs, view, session, flags);
+  if (sr == 0 && view) {
+    observe_head(view->mtime);		// A.5
+  }
+  if (sr < 0 || !info.versioned()) {
+    return sr;
   }
   /* rule 13, Z3:  versioned, fsio_stat gives no session view, and the
    * version the OLH names need not be the one the session joined:  the
@@ -1257,6 +1272,10 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   }
   hwm = size;
   wmtime = mtime;
+  {
+    std::lock_guard l{state_lock};
+    overlay_on_write_locked();
+  }
   if (ret.already_applied) {
     /* §3.3:  applied, its reply lost:  the epoch it carried cannot be
      * recovered from the head, which may show a later truncate's;  keep
@@ -1812,6 +1831,7 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
     hwm = std::max(hwm, good);
     dirty = true;
     wmtime = ceph::real_clock::now();
+    overlay_on_write_locked();
   }
   *bytes_written = good - ofs;
   if (r == -ECANCELED) {
@@ -2079,6 +2099,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
       seg_tag = src.tail_tag;
       seg_moved.reset();
     }
+    observe_head(src.mtime);
     writing = true;
     binding = Binding::PUBLISHED;
     return drained ? drain(dpp, *drained) : 0;
@@ -2253,6 +2274,7 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
   cls_rgw_fsio_leave_ret ret;
   int r = leave(dpp, wcs, true, &ret);
   writing = false;
+  overlay_end();
   if (r == 0 && !ret.abandoned) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_leave of the constructing {} "
 		  "did not abandon it", wcs.to_str());
@@ -3109,6 +3131,7 @@ int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
   Quiesce quiesced{this};			// §4.5
   const auto old = wcs;
   writing = false;
+  overlay_end();
   if (int r = open(dpp, true, writer); r < 0) {
     writing = true;
     return r;
@@ -3957,8 +3980,12 @@ int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp,
   if (!fd) {
     return -ENOTSUP;
   }
-  return fd->setattrs(dpp, key, set, remove, ctx, guard, st_out, change_out,
-		      flags);
+  int r = fd->setattrs(dpp, key, set, remove, ctx, guard, st_out, change_out,
+		       flags);
+  if (r == 0) {
+    observe_head(guard.mtime);		// A.5:  its own change
+  }
+  return r;
 }
 
 /* the name-by-name calls:  user metadata only, guarded on the object as
@@ -3992,8 +4019,12 @@ int RadosFSIOObject::head_change(const DoutPrefixProvider* dpp,
   if (int r = fd->stat_view(dpp, key, &st, nullptr, &guard, 0); r < 0) {
     return r;
   }
-  return fd->setattrs(dpp, key, set, remove, nullptr, guard, nullptr,
-		      nullptr, 0);
+  int r = fd->setattrs(dpp, key, set, remove, nullptr, guard, nullptr,
+		       nullptr, 0);
+  if (r == 0) {
+    observe_head(guard.mtime);		// A.5:  its own change
+  }
+  return r;
 }
 
 int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp, Attrs& attrs,
@@ -4131,11 +4162,12 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     return e;
   }
   p->policy.encode(attrs[RGW_ATTR_ACL]);
-  /* the strict publish mtime (A.5):  max(now, hint + 1 ns, head + 1 ns),
-   * the head's by the CLS head write's check and resend;  S3's
-   * Last-Modified is the publish's (A.4) */
-  p->mtime = std::max(ceph::real_clock::now(),
-		      std::max(wmtime_hint, wmtime) + std::chrono::nanoseconds(1));
+  /* the strict publish mtime (A.5):  max(now, hint + 1 ns, head + 1 ns,
+   * overlay + 1 ns), the head's by the CLS head write's check and resend;
+   * S3's Last-Modified is the publish's (A.4) */
+  p->mtime = std::max({ceph::real_clock::now(),
+		       std::max(wmtime_hint, wmtime) + std::chrono::nanoseconds(1),
+		       change_overlay() + std::chrono::nanoseconds(1)});
   /* the ETag by the SAL's rule (§3.5, E1):  the content's MD5, read
    * through this handle up to the scanned size;  under rgw_non_md5_etag,
    * RGW's opaque form with the shadow's id */
@@ -5222,6 +5254,7 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
     linking.reset();
   }
   writing = false;
+  overlay_end();
   if (ret.drained) {
     drain(dpp, *ret.drained);
   }
@@ -5294,6 +5327,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
   /* the end of a write session, once its publish completed */
   auto finished = [&] (const std::optional<cls_rgw_fsio_id>& drained) {
     writing = false;
+    overlay_end();
     /* §4.3:  a publish hint not yet removed goes before a drain, and with
      * the presence hint when the handle then holds nothing */
     auto pending = std::exchange(unhint, std::nullopt);
