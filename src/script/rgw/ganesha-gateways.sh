@@ -23,7 +23,11 @@
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
-# checks asks its gateway.  LOGDIR, if given, receives both gateways' logs.
+# checks asks its gateway.  reliable and relaxed also check the publish
+# alias (design §4.6, A.6):  B's client writes and closes, and B's GETATTR
+# shows the times it showed before the close -- the values the publish's
+# update up-call installed in B's mdcache, B's librgw logging the alias;
+# A's client sees the publish;  A's chmod drops B's alias.  LOGDIR, if given, receives both gateways' logs.
 # Each pass stops its gateways before it counts, one check each that the
 # gateway exits cleanly:  no crash systemd-coredump recorded for its pid
 # (ganesha-vstart.sh starts it with core dumps allowed);  a crash's
@@ -302,6 +306,61 @@ expect "A's append:  B reads it" hellomore cat "$FB"
 truncate -s 2 "$FA"
 expect "A's truncate:  B's size" 2 stat -c %s "$FB"
 expect "A's truncate:  B reads it" he cat "$FB"
+
+# expect_later WHAT OLD CMD...:  CMD's output, a time in ns (stat's %.9Y
+# or %.9Z), is later than OLD;  relaxed retries as expect does
+expect_later() {
+	local what="$1" old="$2" got tries=1
+	shift 2
+	[[ "$MODE" == relaxed ]] && tries=50
+	checks=$((checks + 1))
+	for ((i = 0; i < tries; i++)); do
+		got="$("$@" 2>&1)"
+		if [[ "$got" =~ ^[0-9]+\.[0-9]{9}$ ]] &&
+			((10#${got/./} > 10#${old/./})); then
+			echo "ok    $what"
+			passed=$((passed + 1))
+			return
+		fi
+		sleep 0.1
+	done
+	echo "FAIL  $what:  still '$got'"
+}
+
+# the publish alias (§4.6, A.6):  an existing file, so the session's head
+# is one B's gateway observed;  B's client writes through an open it then
+# closes, its GETATTRs before and after the close asking its gateway
+# (noac).  The close's publish sends mdcache the attributes librgw now
+# reports (librgw's update up-call):  with the alias the times the client
+# saw, without it the publish's, which fail the check;  B's librgw log
+# must record the alias too
+NAME="alias-$$"
+FA2="$A/$BKT/$NAME"
+FB2="$B/$BKT/$NAME"
+LIBRGW_B="$BUILD_DIR/out/ganesha-1-librgw.log"
+printf old > "$FB2"
+stat "$FB2" > /dev/null
+exec 3>> "$FB2"
+printf new >&3
+before="$(stat -c '%.9Y %.9Z' "$FB2")"
+logged=$(wc -l < "$LIBRGW_B")
+exec 3>&-
+after="$(stat -c '%.9Y %.9Z' "$FB2")"
+checks=$((checks + 1))
+if [[ "$after" != "$before" ]]; then
+	echo "FAIL  B's own publish:  B's times moved, '$before' to '$after'"
+elif ! tail -n +"$((logged + 1))" "$LIBRGW_B" | grep -aq "$NAME's alias recorded"; then
+	echo "FAIL  B's own publish:  B's times kept, but B's librgw logged no alias"
+else
+	echo "ok    B's own publish:  B's times kept, its alias recorded"
+	passed=$((passed + 1))
+fi
+expect_later "B's publish:  A's client sees the publish's later mtime" \
+	"${before%% *}" stat -c %.9Y "$FA2"
+chmod 640 "$FA2"
+expect_later "A's chmod:  B's alias dropped, B's ctime later" \
+	"${after#* }" stat -c %.9Z "$FB2"
+rm -f "$FA2"
 
 rm -f "$FA"
 rmdir "$A/$BKT" 2>/dev/null

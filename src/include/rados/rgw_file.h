@@ -196,6 +196,23 @@ int rgw_register_invalidate(struct rgw_fs *rgw_fs, rgw_fh_callback_t cb,
 			    void *arg, uint32_t flags);
 
 /*
+ register update callbacks:  after librgw changes an object's attributes
+ itself (an FSIO publish, at the close that made it), the values
+ rgw_getattr2() would now return, so a cache can install them without
+ asking;  change as rgw_getattr2() returns it, 0 for none.  Called with no
+ librgw lock held.  With none registered, the invalidate callback is
+ called instead
+*/
+#define RGW_REG_UPDATE_FLAG_NONE    0x0000
+
+typedef void (*rgw_fh_update_callback_t)(void *handle, struct rgw_fh_hk fh_hk,
+					 const struct stat *st,
+					 uint64_t change);
+
+int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,
+			void *arg, uint32_t flags);
+
+/*
  detach rgw namespace
 */
 #define RGW_UMOUNT_FLAG_NONE    0x0000

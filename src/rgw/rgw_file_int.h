@@ -353,6 +353,9 @@ namespace rgw {
 	Reported last;
       };
       std::optional<Alias> alias;
+      /* this handle's close published;  publish_update() sends its
+       * attributes and clears it.  Under mtx */
+      bool published{false};
       /* D3:  the held slot:  readers kept on removed content when a create
        * made the name again (G9), through a held binding of fsio_hdl,
        * until the name is published again (D2:  `moves`, set by a head
@@ -1118,6 +1121,11 @@ namespace rgw {
 
     void invalidate();
 
+    /* A.6:  after a publish this handle made, once mtx is released:  its
+     * attributes to the update callback, as rgw_getattr2() reports them
+     * (the alias applied), else the invalidate callback */
+    void publish_update();
+
     bool reclaim(const cohort::lru::ObjectFactory* newobj_fac) override;
 
     typedef cohort::lru::LRU<std::mutex> FhLRU;
@@ -1269,6 +1277,8 @@ namespace rgw {
     RGWFileHandle root_fh;
     rgw_fh_callback_t invalidate_cb;
     void *invalidate_arg;
+    rgw_fh_update_callback_t update_cb{nullptr};
+    void *update_arg{nullptr};
     bool shutdown;
 
     mutable std::atomic<uint64_t> refcnt;
@@ -1601,6 +1611,13 @@ namespace rgw {
     int register_invalidate(rgw_fh_callback_t cb, void *arg, uint32_t flags) {
       invalidate_cb = cb;
       invalidate_arg = arg;
+      return 0;
+    }
+
+    int register_update(rgw_fh_update_callback_t cb, void *arg,
+			uint32_t flags) {
+      update_cb = cb;
+      update_arg = arg;
       return 0;
     }
 

@@ -3559,6 +3559,7 @@ namespace rgw {
       lock_guard guard(mtx);
       rc = finalize_global(flags, gen, false, &last_open, &drop_ref);
     }
+    publish_update();			// A.6, before the reference goes
     /* out of the drain's record, then the record's own reference, which
      * may be the handle's last */
     if (last_open) {
@@ -4007,6 +4008,7 @@ namespace rgw {
 			      __func__, object_name());
               } else {
                 record_alias();		// A.5
+                f->published = true;
               }
             }
             /* write_unix_attrs() cached the session's view;  the publish
@@ -4047,6 +4049,7 @@ namespace rgw {
 			  __func__, object_name());
           } else if (f->fsio_hdl->last_publish()) {
             record_alias();		// A.5:  this close published
+            f->published = true;
           }
           /* reset fsio handles so re-opens see correct state */
           f->fsio_hdl.reset();
@@ -4088,6 +4091,7 @@ namespace rgw {
     bool last_open{false};
     auto* lfs = fs;
     auto unrecord = make_scope_guard([&] {
+      publish_update();		// A.6, mtx released
       if (last_open) {
 	lfs->closed(this);
       }
@@ -4114,6 +4118,7 @@ namespace rgw {
       }
       ceph_assert(open->in_flight == 0);	/* the caller's i/o has returned */
     }
+    publish_update();			// A.6
     /* the record's reference goes first:  the drain's, which closed()
      * returns, keeps the handle until then, and an umount waiting on
      * the drain finds no reference of the record's left */
@@ -4370,6 +4375,29 @@ namespace rgw {
     if (fs->invalidate_cb) {
       fs->invalidate_cb(fs->invalidate_arg, get_key().fh_hk);
     }
+  }
+
+  void RGWFileHandle::publish_update() {
+    {
+      lock_guard guard(mtx);
+      auto* f = get_if<file>(&variant_type);
+      if (! f || ! f->published) {
+	return;
+      }
+      f->published = false;
+    }
+    RGWLibFS *fs = get_fs();
+    if (! fs->update_cb) {
+      invalidate();
+      return;
+    }
+    struct stat st{};
+    uint64_t change{0};
+    if (fs->getattr(this, &st, &change) < 0) {
+      invalidate();
+      return;
+    }
+    fs->update_cb(fs->update_arg, get_key().fh_hk, &st, change);
   }
 
   /* eof() runs after the request, whose req_state RGWOp's prefix reads */
@@ -4702,6 +4730,13 @@ int rgw_register_invalidate(struct rgw_fs *rgw_fs, rgw_fh_callback_t cb,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   return fs->register_invalidate(cb, arg, flags);
+}
+
+int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,
+			void *arg, uint32_t flags)
+{
+  RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
+  return fs->register_update(cb, arg, flags);
 }
 
 /*

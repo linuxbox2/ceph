@@ -501,11 +501,30 @@ TEST(FsioPut, ChangeValueMovesWithEachWrite) {
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* A.6:  what the update callback last received */
+struct Updated {
+  int calls = 0;
+  rgw_fh_hk hk{};
+  struct stat st{};
+  uint64_t change = 0;
+};
+
+void record_update(void* arg, struct rgw_fh_hk hk, const struct stat* st,
+		   uint64_t change)
+{
+  auto* u = static_cast<Updated*>(arg);
+  ++u->calls;
+  u->hk = hk;
+  u->st = *st;
+  u->change = change;
+}
+
 /* §4.6, A.5:  the publish alias:  after a write and close, the writer's
  * gateway reports the change value the session last reported, so its
  * client keeps its cache;  any later change drops the alias;  a write or
  * attribute change after the last report rules it out, the publish then
- * moving the change value past it */
+ * moving the change value past it.  A.6:  the close's publish sends the
+ * update callback those values */
 TEST(FsioPut, AliasKeepsTheWritersChangeValue) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
@@ -531,7 +550,17 @@ TEST(FsioPut, AliasKeepsTheWritersChangeValue) {
   ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
   const auto last = change();
   const auto last_mtime = st.st_mtim;
+  Updated u;
+  ASSERT_EQ(0, rgw_register_update(fs, record_update, &u,
+				   RGW_REG_UPDATE_FLAG_NONE));
   ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_register_update(fs, nullptr, nullptr,
+				   RGW_REG_UPDATE_FLAG_NONE));
+  EXPECT_EQ(1, u.calls) << "the close's publish sent no update";
+  EXPECT_EQ(fh->fh_hk.object, u.hk.object);
+  EXPECT_EQ(fh->fh_hk.bucket, u.hk.bucket);
+  EXPECT_EQ(last, u.change) << "the update carried the publish's change";
+  EXPECT_EQ(last_mtime.tv_nsec, u.st.st_mtim.tv_nsec);
   EXPECT_EQ(last, change()) << "the writer's own publish moved its change";
   EXPECT_EQ(last_mtime.tv_sec, st.st_mtim.tv_sec);
   EXPECT_EQ(last_mtime.tv_nsec, st.st_mtim.tv_nsec);
