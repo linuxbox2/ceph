@@ -1554,15 +1554,10 @@ namespace rgw {
 	  continue;
 	}
 
-	/* The terminator is representation, not value.  An S3 write stores
-	 * one (rgw_get_request_metadata());  an S3 client never sees it,
-	 * because the HTTP layer reads the attribute with c_str(), and an
-	 * NFS client should not see it either.  A value librgw wrote has
-	 * none and is unaffected. */
+	/* FSIO's attribute calls return exact values, the driver having
+	 * converted from its representation (§4.6):  librgw converts
+	 * nothing */
 	std::string val = bl.to_str();
-	if (!val.empty() && (val.back() == '\0')) {
-	  val.pop_back();
-	}
 	rgw_xattrstr xattr_k = { const_cast<char*>(svk.data()),
 				  uint32_t(svk.length()) };
 	rgw_xattrstr xattr_v = { const_cast<char*>(val.c_str()),
@@ -1629,8 +1624,10 @@ namespace rgw {
 
 	rgw_xattrstr xattr_k = { const_cast<char*>(svk.data()),
 				 uint32_t(svk.length())};
-	/* the terminator is representation, not value -- see the FSIO
-	 * branch above */
+	/* the terminator is representation, not value:  an S3 write
+	 * stores one (rgw_get_request_metadata()), which the HTTP layer
+	 * strips (rgw_sanitized_hdrval()), and so does this path;  FSIO's
+	 * branch above gets exact values from the driver */
 	std::string val = const_cast<buffer::list&>(v).to_str();
 	if (!val.empty() && (val.back() == '\0')) {
 	  val.pop_back();

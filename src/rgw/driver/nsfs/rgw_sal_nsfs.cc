@@ -6522,6 +6522,13 @@ int NSFSObject::NSFSFSIOObject::fgetattr(const DoutPrefixProvider* dpp, const st
   }
   bp.set_length(len);
   dest.push_back(std::move(bp));
+  /* the exact value, fsio_attr_value()'s terminator taken off (§4.6) */
+  if (name.starts_with(RGW_ATTR_META_PREFIX) && dest.length() &&
+      dest[dest.length() - 1] == '\0') {
+    buffer::list exact;
+    dest.splice(0, dest.length() - 1, &exact);
+    dest = std::move(exact);
+  }
   return 0;
 }
 
@@ -6553,6 +6560,11 @@ int NSFSObject::NSFSFSIOObject::fgetattrs(const DoutPrefixProvider* dpp, Attrs& 
   if (shadow_fd < 0) {
     return -EBADF;
   }
+  /* XXX FSIO's attribute calls return exact values (§4.6), but this
+   * returns RGW's form, user metadata terminated, as fgetattr() no longer
+   * does;  no NFS read takes values from it (lsxattrs takes the names), and
+   * the driver's own callers want RGW's form.  To settle at the merge onto
+   * the nsfs baseline, with its DiskValue/DiskBytes sides (W5.1-W5.4) */
   return get_x_attrs(null_yield, dpp, shadow_fd, attrs, shadow_name);
 }
 

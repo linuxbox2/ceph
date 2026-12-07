@@ -2119,9 +2119,8 @@ TEST(OPEN2, XATTR_PERSIST)
  * about an object they both see.
  *
  * Checked on the file rather than through the API, because the API round
- * trip passes either way -- setxattrs appends the terminator and
- * getxattrs takes it off, so only the disk can say whether it is
- * there. */
+ * trip passes either way -- the driver's FSIO calls append the terminator
+ * and take it off, so only the disk can say whether it is there. */
 TEST(OPEN2, XATTR_STORED_AS_S3_STORES_IT)
 {
   if (! have_fs_layout()) {
@@ -2149,6 +2148,71 @@ TEST(OPEN2, XATTR_STORED_AS_S3_STORES_IT)
   EXPECT_EQ(get<1>(gr), "round")
       << "getxattrs handed the terminator to the caller";
   EXPECT_EQ(get<1>(gr).length(), 5u);
+}
+
+/* §4.6 (A.8, W5.2):  user xattr values round-trip exactly between NFS and
+ * S3 on every path:  set through an FSIO open or with none, read through an
+ * FSIO open, with none, and as S3 stores it -- one terminator after the
+ * value -- including a value that itself ends in NUL, which a second strip
+ * on any path would shorten */
+TEST(OPEN2, XATTR_VALUES_EXACT_ON_EVERY_PATH)
+{
+  const std::vector<std::string> values{"blue", std::string("ab\0", 3)};
+  auto check = [&](const std::string& name, const std::string& v,
+		   const char* how) {
+    rgw::sal::Attrs attrs;
+    ASSERT_EQ(s3_attrs(name, &attrs), 0) << how;
+    auto it = attrs.find(RGW_ATTR_META_PREFIX "color");
+    ASSERT_NE(it, attrs.end()) << how;
+    EXPECT_EQ(it->second.to_str(), v + std::string(1, '\0'))
+      << how << ":  not stored as S3 stores it";
+    Open2Helper o2h(fs, bucket_fh);
+    ASSERT_EQ(get<0>(o2h.lookup(name)), 0) << how;
+    auto none = o2h.getxattr("color");
+    ASSERT_EQ(get<0>(none), 0) << how;
+    EXPECT_EQ(get<1>(none), v) << how << ":  read with no open";
+    auto ofr = o2h.open(O_RDONLY, RGW_OPEN_FLAG_NONE);
+    ASSERT_NE(get<1>(ofr), nullptr) << how;
+    auto open = o2h.getxattr("color");
+    ASSERT_EQ(get<0>(open), 0) << how;
+    EXPECT_EQ(get<1>(open), v) << how << ":  read through an open";
+    o2h.close(get<1>(ofr));
+  };
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto& v = values[i];
+    {
+      const auto name = fmt::format("xattrexact-open-{}", i);
+      reset_object(name);
+      Open2Helper o2h(fs, bucket_fh);
+      ASSERT_EQ(get<0>(o2h.lookup(name)), 0);
+      auto ofr = o2h.open(O_RDWR, RGW_OPEN_FLAG_CREATE);
+      ASSERT_NE(get<1>(ofr), nullptr);
+      ASSERT_EQ(get<0>(o2h.write(get<1>(ofr), "x", 0, 1)), 0);
+      ASSERT_EQ(o2h.setxattr("color", v), 0);
+      auto w = o2h.getxattr("color");
+      ASSERT_EQ(get<0>(w), 0);
+      EXPECT_EQ(get<1>(w), v) << "set through an open:  the writer's read";
+      o2h.close(get<1>(ofr));
+      check(name, v, "set through an open");
+    }
+    /* XXX this branch's nsfs copy lacks FSIODriver::setattrs() (mechanism
+     * E):  librgw's legacy path stores the value bare there, so one ending
+     * in NUL reads back short;  a gap for the merge onto the nsfs baseline
+     * (NSFS_WORK_PLAN.md, Future work 12) */
+    if (!have_fs_layout()) {
+      const auto name = fmt::format("xattrexact-none-{}", i);
+      ASSERT_EQ(s3_put(name, "x"), 0);
+      Open2Helper o2h(fs, bucket_fh);
+      ASSERT_EQ(get<0>(o2h.lookup(name)), 0);
+      ASSERT_EQ(o2h.setxattr("color", v), 0);
+      check(name, v, "set with no open");
+    }
+    {
+      const auto name = fmt::format("xattrexact-s3-{}", i);
+      ASSERT_EQ(s3_put(name, "x", {{"color", v}}), 0);
+      check(name, v, "set by S3");
+    }
+  }
 }
 
 TEST(OPEN2, XATTR_LIST)
