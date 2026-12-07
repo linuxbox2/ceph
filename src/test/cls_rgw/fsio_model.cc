@@ -1033,16 +1033,17 @@ int m_hint_size(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 
 int m_truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	       uint64_t seq, const fid_t& cs, uint64_t size,
-	       fsio::truncate_out& out)
+	       fsio::truncate_out& out, ceph::real_time mtime = {})
 {
   cls_rgw_fsio_truncate_op op;
   op.caller = caller;
   op.seq = seq;
   op.cs = cs;
   op.size = size;
+  op.mtime = mtime;
   cls_rgw_fsio_effects fx;
   return on_cluster_head("fsio_truncate", cls::rgw::method::fsio_truncate, h, fx, op, [&] {
-      return fsio::truncate(h, caller, seq, cs, size, {}, out);
+      return fsio::truncate(h, caller, seq, cs, size, mtime, out);
     });
 }
 
@@ -3559,8 +3560,13 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    /* each writer truncates to its own size, so a later truncate's
 	     * epoch is not a smaller one's by accident */
 	    const uint64_t size = 5 - 2 * std::min<size_t>(gi, 2);
+	    /* with attributes, the truncate's time, as ftruncate() sends:  a
+	     * size change is a data write (§4.1), the session's last */
+	    const oa::Time now = cfg.attrs ? tick(w) : 0;
 	    fsio::truncate_out out;
-	    const int r = m_truncate(w.head, hd(g), seq, o.cs, size, out);
+	    const int r = m_truncate(w.head, hd(g), seq, o.cs, size, out,
+				     cfg.attrs ? fsio_attr::rt(now)
+					       : ceph::real_time{});
 	    if (auto v = frozen_check(before, w.head, o.cs, "fsio_truncate")) {
 	      return v;
 	    }
@@ -3568,6 +3574,11 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;           // publishing (W14):  fails
 	    }
 	    g.seq = seq;
+	    if (cfg.attrs && w.oattrs.sessions.count(osid(w, o.cs))) {
+	      oa::apply(w.oattrs, oa::DataWrite{osid(w, o.cs),
+				  static_cast<oa::HandleId>(g.inc), true, now,
+				  now - 1, true});
+	    }
 	    w.trunc_size[o.storage] = size;
 	    w.ep_writes[o.storage].clear();
 	    g.hwm = size;
