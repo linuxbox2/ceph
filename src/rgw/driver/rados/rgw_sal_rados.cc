@@ -4004,6 +4004,9 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
     attrs[RGW_ATTR_TRANSITION_TIME] = attrs[RGW_ATTR_INTERNAL_MTIME] = std::move(bl);
   }
 
+  if (store->getRados()->fsio_enabled(dpp, bucket->get_info(), y)) {
+    fsio_carry_lineage(attrs);		// R5:  the stub keeps the lineage
+  }
   attrs.erase(RGW_ATTR_ID_TAG);
   attrs.erase(RGW_ATTR_TAIL_TAG);
 

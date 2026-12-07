@@ -366,6 +366,10 @@ void rgw_index_entry_meta(const std::map<std::string, bufferlist>& attrs,
                           uint64_t size, uint64_t accounted_size,
                           ceph::real_time mtime, rgw_bucket_dir_entry_meta* meta);
 
+/* FSIO_RADOS_DESIGN.md §3.5, R5:  a content-keeping write's lineage tag
+ * carried from its source (the source's, else its tail tag) */
+void fsio_carry_lineage(std::map<std::string, bufferlist>& attrs);
+
 class RGWRados
 {
   friend class RGWGC;

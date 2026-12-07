@@ -4466,6 +4466,23 @@ void RGWRados::head_write_race(const DoutPrefixProvider* dpp,
 		"write, r={}", ref.obj.oid, r);
 }
 
+/* FSIO_RADOS_DESIGN.md §3.5, R5 (DECISIONS 2026-12-06):  in an FSIO
+ * bucket, a write that keeps an object's content under a new tail -- a
+ * rewrite, a transition, a cloud tier write and restore, a multisite
+ * fetch, a same-name copy -- carries its lineage tag:  the source's, else
+ * its tail tag;  FSIO tells content a session's parent still holds from
+ * content that replaced it by this tag */
+void fsio_carry_lineage(std::map<std::string, bufferlist>& attrs)
+{
+  if (attrs.count(RGW_ATTR_LINEAGE_TAG)) {
+    return;
+  }
+  if (auto t = attrs.find(RGW_ATTR_TAIL_TAG);
+      t != attrs.end() && t->second.length()) {
+    attrs[RGW_ATTR_LINEAGE_TAG] = t->second;
+  }
+}
+
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)
 {
   for (int attempt = 1; ; ++attempt) {
@@ -4484,6 +4501,9 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
     if (ret < 0)
       return ret;
 
+    if (fsio_enabled(dpp, dest_bucket_info, y)) {
+      fsio_carry_lineage(attrset);
+    }
     attrset.erase(RGW_ATTR_ID_TAG);
     attrset.erase(RGW_ATTR_TAIL_TAG);
     attrset.erase(RGW_ATTR_STORAGE_CLASS);
@@ -5399,6 +5419,9 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   if (!keep_tags) {
     attrs.erase(RGW_ATTR_TAGS);
   }
+  if (fsio_enabled(rctx.dpp, dest_bucket_info, rctx.y)) {
+    fsio_carry_lineage(attrs);		// the source zone's object's
+  }
   attrs.erase(RGW_ATTR_TAIL_TAG);
   attrs.erase(RGW_ATTR_SHARE_MANIFEST);
   attrs.erase(RGW_ATTR_BLAKE3);
@@ -5778,6 +5801,18 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     }
   }
 
+  /* R5:  a copy to the same name, of the current object, keeps its
+   * content's lineage;  any other copy is new content */
+  const bool same_content = dest_obj.bucket == src_obj.bucket &&
+    dest_obj.key.name == src_obj.key.name &&
+    (src_obj.key.instance.empty() || src_obj.key.instance == "null");
+  if (fsio_enabled(dpp, dest_bucket_info, y)) {
+    if (same_content) {
+      fsio_carry_lineage(attrs);
+    } else {
+      attrs.erase(RGW_ATTR_LINEAGE_TAG);
+    }
+  }
   if (copy_data) { /* refcounting tail wouldn't work here, just copy the data */
     attrs.erase(RGW_ATTR_TAIL_TAG);
     attrs.erase(RGW_ATTR_SHARE_MANIFEST);
@@ -6212,6 +6247,9 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
   if (obj.key.instance == "null") {
     obj.key.instance.clear();
   }
+  if (fsio_enabled(dpp, bucket_info, y)) {
+    fsio_carry_lineage(attrs);
+  }
   attrs.erase(RGW_ATTR_ID_TAG);
   attrs.erase(RGW_ATTR_TAIL_TAG);
   attrs.erase(RGW_ATTR_SHARE_MANIFEST);
@@ -6510,6 +6548,9 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
       encode(olh_epoch, bl);
       attrs[RGW_ATTR_RESTORE_VERSIONED_EPOCH] = std::move(bl);
     }
+  }
+  if (fsio_enabled(dpp, dest_bucket_info, y)) {
+    fsio_carry_lineage(attrs);		// the cloud stub kept it
   }
   attrs.erase(RGW_ATTR_TAIL_TAG);
 

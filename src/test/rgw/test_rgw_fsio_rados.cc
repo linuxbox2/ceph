@@ -3807,6 +3807,42 @@ protected:
   }
 };
 
+/* R5 (DECISIONS 2026-12-06):  a rewrite keeps the content under a new
+ * tail, and carries its lineage:  the tail tag it had;  a copy to another
+ * key is new content, its lineage its own */
+TEST_F(FSIORadosRewriters, RewriteCarriesTheLineageACopyDoesNot)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  const auto head = head_of("obj");
+  const auto tail0 = raw_attr(head, RGW_ATTR_TAIL_TAG);
+  ASSERT_TRUE(tail0);
+  ASSERT_EQ(0, rados()->rewrite_obj(bucket->get_info(),
+				    rgw_obj(bucket->get_key(), rgw_obj_key("obj")),
+				    env->dpp.get(), null_yield));
+  EXPECT_NE(tail0, raw_attr(head, RGW_ATTR_TAIL_TAG)) << "no new tail";
+  EXPECT_EQ(tail0, raw_attr(head, RGW_ATTR_LINEAGE_TAG))
+    << "the rewrite did not carry the lineage";
+  {
+    RGWObjectCtx sctx(env->driver), dctx(env->driver);
+    auto info = bucket->get_info();
+    const rgw_obj from(bucket->get_key(), rgw_obj_key("obj"));
+    const rgw_obj to(bucket->get_key(), rgw_obj_key("other"));
+    std::map<std::string, ceph::buffer::list> attrs;
+    jspan_context trace(false, false);
+    ceph::real_time mtime;
+    ASSERT_EQ(0, rados()->copy_obj(sctx, dctx, owner, rgw_user(), nullptr,
+				   rgw_zone_id(), to, from, info, info,
+				   info.placement_rule, nullptr, &mtime, nullptr,
+				   nullptr, false, nullptr, nullptr,
+				   RGWRados::ATTRSMOD_NONE, false, attrs,
+				   RGWObjCategory::Main, 0, ceph::real_time(),
+				   nullptr, nullptr, nullptr, nullptr, nullptr,
+				   nullptr, env->dpp.get(), null_yield, trace));
+  }
+  EXPECT_FALSE(raw_attr(head_of("other"), RGW_ATTR_LINEAGE_TAG))
+    << "a copy to another key carried the source's lineage";
+}
+
 TEST_F(FSIORadosRewriters, RewriteRetriesACancel)
 {
   ASSERT_EQ(0, put("obj", "abc"));
@@ -5629,6 +5665,48 @@ TEST_F(FSIORadosVersionedAttrs, RemovedParentReadFromItsSibling)
   auto c = xattr_of(ih, color);
   ASSERT_TRUE(c) << "the removed parent's attribute lost";
   EXPECT_EQ(std::string("blue\0", 5), c->to_str());
+}
+
+/* R5, versioned (found by the live checker, 2026-12-06):  a self-copy
+ * links a new version under a new tail, carrying the lineage, so a writer
+ * joined on the old one is not replaced by it:  its publish keeps the new
+ * version's attributes, an S3 tagging write on it included */
+TEST_F(FSIORadosVersionedAttrs, SelfCopyKeepsTheWritersSessionUnreplaced)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  {
+    RGWObjectCtx sctx(env->driver), dctx(env->driver);
+    auto info = bucket->get_info();
+    const rgw_obj o(bucket->get_key(), rgw_obj_key("obj"));
+    std::map<std::string, ceph::buffer::list> attrs;
+    jspan_context trace(false, false);
+    ceph::real_time mtime;
+    auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+    ASSERT_EQ(0, rados->copy_obj(sctx, dctx, owner, rgw_user(), nullptr,
+				 rgw_zone_id(), o, o, info, info,
+				 info.placement_rule, nullptr, &mtime, nullptr,
+				 nullptr, false, nullptr, nullptr,
+				 RGWRados::ATTRSMOD_NONE, false, attrs,
+				 RGWObjCategory::Main, 0, ceph::real_time(),
+				 nullptr, nullptr, nullptr, nullptr, nullptr,
+				 nullptr, env->dpp.get(), null_yield, trace));
+  }
+  const auto v2 = olh_instance("obj");
+  ASSERT_NE(i1, v2) << "the self-copy linked no new version";
+  /* S3 tags never enter a session's changes:  only an unreplaced publish
+   * keeps the current version's */
+  ASSERT_EQ(0, s3_tag("obj", "", "after"));
+  ASSERT_EQ(0, chmod("obj", 0600));
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  const auto mine = instance_of("obj", olh_instance("obj"));
+  EXPECT_EQ(std::optional<uint32_t>(0600), mode_of(mine));
+  auto t = xattr_of(mine, RGW_ATTR_TAGS);
+  ASSERT_TRUE(t) << "the session counted replaced by the self-copy";
+  EXPECT_EQ("after", t->to_str());
 }
 
 /* item 7 (stage 3):  S3's attribute writes in a versioned bucket go

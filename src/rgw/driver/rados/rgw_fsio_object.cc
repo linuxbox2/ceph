@@ -3962,6 +3962,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
    * replaced content (Z26;  §6.1:  a publish is uncompressed) */
   static const std::set<std::string> dropped{
     RGW_ATTR_MANIFEST, RGW_ATTR_ID_TAG, RGW_ATTR_TAIL_TAG, "refcount",
+    RGW_ATTR_LINEAGE_TAG,		// R5:  a publish is new content
     RGW_ATTR_PG_VER, RGW_ATTR_SOURCE_ZONE, RGW_ATTR_TAGS,
     RGW_ATTR_ETAG, RGW_ATTR_CKSUM, RGW_ATTR_BLAKE3, RGW_ATTR_SHARE_MANIFEST,
     RGW_ATTR_COMPRESSION,
