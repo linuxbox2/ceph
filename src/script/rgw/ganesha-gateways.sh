@@ -24,7 +24,12 @@
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
 # checks asks its gateway.  LOGDIR, if given, receives both gateways' logs.
-# The last line is "N of M checks as expected".
+# Each pass stops its gateways before it counts, one check each that the
+# gateway exits cleanly:  no crash systemd-coredump recorded for its pid
+# (ganesha-vstart.sh starts it with core dumps allowed);  a crash's
+# coredumpctl report and every thread's stack go to
+# LOGDIR/ganesha-crash-PID.txt.  The last line is "N of M checks as
+# expected".
 #
 # The clients mount their gateways on this host:  an NFS loopback mount,
 # which can deadlock under memory pressure (the client's writeback waiting
@@ -80,6 +85,55 @@ stop_gateway() {
 	fi
 }
 
+# exit_check PID:  a check that the gateway PID exited cleanly.
+# systemd-coredump logs "Process PID (...) terminated abnormally" as it
+# takes the dump, before the process is gone;  journald may hold it back,
+# so the journal is synced and both it and coredumpctl are asked, for a
+# few seconds.  A crash waits for its core to be stored, then its report
+# and every thread's stack are saved
+exit_check() {
+	local pid="$1" out="${LOGDIR:-$BUILD_DIR/out}" crashed=""
+	[[ -n "$pid" ]] || return 0
+	checks=$((checks + 1))
+	for _ in $(seq 1 20); do
+		journalctl --sync 2>/dev/null
+		if coredumpctl --no-pager -q list "$pid" > /dev/null 2>&1 ||
+			journalctl -q --no-pager -t systemd-coredump -S "@$STARTED" 2>/dev/null |
+			grep -aq "Process $pid ("; then
+			crashed=1
+			break
+		fi
+		sleep 0.25
+	done
+	if [[ -z "$crashed" ]]; then
+		echo "ok    gateway $pid exits cleanly"
+		passed=$((passed + 1))
+		return
+	fi
+	mkdir -p "$out"
+	for _ in $(seq 1 240); do
+		coredumpctl --no-pager info "$pid" 2>/dev/null |
+			grep -q "Storage:.*(present)" && break
+		sleep 0.25
+	done
+	{
+		coredumpctl --no-pager info "$pid"
+		echo "--- every thread"
+		coredumpctl --no-pager debug "$pid" \
+			--debugger-arguments="-batch -ex 'thread apply all bt'" < /dev/null
+	} > "$out/ganesha-crash-$pid.txt" 2>&1
+	chown "${SUDO_USER:-root}" "$out/ganesha-crash-$pid.txt" 2>/dev/null || true
+	echo "FAIL  gateway $pid crashed at exit:  $out/ganesha-crash-$pid.txt"
+}
+
+# stop_checked GDIR [ARGS]:  stop_gateway, then exit_check
+stop_checked() {
+	local pid
+	pid="$(cat "$1/ganesha.pid" 2>/dev/null || true)"
+	stop_gateway "$@"
+	exit_check "$pid"
+}
+
 cleanup() {
 	umount "$A" 2>/dev/null || umount -f -l "$A" 2>/dev/null
 	umount "$B" 2>/dev/null || umount -f -l "$B" 2>/dev/null
@@ -93,6 +147,7 @@ trap cleanup EXIT
 checks=0
 passed=0
 hung=0
+STARTED=$(date +%s)
 
 # conflict:  the second export's mount fails, the first serves
 if [[ "$MODE" == conflict ]]; then
@@ -114,6 +169,8 @@ if [[ "$MODE" == conflict ]]; then
 	else
 		echo "FAIL  the reliable export does not mount"
 	fi
+	umount "$A" 2>/dev/null
+	stop_checked "$BUILD_DIR/out/ganesha"
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit
@@ -164,7 +221,7 @@ if [[ "$MODE" == xattr-access ]]; then
 	rm -f "$FA"
 	rmdir "$A/$BKT" 2>/dev/null
 	umount "$A"
-	stop_gateway "$BUILD_DIR/out/ganesha"
+	stop_checked "$BUILD_DIR/out/ganesha"
 	copy_logs
 	checks=$((checks + 1))
 	if [[ -z "$GTEST" || ! -x "$GTEST" ]]; then
@@ -248,6 +305,10 @@ expect "A's truncate:  B reads it" he cat "$FB"
 
 rm -f "$FA"
 rmdir "$A/$BKT" 2>/dev/null
+umount "$A" 2>/dev/null
+umount "$B" 2>/dev/null
+stop_checked "$BUILD_DIR/out/ganesha"
+stop_checked "$BUILD_DIR/out/ganesha-1" --instance 1
 
 echo "$passed of $checks checks as expected"
 [[ $passed -eq $checks ]]

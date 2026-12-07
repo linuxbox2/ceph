@@ -83,8 +83,11 @@ edition = "2021"
 //!                  client (script/rgw/ganesha-gateways.sh):  reliable,
 //!                  relaxed, the conflicting-exports rule, and FSAL_RGW's
 //!                  xattr permission checks, with ganesha's gtest
-//!                  test_xattr_access from --ganesha-build DIR (the
-//!                  nfs-ganesha build, configured USE_GTEST=ON);  needs the
+//!                  test_xattr_access from --ganesha-build DIR (an
+//!                  nfs-ganesha build configured USE_GTEST=ON, apart from
+//!                  the one installed:  USE_GTEST links LTTng into
+//!                  libganesha_nfsd, and the daemon, which forks, then
+//!                  crashes at exit);  needs the
 //!                  ganesha ganesha-vstart.sh --rebuild installed (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but

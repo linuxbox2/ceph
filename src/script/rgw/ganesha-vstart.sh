@@ -392,6 +392,9 @@ run chown "$OWNER" "$GDIR" "$CONF" "$GLOG" "$RLOG"
 
 # --- start ---
 
+# a crash leaves a core for systemd-coredump to keep
+ulimit -c unlimited 2>/dev/null || true
+
 if [[ -n "${GTEST:-}" ]]; then
 	echo "==> logs:  $GLOG  $RLOG"
 	echo "==> running $GTEST on export 77"
