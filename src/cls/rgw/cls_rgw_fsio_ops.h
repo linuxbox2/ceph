@@ -114,6 +114,54 @@ struct cls_rgw_fsio_join_op {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_join_op)
 
+/* fsio_overwrite (§4.6, stage 4):  a write of the session starting at
+ * `offset`, after the handle's first;  not sequenced:  its effect is set
+ * once (DECISIONS 2026-12-07) */
+struct cls_rgw_fsio_overwrite_op {
+  cls_rgw_fsio_handle caller;
+  cls_rgw_fsio_id cs;
+  uint64_t offset = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(caller, bl);
+    encode(cs, bl);
+    encode(offset, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(caller, bl);
+    decode(cs, bl);
+    decode(offset, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_overwrite_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_overwrite_op)
+
+struct cls_rgw_fsio_overwrite_ret {
+  bool overwriting = false;      // the session records it overwriting
+  uint64_t parent_size = 0;      // the session's parent size
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(overwriting, bl);
+    encode(parent_size, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(overwriting, bl);
+    decode(parent_size, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_overwrite_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_overwrite_ret)
+
 /* fsio_writer_identity (§3.5, Y16) */
 struct cls_rgw_fsio_identity_op {
   cls_rgw_fsio_handle caller;
@@ -195,6 +243,11 @@ struct cls_rgw_fsio_construct_op {
    * writer joined, which the gateway read with it:  the session's parent
    * lineage tag, which the OLH head cannot read */
   std::optional<std::string> parent_lineage_tag;
+  /* stage 4 (§4.6):  the data write's offset, none for a construct
+   * without one;  and the published object's size, from the source read
+   * the op's guard ties to the head, recorded on a shadow it builds */
+  std::optional<uint64_t> offset;
+  uint64_t parent_size = 0;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -205,6 +258,8 @@ struct cls_rgw_fsio_construct_op {
     encode(marker, bl);
     encode(privileged, bl);
     encode(parent_lineage_tag, bl);
+    encode(offset, bl);
+    encode(parent_size, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -217,6 +272,8 @@ struct cls_rgw_fsio_construct_op {
     if (struct_v >= 2) {
       decode(privileged, bl);
       decode(parent_lineage_tag, bl);
+      decode(offset, bl);
+      decode(parent_size, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -241,6 +298,9 @@ struct cls_rgw_fsio_construct_ret {
   std::optional<cls_rgw_fsio_id> drained;   // for the caller to send (§3.4)
   bool setid = false;            // the conditional clear has a bit (§4.6)
   bool view_switched = false;    // its session became the view (§4.4)
+  /* stage 4:  whether the session overwrites (its parent size is not
+   * carried:  the reply is at the 128-byte cap, §2.7 rule 4) */
+  bool overwriting = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -257,6 +317,7 @@ struct cls_rgw_fsio_construct_ret {
     encode(drained, bl);
     encode(setid, bl);
     encode(view_switched, bl);
+    encode(overwriting, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -275,6 +336,7 @@ struct cls_rgw_fsio_construct_ret {
     if (struct_v >= 2) {
       decode(setid, bl);
       decode(view_switched, bl);
+      decode(overwriting, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1502,6 +1564,7 @@ constexpr auto fsio_forget = ClsMethod<RdWrTag, ClassId>("fsio_forget");
 constexpr auto fsio_drop_seqs = ClsMethod<RdWrTag, ClassId>("fsio_drop_seqs");
 constexpr auto fsio_writer_identity =
   ClsMethod<RdWrTag, ClassId>("fsio_writer_identity");
+constexpr auto fsio_overwrite = ClsMethod<RdWrTag, ClassId>("fsio_overwrite");
 constexpr auto fsio_ocnt_add = ClsMethod<RdWrTag, ClassId>("fsio_ocnt_add");
 constexpr auto fsio_ocnt_remove = ClsMethod<RdWrTag, ClassId>("fsio_ocnt_remove");
 constexpr auto fsio_ocnt_expire = ClsMethod<RdWrTag, ClassId>("fsio_ocnt_expire");

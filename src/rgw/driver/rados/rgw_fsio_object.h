@@ -178,7 +178,8 @@ public:
    * fsio_ready;  the handle's reader then follows its shadow.  Public for
    * the harness, which builds a shadow without a write */
   int ensure_constructed(const DoutPrefixProvider* dpp,
-			 bool privileged = true);
+			 bool privileged = true,
+			 std::optional<uint64_t> offset = std::nullopt);
   /* the version it counts itself on;  empty when unversioned, or the null
    * version */
   const std::string& instance() const { return inst; }
@@ -699,7 +700,19 @@ private:
    * a creating join or a built session bound has its shadow already, and
    * sends the call for the flags alone (first_write()) */
   std::atomic<bool> first_written{false};
-  int first_write(const DoutPrefixProvider* dpp, bool privileged);
+  int first_write(const DoutPrefixProvider* dpp, bool privileged,
+		  std::optional<uint64_t> offset);
+  /* stage 4 (§4.6):  the session's parent size, and whether the head
+   * records it overwriting;  a later write below the size sends
+   * fsio_overwrite first (overwrite_first()).  Exact from the
+   * constructor's guarded source read or fsio_overwrite's reply;  else the
+   * session's size hint, never below the parent size while the session
+   * does not overwrite (fsio_ready sets it to that size, writes raise it,
+   * a truncate below it overwrites) */
+  uint64_t parent_size = 0;
+  bool parent_size_exact = false;
+  bool overwriting = false;
+  int overwrite_first(const DoutPrefixProvider* dpp, uint64_t offset);
   void notify_session(const cls_rgw_fsio_id& session);
   /* §4.6:  the conditional setid clear is due at the next unprivileged
    * write:  the first write found a bit, or the handle was re-armed */

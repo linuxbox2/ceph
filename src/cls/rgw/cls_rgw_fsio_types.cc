@@ -80,6 +80,15 @@ void cls_rgw_fsio_shadow::dump(ceph::Formatter *f) const
   encode_json("unpriv_written", unpriv_written, f);
   encode_json("sole_writer", sole_writer, f);
   encode_json("many_writers", many_writers, f);
+  encode_json("parent_size", parent_size, f);
+  if (overwrite_identity) {
+    f->open_object_section("overwrite_identity");
+    encode_json("present", static_cast<int>(overwrite_identity->present), f);
+    encode_json("uid", overwrite_identity->uid, f);
+    encode_json("gid", overwrite_identity->gid, f);
+    encode_json("mode", overwrite_identity->mode, f);
+    f->close_section();
+  }
 }
 
 std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
@@ -99,6 +108,8 @@ std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
   i.unpriv_written = true;
   i.sole_writer = cls_rgw_fsio_handle{10, 1};
   i.many_writers = true;
+  i.parent_size = 11;
+  i.overwrite_identity = cls_rgw_fsio_identity{12, 13, 0644};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -454,6 +465,8 @@ void cls_rgw_fsio_construct_op::dump(ceph::Formatter *f) const
   encode_json("expired", expired, f);
   encode_json("marker", marker, f);
   encode_json("privileged", privileged, f);
+  encode_json("offset", offset, f);
+  encode_json("parent_size", parent_size, f);
 }
 
 std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_instances()
@@ -466,6 +479,8 @@ std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_in
   i.expired.insert(4);
   i.marker = "v5";
   i.privileged = false;
+  i.offset = 6;
+  i.parent_size = 8;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -485,6 +500,7 @@ void cls_rgw_fsio_construct_ret::dump(ceph::Formatter *f) const
   encode_json("size_hint", size_hint, f);
   encode_json("mtime_hint", mtime_hint, f);
   encode_json("last_run", last_run, f);
+  encode_json("overwriting", overwriting, f);
 }
 
 std::list<cls_rgw_fsio_construct_ret> cls_rgw_fsio_construct_ret::generate_test_instances()
@@ -618,6 +634,42 @@ std::list<cls_rgw_fsio_ready_ret> cls_rgw_fsio_ready_ret::generate_test_instance
   std::list<cls_rgw_fsio_ready_ret> o;
   cls_rgw_fsio_ready_ret i;
   i.drained = cls_rgw_fsio_id{1, 7};
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_overwrite_op::dump(ceph::Formatter *f) const
+{
+  encode_json("caller", caller, f);
+  encode_json("cs", cs, f);
+  encode_json("offset", offset, f);
+}
+
+std::list<cls_rgw_fsio_overwrite_op> cls_rgw_fsio_overwrite_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_overwrite_op> o;
+  cls_rgw_fsio_overwrite_op i;
+  i.caller = cls_rgw_fsio_handle{1, 1};
+  i.cs = cls_rgw_fsio_id{2, 7};
+  i.offset = 3;
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_overwrite_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("overwriting", overwriting, f);
+  encode_json("parent_size", parent_size, f);
+}
+
+std::list<cls_rgw_fsio_overwrite_ret> cls_rgw_fsio_overwrite_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_overwrite_ret> o;
+  cls_rgw_fsio_overwrite_ret i;
+  i.overwriting = true;
+  i.parent_size = 1;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

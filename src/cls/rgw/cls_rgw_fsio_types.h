@@ -25,6 +25,7 @@
 #include "include/encoding.h"
 #include "rgw/rgw_basic_types.h"
 #include "cls_rgw_fsio_id.h"
+#include "cls_rgw_fsio_attrs.h"
 
 #define CLS_RGW_ERR_FSIO_BUSY     2310 // also in rgw_common.h, don't change!
 #define CLS_RGW_ERR_FSIO_CONFLICT 2311 // also in rgw_common.h, don't change!
@@ -162,6 +163,13 @@ struct cls_rgw_fsio_shadow {
   bool only_writer(const cls_rgw_fsio_handle& h) const {
     return sole_writer && *sole_writer == h && !many_writers;
   }
+  /* §4.6, stage 4 (the read gate):  the published object's size when the
+   * session was built from it, which fsio_construct's guarded source read
+   * gives;  and once a write or truncate of the session started below it,
+   * the head's NFS identity then (the gate's snapshot), set once.  An
+   * identity with nothing present is a head with none */
+  uint64_t parent_size = 0;
+  std::optional<cls_rgw_fsio_identity> overwrite_identity;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(5, 2, bl);
@@ -178,6 +186,8 @@ struct cls_rgw_fsio_shadow {
     encode(unpriv_written, bl);
     encode(sole_writer, bl);
     encode(many_writers, bl);
+    encode(parent_size, bl);
+    encode(overwrite_identity, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -206,6 +216,8 @@ struct cls_rgw_fsio_shadow {
       decode(unpriv_written, bl);
       decode(sole_writer, bl);
       decode(many_writers, bl);
+      decode(parent_size, bl);
+      decode(overwrite_identity, bl);
     }
     DECODE_FINISH(bl);
   }

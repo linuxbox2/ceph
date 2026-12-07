@@ -1746,3 +1746,99 @@ TEST_F(FsioHead, StatShowsARemovedNamesSessionWithItsParentsAttributes)
     EXPECT_FALSE(k.starts_with("user.rgw.fsio.")) << k;
   }
 }
+
+/* stage 4 (§4.6), the read gate:  on an OSD, a first write below the
+ * published size records the head's NFS identity as the session's
+ * snapshot, from the S3 Files POSIX keys load_head() decodes;  an
+ * appender's fsio_overwrite records it later, its reply the parent size,
+ * and a resend after a chmod keeps the first */
+TEST_F(FsioHead, OverwriteRecordsTheGateSnapshot)
+{
+  auto setid = [&](const std::string& head, const char* mode) {
+    ObjectWriteOperation op;
+    buffer::list p, o, g;
+    p.append(mode);
+    o.append("1000");
+    g.append("1000");
+    op.setxattr("user.rgw.x-amz-meta-file-permissions", p);
+    op.setxattr("user.rgw.x-amz-meta-file-owner", o);
+    op.setxattr("user.rgw.x-amz-meta-file-group", g);
+    ASSERT_EQ(0, ioctx.operate(head, &op));
+  };
+  auto shadow = [&](const std::string& head, const cls_rgw_fsio_id& cs) {
+    buffer::list hb;
+    EXPECT_LE(0, ioctx.getxattr(head, HDR.c_str(), hb));
+    cls_rgw_fsio_hdr hdr;
+    auto it = hb.cbegin();
+    decode(hdr, it);
+    const auto* e = hdr.find(cs);
+    EXPECT_TRUE(e && e->shadow);
+    return e && e->shadow ? *e->shadow : cls_rgw_fsio_shadow{};
+  };
+  auto session = [&](const std::string& head, uint64_t seq,
+		     std::optional<uint64_t> offset) {
+    cls_rgw_fsio_join_op op;
+    op.caller = GW1;
+    op.seq = seq;
+    op.writer = true;
+    op.nonce = 1;
+    op.counter_seed = 10;
+    op.marker = MARKER;
+    cls_rgw_fsio_join_ret j;
+    EXPECT_EQ(0, call(head, cls::rgw::method::fsio_join, op, &j));
+    cls_rgw_fsio_construct_op cop;
+    cop.caller = GW1;
+    cop.seq = seq + 1;
+    cop.cs = j.bound;
+    cop.marker = MARKER;
+    cop.offset = offset;
+    cop.parent_size = 10;
+    cls_rgw_fsio_construct_ret c;
+    EXPECT_EQ(0, call(head, cls::rgw::method::fsio_construct, cop, &c));
+    EXPECT_TRUE(c.construct);
+    cls_rgw_fsio_runs_op rop;
+    rop.caller = GW1;
+    rop.cs = c.bound;
+    rop.runs = {{0, 0}};
+    rop.size = 10;
+    EXPECT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
+		      static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
+    return c;
+  };
+  {
+    std::string key;
+    const auto head = make_head(key);
+    setid(head, "0100600");
+    const auto c = session(head, 31, 0);
+    EXPECT_TRUE(c.overwriting);
+    const auto sh = shadow(head, c.bound);
+    EXPECT_EQ(10u, sh.parent_size);
+    ASSERT_TRUE(sh.overwrite_identity);
+    EXPECT_EQ((cls_rgw_fsio_identity{1000, 1000, 0100600}),
+	      *sh.overwrite_identity) << "the mode keeps the file type";
+  }
+  {
+    std::string key;
+    const auto head = make_head(key);
+    setid(head, "0100600");
+    const auto c = session(head, 41, 10);	// an append
+    EXPECT_FALSE(c.overwriting);
+    EXPECT_FALSE(shadow(head, c.bound).overwrite_identity);
+    cls_rgw_fsio_overwrite_op oop;
+    oop.caller = GW1;
+    oop.cs = c.bound;
+    oop.offset = 2;
+    cls_rgw_fsio_overwrite_ret oret;
+    ASSERT_EQ(0, call(head, cls::rgw::method::fsio_overwrite, oop, &oret));
+    EXPECT_TRUE(oret.overwriting);
+    EXPECT_EQ(10u, oret.parent_size);
+    setid(head, "0100644");			// a chmod, then the resend
+    ASSERT_EQ(0, call(head, cls::rgw::method::fsio_overwrite, oop, &oret));
+    const auto sh = shadow(head, c.bound);
+    ASSERT_TRUE(sh.overwrite_identity);
+    EXPECT_EQ(0100600u, sh.overwrite_identity->mode) << "the first snapshot";
+    oop.caller = GW2;			// no writer open on it
+    EXPECT_EQ(-EINVAL, call(head, cls::rgw::method::fsio_overwrite, oop,
+			    &oret, &ioctx2));
+  }
+}

@@ -1226,11 +1226,24 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
        * read:  the OLH head carries none */
       hdr.find(to)->shadow->parent_lineage_tag =
 	versioned ? in.parent_lineage_tag : h.lineage_tag;
+      if (!versioned) {
+	/* stage 4:  the size of the content it is built from, read under
+	 * the op's guard */
+	hdr.find(to)->shadow->parent_size = in.parent_size;
+      }
       out.construct = true;
     }
     move_writers(h, from, to, in.caller);
   } else {
     return -EINVAL;
+  }
+  /* §4.6, stage 4:  the first data write's offset:  the session may
+   * overwrite, the snapshot the head's identity before this write's
+   * attribute flags */
+  if (in.offset) {
+    if (auto* t = hdr.find(to); t && t->shadow) {
+      overwrote(h, *t->shadow, *in.offset);
+    }
   }
   /* §3.5, §4.6:  the writer's first data write:  data_written, and an
    * unprivileged one's unpriv_written;  its setid clear is a call of its
@@ -1272,6 +1285,8 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
       if (!t->shadow->extent.empty()) {
 	out.last_run = t->shadow->extent.back();
       }
+      out.parent_size = t->shadow->parent_size;
+      out.overwriting = t->shadow->overwrite_identity.has_value();
     }
   }
   out.others = others_bound(h, in.caller, to);
@@ -1490,12 +1505,63 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   sh.mtime_hint = mtime;
   sh.data_written = true;		// §4.1:  a size change is a data write
   wrote(sh, caller);
+  overwrote(h, sh, size);		// stage 4:  below the parent's size
   ++sh.trunc_epoch;
   sh.trunc_low = sh.trunc_low ? std::min(*sh.trunc_low, size) : size;
   out.trunc_epoch = sh.trunc_epoch;
   applied(h, caller, seq);
   out.view = is_view();
   return 0;
+}
+
+void overwrote(const cls_rgw_fsio_head& h, cls_rgw_fsio_shadow& sh,
+	       uint64_t offset)
+{
+  if (h.olh) {
+    return;				// versioned:  increment 6
+  }
+  if (sh.overwrite_identity && !FSIO_SKIP_CHECK(OVERWRITE_WRITE_ONCE)) {
+    return;				// the first overwrite's snapshot stands
+  }
+  if (!sh.parent_lineage_tag || sh.parent_lineage_tag != h.lineage_tag) {
+    return;			// built from content the head no longer shows
+  }
+  if (offset >= sh.parent_size) {
+    return;				// an append, or a new file's write
+  }
+  sh.overwrite_identity = h.attrs.identity;
+}
+
+int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	      const cls_rgw_fsio_id& cs, uint64_t offset, bool* overwriting,
+	      uint64_t* parent_size)
+{
+  auto* e = writer_shadow(h, caller, cs);
+  if (!e) {
+    return -EINVAL;
+  }
+  overwrote(h, *e->shadow, offset);
+  if (overwriting) {
+    *overwriting = e->shadow->overwrite_identity.has_value();
+  }
+  if (parent_size) {
+    *parent_size = e->shadow->parent_size;
+  }
+  return 0;
+}
+
+std::optional<cls_rgw_fsio_identity> overwrite_gate(const cls_rgw_fsio_head& h)
+{
+  if (!h.hdr || !h.hdr->cur_shadow) {
+    return std::nullopt;
+  }
+  const auto* e = h.hdr->find(*h.hdr->cur_shadow);
+  if (!e || !e->is_shadow() || !e->shadow ||
+      !e->shadow->overwrite_identity ||
+      e->shadow->parent_lineage_tag != h.lineage_tag) {
+    return std::nullopt;
+  }
+  return e->shadow->overwrite_identity;
 }
 
 namespace {

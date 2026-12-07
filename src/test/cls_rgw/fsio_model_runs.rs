@@ -300,6 +300,14 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-attrs-w-create", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
                                          ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                          ("FSIO_MODEL_RESENDS", "0")]));
+    /* stage 4 (§4.6):  the read gate's snapshot:  an overwrite at the
+     * first write, an append then fsio_overwrite and its resend, a
+     * truncate, chmods and an S3 write between (FSIO_MODEL_GATE) */
+    v.push(run("quick-gate-ww-sizes", &[("FSIO_MODEL_GATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                        ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_SIZES", "1"),
+                                        ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                                        ("FSIO_MODEL_ZOMBIES", "0"),
+                                        ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
     /* D6 amended:  an NFS unlink beside the S3 DELETE (FSIO_MODEL_UNLINK,
      * off elsewhere) */
     /* §3.6 (2026-12-04):  a create after an unlink, the unlinked file's
@@ -399,7 +407,8 @@ fn commit(src: &Path, seed: u64) -> Vec<Run> {
 fn dev(src: &Path) -> Vec<Run> {
     const PICK: &[&str] = &["smoke-wr", "quick-w+r", "quick-w+w-sizes", "smoke-w-s3",
                             "quick-w-create", "quick-w-discard", "quick-w-handoff",
-                            "quick-ww-discard", "smoke-v-w", "smoke-attrs-w-s3"];
+                            "quick-ww-discard", "smoke-v-w", "smoke-attrs-w-s3",
+                            "quick-gate-ww-sizes"];
     let mut v: Vec<Run> = smoke().into_iter().chain(quick())
         .filter(|r| PICK.contains(&r.name.as_str()))
         .collect();
@@ -763,6 +772,12 @@ fn skip_table() -> Vec<Check> {
         ("ALIAS_SOLE_WRITER_BY_HANDLE", unv,
          &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_SIZES", "1"), ("FSIO_MODEL_S3_OPS", "0"),
            ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
+        /* stage 4:  the read gate's snapshot set once, so fsio_overwrite
+         * needs no sequence number (kept as a vector) */
+        ("OVERWRITE_WRITE_ONCE", unv,
+         &[("FSIO_MODEL_GATE", "1"), ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
+           ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
         ("V_EXPIRER_UNDISPLACES_AFTER_FINALIZE", ver,
          &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),

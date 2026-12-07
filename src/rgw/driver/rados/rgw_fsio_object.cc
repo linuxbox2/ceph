@@ -1292,6 +1292,9 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   trunc_epoch = ret.trunc_epoch;
   wsize = size;
   dirty = false;
+  if (size < parent_size) {
+    overwriting = true;			// stage 4:  fsio_truncate recorded it
+  }
   if (ret.view) {
     notify_session(wcs);
   }
@@ -1757,7 +1760,12 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
   /* §4.1:  the first data write builds the shadow;  §4.6:  an
    * unprivileged one's setid clear */
   const bool privileged = !(flags & PWRITE_FLAG_UNPRIVILEGED);
-  if (int r = ensure_constructed(dpp, privileged); r < 0) {
+  if (int r = ensure_constructed(dpp, privileged, ofs); r < 0) {
+    return r;
+  }
+  /* stage 4:  a later write below the parent's size, durable on the head
+   * before this write replies */
+  if (int r = overwrite_first(dpp, ofs); r < 0) {
     return r;
   }
   /* §4.6:  before the write replies, as POSIX requires */
@@ -2057,6 +2065,9 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
    * from the join's hint, which carries this handle's reports */
   hwm = 0;
   attr_role = 0;			// plan 9g:  a new shadow's clone
+  parent_size = 0;			// stage 4:  its construct's
+  parent_size_exact = false;
+  overwriting = false;
   /* §7:  the periodic size report's starting gun:  the first one interval
    * after the writer joins, whatever the host's uptime (2026-12-05) */
   last_report = ceph::mono_clock::now();
@@ -2381,7 +2392,8 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
 }
 
 int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
-				  bool privileged)
+				  bool privileged,
+				  std::optional<uint64_t> offset)
 {
   /* §3.5:  fsio_construct on the shadow the writer is bound to builds
    * nothing:  it records the first write's flags, durable before the
@@ -2398,6 +2410,7 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     in.cs = wcs;
     in.marker = info.bucket.marker;
     in.privileged = privileged;
+    in.offset = offset;
     ret = cls_rgw_fsio_construct_ret{};
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::construct(in, &ret));
@@ -2437,7 +2450,36 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
   if (ret.view_switched) {
     notify_session(ret.bound);
   }
+  overwriting = ret.overwriting;
+  if (!parent_size_exact) {
+    parent_size = std::max(parent_size, ret.size_hint);
+  }
   first_written = true;
+  return 0;
+}
+
+/* §4.6, stage 4 (the read gate):  a write after the handle's first,
+ * starting below the session's parent size, records the session
+ * overwriting before it replies;  the CLS decides, against the head, and
+ * sets the snapshot once (DECISIONS 2026-12-07:  not sequenced) */
+int RadosFSIOObject::overwrite_first(const DoutPrefixProvider* dpp,
+				     uint64_t offset)
+{
+  if (overwriting || offset >= parent_size || counted) {
+    return 0;
+  }
+  cls_rgw_fsio_overwrite_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::overwrite(
+	    cls_rgw_fsio_overwrite_op{h, wcs, offset}, &ret));
+  if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_overwrite of {} on {}:  {}",
+		  wcs.to_str(), head_oid, cpp_strerror(-r));
+    return r;
+  }
+  overwriting = ret.overwriting;
+  parent_size = ret.parent_size;
+  parent_size_exact = true;
   return 0;
 }
 
@@ -2454,7 +2496,8 @@ void RadosFSIOObject::notify_session(const cls_rgw_fsio_id& session)
 }
 
 int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
-					bool privileged)
+					bool privileged,
+					std::optional<uint64_t> offset)
 {
   if (constructed && first_written) {
     return 0;
@@ -2468,7 +2511,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     return 0;			// another write of this handle's built it
   }
   if (constructed) {
-    return first_write(dpp, privileged);
+    return first_write(dpp, privileged, offset);
   }
   /* §4.1, W13:  a construction under way is waited for, as a join waits */
   const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
@@ -2510,7 +2553,10 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
      * parent, whose lineage tag the OLH head cannot read */
     if (counted) {
       in.parent_lineage_tag = src.lineage_tag;
+    } else {
+      in.parent_size = src.size;	// stage 4:  read under the op's guard
     }
+    in.offset = offset;
     ldpp_dout_fmt(dpp, 10, "FSIO:  construct {} from {}:  counted {}, parent "
 		  "lineage {}", key.name, src.oid, counted,
 		  in.parent_lineage_tag ? fmt::format("'{}' ({} bytes)",
@@ -2551,6 +2597,14 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     }
   }
   wcs = ret.bound;
+  overwriting = ret.overwriting;
+  if (ret.construct && !counted) {
+    parent_size = src.size;
+    parent_size_exact = true;
+  } else {
+    parent_size = ret.size_hint;
+    parent_size_exact = false;
+  }
   /* §4.6:  the session's first unprivileged write sends the conditional
    * clear when the head's mode has a bit for it -- this write, or a later
    * one when this one is privileged (pwritev()) */

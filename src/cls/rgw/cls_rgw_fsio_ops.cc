@@ -608,6 +608,8 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     fsio::construct_in cin{op.caller, op.seq, op.cs, op.expired};
     cin.privileged = op.privileged;
     cin.parent_lineage_tag = op.parent_lineage_tag;
+    cin.offset = op.offset;
+    cin.parent_size = op.parent_size;
     cin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::construct_out cout;
     int r = fsio::construct(h, cin, cout, fx);
@@ -624,6 +626,7 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.drained = cout.drained;
     ret.setid = cout.setid;
     ret.view_switched = cout.view_switched;
+    ret.overwriting = cout.overwriting;
     return r;
   });
   if (r < 0) {
@@ -978,6 +981,29 @@ int rgw_fsio_writer_identity(cls_method_context_t hctx,
   return on_head(hctx, {}, [&](auto& h, auto&) {
     return fsio::writer_identity(h, op.caller, op.cs, op.identity);
   });
+}
+
+/* stage 4 (§4.6):  not sequenced, its effect set once */
+int rgw_fsio_overwrite(cls_method_context_t hctx, ceph::buffer::list* in,
+		       ceph::buffer::list* out)
+{
+  cls_rgw_fsio_overwrite_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_overwrite_ret ret;
+  int r = on_head(hctx, {}, [&](auto& h, auto&) {
+    return fsio::overwrite(h, op.caller, op.cs, op.offset, &ret.overwriting,
+			   &ret.parent_size);
+  });
+  if (r < 0) {
+    return r;
+  }
+  encode(ret, *out);
+  return 0;
 }
 
 int rgw_fsio_extend(cls_method_context_t hctx, ceph::buffer::list* in,
@@ -1720,7 +1746,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[28];
+  static cls_method_handle_t h[29];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1751,4 +1777,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_rejoin, rgw_fsio_rejoin, &h[25]);
   cls.register_cxx_method(fsio_s3_setattrs, rgw_fsio_s3_setattrs, &h[26]);
   cls.register_cxx_method(fsio_retarget, rgw_fsio_retarget, &h[27]);
+  cls.register_cxx_method(fsio_overwrite, rgw_fsio_overwrite, &h[28]);
 }

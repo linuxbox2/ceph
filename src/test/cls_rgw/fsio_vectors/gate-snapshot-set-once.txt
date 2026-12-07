@@ -1,0 +1,24 @@
+# OVERWRITE_WRITE_ONCE (stage 4, the read gate, 2026-12-07):  the
+# session's snapshot is the head's identity when its first call below the
+# parent size applied, set once, so fsio_overwrite needs no sequence
+# number:  a resend, or a later overwrite, leaves it.  Skipped, a call
+# after a chmod takes the snapshot again, and the gate follows the
+# widened mode the overwrite began under the other.
+# skip: OVERWRITE_WRITE_ONCE
+# env: FSIO_MODEL_GATE=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw1 open-write
+gw1 chmod 4755
+gw1 construct C0
+gw1 ready S1.12
+gw1 write S1.12
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 publish S1.12
+gw1 publish-gc
+gw2 open-write
+gw2 construct S1.12
+gw2 ready S2.12
+gw2 write S2.12
+gw2 write-over S2.12
+gw2 chown 0
+gw2 resend fsio_overwrite

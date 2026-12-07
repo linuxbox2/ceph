@@ -3044,6 +3044,41 @@ TEST_F(FSIORadosAttrs, WritersOverlay)
  * published, the head's before it, and whether its publisher was the only
  * handle that wrote;  a handle that wrote and closed first clears the bit,
  * one that opened to write and never wrote does not */
+/* stage 4 (§4.6), the read gate:  through the gateway's write path, a
+ * first write below the published size records the session overwriting;
+ * an appender's later write below it sends fsio_overwrite first */
+TEST_F(FSIORadosAttrs, OverwriteRecordsTheGate)
+{
+  auto gate = [&](const std::string& key) {
+    auto rec = records_of(head_of(key), 0);
+    if (!rec.hdr || !rec.hdr->cur_shadow) {
+      return false;
+    }
+    const auto* e = entry_of(*rec.hdr, *rec.hdr->cur_shadow);
+    return e && e->shadow && e->shadow->overwrite_identity.has_value();
+  };
+  const auto size = MiB;
+  ASSERT_EQ(0, put("over", pattern(size, 1)));
+  {
+    auto w = open("over", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 0, {"A"}));
+    EXPECT_TRUE(gate("over")) << "a first write below the size";
+    ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+    EXPECT_FALSE(gate("over")) << "lifted at the publish";
+  }
+  ASSERT_EQ(0, put("app", pattern(size, 1)));
+  {
+    auto w = open("app", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, size, {"B"}));
+    EXPECT_FALSE(gate("app")) << "an append";
+    ASSERT_EQ(0, write(w, 7, {"C"}));
+    EXPECT_TRUE(gate("app")) << "a later write below the size";
+    ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  }
+}
+
 TEST_F(FSIORadosAttrs, PublishRecordsTheAliasInputs)
 {
   ASSERT_EQ(0, put("obj", pattern(MiB, 1)));

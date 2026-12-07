@@ -124,6 +124,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_STALE_TAG_CLEARED,                 // setattrs:  a dead publish's tag removed, not BUSY
   ALIAS_SOLE_WRITER_BY_HANDLE,         // hint, truncate, leave:  every handle that wrote recorded
   V_EXPIRER_UNDISPLACES_AFTER_FINALIZE, // the model:  the tag cleared once the publisher is dead
+  OVERWRITE_WRITE_ONCE,                // construct, truncate, overwrite:  the gate's snapshot set once
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -414,6 +415,10 @@ struct construct_in {
   /* stage 3 (§3.5):  versioned, the joined instance's lineage tag, the
    * session's parent lineage tag */
   std::optional<std::string> parent_lineage_tag;
+  /* stage 4 (§4.6):  the data write's offset;  the published object's
+   * size, recorded on a shadow this call builds */
+  std::optional<uint64_t> offset;
+  uint64_t parent_size = 0;
 };
 struct construct_out {
   cls_rgw_fsio_id bound;            // the shadow its writer open is now bound to
@@ -437,6 +442,9 @@ struct construct_out {
   /* §4.4 (2026-12-04):  the construct made its session the name's view
    * in place of another, the gateway's to send */
   bool view_switched = false;
+  /* stage 4:  the bound session's parent size, and whether it overwrites */
+  uint64_t parent_size = 0;
+  bool overwriting = false;
 };
 int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
 	      cls_rgw_fsio_effects& fx);
@@ -454,6 +462,26 @@ void add_run(std::vector<cls_rgw_fsio_run>& extent, cls_rgw_fsio_run run,
  * effect, so not a sequenced call */
 int writer_identity(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs, const std::string& identity);
+
+/* §4.6, stage 4 (the read gate):  a write or truncate of a session
+ * starting at `offset`:  below its parent's size, on a session built from
+ * the head's content (its parent lineage tag the head's), the session
+ * overwrites, and the head's NFS identity becomes its snapshot, once.
+ * Unversioned (versioned:  increment 6) */
+void overwrote(const cls_rgw_fsio_head& h, cls_rgw_fsio_shadow& sh,
+	       uint64_t offset);
+
+/* fsio_overwrite:  a later write of the caller's writer open on cs;  0
+ * whether or not it set the snapshot, with whether the session overwrites
+ * and its parent size;  EINVAL without a writer open on a shadow.  Not
+ * sequenced:  its effect is set once */
+int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	      const cls_rgw_fsio_id& cs, uint64_t offset,
+	      bool* overwriting = nullptr, uint64_t* parent_size = nullptr);
+
+/* §4.6, stage 4:  the gate in force:  the current shadow, a live session
+ * built from the head's content, overwriting:  its snapshot;  else none */
+std::optional<cls_rgw_fsio_identity> overwrite_gate(const cls_rgw_fsio_head& h);
 
 /* the constructor's clones done:  the shadow is ready, its extent the
  * runs it cloned, its hint the published object's size and mtime */

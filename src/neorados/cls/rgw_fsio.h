@@ -218,6 +218,16 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_expire, in, ret, ec);
 }
 
+/* §4.6, stage 4:  a later write of the handle's starting at an offset:
+ * the session overwrites if it is below its parent's size;  not
+ * sequenced */
+[[nodiscard]] inline auto overwrite(const cls_rgw_fsio_overwrite_op& in,
+				    cls_rgw_fsio_overwrite_ret* ret = nullptr,
+				    boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_overwrite, in, ret, ec);
+}
+
 /* §3.5 item 6, Y16:  a later write open's identity, not sequenced */
 [[nodiscard]] inline auto writer_identity(const cls_rgw_fsio_identity_op& in)
 {
