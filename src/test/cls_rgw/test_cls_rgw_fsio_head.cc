@@ -446,6 +446,59 @@ TEST_F(FsioHead, RemoveCountedVersionKeepsItsTail)
   EXPECT_EQ(-ENODATA, getxattr(ih, "user.rgw.tail_tag"));
 }
 
+/* stage 3 (§4.2 step 3a):  a version a publish displaces, rewritten in
+ * place by a lifecycle transition or an admin rewrite, keeps the
+ * publish's displacement tag, with an open count and without one:  RGW's
+ * head write splits FSIO's records out of what it writes */
+TEST_F(FsioHead, RewriteKeepsTheDisplacementTag)
+{
+  for (const bool counted : {false, true}) {
+    std::string key;
+    make_head(key);
+    const auto ih = instance_of(key);
+    {
+      ObjectWriteOperation op;
+      buffer::list d, t, m, tt, k;
+      op.create(true);
+      d.append("v1");
+      t.append("i0");
+      m.append("C0");
+      tt.append("tail0");
+      k.append("k7");
+      op.write_full(d);
+      op.setxattr("user.rgw.idtag", t);
+      op.setxattr("user.rgw.manifest", m);
+      op.setxattr("user.rgw.tail_tag", tt);
+      op.setxattr("user.rgw.fsio.displaced_by", k);
+      ASSERT_EQ(0, ioctx.operate(ih, &op));
+    }
+    if (counted) {
+      cls_rgw_fsio_ocnt_op add;
+      add.holder = GW1;
+      ASSERT_EQ(0, call(ih, cls::rgw::method::fsio_ocnt_add, add,
+			static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
+    }
+    ObjectWriteOperation op;
+    buffer::list out, d2, t2, m2;
+    int rval = 0;
+    auto in = replace(fsio::replace_mode::SUPERSEDE, counted ? 1015 : 1014);
+    cls_rgw_fsio_replace_head(op, in, &out, &rval);
+    d2.append("v2");
+    t2.append("i1");
+    m2.append("C1");
+    op.write_full(d2);
+    op.setxattr("user.rgw.idtag", t2);
+    op.setxattr("user.rgw.manifest", m2);
+    ASSERT_EQ(0, ioctx.operate(ih, &op, OPERATION_RETURNVEC));
+    std::string v;
+    ASSERT_LE(0, getxattr(ih, "user.rgw.idtag", &v));
+    EXPECT_EQ("i1", v) << "counted " << counted;
+    ASSERT_LE(0, getxattr(ih, "user.rgw.fsio.displaced_by", &v))
+      << "the tag lost, counted " << counted;
+    EXPECT_EQ("k7", v);
+  }
+}
+
 /* §2.5, Y6 (A13):  a version rewritten in place under its open count,
  * as a lifecycle transition or an admin rewrite writes it:  the head
  * write's supersede clones it to the sibling and defers it in the count,

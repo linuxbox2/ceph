@@ -93,6 +93,10 @@ int resolve_version(const DoutPrefixProvider* dpp, RadosStore* store,
 std::string displaced_of(const DoutPrefixProvider* dpp, RadosStore* store,
 			 const RGWBucketInfo& info, const std::string& name,
 			 const VersionTarget& vt);
+std::optional<std::string> stale_tag_of(
+  const DoutPrefixProvider* dpp, RadosStore* store, const RGWBucketInfo& info,
+  const std::string& name,
+  const boost::container::flat_map<std::string, ceph::buffer::list>& x);
 
 /* §4.5:  one call's chunk operations in flight together, at most a window
  * of them;  it completes when the last does, keeping the error of the
@@ -573,6 +577,11 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
     in.counter_seed = g->max_counter() + 1;
     in.instance = instance;
     in.marker = info.bucket.marker;
+    /* stage 3 (§3.5):  versioned, the joined version's lineage, keying a
+     * writer's records before its first write */
+    if (!instance.empty() && instance != "null") {
+      in.lineage_tag = src->lineage_tag;
+    }
     if (writer) {
       in.identity = identity;	// §3.5 item 6, Y16
       in.create = create;
@@ -2647,6 +2656,9 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
     in.rcs = cs;
     in.readers = reading ? 1 : 0;
     in.instance = instance;
+    if (!instance.empty() && instance != "null") {
+      in.lineage_tag = src.lineage_tag;	// stage 3, as the join's
+    }
     cls_rgw_fsio_rejoin_ret ret;
     op.exec(neorados::cls::rgw_fsio::rejoin(in, &ret));
     int r = exec_head(head_oid, head_ioc, std::move(op));
@@ -4419,9 +4431,10 @@ int RadosFSIOObject::release_versioned(const DoutPrefixProvider* dpp,
 }
 
 int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
-				       const cls_rgw_fsio_intent& intent,
+				       const cls_rgw_fsio_intent& intent_in,
 				       uint64_t epoch)
 {
+  auto intent = intent_in;		// step 3a may move what it displaces
   std::string ioid;
   neorados::IOContext iioc;
   if (int r = instance_obj(intent.instance, &ioid, &iioc); r < 0) {
@@ -4448,9 +4461,9 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
     tagged = e == 0;
   }
   /* the version current as the attributes are read with it:  the link's
-   * expectation (§4.2) */
+   * expectation (§4.2), which must name the version they are read from */
   if (e == 0) {
-    p.expect = olh_current(dpp);
+    e = settle_displaced(dpp, intent, &p, &tagged);
   }
   ceph::buffer::list tags = p.clone_tags;
   if (e == 0) {
@@ -4561,9 +4574,18 @@ int RadosFSIOObject::displace(const DoutPrefixProvider* dpp,
     if (ec) {
       return ceph::from_error_code(ec);
     }
+    /* the tag it replaces:  none, or a dead publish's (DECISIONS
+     * 2026-12-06) */
+    ceph::buffer::list was;
     if (auto d = x.find("user.rgw.fsio.displaced_by"); d != x.end()) {
       /* G6:  another publish displaces it;  a resend of this one's, done */
-      return d->second.contents_equal(token) ? 0 : -CLS_RGW_ERR_FSIO_BUSY;
+      if (d->second.contents_equal(token)) {
+	return 0;
+      }
+      if (!stale_tag_of(dpp, store, info, key.name, x)) {
+	return -CLS_RGW_ERR_FSIO_BUSY;
+      }
+      was = d->second;
     }
     auto i = x.find(RGW_ATTR_ID_TAG);
     if (i == x.end()) {
@@ -4576,8 +4598,7 @@ int RadosFSIOObject::displace(const DoutPrefixProvider* dpp,
     idt.append('\0');			// as RGW writes RGW_ATTR_ID_TAG
     neorados::WriteOp op;
     op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, i->second);
-    op.cmpxattr("user.rgw.fsio.displaced_by", neorados::cmp_op::eq,
-		ceph::buffer::list{});
+    op.cmpxattr("user.rgw.fsio.displaced_by", neorados::cmp_op::eq, was);
     op.setxattr("user.rgw.fsio.displaced_by", ceph::buffer::list(token));
     op.setxattr(RGW_ATTR_ID_TAG, std::move(idt));
     const int r = exec_head(oid, ioc, std::move(op));
@@ -4587,6 +4608,56 @@ int RadosFSIOObject::displace(const DoutPrefixProvider* dpp,
     return r;
   }
   return -CLS_RGW_ERR_FSIO_BUSY;
+}
+
+int RadosFSIOObject::settle_displaced(const DoutPrefixProvider* dpp,
+				      cls_rgw_fsio_intent& intent,
+				      Prepared* p, bool* tagged)
+{
+  for (int t = 0; t < 3; ++t) {
+    p->expect = olh_current(dpp);
+    std::string want = intent.displaced;
+    if (p->expect) {
+      if (p->expect->delete_marker) {
+	VersionTarget vt;
+	vt.kind = VersionTarget::Kind::MARKER;
+	want = displaced_of(dpp, store, info, key.name, vt);
+      } else {
+	want = p->expect->key.instance.empty() ? std::string("null") :
+	  p->expect->key.instance;
+      }
+    }
+    if (want == intent.displaced) {
+      return 0;
+    }
+    ldpp_dout_fmt(dpp, 5, "FSIO:  {} of {} displaces {}, not {}, linked "
+		  "since its leave", intent.instance, head_oid,
+		  want.empty() ? "no version" : want, intent.displaced);
+    if (*tagged) {
+      undisplace(dpp, intent, intent.displaced);
+      *tagged = false;
+    }
+    /* G2:  recorded before tagged */
+    cls_rgw_fsio_retarget_op rin;
+    rin.caller = h;
+    rin.cs = wcs;
+    rin.displaced = want;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::retarget(rin));
+    if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
+      return r;
+    }
+    intent.displaced = want;
+    if (!want.empty()) {
+      if (int r = displace(dpp, intent, want); r < 0) {
+	intent.displaced.clear();	// held by another:  linked as it is
+	p->expect.reset();
+	return 0;
+      }
+      *tagged = true;
+    }
+  }
+  return 0;
 }
 
 std::optional<rgw_bucket_olh_current> RadosFSIOObject::olh_current(
@@ -4822,12 +4893,21 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
       }
     }
     intent.displaced = next;
+    bool tagged = false;
     if (!next.empty()) {
       if (int r = displace(dpp, intent, next); r < 0) {
 	intent.displaced.clear();	// held by another:  linked as it is
+      } else {
+	tagged = true;
       }
     }
-    p->expect = intent.displaced.empty() ? std::nullopt : olh_current(dpp);
+    p->expect.reset();
+    if (!intent.displaced.empty()) {
+      if (int r = settle_displaced(dpp, intent, p, &tagged); r < 0) {
+	l = r;
+	break;
+      }
+    }
     /* the attributes again, against the version now current, over what
      * the instance write left */
     const auto was = p->attrs;
@@ -4885,6 +4965,12 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   if (linked) {
     linked();
   }
+  /* 6 (stage 3):  the displacement tag cleared once linked, before
+   * fsio_publish removes the publishing fields that name it:  a crash
+   * between leaves it where the expirer finds it */
+  if (!intent.displaced.empty()) {
+    undisplace(dpp, intent, intent.displaced);
+  }
   /* 6:  fsio_publish on the OLH head:  the shadow published at INSTANCE */
   cls_rgw_fsio_replace_op in;
   in.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::PUBLISH);
@@ -4905,10 +4991,6 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   }
   instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH, intent.instance,
 		h);
-  /* 6 (stage 3):  the displacement tag cleared, after the link */
-  if (!intent.displaced.empty()) {
-    undisplace(dpp, intent, intent.displaced);
-  }
   if (ret.drained) {
     drain(dpp, *ret.drained);
   }
@@ -5661,9 +5743,12 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
       return r;
     }
     switch (vt.kind) {
-    case VersionTarget::Kind::HEAD:
-      return fsio_setattrs_on_head(dpp, store, info, name, in, &guard.token,
-				   &guard.mtime);
+    case VersionTarget::Kind::HEAD: {
+      auto i = in;
+      i.stale_tag = stale_tag_of(dpp, store, info, name, vt.xattrs);
+      return fsio_setattrs_on_head(dpp, store, info, name, std::move(i),
+				   &guard.token, &guard.mtime);
+    }
     case VersionTarget::Kind::MARKER: {
       if (!vt.olh_fsio) {
 	return -ENOENT;			// step 5a rule 1:  nothing holds it
@@ -5690,6 +5775,7 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
     }
     auto i = in;
     i.target = cls_rgw_fsio_setattrs_target::INSTANCE_HEAD;
+    i.stale_tag = stale_tag_of(dpp, store, info, name, vt.xattrs);
     if (int r = fsio_setattrs_on(dpp, store, info,
 				 rgw_obj_key(name, vt.instance), std::move(i),
 				 &tag, &mtime); r < 0) {
@@ -6052,6 +6138,59 @@ int resolve_version(const DoutPrefixProvider* dpp, RadosStore* store,
   return 0;
 }
 
+/* stage 3 (DECISIONS 2026-12-06):  the displacement tag in `x`, read
+ * before this, when it is a dead publish's:  the OLH head's publishing
+ * fields, read now, name no publish with its token.  A live publish
+ * records before it tags and clears before it unrecords (G2, step 6), so
+ * a tag whose token they lack was left by a publish that is over */
+std::optional<std::string> stale_tag_of(
+  const DoutPrefixProvider* dpp, RadosStore* store, const RGWBucketInfo& info,
+  const std::string& name,
+  const boost::container::flat_map<std::string, ceph::buffer::list>& x)
+{
+  auto t = x.find("user.rgw.fsio.displaced_by");
+  if (t == x.end()) {
+    return std::nullopt;
+  }
+  const auto token = t->second.to_str();
+  rgw_raw_obj raw;
+  store->getRados()->obj_to_raw(info.placement_rule,
+				rgw_obj(info.bucket, rgw_obj_key(name)), &raw);
+  ceph::buffer::list hb;
+  try {
+    auto ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
+				   ceph::async::use_blocked);
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{raw.oid}, ioc,
+      neorados::ReadOp{}.get_xattr("user.rgw.fsio.hdr", &hb), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (ec && ec != sys::errc::no_such_file_or_directory &&
+	ec != sys::errc::no_message_available) {
+      return std::nullopt;		// unknown:  waited on, as live
+    }
+  } catch (const sys::system_error&) {
+    return std::nullopt;
+  }
+  if (hb.length()) {
+    cls_rgw_fsio_hdr hdr;
+    try {
+      auto it = hb.cbegin();
+      decode(hdr, it);
+    } catch (const ceph::buffer::error&) {
+      return std::nullopt;
+    }
+    for (const auto& e : hdr.chunk_sets) {
+      if (e.publishing && e.publishing->token == token) {
+	return std::nullopt;		// live
+      }
+    }
+  }
+  ldpp_dout_fmt(dpp, 5, "FSIO:  {}'s displacement tag {} is a publish's "
+		"that is over", name, token);
+  return token;
+}
+
 /* stage 3 (§4.2 step 2, F2):  the version a versioned publish displaces:
  * the one the OLH names -- a version, or the null version, whose
  * instance head is the head:  a head with content and no OLH yet is the
@@ -6266,13 +6405,38 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
 			       const rgw::sal::AttrGuard* guard,
 			       optional_yield y, bool log_op)
 {
-  const rgw_obj obj(bucket_info.bucket, rgw_obj_key(src_obj.key.name));
+  rgw_obj obj(bucket_info.bucket, rgw_obj_key(src_obj.key.name));
   RGWObjectCtx local(driver);
   if (!octx) {
     octx = &local;
   }
   RGWObjState* state = nullptr;
   RGWObjManifest* manifest = nullptr;
+  /* stage 3 (item 7):  versioned, the version the request names, or the
+   * one the OLH names;  the null version is the head's */
+  if (bucket_info.versioned()) {
+    const auto& inst = src_obj.key.instance;
+    if (!inst.empty() && inst != "null") {
+      obj.key.instance = inst;
+    } else if (inst.empty()) {
+      if (int r = get_obj_state(dpp, octx, bucket_info, obj, &state,
+				&manifest, false, y); r < 0) {
+	return r;
+      }
+      if (state->is_olh) {
+	rgw_obj target;
+	if (int r = follow_olh(dpp, bucket_info, *octx, state, obj, &target,
+			       y); r < 0) {
+	  return r;			// a delete marker current:  ENOENT
+	}
+	if (!target.key.instance.empty() && target.key.instance != "null") {
+	  obj.key.instance = target.key.instance;
+	}
+      }
+      state = nullptr;
+      manifest = nullptr;
+    }
+  }
   if (int r = get_obj_state(dpp, octx, bucket_info, obj, &state, &manifest,
 			    false, y); r < 0) {
     return r;
@@ -6281,6 +6445,13 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
     return -ENOENT;
   }
   cls_rgw_fsio_s3_setattrs_op in;
+  /* a dead publish's displacement tag, the OLH head read after it (only
+   * when the version carries one;  DECISIONS 2026-12-06) */
+  if (bucket_info.versioned()) {
+    boost::container::flat_map<std::string, ceph::buffer::list> fx(
+      state->fsio_attrs.begin(), state->fsio_attrs.end());
+    in.stale_tag = stale_tag_of(dpp, driver, bucket_info, obj.key.name, fx);
+  }
   if (guard) {
     in.expected = guard->values;
     in.expected_mtime = guard->mtime;

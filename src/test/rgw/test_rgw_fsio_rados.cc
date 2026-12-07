@@ -5527,6 +5527,20 @@ protected:
     }
     return 0;
   }
+  /* S3's tagging write on the version named, or ("") the current one,
+   * guarded on the tags it read, as PutObjectTagging (item 7) */
+  int s3_tag(const std::string& key, const std::string& inst,
+	     const std::string& v) {
+    auto obj = bucket->get_object(rgw_obj_key(key, inst));
+    ceph::buffer::list bl;
+    bl.append(v);
+    rgw::sal::AttrGuard g;
+    const auto t = xattr_of(inst.empty() ? instance_of(key, olh_instance(key))
+				     : instance_of(key, inst), RGW_ATTR_TAGS);
+    g.values[RGW_ATTR_TAGS] = t ? *t : ceph::buffer::list{};
+    return obj->modify_obj_attrs(RGW_ATTR_TAGS, bl, null_yield,
+				 env->dpp.get(), rgw::sal::FLAG_LOG_OP, &g);
+  }
   /* DELETE ?versionId= */
   int remove_version(const std::string& key, const std::string& inst) {
     auto obj = bucket->get_object(rgw_obj_key(key, inst));
@@ -5615,6 +5629,77 @@ TEST_F(FSIORadosVersionedAttrs, RemovedParentReadFromItsSibling)
   auto c = xattr_of(ih, color);
   ASSERT_TRUE(c) << "the removed parent's attribute lost";
   EXPECT_EQ(std::string("blue\0", 5), c->to_str());
+}
+
+/* item 7 (stage 3):  S3's attribute writes in a versioned bucket go
+ * through fsio_s3_setattrs on the version named, or the one the OLH
+ * names;  another version is untouched */
+TEST_F(FSIORadosVersionedAttrs, S3TaggingGoesToTheVersion)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1), &i1));
+  ASSERT_EQ(0, put("obj", pattern(MiB, 2), &i2));
+  ASSERT_EQ(0, s3_tag("obj", "", "cur"));
+  auto t = xattr_of(instance_of("obj", i2), RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("cur", t->to_str());
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), RGW_ATTR_TAGS));
+  ASSERT_EQ(0, s3_tag("obj", i1, "old"));
+  t = xattr_of(instance_of("obj", i1), RGW_ATTR_TAGS);
+  ASSERT_TRUE(t);
+  EXPECT_EQ("old", t->to_str());
+  EXPECT_EQ("cur", xattr_of(instance_of("obj", i2), RGW_ATTR_TAGS)->to_str());
+}
+
+/* item 7, §4.2 step 3a:  a tagging write to the version a publish
+ * displaces, between its step 3a and its link, is held off (the op's
+ * conflict status) and writes nothing;  after the publish it lands on the
+ * new version */
+TEST_F(FSIORadosVersionedAttrs, S3TaggingWhileDisplacingIsHeldOff)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  int during = 0;
+  rados_fsio(w)->after_instance_write([&] { during = s3_tag("obj", i1, "x"); });
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  EXPECT_EQ(-ECANCELED, during);
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), RGW_ATTR_TAGS))
+    << "written to the displaced version";
+  const auto mine = olh_instance("obj");
+  ASSERT_NE(i1, mine);
+  ASSERT_EQ(0, s3_tag("obj", "", "after"));
+  EXPECT_EQ("after", xattr_of(instance_of("obj", mine), RGW_ATTR_TAGS)
+	    ->to_str());
+}
+
+/* DECISIONS 2026-12-06:  a displacement tag no publish names (a dead
+ * publisher's) holds nothing:  an NFS chmod and an S3 tagging write each
+ * find it dead, remove it and apply */
+TEST_F(FSIORadosVersionedAttrs, DeadTagIsCleared)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(MiB, 1), &i1));
+  auto tag = [&] {
+    neorados::WriteOp op;
+    ceph::buffer::list bl;
+    bl.append("kdead");
+    op.setxattr("user.rgw.fsio.displaced_by", std::move(bl));
+    const auto ih = instance_of("obj", i1);
+    neo().execute(neorados::Object{ih.oid}, ioc_of(ih.pool), std::move(op),
+		  ceph::async::use_blocked);
+  };
+  tag();
+  ASSERT_EQ(0, s3_tag("obj", "", "t"));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"))
+    << "the S3 write left the dead tag";
+  tag();
+  ASSERT_EQ(0, chmod("obj", 0600));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"))
+    << "the chmod left the dead tag";
+  EXPECT_EQ(std::optional<uint32_t>(0600), mode_of(instance_of("obj", i1)));
 }
 
 /* §3.9:  a versioned object's chmod goes to the version the OLH names,

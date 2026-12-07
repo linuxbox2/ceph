@@ -313,6 +313,12 @@ fn quick() -> Vec<Run> {
      * FSIO_MODEL_VERSIONED):  each gateway's instance call and OLH call,
      * over a session an S3 PUT's version replaced */
     v.push(run("quick-v-attrs-ww", V_ATTRS_WW));
+    /* stage 3, the versioned publish's attributes against the oracle:  a
+     * gateway's crash (the expirer's completion and finalize), a delete
+     * marker with creation, the null version */
+    v.push(run("quick-v-attrs-ww-crash", V_ATTRS_WW_CRASH));
+    v.push(run("quick-v-attrs-marker-create", V_ATTRS_MARKER_CREATE));
+    v.push(run("quick-v-attrs-null", V_ATTRS_NULL));
     v
 }
 
@@ -321,6 +327,23 @@ const V_ATTRS_WW: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1
                           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
                           ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
+
+const V_ATTRS_WW_CRASH: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+                                ("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "0"),
+                                ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                                ("FSIO_MODEL_RESENDS", "0")];
+const V_ATTRS_MARKER_CREATE: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "marker"),
+                                     ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                     ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_CRASHES", "0"),
+                                     ("FSIO_MODEL_ZOMBIES", "0"),
+                                     ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                                     ("FSIO_MODEL_RESENDS", "0")];
+const V_ATTRS_NULL: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "null"),
+                            ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                            ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                            ("FSIO_MODEL_RESENDS", "0")];
 
 /* dev:  one cheap run per mechanism, picked by their times (2026-12-02,
  * Matt:  "I'd really like to define a more compact set of model runs for
@@ -336,7 +359,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-wr-lost", "quick-w+r-keep-tail", "quick-wr-create", "quick-ww-create",
     "quick-v-wr-create-none", "quick-v-ww-create", "quick-w-tags", "quick-wr-tags",
     "quick-w+r-keep-tail-dup", "quick-attrs-f-3", "quick-attrs-ww-1",
-    "quick-attrs-w-create", "quick-v-attrs-ww",
+    "quick-attrs-w-create", "quick-v-attrs-ww", "quick-v-attrs-ww-crash",
+    "quick-v-attrs-marker-create", "quick-v-attrs-null",
 ];
 
 /* group:  quick's longer configurations' searches, capped */
@@ -723,6 +747,20 @@ fn skip_table() -> Vec<Check> {
          * keyed setid clear, no-target changes to the live sessions (kept
          * as vectors:  their searches reach past the cap) */
         ("V_ORDER_KEY_ON_ONE_INSTANCE", ver, V_ATTRS_WW, true),
+        /* stage 3, the versioned publish (2026-12-06):  the link's
+         * expectation, step 3a's naming the displaced version, the tag
+         * kept by a rewrite, rule 2's window, the expirer's completion
+         * computing (kept as vectors) */
+        ("V_LINK_EXPECTS_CURRENT", ver, V_ATTRS_WW, true),
+        ("V_DISPLACED_IS_EXPECTED", ver, V_ATTRS_WW, true),
+        ("V_REWRITE_KEEPS_DISPLACED", ver, V_ATTRS_WW, true),
+        ("V_BUSY_WHILE_DISPLACING", ver, V_ATTRS_WW, true),
+        ("V_EXPIRER_COMPLETES_RETARGET", ver, V_ATTRS_WW_CRASH, true),
+        /* the joined-but-unconstructed writer keyed by its join (a walk
+         * found it:  crashes and zombies) */
+        ("V_JOIN_KEYS_UNCONSTRUCTED", ver,
+         &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
+           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1")], true),
         ("V_SETID_CLEAR_BY_KEYS", ver, V_ATTRS_WW, true),
         ("V_NO_TARGET_TO_SESSIONS", ver,
          &[("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),

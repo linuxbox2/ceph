@@ -21,8 +21,10 @@
  * core's records), no RADOS-only headers.  Its values are its own;  each
  * checker converts its state into them.
  *
- * Scope:  RADOS, unversioned.  The versioned and nsfs events are added
- * to Event as those stages are built. */
+ * Scope:  RADOS, unversioned and versioned (stage 3, 2026-12-06:  the
+ * versions at the key, a delete marker, a version removed, S3
+ * `?versionId=` changes, the versioned publish's rule).  The nsfs events
+ * are added to Event as that stage is built. */
 
 #pragma once
 
@@ -130,10 +132,48 @@ struct RgwFileChange {
   /* the head's own time, when stated:  the first change on a head with
    * neither wtime nor mtime_set writes it as wtime (§4.6, A.4) */
   std::optional<Time> head_time;
+  /* versioned (§3.9):  the change's second call, which reaches the
+   * sessions, made apart (SessionsChange);  this event is then its
+   * instance call alone */
+  bool apart = false;
+  bool operator==(const RgwFileChange&) const = default;
 };
 
-/* an S3 PUT, multipart completion or append:  new content */
-struct S3Put { std::string owner;  Attrs request;  Time now = 0; };
+/* --- versioned (stage 3) ---
+ *
+ * A versioned key holds its versions in OLH epoch order, the newest
+ * current (an S3 GET's), a delete marker among them;  "the head" below is
+ * the current version's attributes, none while a marker is current.  An
+ * S3 PUT or copy links a new version, an S3 DELETE a marker, a publish its
+ * new version, each at the next epoch unless the event names one:  a
+ * publish that lost its epoch to a later link (§4.2) names its own, and
+ * links below the current version.  The link races of §4.2 are otherwise
+ * the gateway's, decided before the oracle sees the Publish */
+using VersionId = std::string;
+
+/* the bucket's versioning enabled:  an object at the key becomes the null
+ * version */
+struct Versioning {};
+
+/* §3.9:  a versioned change's OLH call, after its instance call on
+ * `written`:  into each live session whose content that version's lineage
+ * replaces, or whose `replaced` is set, which it sets.  The client is
+ * answered after both;  a change whose OLH call fails never reaches the
+ * sessions, and its resend is a change of its own */
+struct SessionsChange { RgwFileChange change;  VersionId written; };
+
+/* DELETE ?versionId=:  a version or a delete marker removed;  the newest
+ * remaining is current.  A removed version's attributes stay readable as
+ * they were (its §2.5 sibling) to a session whose parent it was, which it
+ * makes replaced (sticky, §3.5 "set by a removal") */
+struct RemoveVersion { VersionId version; };
+
+/* an S3 PUT, multipart completion or append:  new content;  versioned,
+ * at `epoch` if named */
+struct S3Put {
+  std::string owner;  Attrs request;  Time now = 0;
+  std::optional<uint64_t> epoch;
+};
 
 /* a copy onto this key from another key (new content), or a self-copy
  * (the content kept);  `replace` for the REPLACE directive, whose
@@ -148,17 +188,19 @@ struct S3Copy {
   Time now = 0;
 };
 
-/* S3 tagging, ACL, Swift POST:  in place on the current object */
-struct S3Tagging { std::string tags; };
-struct S3PutAcl { Acl acl; };
+/* S3 tagging, ACL, Swift POST:  in place on the current object;  tagging
+ * and ACL with `?versionId=`, on that version */
+struct S3Tagging { std::string tags;  std::optional<VersionId> version; };
+struct S3PutAcl { Acl acl;  std::optional<VersionId> version; };
 struct SwiftPost {
   std::map<std::string, std::string> user_meta;	// replaces the set
   std::map<std::string, std::string> sys_meta;
   std::optional<Time> delete_at;
 };
 
-/* an S3 DELETE:  the object removed (unversioned) */
-struct S3Delete { Time now = 0; };
+/* an S3 DELETE:  the object removed (unversioned);  versioned, a delete
+ * marker, at `epoch` if named */
+struct S3Delete { Time now = 0;  std::optional<uint64_t> epoch; };
 
 /* the head removed with nothing published:  an abandoned creation's
  * (§3.8, Z24), or a tracking-only head's last state gone;  its attributes
@@ -170,8 +212,31 @@ struct Removed {};
  * temporary restore setting `delete_at` */
 struct Rewrite { std::optional<Time> temporary_delete_at; };
 
-/* a write session's publish, by `publisher` (the publishing identity) */
-struct Publish { SessionId session;  std::string publisher;  Time now = 0; };
+/* a write session's publish, by `publisher` (the publishing identity);
+ * versioned, linked at `epoch` if named */
+struct Publish {
+  SessionId session;  std::string publisher;  Time now = 0;
+  std::optional<uint64_t> epoch;
+  /* versioned:  whether the link made it current, as the OLH decided (its
+   * epoch against the OLH's, which every OLH change moves);  unnamed, by
+   * the versions' epochs */
+  std::optional<bool> current;
+};
+
+/* versioned, §4.2 step 3a:  a publish's attributes computed, from the
+ * version it displaces, before its link;  a retarget computes them again.
+ * Its Publish links what was computed when it goes current over that
+ * version, or non-current (a link that lost its epoch, what it was
+ * published with);  going current over another, it computes again
+ * against that one (the retarget, §4.2);  with none, at the link */
+struct PublishAttrs {
+  SessionId session;  std::string publisher;  Time now = 0;
+  /* the version it displaces, which the gateway tagged and reads:  named,
+   * that one ("" none:  a delete marker current, or removed since);  else
+   * the current version */
+  bool named = false;
+  VersionId displaced;
+};
 
 /* a write session ended with nothing published */
 struct Discard { SessionId session; };
@@ -188,7 +253,9 @@ struct Abandon { SessionId session;  bool to_current = false; };
 
 using Event = std::variant<Join, DataWrite, RgwFileChange, S3Put, S3Copy,
 			   S3Tagging, S3PutAcl, SwiftPost, S3Delete, Rewrite,
-			   Publish, Discard, Removed, Build, Abandon>;
+			   Publish, Discard, Removed, Build, Abandon,
+			   Versioning, RemoveVersion, PublishAttrs,
+			   SessionsChange>;
 using Log = std::vector<Event>;
 
 /* --- the fold --- */
@@ -209,7 +276,43 @@ struct Session {
   bool unpriv_written = false;
   bool built = false;
   std::optional<Time> last_write;	// its last data write's
+  /* versioned (§3.5):  the version its content came from -- the one its
+   * first writer joined (a build clones it, §4.1;  a rejoin is a new
+   * join, §4.7 rule 6) -- none for a creation;  `replaced` the sticky flag alone (a removal of the parent,
+   * a change finding the content replaced;  never another session's
+   * publish, a supersede to this one, DECISIONS 2026-12-06), the
+   * publish's test adding the current version's lineage;  `changes`, every rgw_file change since the
+   * content was replaced and every one with no version to write it to
+   * (`no_target`), in order.  `view` unused */
+  struct Change {
+    RgwFileChange change;
+    bool no_target = false;
+    bool operator==(const Change&) const = default;
+  };
+  std::optional<VersionId> parent;
+  uint64_t parent_lineage = 0;
+  std::vector<Change> changes;
+  /* versioned:  what step 3a computed, and whether it counted replaced;
+   * the version it was computed against ("" none), its publisher and
+   * time:  a link that makes it current over another computes again
+   * (the link's expectation, §4.2) */
+  std::optional<Attrs> publishing;
+  bool publishing_replaced = false;
+  VersionId publishing_base;
+  std::string publishing_by;
+  Time publishing_now = 0;
   bool operator==(const Session&) const = default;
+};
+
+/* one version at a versioned key */
+struct Version {
+  VersionId id;
+  bool marker = false;
+  Attrs attrs;
+  uint64_t lineage = 0;
+  std::optional<Time> own;		// its head's own time
+  uint64_t epoch = 0;			// its OLH epoch
+  bool operator==(const Version&) const = default;
 };
 
 /* the key:  the head's attributes (an S3 object's, a created head's, or
@@ -229,6 +332,14 @@ struct State {
   uint64_t lineage = 0;
   uint64_t next_lineage = 1;
   std::map<SessionId, Session> sessions;
+  /* versioned:  the versions, oldest first;  `head`, `exists`, `lineage`
+   * and `own` mirror the current one (none while a marker is current);
+   * the removed ones, as they were */
+  bool versioned = false;
+  std::vector<Version> versions;
+  std::map<VersionId, Version> removed;
+  uint64_t next_version = 1;
+  uint64_t next_epoch = 1;
   bool operator==(const State&) const = default;
 };
 

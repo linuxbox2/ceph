@@ -114,9 +114,10 @@ inline std::string show(const o::Attrs& a)
   if (a.identity.has(o::Identity::MODE)) {
     s += fmt::format("mode={:o} ", a.identity.mode);
   }
-  s += fmt::format("acl.owner={} tags={} ctime={} wtime={} delete_at={}",
-		   a.acl.owner, a.tags, a.ctime.value_or(-1),
-		   a.wtime.value_or(-1), a.delete_at.value_or(-1));
+  s += fmt::format("acl.owner={} acl.grants={} tags={} ctime={} wtime={} "
+		   "delete_at={}", a.acl.owner, a.acl.grants.size(), a.tags,
+		   a.ctime.value_or(-1), a.wtime.value_or(-1),
+		   a.delete_at.value_or(-1));
   return s;
 }
 

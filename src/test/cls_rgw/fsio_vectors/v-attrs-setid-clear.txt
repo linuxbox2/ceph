@@ -19,10 +19,12 @@ gw2 chmod 4711 (I2)
 gw1 chown 0 (I2)
 gw2 resend fsio_construct
 gw2 setattrs-olh I2
+gw1 setattrs-olh I2
 gw2 publish-hint
 gw2 placeholder I3
 gw2 close-leave S1.12
 gw1 open-write I2
 gw2 publish-read S1.12
+gw2 displace I2
+gw2 publish-attrs S1.12
 gw2 instance-write I3
-gw1 setattrs-olh I2

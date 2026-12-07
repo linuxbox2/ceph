@@ -1,0 +1,48 @@
+# V_BUSY_WHILE_DISPLACING:  stage 3, built 2026-12-06 (§3.9 step 5a rule
+# 2, DECISIONS 2026-12-06:  the window every versioned publish's).  A
+# no-target change after a publish read the records and before
+# fsio_publish removes them:  BUSY, the client resending it after.
+# Skipped, it is taken into the record and dropped with it.
+# skip: V_BUSY_WHILE_DISPLACING
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw1 chmod 4755 (I1)
+gw1 setattrs-olh I1
+gw1 read-olh-write
+gw1 ocnt-add I1
+gw1 open-write I1
+gw1 construct C0
+gw1 ready S1.12
+gw1 write S1.12
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 placeholder I2
+gw1 close-leave S1.12
+gw1 publish-read S1.12
+gw1 displace I1
+gw1 publish-attrs S1.12
+gw1 instance-write I2
+gw1 link I2
+gw1 undisplace I1
+gw1 publish S1.12
+gw1 publish-unhint I2
+gw1 ocnt-remove I1
+gw2 read-olh-write
+gw2 ocnt-add I2
+gw2 open-write I2
+gw2 construct S1.12
+gw2 ready S2.12
+gw2 write S2.12
+gw2 close-write S2.12
+gw2 publish-hint
+gw2 placeholder I3
+gw2 close-leave S2.12
+gw2 publish-read S2.12
+gw2 displace I2
+gw2 chmod 4711 (I2)
+gw2 publish-attrs S2.12
+gw2 instance-write I3
+gw2 link I3
+gw2 undisplace I2
+s3 delete
+gw2 chmod 4711 (no target)
+gw2 setattrs-olh (no target)

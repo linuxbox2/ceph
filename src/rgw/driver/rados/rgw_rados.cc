@@ -9071,10 +9071,12 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         const rgw::sal::AttrGuard* guard)
 {
   /* FSIO_RADOS_DESIGN.md §3.9 (DECISIONS 2026-12-05):  a file head in an
-   * unversioned FSIO bucket;  directories, and versioned buckets until
-   * their stage, keep the ID-tag guard below */
-  if (src_obj.key.ns.empty() && !bucket_info.versioned() &&
-      (src_obj.key.instance.empty() || src_obj.key.instance == "null") &&
+   * FSIO bucket;  versioned (stage 3, the work plan's item 7), the
+   * version the request names or resolves to;  directories keep the
+   * ID-tag guard below */
+  if (src_obj.key.ns.empty() &&
+      (bucket_info.versioned() || src_obj.key.instance.empty() ||
+       src_obj.key.instance == "null") &&
       !src_obj.key.name.ends_with('/') && fsio_enabled(dpp, bucket_info, y)) {
     return fsio_s3_setattrs(dpp, octx, bucket_info, src_obj, attrs, rmattrs,
                             guard, y, log_op);

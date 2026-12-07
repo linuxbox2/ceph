@@ -66,6 +66,10 @@ struct cls_rgw_fsio_join_op {
    * and the gateway's time (A.1, §7) */
   std::optional<cls_rgw_fsio_change> creation;
   ceph::real_time now;
+  /* stage 3 (§3.5):  versioned, the lineage tag of the instance joined,
+   * which the gateway read with it:  a writer's records before its first
+   * write are keyed by it */
+  std::optional<std::string> lineage_tag;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -82,6 +86,7 @@ struct cls_rgw_fsio_join_op {
     encode(absent, bl);
     encode(creation, bl);
     encode(now, bl);
+    encode(lineage_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -100,6 +105,7 @@ struct cls_rgw_fsio_join_op {
     if (struct_v >= 2) {
       decode(creation, bl);
       decode(now, bl);
+      decode(lineage_tag, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -310,6 +316,9 @@ struct cls_rgw_fsio_setattrs_op {
   std::string instance;
   ceph::real_time instance_mtime;
   std::optional<std::string> current_lineage_tag;
+  /* stage 3:  a displacement tag the gateway found dead, removed by the
+   * change instead of waited on (DECISIONS 2026-12-06) */
+  std::optional<std::string> stale_tag;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -325,6 +334,7 @@ struct cls_rgw_fsio_setattrs_op {
     encode(instance, bl);
     encode(instance_mtime, bl);
     encode(current_lineage_tag, bl);
+    encode(stale_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -343,6 +353,7 @@ struct cls_rgw_fsio_setattrs_op {
     decode(instance, bl);
     decode(instance_mtime, bl);
     decode(current_lineage_tag, bl);
+    decode(stale_tag, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -400,6 +411,8 @@ struct cls_rgw_fsio_s3_setattrs_op {
    * replication status, which is_sync_completed() compared):  any other
    * fails ECANCELED */
   std::optional<ceph::real_time> expected_mtime;
+  /* stage 3:  a displacement tag RGW found dead (DECISIONS 2026-12-06) */
+  std::optional<std::string> stale_tag;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -411,6 +424,7 @@ struct cls_rgw_fsio_s3_setattrs_op {
     encode(log_op, bl);
     encode(mtime, bl);
     encode(expected_mtime, bl);
+    encode(stale_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -423,6 +437,7 @@ struct cls_rgw_fsio_s3_setattrs_op {
     decode(log_op, bl);
     decode(mtime, bl);
     decode(expected_mtime, bl);
+    decode(stale_tag, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -888,6 +903,7 @@ struct cls_rgw_fsio_rejoin_op {
   uint32_t readers = 0;
   std::set<uint64_t> expired;
   std::string instance;          // versioned:  the version the OLH names
+  std::optional<std::string> lineage_tag;   // stage 3:  as the join op's
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -898,6 +914,7 @@ struct cls_rgw_fsio_rejoin_op {
     encode(readers, bl);
     encode(expired, bl);
     encode(instance, bl);
+    encode(lineage_tag, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -909,6 +926,7 @@ struct cls_rgw_fsio_rejoin_op {
     decode(readers, bl);
     decode(expired, bl);
     decode(instance, bl);
+    decode(lineage_tag, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

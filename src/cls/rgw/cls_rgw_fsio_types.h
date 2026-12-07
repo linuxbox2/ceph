@@ -202,9 +202,11 @@ struct cls_rgw_fsio_publishing {
   uint64_t olh_epoch = 0;
   std::string identity;           // whose PUT the publish is (§3.5, Z14)
   /* stage 3 (§4.2 step 2, F2):  the version step 3a tags, recorded before
-   * it is tagged, so a dead publisher's tag is found and cleared;  none
-   * when no version is current */
-  std::string displaced;
+   * it is tagged, so a dead publisher's tag is found and cleared;  set by
+   * every versioned publish's leave, empty when it displaces no version
+   * (none current, a lost epoch's link):  while set, step 5a rule 2's
+   * window is open (DECISIONS 2026-12-06) */
+  std::optional<std::string> displaced;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);

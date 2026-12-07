@@ -6,6 +6,11 @@
  * writers do", RADOS, unversioned, the setid rules of §4.6, and the times
  * GETATTR shows (§4.6 Times).  Each test names its cell or rule.
  *
+ * Versioned (stage 3):  the same cells where a versioned key decides them
+ * differently -- the replaced test by the current version's lineage, the
+ * parent version read at the publish, a delete marker, a version removed,
+ * no-target changes, the null version.
+ *
  * Not yet covered:  atime and system metadata on replaced content, system
  * metadata per copy directive, the time fields on a self-copy (the oracle
  * computes them;  no test yet);  retention and legal hold (versioned);
@@ -560,4 +565,363 @@ TEST(FSIOAttrOracle, LiveUnreplacedIsTheHeadsMasked)
   EXPECT_EQ(0755u, l.identity.mode & 07777);
   auto p = publish_last(log);
   EXPECT_EQ(p.attrs.identity.mode, l.identity.mode);
+}
+
+/* --- versioned (stage 3, §3.5, §3.9 steps 5-5a) --- */
+
+namespace {
+
+/* a versioned key:  alice's object linked as v1, joined by session 1 */
+Log vbegin()
+{
+  return Log{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
+	     Join{1, 1, true}, DataWrite{1, 1, true, 20}};
+}
+
+/* bob's PUT of new content, linked as the next version */
+S3Put bob_put(Time now)
+{
+  Attrs a = obj(2000, 2000, 0640, "tb", "bob");
+  a.user_meta = {{"color", "blue"}};
+  return S3Put{"bob", a, now};
+}
+
+} // anonymous namespace
+
+/* unreplaced:  a chmod goes to the current version at once, and the
+ * publish carries it on the new version */
+TEST(FSIOAttrOracleVersioned, ChmodToTheCurrentVersionPublished)
+{
+  auto log = vbegin();
+  log.push_back(chmod(0600, 30));
+  ASSERT_EQ(0600u, object(log, log.size())->identity.mode)
+    << "not on the current version at once";
+  auto p = publish_last(log);
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
+  EXPECT_EQ(put_default_acl("alice").grants.size() + 1,
+	    p.attrs.acl.grants.size()) << "the head's grants kept";
+  const auto s = fold(log);
+  ASSERT_EQ(2u, s.versions.size());
+  EXPECT_EQ(p.attrs, s.versions.back().attrs);
+}
+
+/* replaced by a PUT's new version (the lineage test):  the parent
+ * version's attributes with the chmod;  the chmod went to the PUT's
+ * version too;  the ACL the S3 PUT default */
+TEST(FSIOAttrOracleVersioned, PutReplacesTheParentAndChanges)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  log.push_back(chmod(0600, 40));
+  const auto cur = object(log, log.size());
+  ASSERT_TRUE(cur);
+  EXPECT_EQ(2000u, cur->identity.uid);
+  EXPECT_EQ(0600u, cur->identity.mode) << "the chmod not on the current version";
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ("red", p.attrs.user_meta.at("color"));
+  EXPECT_EQ("t0", p.attrs.tags);
+  EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
+}
+
+/* "as of the replacement", versioned:  the parent version as read at the
+ * publish, an S3 ?versionId= change to it after the replacement
+ * included */
+TEST(FSIOAttrOracleVersioned, ParentReadAtThePublish)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  log.push_back(S3Tagging{"t9", "v1"});
+  log.push_back(chmod(0600, 40));
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ("t9", p.attrs.tags);
+}
+
+/* sticky:  "A PUT then its DELETE ?versionId=, with no rgw_file change
+ * between, leaves it unset:  the displaced version is the parent again" */
+TEST(FSIOAttrOracleVersioned, PutThenItsRemovalLeavesUnreplaced)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  log.push_back(RemoveVersion{"v2"});
+  log.push_back(chmod(0600, 40));
+  auto p = publish_last(log);
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+}
+
+/* sticky:  a change while the content is replaced sets it, and it stays
+ * when the parent is current again;  the change, written to the version
+ * then current, is applied to the parent's at the publish */
+TEST(FSIOAttrOracleVersioned, ChangeWhileReplacedIsSticky)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  log.push_back(chmod(0600, 40));
+  log.push_back(RemoveVersion{"v2"});
+  EXPECT_EQ(0644u, object(log, log.size())->identity.mode)
+    << "the chmod reached a version that was not current";
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
+}
+
+/* a delete marker current:  the chmod is no-target, kept in the session;
+ * the publish counts the content replaced (2026-11-30) */
+TEST(FSIOAttrOracleVersioned, MarkerCurrentCountsAsReplaced)
+{
+  auto log = vbegin();
+  log.push_back(S3Delete{30});
+  EXPECT_FALSE(object(log, log.size()));
+  log.push_back(chmod(0600, 40));
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
+  EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
+}
+
+/* the marker removed before the publish:  unreplaced (a no-target change
+ * sets nothing sticky), the current version's attributes with the
+ * no-target change applied */
+TEST(FSIOAttrOracleVersioned, NoTargetChangeOnUnreplacedContent)
+{
+  auto log = vbegin();
+  log.push_back(S3Delete{30});
+  log.push_back(chmod(0600, 40));
+  log.push_back(RemoveVersion{"v2"});
+  EXPECT_EQ(0644u, object(log, log.size())->identity.mode);
+  auto p = publish_last(log);
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(2u, p.attrs.acl.grants.size()) << "the head's ACL, carol's grant";
+}
+
+/* the parent version removed (§2.5):  replaced, sticky, its attributes
+ * as they were */
+TEST(FSIOAttrOracleVersioned, RemovedParentAsItWas)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  log.push_back(RemoveVersion{"v1"});
+  log.push_back(RemoveVersion{"v2"});
+  EXPECT_FALSE(object(log, log.size()));
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ("red", p.attrs.user_meta.at("color"));
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
+}
+
+/* the null version:  an object before versioning is enabled is the
+ * parent;  a chmod goes to it, and the publish links a new version */
+TEST(FSIOAttrOracleVersioned, NullVersionIsTheParent)
+{
+  Log log{S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
+	  Join{1, 1, true}, Versioning{}, DataWrite{1, 1, true, 20},
+	  chmod(0600, 30)};
+  {
+    const auto s = fold(log);
+    ASSERT_EQ(1u, s.versions.size());
+    EXPECT_EQ("null", s.versions[0].id);
+    EXPECT_EQ(0600u, s.versions[0].attrs.identity.mode);
+  }
+  auto p = publish_last(log);
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(2u, fold(log).versions.size());
+}
+
+/* §4.1, §4.7 rule 6:  a session not yet written builds on the version
+ * its writer joined, which a later version replaced;  a writer that
+ * rejoins first (a new join) builds on the version current then */
+TEST(FSIOAttrOracleVersioned, UnwrittenSessionBuildsOnItsJoinedVersion)
+{
+  Log log{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
+	  Join{1, 1, true}, bob_put(20), DataWrite{1, 1, true, 30}};
+  auto p = publish_last(log, "bob");
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(1000u, p.attrs.identity.uid);
+  EXPECT_EQ("red", p.attrs.user_meta.at("color"));
+  Log rj{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
+	 Join{1, 1, true}, bob_put(20), Join{2, 1, true},
+	 DataWrite{2, 1, true, 30}};
+  rj.push_back(Publish{2, "bob", 900});
+  auto q = publish(rj, rj.size() - 1);
+  EXPECT_FALSE(q.replaced);
+  EXPECT_EQ(2000u, q.attrs.identity.uid);
+}
+
+/* another session's publish links a version of another lineage:  the
+ * first is replaced, and keeps its parent's attributes */
+TEST(FSIOAttrOracleVersioned, AnotherPublishReplaces)
+{
+  auto log = vbegin();
+  log.push_back(Join{2, 2, true});
+  log.push_back(DataWrite{2, 2, true, 25});
+  log.push_back(Publish{2, "alice", 30});
+  log.push_back(chmod(0600, 40));
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+  EXPECT_EQ(3u, fold(log).versions.size());
+}
+
+/* another session's publish is a supersede to this one, which never sets
+ * the sticky flag (DECISIONS 2026-12-06):  its version removed with no
+ * rgw_file change between, the parent is current again, and the publish
+ * keeps the ACL S3 shows, carol's grant included */
+TEST(FSIOAttrOracleVersioned, AnotherPublishRemovedLeavesUnreplaced)
+{
+  auto log = vbegin();
+  log.push_back(Join{2, 2, true});
+  log.push_back(DataWrite{2, 2, true, 25});
+  log.push_back(Publish{2, "alice", 30});
+  log.push_back(RemoveVersion{"v2"});
+  auto p = publish_last(log);
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ("READ", p.attrs.acl.grants.at("carol"));
+}
+
+/* §4.2:  a publish that lost its epoch to a later link links below the
+ * current version, which stays current;  removed, the publish's version
+ * is current */
+TEST(FSIOAttrOracleVersioned, PublishBelowALaterLink)
+{
+  auto log = vbegin();		// v1 at epoch 1
+  log.push_back(S3Put{"bob", obj(2000, 2000, 0640, "tb", "bob"), 30, 3});
+  log.push_back(Publish{1, "alice", 40, 2});
+  EXPECT_EQ(2000u, object(log, log.size())->identity.uid)
+    << "the later link not current";
+  log.push_back(RemoveVersion{"v2"});
+  EXPECT_EQ(1000u, object(log, log.size())->identity.uid)
+    << "the publish's version not current after the later one's removal";
+}
+
+/* §4.2 step 3a:  the attributes computed before the link;  a publish
+ * that then loses its epoch links them as computed, a later version's
+ * change notwithstanding */
+TEST(FSIOAttrOracleVersioned, PublishLinksWhatStep3aComputed)
+{
+  auto log = vbegin();
+  log.push_back(PublishAttrs{1, "alice", 30});
+  log.push_back(S3Put{"bob", obj(2000, 2000, 0640, "tb", "bob"), 40, 3});
+  log.push_back(chmod(0600, 50));
+  log.push_back(Publish{1, "alice", 60, 2});
+  auto p = publish(log, log.size() - 1);
+  EXPECT_FALSE(p.replaced);
+  EXPECT_EQ(0644u, p.attrs.identity.mode);
+  EXPECT_EQ(30, *p.attrs.publish_time);
+}
+
+/* §3.9:  a versioned change's two calls:  its instance call changes the
+ * version, its OLH call the sessions;  one whose OLH call has not landed
+ * is not in a publish computed meanwhile */
+TEST(FSIOAttrOracleVersioned, ChangeReachesSessionsByItsOlhCall)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  RgwFileChange c = chmod(0600, 40);
+  c.apart = true;
+  log.push_back(c);
+  EXPECT_EQ(0600u, object(log, log.size())->identity.mode);
+  {
+    auto l = log;
+    auto p = publish_last(l);
+    EXPECT_TRUE(p.replaced);
+    EXPECT_EQ(0644u, p.attrs.identity.mode) << "an OLH call not yet landed";
+  }
+  log.push_back(SessionsChange{c, "v2"});
+  auto p = publish_last(log);
+  EXPECT_EQ(0600u, p.attrs.identity.mode);
+}
+
+/* §4.2, the link's expectation:  a publish whose step 3a read one
+ * version and whose link makes it current over another (that one removed
+ * meanwhile) has its attributes computed against the one it displaces */
+TEST(FSIOAttrOracleVersioned, LinkCurrentOverAnotherComputesAgain)
+{
+  auto log = vbegin();				// v1, alice's
+  log.push_back(bob_put(20));			// v2, bob's:  current
+  log.push_back(Join{2, 2, true});		// joins v2
+  log.push_back(DataWrite{2, 2, true, 25});
+  PublishAttrs pa{2, "alice", 30};
+  pa.named = true;
+  pa.displaced = "v2";
+  log.push_back(pa);
+  log.push_back(RemoveVersion{"v2"});		// v1 current again
+  log.push_back(Publish{2, "alice", 40});
+  auto p = publish(log, log.size() - 1);
+  EXPECT_TRUE(p.replaced) << "v1 is not session 2's parent";
+  EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
+}
+
+/* §3.9:  two gateways' changes whose OLH calls land in the other order
+ * than their instance calls:  the session's changes end as the version
+ * did */
+TEST(FSIOAttrOracleVersioned, SessionChangesInInstanceOrder)
+{
+  auto log = vbegin();
+  log.push_back(bob_put(30));
+  RgwFileChange chown;
+  chown.uid = 0;
+  chown.now = 40;
+  chown.privileged = true;
+  chown.apart = true;
+  RgwFileChange m = chmod(04711, 42, true);
+  m.apart = true;
+  log.push_back(chown);
+  log.push_back(m);
+  log.push_back(SessionsChange{m, "v2"});
+  log.push_back(SessionsChange{chown, "v2"});
+  EXPECT_EQ(04711u, object(log, log.size())->identity.mode);
+  auto p = publish_last(log);
+  EXPECT_EQ(04711u, p.attrs.identity.mode);
+}
+
+/* Z3:  a replaced session's live view is the parent version's with its
+ * changes, the current version's otherwise */
+TEST(FSIOAttrOracleVersioned, LiveView)
+{
+  auto log = vbegin();
+  log.push_back(chmod(0640, 25));
+  EXPECT_EQ(0640u, live(fold(log), 1).identity.mode);
+  log.push_back(bob_put(30));
+  log.push_back(chmod(0600, 40));
+  const auto l = live(fold(log), 1);
+  EXPECT_EQ(1000u, l.identity.uid);
+  EXPECT_EQ(0600u, l.identity.mode);
+}
+
+/* a creation at a key with no current version:  its changes no-target,
+ * the publish the changes on nothing, the PUT default ACL */
+TEST(FSIOAttrOracleVersioned, CreationWithNoVersion)
+{
+  Log log{Versioning{}, Join{1, 1, true}, DataWrite{1, 1, true, 10}};
+  RgwFileChange c = chmod(0600, 20);
+  c.uid = 1000;
+  c.gid = 1000;
+  c.creation = true;
+  log.push_back(c);
+  auto p = publish_last(log);
+  EXPECT_TRUE(p.replaced);
+  EXPECT_EQ(Identity(1000, 1000, 0600), p.attrs.identity);
+  EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
+}
+
+/* the setuid mask on a versioned publish, as unversioned */
+TEST(FSIOAttrOracleVersioned, SetuidMasked)
+{
+  Log log{Versioning{}, S3Put{"alice", obj(1000, 1000, 04755, "t0", "alice"), 10},
+	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
+  EXPECT_EQ(0755u, object(log, log.size())->identity.mode)
+    << "the unprivileged write's clear not on the current version";
+  auto p = publish_last(log);
+  EXPECT_EQ(0755u, p.attrs.identity.mode);
 }

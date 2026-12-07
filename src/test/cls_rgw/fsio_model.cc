@@ -280,7 +280,11 @@ enum Step : uint8_t { NONE, CONSTRUCT, PUBLISH_WRITE, PUBLISH_GC, DRAIN_SEND,
   /* §3.5, C1:  the publisher reads the tags it evaluates policy with */
   PUBLISH_READ,
   /* §4.2, 8j:  a publish that failed, handed off */
-  HANDOFF_HINT, HANDOFF_LEAVE };
+  HANDOFF_HINT, HANDOFF_LEAVE,
+  /* stage 3 (vattrs, §4.2 step 3a):  the displacement tag, the attribute
+   * computation (again after a retarget, rewriting the instance), the
+   * retarget, the tag's removal after the publish */
+  V_PUB_DISPLACE, V_PUB_ATTRS, V_PUB_RETARGET, V_PUB_UNDISPLACE };
 
 /* a handle's latest sequenced call, as sent (§3, Z22):  resent with the
  * same sequence number, it models a reply lost past the PG log's dup
@@ -355,6 +359,16 @@ struct Gw {
   uint8_t did_lose_join = 0;
   fid_t lost_to;                 // a lost fsio_rebind's target
   uint8_t did_lose_rebind = 0, did_lose_trunc = 0;
+  /* stage 3 (vattrs, §4.2):  the version its publish displaces ("" none),
+   * the OLH entry's current version step 3a read with it (the link's
+   * expectation;  "" a delete marker), the attributes it computed, its
+   * retargets;  a change's client resend after BUSY, and its re-writes
+   * onto a version made current since (§3.9 step 5) */
+  std::string pub_displaced;
+  std::optional<std::string> pub_expect;
+  std::optional<cls_rgw_fsio_attrs> pub_attrs;
+  uint8_t pub_retargets = 0, setattr_resent = 0, rewrites = 0;
+  oa::Time pub_now = 0;           // the publish's time, its attributes'
   uint8_t did_rejoin = 0;        // §4.7 rule 6:  its unwritten writer moved
   uint8_t rejoining = 0;         // versioned:  V_COUNT is the rejoin's
   /* versioned */
@@ -408,6 +422,9 @@ struct Gw {
     encode(pre_unlink, bl);
     encode(owe_drains, bl); encode(owe_reread, bl);
     encode(did_rejoin, bl); encode(rejoining, bl);
+    encode(pub_displaced, bl); encode(pub_expect, bl); encode(pub_attrs, bl);
+    encode(pub_retargets, bl); encode(setattr_resent, bl); encode(rewrites, bl);
+    encode(pub_now, bl);
     encode(resend.has_value(), bl);
     if (resend) {
       resend->encode(bl);
@@ -470,11 +487,16 @@ struct Version {
    * a session's record took:  equal, that change is the one the record
    * must hold (V_CHANGES_CONVERGE) */
   std::map<std::string, ceph::real_time> vlast, vlanded;
+  /* written by a publish (§4.2 step 4) and not yet linked:  no versioned
+   * bucket index entry, so no unlink of another version makes it current
+   * (cls_rgw's next instance is a linked one) */
+  bool unlinked = false;
   bool placeholder() const { return ih.exists && ih.id_tag.empty() && claim; }
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(ih, bl); encode(tail, bl); encode(epoch, bl); encode(claim, bl);
     encode(lineage, bl); encode(vlast, bl); encode(vlanded, bl);
+    encode(unlinked, bl);
   }
 };
 
@@ -528,7 +550,8 @@ std::optional<cls_rgw_fsio_intent> op_intent(const fsio::publish_intent* i)
   if (!i) {
     return std::nullopt;
   }
-  return cls_rgw_fsio_intent{i->instance, i->token, i->now_epoch};
+  return cls_rgw_fsio_intent{i->instance, i->token, i->now_epoch,
+			     i->displaced};
 }
 
 /* FSIO_MODEL_DUP:  a call that is not sequence-numbered, applied, its
@@ -609,6 +632,7 @@ int m_join(cls_rgw_fsio_head& h, const fsio::join_in& in, fsio::join_out& out,
   op.absent = in.absent;
   op.creation = in.creation;
   op.now = in.now;
+  op.lineage_tag = in.lineage_tag;
   /* as rgw_fsio_join() stats the head:  the cluster tier's head object
    * holds data when it has an ID tag (rgw_part()), and its clone is then
    * in role 'd' (§2.7) */
@@ -680,6 +704,7 @@ int m_setattrs_instance(const std::string& inst,
   op.now = in.now;
   op.clear_setid = in.clear_setid;
   op.xattr_flags = in.xattr_flags;
+  op.stale_tag = in.stale_tag;
   if (!cl.on) {
     return fsio::setattrs_instance(ih, in);
   }
@@ -884,6 +909,7 @@ int m_rejoin(cls_rgw_fsio_head& h, const fsio::rejoin_in& in,
   op.readers = in.readers;
   op.expired = in.expired;
   op.instance = in.instance;
+  op.lineage_tag = in.lineage_tag;
   ceph::buffer::list reply;
   const int r = on_cluster_head("fsio_rejoin", cls::rgw::method::fsio_rejoin, h, fx, op, [&] {
       return fsio::rejoin(h, in, out, fx);
@@ -933,6 +959,22 @@ int m_publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   return twice("fsio_publish_release", fx, [&] {
     return on_cluster_head("fsio_publish_release", cls::rgw::method::fsio_publish_release, h, fx, op,
 			   [&] { return fsio::publish_release(h, caller, cs); });
+  });
+}
+
+/* stage 3 (§4.2, G2):  the retarget records the version it displaces now */
+int m_retarget(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	       const fid_t& cs, const std::string& displaced)
+{
+  cls_rgw_fsio_retarget_op op;
+  op.caller = caller;
+  op.cs = cs;
+  op.displaced = displaced;
+  cls_rgw_fsio_effects fx;
+  return twice("fsio_retarget", fx, [&] {
+    return on_cluster_head("fsio_retarget", cls::rgw::method::fsio_retarget, h,
+			   fx, op,
+			   [&] { return fsio::retarget(h, caller, cs, displaced); });
   });
 }
 
@@ -1309,6 +1351,10 @@ int m_rewrite_version(const std::string& inst, cls_rgw_fsio_instance_head& ih,
     want.exists = true;
     encode(*ih.ocnt, want.attrs[std::string(fc::OCNT)]);
   }
+  if (ih.displaced_by && !FSIO_SKIP_CHECK(V_REWRITE_KEEPS_DISPLACED)) {
+    want.exists = true;			// the tag kept (stage 3)
+    want.attrs["user.rgw.fsio.displaced_by"] = fc::str_bl(*ih.displaced_by);
+  }
   ceph::buffer::list reply;
   const auto oid = cl.instance_oid(inst);
   const int rc = cl.call(oid, pre, fx, cls::rgw::method::fsio_replace_head, enc(op), reply);
@@ -1547,6 +1593,16 @@ struct World {
   std::map<fid_t, oa::SessionId> osession;
   oa::SessionId next_osession = 1;
   oa::Time clock = 0;
+  /* stage 3 (vattrs):  each linked version's oracle id;  a removed
+   * version's attributes by its lineage, as its §2.5 sibling keeps them
+   * (the model's instance head is reset);  the oracle off once versioning
+   * was suspended, which it does not model */
+  std::map<std::string, oa::VersionId> oversion;
+  std::map<std::string, cls_rgw_fsio_attrs> sibs;
+  bool ooff = false;
+  oa::Time ex_now = 0;          // a versioned finalize's attributes' time
+  /* the newest delete marker's epoch:  current when no version is newer */
+  uint64_t marker_epoch = 0;
   /* ghost:  drained chunk set -> the action that set its drained, which
    * a leak's message names */
   std::map<fid_t, std::string> drain_origin;
@@ -1616,8 +1672,36 @@ struct World {
     for (const auto& h : hints) h.encode(bl);
     encode(graced, bl); encode(suspended, bl); encode(creates, bl);
     encode(next_epoch, bl);
+    encode(marker_epoch, bl);
     if (cfg.vattrs) {
       encode(nt_held, bl);
+      encode(oversion, bl); encode(sibs, bl); encode(ooff, bl);
+      encode(ex_now, bl);
+      encode(oattrs.next_version, bl); encode(oattrs.next_lineage, bl);
+      encode(static_cast<uint32_t>(oattrs.versions.size()), bl);
+      for (const auto& v : oattrs.versions) {
+	encode(v.id, bl); encode(v.marker, bl); encode(v.lineage, bl);
+	encode(v.epoch, bl); encode(fsio_attr::to_core(v.attrs), bl);
+      }
+      encode(static_cast<uint32_t>(oattrs.sessions.size()), bl);
+      for (const auto& [id, se] : oattrs.sessions) {
+	encode(id, bl); encode(se.replaced, bl); encode(se.built, bl);
+	encode(se.parent, bl); encode(se.parent_lineage, bl);
+	encode(static_cast<uint32_t>(se.changes.size()), bl);
+	for (const auto& c : se.changes) {
+	  encode(fsio_attr::to_core(c.change), bl); encode(c.no_target, bl);
+	}
+	encode(se.publishing.has_value(), bl);
+	if (se.publishing) {
+	  encode(fsio_attr::to_core(*se.publishing), bl);
+	}
+	encode(se.publishing_replaced, bl);
+      }
+      encode(static_cast<uint32_t>(oattrs.removed.size()), bl);
+      for (const auto& [id, v] : oattrs.removed) {
+	encode(id, bl); encode(fsio_attr::to_core(v.attrs), bl);
+      }
+      encode(osession, bl); encode(next_osession, bl); encode(clock, bl);
     }
     if (cfg.attrs) {
       encode(fsio_attr::to_core(oattrs.head), bl); encode(oattrs.exists, bl);
@@ -1846,6 +1930,12 @@ oa::Time tick(World& w)
   return w.clock;
 }
 
+/* stage 3 (vattrs):  the oracle followed, until versioning is suspended */
+bool oracle_on(const World& w)
+{
+  return cfg.vattrs && !w.ooff;
+}
+
 /* the head's attributes as the core keeps them on the head (its S3 tags
  * the head's own), and the oracle's, agree;  an S3 object is a head with
  * an ID tag */
@@ -1948,7 +2038,7 @@ std::optional<std::string> attr_publish(World& w, const fid_t& cs,
 void attr_construct(World& w, const cls_rgw_fsio_head& before,
 		    const fid_t& from, const fid_t& to)
 {
-  if (!cfg.attrs) {
+  if (!cfg.attrs && !cfg.vattrs) {
     return;
   }
   if (!w.osession.count(to)) {
@@ -1960,7 +2050,7 @@ void attr_construct(World& w, const cls_rgw_fsio_head& before,
 /* §3.7:  a fenced finalize's `to` continues the session of `from` */
 void attr_finalize(World& w, const fid_t& from, const fid_t& to)
 {
-  if (!cfg.attrs) {
+  if (!cfg.attrs && !cfg.vattrs) {
     return;
   }
   const auto sid = osid(w, from);
@@ -2041,6 +2131,17 @@ oa::Attrs s3_request(const World& w, uint32_t uid, uint32_t mode)
   a.identity = oa::Identity{uid, uid, mode};
   a.user_meta = {{"user.rgw.x-amz-meta-from", "s3"}};	// an RGW name
   a.tags = tok(w.head.tags);
+  return a;
+}
+
+/* versioned (vattrs):  an S3 PUT whose ACL grants another reader, so an
+ * unreplaced publish (the head's grants kept) and a replaced one (the PUT
+ * default) differ (§3.5) */
+oa::Attrs s3_request_v(const World& w)
+{
+  oa::Attrs a = s3_request(w, 0, 0644);
+  a.acl = oa::put_default_acl("s3");
+  a.acl.grants["reader"] = "READ";
   return a;
 }
 
@@ -2165,11 +2266,12 @@ bool is_null_inst(const std::string& i)
 
 /* stage 3 (§3.5):  versioned, the lineage tag of the version an open
  * joined, which the gateway reads with it and passes to fsio_construct as
- * the session's parent;  the null version's is the head's own */
+ * the session's parent;  the null version's, read from the head that
+ * holds it (read_source()), as any other's */
 std::optional<std::string> joined_lineage(const World& w, const LOpen& o)
 {
-  if (is_null_inst(o.instance)) {
-    return std::nullopt;
+  if (o.instance.empty()) {
+    return std::nullopt;			// a creation:  no version
   }
   auto i = w.versions.find(o.instance);
   if (i == w.versions.end() || i->second.lineage.empty()) {
@@ -2257,7 +2359,7 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	}
 	/* §4.1:  the construct builds the session's shadow:  it moves to the
 	 * current content, or builds from what it holds (D1, D4) */
-	if (cfg.attrs) {
+	if (cfg.attrs || oracle_on(w)) {
 	  if (const auto sid = osid(w, out.bound); w.oattrs.sessions.count(sid)) {
 	    oa::apply(w.oattrs, oa::Build{sid});
 	  }
@@ -3734,9 +3836,10 @@ std::string open_version(const World& w, const LOpen& o)
 void relink(World& w)
 {
   w.olh_cur.clear();
-  uint64_t best = 0;
+  uint64_t best = w.marker_epoch;	// a newer delete marker stays current
   for (const auto& [i, v] : w.versions) {
-    if (v.ih.exists && !v.ih.id_tag.empty() && v.epoch >= best) {
+    if (v.ih.exists && !v.ih.id_tag.empty() && !v.unlinked &&
+	v.epoch >= best) {
       best = v.epoch;
       w.olh_cur = i;
     }
@@ -3804,6 +3907,296 @@ void name_olh(World& w)
   w.head.olh_instance = w.olh_cur;
 }
 
+/* --- stage 3 (vattrs):  the versioned publish's attributes (§4.2) --- */
+
+/* the instance head of a version, the null version's being the head's
+ * own (§2.5a);  none if it holds no version */
+cls_rgw_fsio_instance_head* version_ih(World& w, const std::string& inst)
+{
+  auto v = w.versions.find(inst);
+  if (v == w.versions.end() || !v->second.ih.exists ||
+      v->second.ih.id_tag.empty()) {
+    return nullptr;
+  }
+  return &v->second.ih;
+}
+
+/* §4.2 step 2:  the version a publish displaces:  the one the OLH names,
+ * or with a delete marker current the newest that is not one */
+std::string displaced_now(const World& w)
+{
+  if (!w.olh_cur.empty()) {
+    return w.olh_cur;
+  }
+  std::string best;
+  uint64_t e = 0;
+  for (const auto& [i, v] : w.versions) {
+    if (v.ih.exists && !v.ih.id_tag.empty() && !v.placeholder() &&
+	!v.unlinked && (best.empty() || v.epoch >= e)) {
+      best = i;
+      e = v.epoch;
+    }
+  }
+  return best;
+}
+
+/* DECISIONS 2026-12-06:  a tag's publish is live while the OLH head's
+ * publishing fields name its token */
+bool live_tag(const World& w, const std::string& token)
+{
+  if (!w.head.hdr) {
+    return false;
+  }
+  for (const auto& e : w.head.hdr->chunk_sets) {
+    if (e.publishing && e.publishing->token == token) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* §4.2 step 3a:  the tag, guarded on the version's ID tag (its read and
+ * write one op here):  absent, nothing to hold;  another live publish's,
+ * BUSY (G6);  a dead publish's, replaced */
+int displace(World& w, const std::string& inst, const std::string& token)
+{
+  if (inst.empty()) {
+    return 0;
+  }
+  auto* ih = version_ih(w, inst);
+  if (!ih) {
+    return 0;
+  }
+  if (ih->displaced_by && *ih->displaced_by != token &&
+      (live_tag(w, *ih->displaced_by) ||
+       FSIO_SKIP_CHECK(V_STALE_TAG_CLEARED))) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  if (ih->displaced_by && *ih->displaced_by == token) {
+    return 0;
+  }
+  ih->displaced_by = token;
+  ih->id_tag = fmt::format("i{}", w.next_tag++);
+  if (inst == "null") {
+    w.head.displaced_by = token;
+    w.head.id_tag = ih->id_tag;
+  }
+  return 0;
+}
+
+/* step 6, a release, a retarget, the expirer:  cmpxattr(displaced_by, EQ,
+ * token), rmxattr */
+void undisplace(World& w, const std::string& inst, const std::string& token)
+{
+  if (inst.empty()) {
+    return;
+  }
+  auto v = w.versions.find(inst);
+  if (v != w.versions.end() && v->second.ih.displaced_by == token) {
+    v->second.ih.displaced_by.reset();
+  }
+  if (inst == "null" && w.head.displaced_by == token) {
+    w.head.displaced_by.reset();
+  }
+}
+
+/* the bucket index OLH entry's current version, as step 3a reads it with
+ * the attributes:  "" a delete marker;  none, no OLH */
+std::optional<std::string> olh_expect(const World& w)
+{
+  if (!w.head.olh) {
+    return std::nullopt;
+  }
+  return w.olh_cur;
+}
+
+/* §4.2 step 3a's computation, as the gateway's versioned_publish_attrs():
+ * the parent version (its §2.5 sibling once removed), the displaced
+ * version unless a marker is current, the OLH head's records;  the core's
+ * no-target step, then its publish */
+cls_rgw_fsio_attrs publish_attrs(const World& w, const fid_t& cs,
+				 const std::string& displaced,
+				 const std::optional<std::string>& expect,
+				 oa::Time now)
+{
+  const auto view = fsio::attr_view(w.head);
+  cls_rgw_fsio_session_attrs sa;
+  if (auto i = view.sessions.find(cs); i != view.sessions.end()) {
+    sa = i->second;
+  }
+  const auto& parent = sa.parent_lineage_tag;
+  std::optional<cls_rgw_fsio_attrs> px;
+  if (parent) {
+    for (const auto& [i, v] : w.versions) {
+      if (v.lineage == *parent && v.ih.exists && !v.ih.id_tag.empty()) {
+	px = v.ih.attrs;
+      }
+    }
+    if (!px) {
+      if (auto s = w.sibs.find(*parent); s != w.sibs.end()) {
+	px = s->second;
+      }
+    }
+  }
+  cls_rgw_fsio::attr_state s;
+  const bool marker = expect && expect->empty();
+  if (auto v = w.versions.find(displaced); !marker && v != w.versions.end() &&
+      v->second.ih.exists && !v->second.ih.id_tag.empty()) {
+    s.object = true;
+    s.head = v->second.ih.attrs;
+    if (!v->second.lineage.empty()) {
+      s.lineage_tag = v->second.lineage;	// the null version's:  none
+    }
+  }
+  s.replaced = w.head.replaced;
+  if (parent && px) {
+    s.replaced[*parent].parent_attrs = *px;
+  }
+  s.sessions[cs] = sa;
+  cls_rgw_fsio::attrs_versioned_no_target(s, cs);
+  const auto lineage_before = s.lineage_tag;
+  if (std::getenv("FSIO_MODEL_TRACE_ATTRS")) {
+    if (auto v = w.versions.find(displaced); v != w.versions.end()) {
+      std::cerr << fmt::format("[publish_attrs]   {} raw lineage '{}' tail {} "
+			       "id {} epoch {}\n", displaced, v->second.lineage,
+			       v->second.tail, v->second.ih.id_tag,
+			       v->second.epoch);
+    }
+  }
+  const bool sticky = parent && s.replaced.count(*parent) &&
+    s.replaced.at(*parent).replaced;
+  const auto out = cls_rgw_fsio::attrs_publish(s, cs, "nfs",
+					       fsio_attr::rt(now),
+					       std::string{});
+  if (std::getenv("FSIO_MODEL_TRACE_ATTRS")) {
+    std::cerr << fmt::format("[publish_attrs] {} displaced {} expect {} "
+			     "object {:d} lineage {} sticky {:d} parent {} "
+			     "px {:d} replaced {:d} grants {}\n", sname(cs),
+			     displaced, expect ? *expect : "(none)", s.object,
+			     lineage_before.value_or("-"), sticky,
+			     parent.value_or("-"), px.has_value(),
+			     out.replaced,
+			     fsio_attr::to_oracle(out.attrs).acl.grants.size());
+  }
+  return out.attrs;
+}
+
+/* a versioned publish linked (by its publisher or the expirer):  the
+ * oracle's Publish at the link's epoch;  the version written must carry
+ * its attributes (§3.5's "At the publish", versioned) */
+std::optional<std::string> attr_publish_v(World& w, const fid_t& cs,
+					  const std::string& inst,
+					  uint64_t epoch, oa::Time now,
+					  const char* by, bool current)
+{
+  if (!oracle_on(w)) {
+    return std::nullopt;
+  }
+  const auto sid = osid(w, cs);
+  if (!w.oattrs.sessions.count(sid)) {
+    return fmt::format("{} published as {}, no writer's join began its "
+		       "attribute session", sname(cs), inst);
+  }
+  oa::Published want;
+  oa::apply(w.oattrs, oa::Publish{sid, "nfs", now, epoch, current}, &want);
+  /* the version it linked:  the oracle's last id drawn */
+  w.oversion[inst] = "v" + std::to_string(w.oattrs.next_version - 1);
+  auto v = w.versions.find(inst);
+  if (v == w.versions.end() || v->second.ih.id_tag.empty()) {
+    /* removed before its link (§4.2, Z34):  the oracle's goes too */
+    if (auto o = w.oversion.find(inst); o != w.oversion.end()) {
+      oa::apply(w.oattrs, oa::RemoveVersion{o->second});
+      w.oversion.erase(o);
+    }
+    return std::nullopt;
+  }
+  const auto got = fsio_attr::to_oracle(v->second.ih.attrs);
+  if (got != want.attrs) {
+    const auto view = fsio::attr_view(w.head);
+    const auto se = view.sessions.find(cs);
+    std::string lineages;
+    for (const auto& [i, x] : w.versions) {
+      lineages += fmt::format(" {}={}{}", i, x.lineage,
+			      x.ih.id_tag.empty() ? "(gone)" : "");
+    }
+    lineages += ", records";
+    for (const auto& [k, ra] : w.head.replaced) {
+      lineages += fmt::format(" {}{}", k, ra.replaced ? "(replaced)" : "");
+    }
+    return fmt::format("attributes of {}'s publish as {} ({}):  the core's "
+		       "{}, the oracle's {} (replaced {:d});  its parent "
+		       "lineage {}, versions{}", sname(cs), inst, by,
+		       fsio_attr::show(got), fsio_attr::show(want.attrs),
+		       want.replaced,
+		       se != view.sessions.end() ?
+		       se->second.parent_lineage_tag.value_or("none") : "?",
+		       lineages);
+  }
+  return std::nullopt;
+}
+
+/* step 3a's reads:  the oracle's computation of the publish's
+ * attributes, against the version it displaces (none with a delete marker
+ * current, or once removed) */
+void attr_publish_attrs_v(World& w, const fid_t& cs,
+			  const std::string& displaced,
+			  const std::optional<std::string>& expect, oa::Time now)
+{
+  if (!oracle_on(w)) {
+    return;
+  }
+  const auto sid = osid(w, cs);
+  if (!w.oattrs.sessions.count(sid)) {
+    return;
+  }
+  oa::PublishAttrs pa{sid, "nfs", now};
+  pa.named = true;
+  const bool marker = expect && expect->empty();
+  auto o = w.oversion.find(displaced);
+  if (!marker && o != w.oversion.end() && version_ih(w, displaced)) {
+    pa.displaced = o->second;
+  }
+  oa::apply(w.oattrs, pa);
+}
+
+/* an rgw_file change made on a version (its instance call), or with no
+ * version current (its OLH call):  the oracle's change */
+oa::RgwFileChange oracle_change(const cls_rgw_fsio_change& c, oa::Time now)
+{
+  oa::RgwFileChange o;
+  o.privileged = true;
+  if (c.uid) o.uid = *c.uid;
+  if (c.gid) o.gid = *c.gid;
+  if (c.mode) o.mode = *c.mode & 07777;
+  o.now = now;
+  o.head_time = now - 1;
+  return o;
+}
+
+/* `apart`:  the instance call alone, its OLH call to follow */
+void attr_change_v(World& w, const cls_rgw_fsio_change& c, oa::Time now,
+		   bool apart = false)
+{
+  if (!oracle_on(w)) {
+    return;
+  }
+  auto o = oracle_change(c, now);
+  o.apart = apart;
+  oa::apply(w.oattrs, o);
+}
+
+/* the change's OLH call, landed after its instance call on `inst` */
+void attr_sessions_v(World& w, const cls_rgw_fsio_change& c, oa::Time now,
+		     const std::string& inst)
+{
+  if (!oracle_on(w)) {
+    return;
+  }
+  if (auto o = w.oversion.find(inst); o != w.oversion.end()) {
+    oa::apply(w.oattrs, oa::SessionsChange{oracle_change(c, now), o->second});
+  }
+}
+
 /* the attributes a change sets, by the names its record keys them under */
 std::vector<std::string> change_names(const cls_rgw_fsio_change& c)
 {
@@ -3859,20 +4252,88 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	  }
 	  const auto now = tick(w);
+	  /* a no-target change's key is the OLH op's own time, as the
+	   * gateway sends it (increment 4) */
+	  if (op.instance.empty()) {
+	    in.instance_mtime = fsio_attr::rt(now);
+	  }
 	  const int r = m_setattrs_olh(w.head, in, out, fsio_attr::rt(now));
-	  /* the OLH moved (ECANCELED), names the null version (EINVAL), or
-	   * no one holds a no-target change (ENOENT):  the gateway resolves
-	   * again (increment 4);  here, the change stays where it landed */
-	  if (r == -ECANCELED || r == -EINVAL || r == -ENOENT) {
+	  /* step 5a rule 2:  a publish between its step 3a and 6:  BUSY to the
+	   * client, which resends the change (once here) */
+	  if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	    if (!g.setattr_resent) {
+	      g.setattr_resent = 1;
+	      g.did_setattr = 0;
+	    }
+	    return std::nullopt;
+	  }
+	  /* §3.9 step 5:  the OLH moved (ECANCELED), names the null version
+	   * (EINVAL), or no session took the change:  the gateway resolves
+	   * again and, the version current not the one it wrote, writes the
+	   * change there too -- a change of its own (DECISIONS 2026-12-06);
+	   * no one holding a no-target change (ENOENT):  ESTALE */
+	  if (r == -ECANCELED || r == -EINVAL ||
+	      (r == 0 && !op.instance.empty() && !out.found)) {
+	    const auto cur = w.olh_cur;
+	    if (cfg.vattrs && !op.instance.empty() && cur != op.instance &&
+		!g.rewrites) {
+	      if (auto* ih = version_ih(w, cur); ih && !is_null_inst(cur)) {
+		g.rewrites = 1;
+		const auto t = tick(w);
+		fsio::setattrs_in i2;
+		i2.expected_id_tag = ih->id_tag;
+		i2.id_tag = fmt::format("i{}", w.next_tag++);
+		i2.change = op.change;
+		i2.now = fsio_attr::rt(t);
+		i2.head_mtime = fsio_attr::rt(t - 1);
+		if (ih->displaced_by && !live_tag(w, *ih->displaced_by)) {
+		  i2.stale_tag = ih->displaced_by;
+		}
+		const int r2 = m_setattrs_instance(cur, *ih, i2);
+		if (r2 == -CLS_RGW_ERR_FSIO_BUSY) {
+		  return std::nullopt;	// a displacing publish:  BUSY to the client
+		}
+		if (r2 < 0) {
+		  return fmt::format("gw{}'s re-write on {}:  {}", glabel(g), cur,
+				     r2);
+		}
+		attr_change_v(w, op.change, t, true);
+		auto& v = w.versions.at(cur);
+		auto o2 = op;
+		o2.instance = cur;
+		o2.instance_mtime = fsio_attr::rt(t);
+		o2.current_lineage_tag = v.lineage;
+		for (const auto& n : change_names(op.change)) {
+		  v.vlast[n] = o2.instance_mtime;
+		}
+		g.polh = o2;
+	      }
+	    }
+	    return std::nullopt;
+	  }
+	  if (r == -ENOENT) {
 	    return std::nullopt;
 	  }
 	  if (r < 0) {
 	    return fmt::format("gw{}'s OLH call:  {}", glabel(g), r);
 	  }
 	  if (op.instance.empty()) {
+	    /* step 5a rule 2:  a change into a publishing session's record
+	     * after its step 3a read is in neither its publish nor, once
+	     * fsio_publish removes the record, anywhere */
+	    for (const auto& p : w.gws) {
+	      if (cfg.vattrs && (p.step == V_PUB_WRITE || p.step == V_PUB_LINK ||
+				 p.step == V_PUB_UNDISPLACE ||
+				 p.step == V_PUB_PUBLISH)) {
+		return fmt::format("gw{}'s no-target change taken while gw{}'s "
+				   "publish is past its step 3a read",
+				   glabel(g), glabel(p));
+	      }
+	    }
+	    attr_change_v(w, op.change, now);	// no version:  no target
 	    for (const auto& key : parents) {
 	      for (const auto& n : change_names(op.change)) {
-		w.nt_held[{key, n}] = op.instance_mtime;
+		w.nt_held[{key, n}] = in.instance_mtime;
 	      }
 	    }
 	    return std::nullopt;
@@ -3880,6 +4341,8 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  if (!out.found) {
 	    return std::nullopt;
 	  }
+	  attr_sessions_v(w, op.change, op.instance_mtime.time_since_epoch()
+			  .count(), op.instance);
 	  if (auto v = w.versions.find(op.instance);
 		     v != w.versions.end()) {
 	    for (const auto& n : change_names(op.change)) {
@@ -3931,14 +4394,47 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    in.change = c;
 	    in.now = fsio_attr::rt(now);
 	    in.head_mtime = fsio_attr::rt(now - 1);
+	    /* a dead publish's tag, read with the version and found so on the
+	     * OLH head after (DECISIONS 2026-12-06) */
+	    if (v.ih.displaced_by && !live_tag(w, *v.ih.displaced_by)) {
+	      in.stale_tag = v.ih.displaced_by;
+	    }
 	    const int r = m_setattrs_instance(inst, v.ih, in);
+	    if (r == -CLS_RGW_ERR_FSIO_BUSY && v.ih.displaced_by &&
+		!live_tag(w, *v.ih.displaced_by)) {
+	      return fmt::format("gw{}'s change to {} held off by {}, a publish "
+				 "that is over", glabel(g), inst,
+				 *v.ih.displaced_by);
+	    }
 	    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
-	      return std::nullopt;	// a displacing publish:  it waits
+	      /* a displacing publish:  BUSY to the client, which resends */
+	      if (!g.setattr_resent) {
+		g.setattr_resent = 1;
+		g.did_setattr = 0;
+	      }
+	      return std::nullopt;
 	    }
 	    if (r < 0) {
 	      return fmt::format("gw{}'s instance call on {}:  {}", glabel(g),
 				 inst, r);
 	    }
+	    /* §4.2:  from step 3a to the link, the version a publish
+	     * displaces takes no change:  one landing after the publish read
+	     * it is in neither version */
+	    for (const auto& p : w.gws) {
+	      /* a publish still able to link:  its claim live, or written */
+	      auto pv = w.versions.find(p.pub_instance);
+	      const bool live = pv != w.versions.end() &&
+		(pv->second.claim == p.pub_token ||
+		 (!pv->second.ih.id_tag.empty() && !pv->second.claim));
+	      if (cfg.vattrs && live && p.pub_displaced == inst &&
+		  (p.step == V_PUB_WRITE || p.step == V_PUB_LINK)) {
+		return fmt::format("gw{}'s change landed on {}, which gw{}'s "
+				   "publish displaces, after its step 3a read",
+				   glabel(g), inst, glabel(p));
+	      }
+	    }
+	    attr_change_v(w, c, now, true);
 	    for (const auto& n : change_names(c)) {
 	      v.vlast[n] = op.instance_mtime;
 	    }
@@ -4142,6 +4638,11 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    fsio::join_in in{hd(g), 0, g.pending_writer, w.nonce_for_join(), 10,
 			     w.dead_for(g), g.pending};
+	    /* stage 3:  the joined version's lineage, read with it */
+	    if (auto v = w.versions.find(g.pending);
+		v != w.versions.end() && !is_null_inst(g.pending)) {
+	      in.lineage_tag = v->second.lineage;
+	    }
 	    if (g.pending_create) {
 	      in.create = g.pending_create == 2 ? fsio::create_mode::EXCLUSIVE
 						 : fsio::create_mode::UNCHECKED;
@@ -4185,6 +4686,11 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      /* 8i:  a create of a name with no current version:  the null
 	       * path, nothing cloned, the attribute clone the gateway's */
 	      auto sn = sname(out.bound);
+	      if (oracle_on(w)) {
+		oa::apply(w.oattrs, oa::Join{osid(w, out.bound),
+					     static_cast<oa::HandleId>(g.inc), true});
+		oa::apply(w.oattrs, oa::Build{osid(w, out.bound)});
+	      }
 	      g.opens.push_back(LOpen{true, out.bound, sn, ""});
 	      if (out.construct) {
 		if (!w.head.hdr || !w.head.hdr->created) {
@@ -4218,6 +4724,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    auto sn = sname(out.bound);
+	    if (oracle_on(w)) {
+	      oa::apply(w.oattrs, oa::Join{osid(w, out.bound), static_cast<oa::HandleId>(g.inc),
+					   true});
+	    }
 	    /* §4.1:  bound to the version it joined until its first write */
 	    const bool shadow = on_shadow(w, out.bound);
 	    g.opens.push_back(LOpen{true, out.bound, shadow ? sn : cur,
@@ -4288,6 +4798,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    fsio::rejoin_in in{hd(g), 0, o.cs, o.cs, readers, w.dead_for(g),
 			       g.pending};
+	    if (auto v = w.versions.find(g.pending);
+		v != w.versions.end() && !is_null_inst(g.pending)) {
+	      in.lineage_tag = v->second.lineage;
+	    }
 	    fsio::rejoin_out out;
 	    cls_rgw_fsio_effects fx;
 	    const auto save = w.head;
@@ -4329,6 +4843,11 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    o.cs = out.bound;
 	    o.storage = storage;
 	    o.instance = g.pending;
+	    /* §4.7 rule 6:  a new join's session, on the version current */
+	    if (oracle_on(w)) {
+	      oa::apply(w.oattrs, oa::Join{osid(w, out.bound),
+					   static_cast<oa::HandleId>(g.inc), true});
+	    }
 	    if (out.drained) {
 	      g.step = DRAIN_SEND;
 	      g.step_cs = *out.drained;
@@ -4377,7 +4896,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 		w.hints.insert(presence_ih(g.pub_instance, i));
 	      }
 	    }
-	    g.step = V_PUB_WRITE;
+	    g.step = cfg.vattrs ? V_PUB_DISPLACE : V_PUB_WRITE;
 	    return std::nullopt;
 	  }});
       break;
@@ -4393,6 +4912,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	     * expirer owns the shadow (§4.2) */
 	    auto vi = w.versions.find(g.pub_instance);
 	    if (vi == w.versions.end() || vi->second.claim != g.pub_token) {
+	      undisplace(w, g.pub_displaced, g.pub_token);
 	      g.release_failed = 1;          // the publish failed (H1)
 	      if (vi != w.versions.end() && vi->second.claim == "aborted" &&
 		  !FSIO_SKIP_CHECK(V4_PUBLISHER_KEEPS_HINT)) {
@@ -4421,6 +4941,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    v.tail = sn;
 	    v.epoch = g.pub_epoch;
+	    if (g.pub_attrs) {
+	      v.ih.attrs = *g.pub_attrs;     // step 3a's (stage 3)
+	    }
+	    v.unlinked = true;
 	    w.versions[g.pub_instance] = v;
 	    /* the claim's removal goes after the head's replacement in the
 	     * op, or the replacement writes it back (§3, the ordering rule) */
@@ -4440,14 +4964,45 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    if (!begin_olh(w)) {
+	      undisplace(w, g.pub_displaced, g.pub_token);
 	      g.step = NONE;                   // the link fails:  ECANCELED
 	      return std::nullopt;
 	    }
-	    if (g.pub_epoch > w.olh_epoch) {
+	    /* stage 3 (§4.2):  the link expects the OLH entry's current version
+	     * as step 3a read it;  another linked since:  the retarget, while
+	     * the publish's epoch would still make it current, else linked
+	     * non-current with what it was published with */
+	    if (cfg.vattrs && g.pub_expect && olh_expect(w) != g.pub_expect &&
+		g.pub_retargets < 2 &&
+		!FSIO_SKIP_CHECK(V_LINK_EXPECTS_CURRENT)) {
+	      if (g.pub_epoch > w.olh_epoch) {
+		g.step = V_PUB_RETARGET;
+		return std::nullopt;
+	      }
+	      undisplace(w, g.pub_displaced, g.pub_token);
+	      if (m_retarget(w.head, hd(g), g.step_cs, "") < 0) {
+	        /* no longer its publisher (taken over, its incarnation
+	         * presumed dead):  the expirer owns the publish and the tag */
+	        g.release_failed = 1;
+	        g.step = NONE;
+	        return std::nullopt;
+	      }
+	      g.pub_displaced.clear();
+	      g.pub_expect.reset();
+	    }
+	    if (auto vi = w.versions.find(g.pub_instance); vi != w.versions.end()) {
+	      vi->second.unlinked = false;
+	    }
+	    const bool current = g.pub_epoch > w.olh_epoch;
+	    if (current) {
 	      w.olh_cur = g.pub_instance;
 	      w.olh_epoch = g.pub_epoch;
 	    }
-	    g.step = V_PUB_PUBLISH;
+	    g.step = cfg.vattrs ? V_PUB_UNDISPLACE : V_PUB_PUBLISH;
+	    if (cfg.vattrs) {
+	      return attr_publish_v(w, g.step_cs, g.pub_instance, g.pub_epoch,
+				    g.pub_now, "its publisher", current);
+	    }
 	    return std::nullopt;
 	  }});
       break;
@@ -4465,6 +5020,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto save = w.head;
 	    if (m_replace_head(w.head, in, out, fx) < 0) {
 	      w.head = save;
+	      undisplace(w, g.pub_displaced, g.pub_token);
 	      w.hints.erase(publish_ih(g.pub_instance, hd(g)));
 	      g.release_failed = 1;           // keeps its hint (H1)
 	      g.step = NONE;
@@ -4478,6 +5034,128 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      g.step_drained = out.drained;	// else its leave's, kept
 	    }
 	    g.step = V_PUB_UNHINT;
+	    return std::nullopt;
+	  }});
+      break;
+    case V_PUB_DISPLACE:
+      /* stage 3, §4.2 step 3a:  the tag on the version it displaces, and
+       * the OLH entry's current version read with it;  another publish's
+       * tag there, BUSY:  it cannot proceed (G6) */
+      acts.push_back({fmt::format("gw{} displace {}", glabel(g),
+				  g.pub_displaced.empty() ? "(none)" :
+				  g.pub_displaced),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    if (displace(w, g.pub_displaced, g.pub_token) < 0) {
+	      /* another publish's tag (G6):  it cannot proceed, and releases
+	       * as a publisher that cannot does, its claim aborted first
+	       * (W10) */
+	      g.pub_displaced.clear();
+	      g.released = 1;
+	      auto vi = w.versions.find(g.pub_instance);
+	      if (vi != w.versions.end() && vi->second.claim == g.pub_token) {
+		vi->second.claim = "aborted";
+		g.step = V_REL_RELEASE;
+	      } else {
+		g.release_failed = 1;		// already aborted:  the expirer's
+		g.step = V_PUB_CLEANUP;
+	      }
+	      return std::nullopt;
+	    }
+	    /* the expectation must name the version the attributes are read
+	     * from:  another linked or removed since the leave recorded it,
+	     * the record and the tag move to the one current (G2) */
+	    if (const auto now = displaced_now(w); now != g.pub_displaced &&
+		!FSIO_SKIP_CHECK(V_DISPLACED_IS_EXPECTED)) {
+	      undisplace(w, g.pub_displaced, g.pub_token);
+	      if (m_retarget(w.head, hd(g), g.step_cs, now) < 0) {
+	        /* no longer its publisher (taken over, its incarnation
+	         * presumed dead):  the expirer owns the publish and the tag */
+	        g.release_failed = 1;
+	        g.step = NONE;
+	        return std::nullopt;
+	      }
+	      g.pub_displaced = now;
+	      if (displace(w, now, g.pub_token) < 0) {
+		g.pub_displaced.clear();	// held by another:  linked as it is
+		g.pub_expect.reset();
+		g.step = V_PUB_ATTRS;
+		return std::nullopt;
+	      }
+	    }
+	    g.pub_expect = olh_expect(w);
+	    g.step = V_PUB_ATTRS;
+	    return std::nullopt;
+	  }});
+      break;
+    case V_PUB_ATTRS:
+      /* step 3a's computation;  after a retarget, the instance's
+       * attributes rewritten with it, guarded on what the write left */
+      acts.push_back({fmt::format("gw{} publish-attrs {}", glabel(g),
+				  sname(g.step_cs)),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    g.pub_now = tick(w);
+	    const auto a = publish_attrs(w, g.step_cs, g.pub_displaced,
+					 g.pub_expect, g.pub_now);
+	    attr_publish_attrs_v(w, g.step_cs, g.pub_displaced, g.pub_expect,
+				 g.pub_now);
+	    if (g.pub_retargets) {
+	      /* the retarget's rewrite;  the instance removed since, nothing
+	       * to rewrite, and the link completes (Z34) */
+	      auto vi = w.versions.find(g.pub_instance);
+	      if (vi != w.versions.end() && !vi->second.ih.id_tag.empty()) {
+		vi->second.ih.attrs = a;
+	      }
+	      g.step = V_PUB_LINK;
+	      return std::nullopt;
+	    }
+	    g.pub_attrs = a;
+	    g.step = V_PUB_WRITE;
+	    return std::nullopt;
+	  }});
+      break;
+    case V_PUB_RETARGET:
+      /* §4.2, G2:  its tag off the version it displaced;  the version now
+       * current recorded as `displaced`, then tagged (record before tag);
+       * held by another publish, linked as it is */
+      acts.push_back({fmt::format("gw{} retarget {}", glabel(g),
+				  g.pub_instance),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    undisplace(w, g.pub_displaced, g.pub_token);
+	    auto next = displaced_now(w);
+	    if (m_retarget(w.head, hd(g), g.step_cs, next) < 0) {
+	      /* no longer its publisher (taken over, its incarnation
+	       * presumed dead):  the expirer owns the publish and the tag */
+	      g.release_failed = 1;
+	      g.step = NONE;
+	      return std::nullopt;
+	    }
+	    if (displace(w, next, g.pub_token) < 0) {
+	      next.clear();
+	    }
+	    g.pub_displaced = next;
+	    g.pub_expect = next.empty() ? std::nullopt : olh_expect(w);
+	    ++g.pub_retargets;
+	    g.step = V_PUB_ATTRS;
+	    return std::nullopt;
+	  }});
+      break;
+    case V_PUB_UNDISPLACE:
+      /* step 6:  the tag off the version it displaced, once linked and
+       * before fsio_publish removes the fields naming it */
+      acts.push_back({fmt::format("gw{} undisplace {}", glabel(g),
+				  g.pub_displaced.empty() ? "(none)" :
+				  g.pub_displaced),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    undisplace(w, g.pub_displaced, g.pub_token);
+	    g.pub_displaced.clear();
+	    g.pub_expect.reset();
+	    g.pub_attrs.reset();
+	    g.pub_retargets = 0;
+	    g.step = V_PUB_PUBLISH;
 	    return std::nullopt;
 	  }});
       break;
@@ -4516,6 +5194,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    cls_rgw_fsio_effects fx;
 	    fsio::publish_intent intent{g.pub_instance, g.pub_token,
 					w.next_epoch};
+	    /* stage 3 (§4.2 step 2, F2):  the version it displaces, recorded
+	     * before step 3a tags it */
+	    g.pub_displaced = cfg.vattrs ? displaced_now(w) : std::string{};
+	    intent.displaced = g.pub_displaced;
 	    auto save = w.head;
 	    if (counted_leave(w.head, g, g.step_cs, true, w.dead_for(g), out, fx,
 			    &intent) < 0) {
@@ -4682,6 +5364,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
      * as after a failed instance write (W10) */
     if (!g.released &&
 	(g.step == V_PUB_READ || g.step == V_PUB_WRITE ||
+	 (g.step == V_PUB_ATTRS && !g.pub_retargets) ||
 	 (FSIO_SKIP_CHECK(W10_RELEASE_ONLY_WITH_LIVE_CLAIM) &&
 	  (g.step == V_PUB_LINK || g.step == V_PUB_PUBLISH)))) {
       acts.push_back({fmt::format("gw{} release-abort {}", glabel(g),
@@ -4690,6 +5373,11 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto& g = w.gws[gi];
 	    auto vi = w.versions.find(g.pub_instance);
 	    g.released = 1;
+	    /* stage 3:  its tag off the version it displaced (§4.2) */
+	    undisplace(w, g.pub_displaced, g.pub_token);
+	    g.pub_displaced.clear();
+	    g.pub_expect.reset();
+	    g.pub_attrs.reset();
 	    if (vi != w.versions.end() && vi->second.claim == g.pub_token) {
 	      if (FSIO_SKIP_CHECK(W10_RELEASE_ABORTS_CLAIM_FIRST)) {
 		w.versions.erase(vi);        // as first written:  unplace first
@@ -5739,6 +6427,13 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  if (cfg.vattrs) {
 	    v.ih.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
 	  }
+	  if (oracle_on(w)) {
+	    /* the oracle's S3 PUT, its attributes RGW's write */
+	    oa::apply(w.oattrs, oa::S3Put{"s3", s3_request_v(w), tick(w),
+					  v.epoch});
+	    v.ih.attrs = fsio_attr::to_core(w.oattrs.head);
+	    w.oversion[inst] = "v" + std::to_string(w.oattrs.next_version - 1);
+	  }
 	  w.versions[inst] = v;
 	  w.olh_cur = inst;
 	  w.olh_epoch = v.epoch;
@@ -5780,12 +6475,19 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	}
 	w.olh_cur.clear();                   // a delete marker
 	w.olh_epoch = w.next_epoch++;
+	w.marker_epoch = w.olh_epoch;
+	if (w.suspended) {
+	  w.ooff = true;
+	} else if (oracle_on(w)) {
+	  oa::apply(w.oattrs, oa::S3Delete{tick(w), w.olh_epoch});
+	}
 	return std::nullopt;
       }});
   acts.push_back({w0.suspended ? "s3 enable-versioning" : "s3 suspend-versioning",
       [](World& w) -> std::optional<std::string> {
 	--w.s3_budget;
 	w.suspended = !w.suspended;
+	w.ooff = true;			// the oracle does not model suspension
 	return std::nullopt;
       }});
   for (const auto& [i, v] : w0.versions) {
@@ -5801,6 +6503,11 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }
 	  auto& v = w.versions.at(inst);
+	  /* §2.5:  its attributes stay on the sibling for the sessions it is
+	   * the parent of */
+	  if (cfg.vattrs) {
+	    w.sibs[v.lineage] = v.ih.attrs;
+	  }
 	  fsio::remove_out out;
 	  cls_rgw_fsio_effects fx;
 	  fid_t r{w.next_r++, 0};
@@ -5816,6 +6523,12 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  if (w.olh_cur == inst) {
 	    relink(w);
 	  }
+	  if (oracle_on(w)) {
+	    if (auto o = w.oversion.find(inst); o != w.oversion.end()) {
+	      oa::apply(w.oattrs, oa::RemoveVersion{o->second});
+	      w.oversion.erase(o);
+	    }
+	  }
 	  return std::nullopt;
 	}});
     if (inst == "null") {
@@ -5827,10 +6540,18 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	[inst](World& w) -> std::optional<std::string> {
 	  --w.s3_budget;
 	  auto& v = w.versions.at(inst);
+	  /* RGW's write of the new content keeps the attributes, FSIO's
+	   * records split out of them (§2.6, fsio_split_attrs());  the CLS
+	   * keeps a displacement tag, as it keeps the open count (stage 3) */
+	  const auto attrs = v.ih.attrs;
+	  const auto displaced_by = v.ih.displaced_by;
 	  fsio::remove_out out;
 	  cls_rgw_fsio_effects fx;
 	  fid_t r{w.next_r++, 0};
 	  m_rewrite_version(inst, v.ih, r, out, fx);
+	  v.ih.attrs = attrs;
+	  v.ih.displaced_by = FSIO_SKIP_CHECK(V_REWRITE_KEEPS_DISPLACED) ?
+	    std::nullopt : displaced_by;
 	  if (out.keep_tail) {
 	    w.storage.insert(fmt::format("B{}", r.counter));   // the sibling
 	  } else {
@@ -5846,6 +6567,53 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  return std::nullopt;
 	}});
   }
+  /* item 7 (stage 3):  S3's tagging write on a version, routed:  BUSY
+   * while a live publish displaces it (the op's conflict, nothing
+   * written), a dead publish's tag removed;  the version's tags set and a
+   * new ID tag (fsio_s3_setattrs, modelled at the protocol) */
+  if (cfg.vattrs) {
+    for (const auto& [i, v] : w0.versions) {
+      if (!v.ih.exists || v.ih.id_tag.empty() || v.unlinked ||
+	  is_null_inst(i)) {
+	continue;
+      }
+      auto inst = i;
+      acts.push_back({fmt::format("s3 tag-version {}", inst),
+	  [inst](World& w) -> std::optional<std::string> {
+	    --w.s3_budget;
+	    auto& v = w.versions.at(inst);
+	    if (v.ih.displaced_by) {
+	      if (live_tag(w, *v.ih.displaced_by) ||
+		  FSIO_SKIP_CHECK(V_STALE_TAG_CLEARED)) {
+		return std::nullopt;	// BUSY:  503, nothing written
+	      }
+	      v.ih.displaced_by.reset();
+	    }
+	    for (const auto& p : w.gws) {
+	      auto pv = w.versions.find(p.pub_instance);
+	      const bool live = pv != w.versions.end() &&
+		(pv->second.claim == p.pub_token ||
+		 (!pv->second.ih.id_tag.empty() && !pv->second.claim));
+	      if (live && p.pub_displaced == inst &&
+		  (p.step == V_PUB_WRITE || p.step == V_PUB_LINK)) {
+		return fmt::format("an S3 tagging write landed on {}, which "
+				   "gw{}'s publish displaces, after its step 3a "
+				   "read", inst, glabel(p));
+	      }
+	    }
+	    const auto t = fmt::format("s{}", w.next_tag++);
+	    v.ih.attrs.tags.clear();
+	    v.ih.attrs.tags.append(t);
+	    v.ih.id_tag = fmt::format("i{}", w.next_tag++);
+	    if (oracle_on(w)) {
+	      if (auto o = w.oversion.find(inst); o != w.oversion.end()) {
+		oa::apply(w.oattrs, oa::S3Tagging{t, o->second});
+	      }
+	    }
+	    return std::nullopt;
+	  }});
+    }
+  }
   acts.push_back({"s3 stop",
       [](World& w) -> std::optional<std::string> {
 	w.s3_budget = 0;
@@ -5857,6 +6625,7 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 void adopt_to(World& w, const fid_t& to)
 {
   const auto* t = w.head.hdr->find(to);
+  attr_finalize(w, w.ex_from, to);	// `to` continues `from`'s session
   w.ex_to = to;
   w.ex_inst = t->publishing->instance;
   w.ex_token = t->publishing->token;
@@ -5917,6 +6686,15 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 				  sname(w0.ex_from)),
 	  [](World& w) -> std::optional<std::string> {
 	    fid_t to;
+	    /* stage 3:  the dead publisher's tag, which its publishing
+	     * fields name until the finalize replaces them, cleared so routed
+	     * S3 writers, which do not find it dead, need not wait on it
+	     * (a change from NFS would remove it, DECISIONS 2026-12-06) */
+	    if (const auto* e = w.head.hdr ? w.head.hdr->find(w.ex_from) : nullptr;
+		cfg.vattrs && e && e->publishing) {
+	      undisplace(w, e->publishing->displaced.value_or(""),
+			 e->publishing->token);
+	    }
 	    fsio::publish_intent intent{w.ex_inst, w.ex_token, w.next_epoch};
 	    if (m_fenced_finalize(w.head, xh(w.ex_inc), w.ex_from, w.dead(), to,
 				      &intent, w.ex_aborted) < 0) {
@@ -5987,6 +6765,15 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    v.tail = ts;
 	    v.epoch = t && t->publishing ? t->publishing->olh_epoch : 0;
 	    v.lineage = fmt::format("l{}", w.next_tag++);
+	    if (cfg.vattrs) {
+	      /* §3.7:  the finalize publishes with step 3a's computation,
+	       * untagged:  the dead publisher's tag the expirer's to clear */
+	      w.ex_now = tick(w);
+	      const auto d = displaced_now(w);
+	      v.ih.attrs = publish_attrs(w, w.ex_to, d, olh_expect(w), w.ex_now);
+	      attr_publish_attrs_v(w, w.ex_to, d, olh_expect(w), w.ex_now);
+	    }
+	    v.unlinked = true;
 	    vi->second = v;
 	    if (FSIO_SKIP_CHECK(Z6_INSTANCE_WRITE_DROPS_CLAIM)) {
 	      vi->second.claim = w.ex_token;     // written back (§3, Z6)
@@ -6004,12 +6791,37 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    /* set_olh() of a version removed since its write fails;  the
 	     * publish goes on */
 	    auto vi = w.versions.find(w.ex_inst);
+	    const uint64_t epoch = vi != w.versions.end() ? vi->second.epoch : 0;
+	    /* stage 3:  going current, its attributes against the version
+	     * current at its link, as a retarget computes them (DECISIONS
+	     * 2026-12-06) */
+	    if (cfg.vattrs && vi != w.versions.end() &&
+		!vi->second.ih.id_tag.empty() && epoch > w.olh_epoch &&
+		w.oattrs.sessions.count(osid(w, w.ex_to)) &&
+		!FSIO_SKIP_CHECK(V_EXPIRER_COMPLETES_RETARGET)) {
+	      const auto d = displaced_now(w);
+	      vi->second.ih.attrs = publish_attrs(w, w.ex_to, d, olh_expect(w),
+						  w.ex_now);
+	      attr_publish_attrs_v(w, w.ex_to, d, olh_expect(w), w.ex_now);
+	    }
+	    if (vi != w.versions.end()) {
+	      vi->second.unlinked = false;
+	    }
+	    bool current = false;
 	    if (vi != w.versions.end() && !vi->second.ih.id_tag.empty() &&
 		vi->second.epoch > w.olh_epoch && begin_olh(w)) {
 	      w.olh_cur = w.ex_inst;
 	      w.olh_epoch = vi->second.epoch;
+	      current = true;
 	    }
 	    w.ex = VF_PUBLISH;
+	    /* a resumed finalize links again what it linked before its
+	     * crash:  published once */
+	    if (cfg.vattrs && vi != w.versions.end() &&
+		w.oattrs.sessions.count(osid(w, w.ex_to))) {
+	      return attr_publish_v(w, w.ex_to, w.ex_inst, epoch, w.ex_now,
+				    "the expirer's finalize", current);
+	    }
 	    return std::nullopt;
 	  }});
       break;
@@ -6171,6 +6983,26 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
   if (!w0.head.hdr) {
     return;
   }
+  /* stage 3 (§4.2 step 6):  a dead publisher's displacement tag, on the
+   * version its publishing fields record as `displaced`, cleared */
+  for (const auto& e : w0.head.hdr->chunk_sets) {
+    if (e.state != state::PUBLISHING || !e.publishing ||
+	e.publishing->displaced.value_or("").empty() ||
+	!dead.count(e.publishing->publisher.incarnation)) {
+      continue;
+    }
+    const auto inst = e.publishing->displaced.value_or("");
+    const auto token = e.publishing->token;
+    auto vi = w0.versions.find(inst);
+    if (vi == w0.versions.end() || vi->second.ih.displaced_by != token) {
+      continue;
+    }
+    acts.push_back({fmt::format("expirer undisplace {}", inst),
+	[inst, token](World& w) -> std::optional<std::string> {
+	  undisplace(w, inst, token);
+	  return std::nullopt;
+	}});
+  }
   /* a recorded finalize whose finalizer died:  resumed by takeover */
   for (const auto& ff : w0.head.hdr->fenced_finalizes) {
     auto from = ff.from;
@@ -6186,9 +7018,11 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
       auto vi = w0.versions.find(inst);
       if (vi != w0.versions.end() && decided_by_claim(vi->second)) {
 	if (*vi->second.claim == token) {
+	  const auto displaced = t->publishing->displaced.value_or("");
 	  acts.push_back({fmt::format("expirer abort {}", inst),
-	      [inst](World& w) -> std::optional<std::string> {
+	      [inst, displaced, token](World& w) -> std::optional<std::string> {
 		w.versions.at(inst).claim = "aborted";
+		undisplace(w, displaced, token);	// the dead publisher's tag
 		return std::nullopt;
 	      }});
 	} else {
@@ -6286,9 +7120,46 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     auto complete = [from, dead](World& w, bool link)
       -> std::optional<std::string> {
       const auto* e = w.head.hdr->find(from);
+      const auto inst = e->publishing->instance;
+      const auto epoch = e->publishing->olh_epoch;
+      /* stage 3 (§4.2, DECISIONS 2026-12-06):  the dead publisher's
+       * version linked with step 3a's computation against the version
+       * current now, its instance rewritten first, as its own retarget
+       * would have:  it may have died between recording a retarget and
+       * rewriting */
+      auto gp = std::find_if(w.gws.begin(), w.gws.end(), [&](const Gw& x) {
+	return x.pub_instance == inst;
+      });
+      const oa::Time pnow = gp != w.gws.end() ? gp->pub_now : tick(w);
+      const bool computed = cfg.vattrs && link &&
+	w.oattrs.sessions.count(osid(w, from)) &&
+	!FSIO_SKIP_CHECK(V_EXPIRER_COMPLETES_RETARGET);
+      if (computed) {
+	if (auto vi = w.versions.find(inst); vi != w.versions.end() &&
+	    !vi->second.ih.id_tag.empty() && epoch > w.olh_epoch) {
+	  const auto d = displaced_now(w);
+	  vi->second.ih.attrs = publish_attrs(w, from, d, olh_expect(w), pnow);
+	  attr_publish_attrs_v(w, from, d, olh_expect(w), pnow);
+	}
+      }
+      if (auto vi = w.versions.find(inst); link && vi != w.versions.end()) {
+	vi->second.unlinked = false;
+      }
+      bool current = false;
       if (link && e->publishing->olh_epoch > w.olh_epoch && begin_olh(w)) {
 	w.olh_cur = e->publishing->instance;
 	w.olh_epoch = e->publishing->olh_epoch;
+	current = true;
+      }
+      /* the dead publisher's version, as it wrote it (§4.2);  its tag off
+       * the version it displaced, read from its publishing fields */
+      undisplace(w, e->publishing->displaced.value_or(""),
+		 e->publishing->token);
+      std::optional<std::string> v;
+      if (cfg.vattrs && w.oattrs.sessions.count(osid(w, from))) {
+	// not already published by it
+	v = attr_publish_v(w, from, inst, epoch, pnow,
+			   "the expirer's completion", current);
       }
       fsio::replace_in in;
       in.mode = fsio::replace_mode::PUBLISH;
@@ -6305,7 +7176,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	w.head = save;
       }
       apply_remove_head(w, fx);
-      return std::nullopt;
+      return v;
     };
     /* the ID tag first (Z6):  written, whatever its claim */
     if (vi != w0.versions.end() && !vi->second.ih.id_tag.empty() &&
@@ -6319,9 +7190,11 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
       acts.push_back({fmt::format("expirer complete-removed {}", sname(from)),
 	  [complete](World& w) { return complete(w, false); }});
     } else if (decided_by_claim(vi->second) && *vi->second.claim == token) {
+      const auto displaced = e.publishing->displaced.value_or("");
       acts.push_back({fmt::format("expirer abort {}", inst),
-	  [inst](World& w) -> std::optional<std::string> {
+	  [inst, displaced, token](World& w) -> std::optional<std::string> {
 	    w.versions.at(inst).claim = "aborted";
+	    undisplace(w, displaced, token);	// the dead publisher's tag
 	    return std::nullopt;
 	  }});
     } else if (decided_by_claim(vi->second)) {
@@ -6930,6 +7803,9 @@ std::optional<std::string> check_state(const World& w)
 
 std::optional<std::string> check_end(const World& w)
 {
+  /* stage 3:  a tag a publish left (a zombie's, placed after its
+   * finalize) is harmless:  a change finding it dead removes it (DECISIONS
+   * 2026-12-06), so no end check holds them to their publish */
   for (const auto& h : w.hints) {
     return fmt::format("hint left at the end:  {} on {} of {}",
 		       h.kind == HintKind::PRESENCE ? "presence" : "publish",
@@ -7497,16 +8373,30 @@ World initial(const std::string& roles, int s3_ops)
     w.head.olh = true;
     w.head.id_tag = "t0";
     w.head.manifest = tok_bl("C0");
+    if (cfg.vattrs) {
+      w.head.lineage_tag = "l0";	// an S3 object's:  its tail tag
+    }
     Version v;
     v.ih.exists = true;
     v.ih.id_tag = "t0";
     v.ih.manifest = tok_bl("C0");
     v.tail = "C0";
     v.lineage = w.head.lineage_tag.value_or("");
+    if (cfg.vattrs) {
+      /* the oracle:  C0 an S3 PUT's, then versioning enabled over it */
+      oa::apply(w.oattrs, oa::S3Put{"s3", s3_request_v(w), 0});
+      oa::apply(w.oattrs, oa::Versioning{});
+      v.ih.attrs = fsio_attr::to_core(w.oattrs.head);
+      w.head.attrs = v.ih.attrs;
+      w.oversion["null"] = "null";
+    }
     w.versions["null"] = v;
     w.olh_cur = "null";
   } else if (cfg.versioned && cfg.vstart_none) {
     w.storage.erase("C0");                 // no name yet:  no head, no OLH
+    if (cfg.vattrs) {
+      oa::apply(w.oattrs, oa::Versioning{});
+    }
   } else if (cfg.versioned) {
     w.head.exists = true;                  // the OLH:  no content of its own
     w.head.olh = true;
@@ -7521,6 +8411,17 @@ World initial(const std::string& roles, int s3_ops)
     v.lineage = "l0";
     if (cfg.vattrs) {
       v.ih.attrs.identity = cls_rgw_fsio_identity{0, 0, 0100644};
+      /* the oracle:  versioning enabled, C0 an S3 PUT's at epoch 0 */
+      oa::apply(w.oattrs, oa::Versioning{});
+      oa::apply(w.oattrs, oa::S3Put{"s3", s3_request_v(w), 0, 0});
+      v.ih.attrs = fsio_attr::to_core(w.oattrs.head);
+      w.oversion["I1"] = w.oattrs.versions.back().id;
+      if (cfg.vstart_marker) {
+	oa::apply(w.oattrs, oa::S3Delete{0, 1});
+	w.marker_epoch = 1;
+	w.olh_epoch = 1;
+	w.next_epoch = 2;
+      }
     }
     w.versions["I1"] = v;
     w.olh_cur = cfg.vstart_marker ? "" : "I1";   // "":  a delete marker
@@ -7687,6 +8588,15 @@ TEST(FSIOModel, Explore)
       {"V_ORDER_KEY_ON_ONE_INSTANCE", cls_rgw_fsio_check::V_ORDER_KEY_ON_ONE_INSTANCE},
       {"V_SETID_CLEAR_BY_KEYS", cls_rgw_fsio_check::V_SETID_CLEAR_BY_KEYS},
       {"V_NO_TARGET_TO_SESSIONS", cls_rgw_fsio_check::V_NO_TARGET_TO_SESSIONS},
+      {"V_BUSY_WHILE_DISPLACING", cls_rgw_fsio_check::V_BUSY_WHILE_DISPLACING},
+      {"V_LINK_EXPECTS_CURRENT", cls_rgw_fsio_check::V_LINK_EXPECTS_CURRENT},
+      {"V_DISPLACED_IS_EXPECTED", cls_rgw_fsio_check::V_DISPLACED_IS_EXPECTED},
+      {"V_REWRITE_KEEPS_DISPLACED",
+       cls_rgw_fsio_check::V_REWRITE_KEEPS_DISPLACED},
+      {"V_EXPIRER_COMPLETES_RETARGET",
+       cls_rgw_fsio_check::V_EXPIRER_COMPLETES_RETARGET},
+      {"V_JOIN_KEYS_UNCONSTRUCTED", cls_rgw_fsio_check::V_JOIN_KEYS_UNCONSTRUCTED},
+      {"V_STALE_TAG_CLEARED", cls_rgw_fsio_check::V_STALE_TAG_CLEARED},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},

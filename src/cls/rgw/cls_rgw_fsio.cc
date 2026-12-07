@@ -135,8 +135,9 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
       }
     } else if (h.bound(e.id).writers) {
       /* a retired entry's content is its lineage_tag's;  the published
-       * one's the head's */
-      const auto& tag = e.state == cls_rgw_fsio_cs_state::RETIRED ?
+       * one's the head's, or versioned the version's its join recorded */
+      const auto& tag = (e.state == cls_rgw_fsio_cs_state::RETIRED ||
+			 (e.instance && e.lineage_tag)) ?
 	e.lineage_tag : h.lineage_tag;
       if (tag) {
 	s.bound.insert(*tag);
@@ -1071,6 +1072,12 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     /* §4.1 step 1:  bound as a reader is;  its first data write
      * constructs (fsio_construct) */
     bind = bind_published(hdr, versioned);
+    /* stage 3:  versioned, the entry names the version's lineage, the
+     * key of its writers' records before their first write */
+    if (auto* e = hdr.find(bind); versioned && e && !e->lineage_tag &&
+	in.lineage_tag && !FSIO_SKIP_CHECK(V_JOIN_KEYS_UNCONSTRUCTED)) {
+      e->lineage_tag = in.lineage_tag;
+    }
   }
   auto& c = h.counts(in.caller, bind);
   if (in.writer) {
@@ -1836,6 +1843,7 @@ int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
   }
   join_in jin{in.caller, 0, true, 0, 0, in.expired, in.instance,
 	      before.writer_identity};
+  jin.lineage_tag = in.lineage_tag;
   if (int r = join_once(h, jin, out, fx); r < 0) {
     return r;
   }
@@ -2452,7 +2460,17 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   return 0;
 }
 
-int setattrs_check(const cls_rgw_fsio_head& h)
+/* stage 3 (DECISIONS 2026-12-06):  a displacement tag the caller found
+ * dead:  its token no live publish's */
+bool stale(const std::optional<std::string>& tag,
+	   const std::optional<std::string>& stale_tag)
+{
+  return tag && stale_tag && *tag == *stale_tag &&
+    !FSIO_SKIP_CHECK(V_STALE_TAG_CLEARED);
+}
+
+int setattrs_check(const cls_rgw_fsio_head& h,
+		   const std::optional<std::string>& stale_tag)
 {
   /* step 1:  a rename holds the name (§6.3) */
   if (h.hdr && h.hdr->rename_hold) {
@@ -2469,7 +2487,8 @@ int setattrs_check(const cls_rgw_fsio_head& h)
   }
   /* step 1, stage 3:  a versioned publish displacing the null version,
    * this head, from its step 3a to its link (§4.2) */
-  if (h.displaced_by && !FSIO_SKIP_CHECK(V_NULL_DISPLACED_BUSY)) {
+  if (h.displaced_by && !FSIO_SKIP_CHECK(V_NULL_DISPLACED_BUSY) &&
+      !stale(h.displaced_by, stale_tag)) {
     return -CLS_RGW_ERR_FSIO_BUSY;
   }
   return 0;
@@ -2480,8 +2499,11 @@ int s3_setattrs(cls_rgw_fsio_head& h,
 		const s3_setattrs_in& in, s3_setattrs_out& out)
 {
   namespace uf = rgw::unix_fields;
-  if (int r = setattrs_check(h); r < 0) {
+  if (int r = setattrs_check(h, in.stale_tag); r < 0) {
     return r;
+  }
+  if (stale(h.displaced_by, in.stale_tag)) {
+    h.displaced_by.reset();		// a dead publish's:  removed
   }
   /* step 5, a routed writer (A.1):  a tracking-only head is an object S3
    * deleted, or one not yet published;  nothing is written */
@@ -2595,8 +2617,11 @@ int apply_change(attr_state& v, const setattrs_in& in)
 
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 {
-  if (int r = setattrs_check(h); r < 0) {
+  if (int r = setattrs_check(h, in.stale_tag); r < 0) {
     return r;
+  }
+  if (stale(h.displaced_by, in.stale_tag)) {
+    h.displaced_by.reset();		// a dead publish's:  removed
   }
   /* step 2:  the guard;  the handle saw a tracking-only head exactly when
    * its tag is none, so no index op was prepared for one */
@@ -2653,7 +2678,10 @@ int setattrs_instance(cls_rgw_fsio_instance_head& ih, const setattrs_in& in)
   /* step 1:  a versioned publish is displacing this version, from its
    * step 3a to its link (§4.2) */
   if (ih.displaced_by) {
-    return -CLS_RGW_ERR_FSIO_BUSY;
+    if (!stale(ih.displaced_by, in.stale_tag)) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
+    ih.displaced_by.reset();		// a dead publish's:  removed
   }
   /* step 2:  the guard, the instance's ID tag as the handle read it */
   if (in.expected_id_tag != ih.id_tag) {
@@ -2696,7 +2724,7 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
   if (h.hdr && !FSIO_SKIP_CHECK(V_BUSY_WHILE_DISPLACING)) {
     for (const auto& e : h.hdr->chunk_sets) {
       if (e.state == state::PUBLISHING && e.publishing &&
-	  !e.publishing->displaced.empty()) {
+	  e.publishing->displaced) {
 	return -CLS_RGW_ERR_FSIO_BUSY;
       }
     }
@@ -2742,14 +2770,23 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
   }
   const auto v = attr_view(h);
   std::set<std::string> took;
+  /* the sessions' parents, and the versions writers not yet constructed
+   * joined (stage 3:  their records are needed too) */
+  std::set<std::string> keys;
   for (const auto& [cs, sa] : v.sessions) {
     /* a session with no parent lineage tag has no record to keep */
-    if (!sa.parent_lineage_tag) {
-      continue;
+    if (sa.parent_lineage_tag) {
+      keys.insert(*sa.parent_lineage_tag);
     }
-    const auto& key = *sa.parent_lineage_tag;
-    if (!fsio_content_replaced(in.current_lineage_tag, h.replaced,
-			       sa.parent_lineage_tag) || took.count(key)) {
+  }
+  if (!FSIO_SKIP_CHECK(V_JOIN_KEYS_UNCONSTRUCTED)) {
+    keys.insert(v.bound.begin(), v.bound.end());
+  }
+  for (const auto& k : keys) {
+    const std::optional<std::string> parent{k};
+    const auto& key = k;
+    if (!fsio_content_replaced(in.current_lineage_tag, h.replaced, parent) ||
+	took.count(key)) {
       continue;
     }
     auto& ra = h.replaced[key];

@@ -4081,11 +4081,11 @@ TEST(cls_rgw_fsio_versioned, retarget_records_the_displaced_version)
 {
   cls_rgw_fsio_id cs;
   auto h = publishing_over_i1(&cs);
-  ASSERT_EQ("I1", h.hdr->find(cs)->publishing->displaced);
+  ASSERT_EQ(std::optional<std::string>("I1"), h.hdr->find(cs)->publishing->displaced);
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::retarget(h, GW2, cs, "I3"));
-  EXPECT_EQ("I1", h.hdr->find(cs)->publishing->displaced);
+  EXPECT_EQ(std::optional<std::string>("I1"), h.hdr->find(cs)->publishing->displaced);
   ASSERT_EQ(0, fsio::retarget(h, GW1, cs, "I3"));
-  EXPECT_EQ("I3", h.hdr->find(cs)->publishing->displaced);
+  EXPECT_EQ(std::optional<std::string>("I3"), h.hdr->find(cs)->publishing->displaced);
   EXPECT_EQ(-EINVAL, fsio::retarget(h, GW1, cls_rgw_fsio_id{999, 9}, "I4"));
 }
 
@@ -4104,6 +4104,12 @@ void v_busy_while_displacing()
   h.olh_removed = true;
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
 	    fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(11), ""), out));
+  /* a publish displacing no version (a lost epoch's link, none current):
+   * its window open all the same (DECISIONS 2026-12-06) */
+  h.hdr->find(cs)->publishing->displaced = "";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(12), ""), out));
+  EXPECT_TRUE(h.replaced.empty()) << "a no-target change kept in the window";
 }
 
 TEST(cls_rgw_fsio_versioned, setattrs_olh_busy_while_displacing)
@@ -4145,6 +4151,29 @@ TEST(cls_rgw_fsio, no_target_changes_keeps_only_no_target_entries)
   EXPECT_FALSE(nt.clear_setid);
   EXPECT_EQ(std::optional<uint32_t>(0104755),
 	    fsio::effective_changes(ra).mode);
+}
+
+/* §3.5:  a replaced session with no parent object (a versioned creation,
+ * no version current) publishes its record's changes on nothing:  a
+ * no-target chmod is not dropped for want of parent attributes */
+TEST(cls_rgw_fsio_versioned, replaced_without_a_parent_keeps_its_changes)
+{
+  auto h = olh_with_session();
+  h.olh_instance.clear();
+  h.olh_removed = true;
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100640), secs(20), ""),
+				  out));
+  auto v = fsio::attr_view(h);
+  ASSERT_FALSE(v.replaced.at("l0").parent_attrs);
+  v.object = false;			// no version current
+  v.lineage_tag.reset();
+  ASSERT_EQ(1u, v.sessions.size());
+  const auto cs = v.sessions.begin()->first;
+  const auto live = fsio::attrs_live(v, cs);
+  EXPECT_TRUE(live.replaced);
+  ASSERT_TRUE(live.attrs.identity.has(cls_rgw_fsio_identity::MODE));
+  EXPECT_EQ(0640u, live.attrs.identity.mode & 07777);
 }
 
 /* fsio_s3_setattrs (§3.9, DECISIONS 2026-12-05):  an S3 or Swift in-place
@@ -4210,6 +4239,55 @@ bool same(const cls_rgw_fsio_instance_head& a,
 }
 
 } // anonymous namespace
+
+/* stage 3 (DECISIONS 2026-12-06):  a displacement tag the gateway found
+ * dead is removed by the change, which applies;  one it did not name, or
+ * names wrongly, holds the change off (BUSY), nothing changed */
+void v_stale_tag_cleared()
+{
+  auto ih = instance();
+  ih.displaced_by = "k5";
+  const auto before = ih;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::setattrs_instance(ih, ichmod_in(ih, 0600)));
+  auto wrong = ichmod_in(ih, 0600);
+  wrong.stale_tag = "k6";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::setattrs_instance(ih, wrong));
+  EXPECT_TRUE(same(before, ih));
+  auto in = ichmod_in(ih, 0600);
+  in.stale_tag = "k5";
+  ASSERT_EQ(0, fsio::setattrs_instance(ih, in));
+  EXPECT_FALSE(ih.displaced_by) << "the dead tag kept";
+  EXPECT_EQ(0100600u, ih.attrs.identity.mode);
+  /* the null version, on the head */
+  auto h = head("C0");
+  h.olh = true;
+  h.olh_instance = "null";
+  h.displaced_by = "k5";
+  auto hin = chmod_in(h, 0600);
+  hin.stale_tag = "k5";
+  ASSERT_EQ(0, fsio::setattrs(h, hin));
+  EXPECT_FALSE(h.displaced_by);
+}
+
+TEST(cls_rgw_fsio_versioned, stale_tag_cleared_by_a_change)
+{
+  v_stale_tag_cleared();
+}
+
+TEST(cls_rgw_fsio, v_stale_tag_cleared_is_detected)
+{
+  fsio::skipped_check = cls_rgw_fsio_check::V_STALE_TAG_CLEARED;
+  ::testing::TestPartResultArray results;
+  {
+    ::testing::ScopedFakeTestPartResultReporter intercept(
+      ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+      &results);
+    v_stale_tag_cleared();
+  }
+  fsio::skipped_check = cls_rgw_fsio_check::NONE;
+  EXPECT_GT(results.size(), 0) << "V_STALE_TAG_CLEARED not detected";
+}
 
 /* §3.9 (stage 3), the instance form:  the version's fields as the head
  * form sets a head's -- the first-setattr wtime, ctime, the stored type

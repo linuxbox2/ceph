@@ -201,8 +201,13 @@ attrs_published attrs_live(const attr_state& s, const cls_rgw_fsio_id& cs)
   auto& a = out.attrs;
   if (!out.replaced) {
     a = s.head;
-  } else if (ra != s.replaced.end() && ra->second.parent_attrs) {
-    a = *ra->second.parent_attrs;
+  } else if (ra != s.replaced.end()) {
+    /* §3.5:  the parent's attributes with every change applied;  with no
+     * parent object (a versioned creation, none current), the changes
+     * alone, its no-target ones among them */
+    if (ra->second.parent_attrs) {
+      a = *ra->second.parent_attrs;
+    }
     apply(a, effective_changes(ra->second), true);
   }
   a.tags = fsio_publish_tags(s.lineage_tag, s.head.tags, s.replaced, key);

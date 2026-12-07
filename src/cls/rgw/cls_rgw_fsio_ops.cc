@@ -570,6 +570,7 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     jin.absent = op.absent;
     jin.creation = op.creation;
     jin.now = op.now;
+    jin.lineage_tag = op.lineage_tag;
     jin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::join_out jout;
     int r = fsio::join(h, jin, jout, fx);
@@ -658,6 +659,7 @@ int setattrs_on_instance(cls_method_context_t hctx,
   sin.xattr_flags = op.xattr_flags;
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
+  sin.stale_tag = op.stale_tag;
   if (l.attrs.unix1) {
     if (l.attrs.unix1->fh_type != 1) {	// RGW_FS_TYPE_FILE
       return -EINVAL;
@@ -674,6 +676,10 @@ int setattrs_on_instance(cls_method_context_t hctx,
     return -CLS_RGW_ERR_FSIO_MTIME;
   }
   if ((r = store_instance(hctx, l, was, ih)) < 0) {
+    return r;
+  }
+  if (was.displaced_by && !ih.displaced_by &&
+      (r = cls_cxx_rmxattr(hctx, DISPLACED_BY.data())) < 0) {
     return r;
   }
   encode(cls_rgw_fsio_setattrs_ret{op.mtime}, *out);
@@ -760,6 +766,7 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.xattr_flags = op.xattr_flags;
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
+  sin.stale_tag = op.stale_tag;
   if (l.attrs.unix1) {
     /* symlinks and directories keep the legacy path (§4.6) */
     if (l.attrs.unix1->fh_type != 1) {	// RGW_FS_TYPE_FILE
@@ -767,6 +774,7 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
     }
     sin.unix1_ctime = l.attrs.unix1->ctime.to_real_time();
   }
+  const bool tagged = h.displaced_by.has_value();
   if ((r = fsio::setattrs(h, sin)) < 0) {
     return r;
   }
@@ -777,6 +785,10 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
     return -CLS_RGW_ERR_FSIO_MTIME;
   }
   if ((r = store_head(hctx, l, h)) < 0) {
+    return r;
+  }
+  if (tagged && !h.displaced_by &&
+      (r = cls_cxx_rmxattr(hctx, DISPLACED_BY.data())) < 0) {
     return r;
   }
   encode(cls_rgw_fsio_setattrs_ret{op.mtime, fsio::view_token(h)}, *out);
@@ -818,6 +830,8 @@ int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.remove = std::move(op.remove);
   sin.prefix_replace = op.prefix_replace;
   sin.id_tag = op.id_tag;
+  sin.stale_tag = op.stale_tag;
+  const bool tagged = h.displaced_by.has_value();
   fsio::s3_setattrs_out sout;
   if ((r = fsio::s3_setattrs(h, l.all, sin, sout)) < 0) {
     return r;
@@ -845,6 +859,10 @@ int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
     if ((r = cls_cxx_rmxattr(hctx, n.c_str())) < 0) {
       return r;
     }
+  }
+  if (tagged && !h.displaced_by &&
+      (r = cls_cxx_rmxattr(hctx, DISPLACED_BY.data())) < 0) {
+    return r;
   }
   for (auto& [n, v] : sout.set) {
     if ((r = cls_cxx_setxattr(hctx, n.c_str(), &v)) < 0) {
@@ -1062,7 +1080,7 @@ int rgw_fsio_rejoin(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_rejoin_ret ret;
   int r = on_head(hctx, {}, [&](auto& h, auto& fx) {
     fsio::rejoin_in rin{op.caller, op.seq, op.cs, op.rcs, op.readers,
-			op.expired, op.instance};
+			op.expired, op.instance, op.lineage_tag};
     fsio::rejoin_out rout;
     int r = fsio::rejoin(h, rin, rout, fx);
     ret.bound = rout.bound;
@@ -1397,6 +1415,12 @@ int rewrite_instance(cls_method_context_t hctx,
   if (ih.ocnt) {
     encode(*ih.ocnt, kept[std::string(OCNT)]);
   }
+  /* stage 3 (§4.2 step 3a):  a publish's displacement tag outlives a
+   * rewrite of the version it displaces, as the open count does */
+  if (auto d = all.find(std::string(DISPLACED_BY)); d != all.end() &&
+      !FSIO_SKIP_CHECK(V_REWRITE_KEEPS_DISPLACED)) {
+    kept[std::string(DISPLACED_BY)] = d->second;
+  }
   if ((r = cls_cxx_remove(hctx)) < 0) {
     CLS_ERR("ERROR: %s: cls_cxx_remove returned %d", __func__, r);
     return r;
@@ -1500,6 +1524,15 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
   }
   if (!fx.remove_head) {
     kept.merge(records_of(h));
+  }
+  /* stage 3 (§4.2 step 3a):  a rewrite of a version a publish displaces
+   * (an instance head with no open count, or the null version's head)
+   * keeps the displacement tag */
+  if (in_core.mode == fsio::replace_mode::SUPERSEDE &&
+      !FSIO_SKIP_CHECK(V_REWRITE_KEEPS_DISPLACED)) {
+    if (auto d = l.all.find(std::string(DISPLACED_BY)); d != l.all.end()) {
+      kept[std::string(DISPLACED_BY)] = d->second;
+    }
   }
   if ((r = cls_cxx_remove(hctx)) < 0) {
     CLS_ERR("ERROR: %s: cls_cxx_remove returned %d", __func__, r);

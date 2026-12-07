@@ -476,6 +476,12 @@ private:
   /* the bucket index OLH entry's current version, if it has one */
   std::optional<rgw_bucket_olh_current> olh_current(
     const DoutPrefixProvider* dpp);
+  /* stage 3 (§4.2 step 3a):  the link's expectation read after the tag,
+   * which must name the version the attributes are read from:  naming
+   * another (a version linked or removed since the leave recorded it), the
+   * record and the tag move to that one (G2), as a retarget's do */
+  int settle_displaced(const DoutPrefixProvider* dpp,
+		       cls_rgw_fsio_intent& intent, Prepared* p, bool* tagged);
   /* stage 3 (§4.2 step 3a):  the published version's attributes by the
    * attribute core, over `p->attrs`;  its tags in `tags` */
   int versioned_publish_attrs(const DoutPrefixProvider* dpp,

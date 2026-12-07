@@ -124,6 +124,9 @@ void cls_rgw_fsio_publishing::dump(ceph::Formatter *f) const
   encode_json("token", token, f);
   encode_json("olh_epoch", olh_epoch, f);
   encode_json("identity", identity, f);
+  if (displaced) {
+    encode_json("displaced", *displaced, f);
+  }
 }
 
 std::list<cls_rgw_fsio_publishing> cls_rgw_fsio_publishing::generate_test_instances()
@@ -135,6 +138,7 @@ std::list<cls_rgw_fsio_publishing> cls_rgw_fsio_publishing::generate_test_instan
   i.token = "v3";
   i.olh_epoch = 4;
   i.identity = "v5";
+  i.displaced = "v6";
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -432,6 +436,7 @@ std::list<cls_rgw_fsio_join_op> cls_rgw_fsio_join_op::generate_test_instances()
   i.identity = "v9";
   i.create = 2;
   i.absent = true;
+  i.lineage_tag = "v10";
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

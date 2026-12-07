@@ -116,6 +116,12 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_NO_TARGET_TO_SESSIONS,             // fsio_setattrs on the OLH head, step 5a
   V_BUSY_WHILE_DISPLACING,             // fsio_setattrs on the OLH head, step 5a rule 2
   V_NULL_DISPLACED_BUSY,               // setattrs_check:  a displaced null version
+  V_LINK_EXPECTS_CURRENT,              // the model:  a versioned link's expectation
+  V_DISPLACED_IS_EXPECTED,             // the model:  step 3a's expectation names it
+  V_REWRITE_KEEPS_DISPLACED,           // fsio_replace_head:  a rewrite keeps the tag
+  V_EXPIRER_COMPLETES_RETARGET,        // the model:  the expirer's completion computes
+  V_JOIN_KEYS_UNCONSTRUCTED,           // join, setattrs_olh:  a writer before its first write
+  V_STALE_TAG_CLEARED,                 // setattrs:  a dead publish's tag removed, not BUSY
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -367,6 +373,10 @@ struct join_in {
    * the name (unversioned), a creation;  `now` the gateway's */
   std::optional<cls_rgw_fsio_change> creation;
   ceph::real_time now;
+  /* stage 3:  versioned, the joined instance's lineage tag, which a
+   * writer bound to its published entry before its first write is keyed
+   * by (attr_view()'s `bound`) */
+  std::optional<std::string> lineage_tag;
 };
 struct join_out {
   cls_rgw_fsio_id bound;
@@ -555,6 +565,7 @@ struct rejoin_in {
   uint32_t readers = 0;
   expired_t expired;
   std::string instance;
+  std::optional<std::string> lineage_tag;   // stage 3:  as join_in's
 };
 struct rejoin_out : join_out {
   std::optional<cls_rgw_fsio_id> drained;   // what the move emptied (§3.4)
@@ -621,6 +632,11 @@ struct setattrs_in {
    * must be present */
   static constexpr uint8_t XATTR_CREATE = 1, XATTR_REPLACE = 2;
   uint8_t xattr_flags = 0;
+  /* stage 3 (§4.2 step 3a, DECISIONS 2026-12-06):  a displacement tag
+   * the gateway found dead -- read after the tag, the OLH head's
+   * publishing fields name no publish with its token -- which the change
+   * removes instead of waiting on */
+  std::optional<std::string> stale_tag;
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 
@@ -656,7 +672,8 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
  * a head check first;  an OLH head is one only while the OLH names the
  * null version (§2.5a, the per-object rule), else the call belonged on
  * the instance head or the OLH head (EINVAL) */
-int setattrs_check(const cls_rgw_fsio_head& h);
+int setattrs_check(const cls_rgw_fsio_head& h,
+		   const std::optional<std::string>& stale_tag = std::nullopt);
 
 /* §3.9:  fsio_s3_setattrs, an S3 or Swift in-place attribute writer on a
  * file head in an FSIO bucket (A.1, A.2;  DECISIONS 2026-12-05).  It
@@ -673,6 +690,7 @@ struct s3_setattrs_in {
    * the S3 Files POSIX metadata exempt (A.8) */
   bool prefix_replace = false;
   std::string id_tag;               // the index prepare's
+  std::optional<std::string> stale_tag;   // stage 3:  as setattrs_in's
 };
 struct s3_setattrs_out {
   bool tracking_only = false;       // nothing written:  the caller's 404
