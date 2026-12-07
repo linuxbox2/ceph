@@ -106,7 +106,8 @@ edition = "2021"
 //! each suite's INIT and SHUTDOWN, in the steps whose tests are gtest
 //! binaries taking a filter:  cls, librgw-rados, harness;  for s3-rados
 //! it selects the s3-tests-rs tests whose names match (a regex, with
-//! rgw_admin) in place of the subset and the races.  A reproduction
+//! rgw_admin) in place of the subset and the races;  for live, the
+//! checker's runs whose names contain it (the runner's `--only`).  A reproduction
 //! of one test:  `fsio_validate.rs --filter RewriteVersionUnderAReader
 //! librgw-rados`.  The nsfs suites cannot take one (their main() rebuilds
 //! its argument string after gtest strips its own), nor can the model.
@@ -671,7 +672,9 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                                    .chain([runner,
                                           "--live-bin".into(), b.join("bin/ceph_test_rgw_fsio_live").display().to_string(),
                                           "--out".into(), run_dir.join("live").display().to_string(),
-                                          "--jobs".into(), "4".into(), "live".into()])
+                                          "--jobs".into(), "4".into()])
+                                   .chain(o.filter.iter().flat_map(|f| ["--only".into(), f.clone()]))
+                                   .chain(["live".into()])
                                    .collect(),
                                cwd: o.src.clone(), sudo: true }]
                 }
@@ -1254,8 +1257,8 @@ fn parse_args() -> Opts {
     let mut ordered: Vec<&'static str> = STEPS.iter().copied().filter(|s| steps.contains(s)).collect();
     ordered.dedup();
     if filter.is_some() {
-        if let Some(s) = ordered.iter().find(|s| !["cls", "librgw-rados", "harness", "s3-rados"].contains(s)) {
-            die(&format!("--filter applies to cls, librgw-rados, harness and s3-rados, not {s}"));
+        if let Some(s) = ordered.iter().find(|s| !["cls", "librgw-rados", "harness", "s3-rados", "live"].contains(s)) {
+            die(&format!("--filter applies to cls, librgw-rados, harness, s3-rados and live, not {s}"));
         }
     }
     let src = PathBuf::from(capture(Path::new("."), &["git", "rev-parse", "--show-toplevel"]));
