@@ -5087,3 +5087,129 @@ TEST(cls_rgw_fsio, overwrite_ends_at_the_publish)
   ASSERT_EQ(0, publish(h, GW1, s));
   EXPECT_FALSE(fsio::current_overwrite(h));
 }
+
+/* --- stage 4, increment 6:  a versioned overwrite's identity --- */
+
+namespace {
+
+/* a versioned writer joined to i1 and built its session from i1:  its
+ * read of i1's identity (owner 1000, mode `mode`) under identity_seq
+ * `seq`;  `rc` what the construct returned */
+cls_rgw_fsio_head versioned_session(uint32_t mode, uint64_t seq, int* rc,
+				    cls_rgw_fsio_id* cs = nullptr,
+				    std::optional<uint64_t> offset = 0)
+{
+  cls_rgw_fsio_head h;
+  h.exists = true;
+  h.olh = true;
+  h.olh_instance = "i1";
+  fsio::join_in jin{GW1, next_seq(), true, 1, 10, {}};
+  jin.instance = "i1";
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(0, fsio::join(h, jin, jo, fx));
+  fsio::construct_in ci{GW1, next_seq(), jo.bound, {}};
+  ci.parent_lineage_tag = "L1";
+  ci.parent_size = 10;
+  ci.start_identity = cls_rgw_fsio_identity{1000, 1000, mode};
+  ci.identity_seq = seq;
+  ci.offset = offset;
+  ci.start_mtime = secs(5);
+  fsio::construct_out co;
+  *rc = fsio::construct(h, ci, co, fx);
+  if (*rc == 0) {
+    EXPECT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}, 10));
+    if (cs) {
+      *cs = co.bound;
+    }
+  }
+  return h;
+}
+
+} // anonymous namespace
+
+/* the first write below the size overwrites:  the version's identity as
+ * read is the overwrite's, the current overwrite while i1 is current */
+TEST(cls_rgw_fsio, versioned_overwrite_takes_the_read_identity)
+{
+  int rc = -1;
+  auto h = versioned_session(0100600, 0, &rc);
+  ASSERT_EQ(0, rc);
+  auto o = fsio::current_overwrite(h);
+  ASSERT_TRUE(o);
+  EXPECT_EQ(0100600u, o->identity.mode);
+  h.olh_instance = "i2";			// another version current
+  EXPECT_FALSE(fsio::current_overwrite(h));
+}
+
+/* a read the sequence has moved past is stale:  ECANCELED, nothing built */
+TEST(cls_rgw_fsio, versioned_construct_refuses_a_stale_read)
+{
+  cls_rgw_fsio_head h;
+  h.exists = true;
+  h.olh = true;
+  h.olh_instance = "i1";
+  fsio::join_in jin{GW1, next_seq(), true, 1, 10, {}};
+  jin.instance = "i1";
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, jin, jo, fx));
+  h.hdr->identity_seq = 3;		// three identity changes since the read
+  fsio::construct_in ci{GW1, next_seq(), jo.bound, {}};
+  ci.start_identity = cls_rgw_fsio_identity{1000, 1000, 0644};
+  ci.identity_seq = 0;
+  fsio::construct_out co;
+  EXPECT_EQ(-ECANCELED, fsio::construct(h, ci, co, fx));
+  ci.seq = next_seq();
+  ci.identity_seq = 3;
+  EXPECT_EQ(0, fsio::construct(h, ci, co, fx));
+  EXPECT_TRUE(co.construct);
+}
+
+/* an identity change to i1 before the overwrite reaches the session's
+ * tracked identity and moves the sequence;  after it, the overwrite's
+ * identity stays as it was set */
+TEST(cls_rgw_fsio, versioned_identity_changes_are_tracked)
+{
+  int rc = -1;
+  cls_rgw_fsio_id cs;
+  auto h = versioned_session(0100644, 0, &rc, &cs, 10);	// an append
+  ASSERT_EQ(0, rc);
+  EXPECT_FALSE(fsio::current_overwrite(h));
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(10),
+					     "i1", "L1"), out));
+  EXPECT_EQ(1u, h.hdr->identity_seq);
+  ASSERT_EQ(0, fsio::overwrite(h, GW1, cs, 0));
+  auto o = fsio::current_overwrite(h);
+  ASSERT_TRUE(o);
+  EXPECT_EQ(0100600u, o->identity.mode) << "the change before the overwrite";
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100644), secs(11),
+					     "i1", "L1"), out));
+  o = fsio::current_overwrite(h);
+  ASSERT_TRUE(o);
+  EXPECT_EQ(0100600u, o->identity.mode) << "set once";
+}
+
+/* two changes to i1 whose OLH calls land out of their instance calls'
+ * order:  the later instance change's mode stands;  one older than the
+ * read is in the start identity already */
+TEST(cls_rgw_fsio, versioned_identity_tracked_in_instance_order)
+{
+  int rc = -1;
+  cls_rgw_fsio_id cs;
+  auto h = versioned_session(0100644, 0, &rc, &cs, 10);
+  ASSERT_EQ(0, rc);
+  fsio::setattrs_olh_out out;
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100600), secs(12),
+					     "i1", "L1"), out));
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chmod_c(0100666), secs(11),
+					     "i1", "L1"), out));
+  ASSERT_EQ(0, fsio::setattrs_olh(h, olh_in(chown_c(7), secs(11),
+					     "i1", "L1"), out));
+  ASSERT_EQ(0, fsio::overwrite(h, GW1, cs, 0));
+  auto o = fsio::current_overwrite(h);
+  ASSERT_TRUE(o);
+  EXPECT_EQ(0100600u, o->identity.mode) << "the later instance change";
+  EXPECT_EQ(7u, o->identity.uid) << "another attribute's own order";
+}

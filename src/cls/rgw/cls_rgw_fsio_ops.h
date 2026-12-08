@@ -248,6 +248,12 @@ struct cls_rgw_fsio_construct_op {
    * the op's guard ties to the head, recorded on a shadow it builds */
   std::optional<uint64_t> offset;
   uint64_t parent_size = 0;
+  /* versioned (increment 6):  the joined version's identity as read, and
+   * the OLH header's identity_seq read before it:  moved since,
+   * ECANCELED */
+  std::optional<cls_rgw_fsio_identity> start_identity;
+  std::optional<uint64_t> identity_seq;
+  ceph::real_time start_mtime;		// the version's mtime as read
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -260,6 +266,9 @@ struct cls_rgw_fsio_construct_op {
     encode(parent_lineage_tag, bl);
     encode(offset, bl);
     encode(parent_size, bl);
+    encode(start_identity, bl);
+    encode(identity_seq, bl);
+    encode(start_mtime, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -274,6 +283,9 @@ struct cls_rgw_fsio_construct_op {
       decode(parent_lineage_tag, bl);
       decode(offset, bl);
       decode(parent_size, bl);
+      decode(start_identity, bl);
+      decode(identity_seq, bl);
+      decode(start_mtime, bl);
     }
     DECODE_FINISH(bl);
   }

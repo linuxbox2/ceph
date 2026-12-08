@@ -278,6 +278,8 @@ private:
     /* §3.5:  its content's lineage tag (user.rgw.lineage_tag, else the
      * tail tag);  versioned, a session's parent (stage 3) */
     std::optional<std::string> lineage_tag;
+    /* stage 4:  its NFS identity, as the class would load it */
+    cls_rgw_fsio_identity identity;
   };
   int read_source(const DoutPrefixProvider* dpp, const std::string& oid,
 		  const neorados::IOContext& ioc, Source* src);

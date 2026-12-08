@@ -5949,6 +5949,48 @@ TEST_F(FSIORadosVersionedAttrs, ChmodGoesToTheCurrentVersion)
 /* §4.2 step 3a:  unreplaced -- the session's parent the version current --
  * the publish takes the displaced version's attributes, the chmod made
  * during the session among them */
+/* stage 4, increment 6:  a versioned overwrite's identity, through the
+ * gateway:  the version's identity when the session began overwriting,
+ * a chmod before it taken, one after it not;  and an appender's later
+ * write below the size takes the identity its changes left */
+TEST_F(FSIORadosVersionedAttrs, VersionedOverwriteIdentity)
+{
+  auto overwrite_mode = [&](const std::string& key) -> std::optional<uint32_t> {
+    struct stat st{};
+    rgw::sal::FSIOView v;
+    EXPECT_EQ(0, bucket->fsio()->stat_view(env->dpp.get(), rgw_obj_key(key),
+					    &st, nullptr, &v, 0));
+    if (!v.overwrite) {
+      return std::nullopt;
+    }
+    return v.overwrite->mode & 07777;
+  };
+  ASSERT_EQ(0, put("over", pattern(MiB, 1)));
+  ASSERT_EQ(0, chmod("over", 0600));
+  {
+    auto w = open("over", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 0, {"A"}));
+    EXPECT_EQ(std::optional<uint32_t>(0600), overwrite_mode("over"));
+    ASSERT_EQ(0, chmod("over", 0644));	// the widening
+    EXPECT_EQ(std::optional<uint32_t>(0600), overwrite_mode("over"))
+      << "set when the overwrite began";
+    ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+    EXPECT_FALSE(overwrite_mode("over")) << "ended at the publish";
+  }
+  ASSERT_EQ(0, put("app", pattern(MiB, 1)));
+  {
+    auto w = open("app", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, MiB, {"B"}));
+    EXPECT_FALSE(overwrite_mode("app")) << "an append";
+    ASSERT_EQ(0, chmod("app", 0640));	// tracked on the session
+    ASSERT_EQ(0, write(w, 3, {"C"}));
+    EXPECT_EQ(std::optional<uint32_t>(0640), overwrite_mode("app"));
+    ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  }
+}
+
 TEST_F(FSIORadosVersionedAttrs, UnreplacedSessionPublishesTheChmod)
 {
   std::string i1;

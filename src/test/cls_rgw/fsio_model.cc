@@ -403,10 +403,19 @@ struct Gw {
    * fsio_overwrite (1), and its resend landed (2) */
   uint8_t did_over = 0;
   fid_t over_cs;
+  /* FSIO_MODEL_OVERWRITE, versioned:  its read of the joined version's
+   * identity, its mtime and the OLH header's identity_seq, before the
+   * construct that passes them */
+  uint8_t did_vread = 0;
+  cls_rgw_fsio_identity vread_ident;
+  std::optional<uint64_t> vread_seq;
+  ceph::real_time vread_mtime;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(inc, bl); encode(handle, bl); encode(alive, bl);
     encode(did_over, bl); encode(over_cs, bl);
+    encode(did_vread, bl); encode(vread_ident, bl); encode(vread_seq, bl);
+    encode(vread_mtime, bl);
     encode(static_cast<uint32_t>(opens.size()), bl);
     for (auto& o : opens) o.encode(bl);
     encode(did_read, bl); encode(did_write, bl); encode(did_io, bl);
@@ -504,6 +513,10 @@ struct Version {
    * a session's record took:  equal, that change is the one the record
    * must hold (V_CHANGES_CONVERGE) */
   std::map<std::string, ceph::real_time> vlast, vlanded;
+  /* ghost (FSIO_MODEL_OVERWRITE):  per identity attribute, the instance
+   * mtime and value (-1 absent) of the latest change whose rgw_file
+   * setattr returned, the value before the first change at mtime 0 */
+  std::map<std::string, std::pair<ceph::real_time, int64_t>> vdone;
   /* written by a publish (§4.2 step 4) and not yet linked:  no versioned
    * bucket index entry, so no unlink of another version makes it current
    * (cls_rgw's next instance is a linked one) */
@@ -513,7 +526,7 @@ struct Version {
     using ceph::encode;
     encode(ih, bl); encode(tail, bl); encode(epoch, bl); encode(claim, bl);
     encode(lineage, bl); encode(vlast, bl); encode(vlanded, bl);
-    encode(unlinked, bl);
+    encode(unlinked, bl); encode(vdone, bl);
   }
 };
 
@@ -826,6 +839,9 @@ int m_construct(cls_rgw_fsio_head& h, const fsio::construct_in& in,
   op.parent_lineage_tag = in.parent_lineage_tag;
   op.offset = in.offset;
   op.parent_size = in.parent_size;
+  op.start_identity = in.start_identity;
+  op.identity_seq = in.identity_seq;
+  op.start_mtime = in.start_mtime;
   /* as rgw_fsio_construct() stats the head (m_join) */
   auto cin = in;
   cin.head_data = h.exists && !h.id_tag.empty();
@@ -1648,6 +1664,11 @@ struct World {
    * session's first started below it */
   std::map<fid_t, uint64_t> overwrite_parent;
   std::map<fid_t, oa::Identity> overwrite_ident;
+  /* versioned:  the version the session overwrote, and per identity
+   * attribute the values a linearization allows its overwrite identity:
+   * the last returned change's, or one still under way */
+  std::map<fid_t, std::string> overwrite_inst;
+  std::map<fid_t, std::map<std::string, std::set<int64_t>>> overwrite_okay;
 
   /* a gateway passes a fresh nonce with every fsio_join, used only if
    * the call creates the header (§2.2, §3.1):  the next one is available, and taken
@@ -1766,6 +1787,8 @@ struct World {
       encode(i.present, bl); encode(i.uid, bl); encode(i.gid, bl);
       encode(i.mode, bl);
     }
+    encode(overwrite_inst, bl);
+    encode(overwrite_okay, bl);
     return bl.to_str();
   }
 
@@ -2350,25 +2373,132 @@ std::optional<uint64_t> overwrite_offset(size_t gi)
   return gi == 0 ? 0 : OVERWRITE_SIZE;
 }
 
-/* the size a construct building from the head passes:  its content's */
-uint64_t overwrite_size(const World& w)
+void name_olh(World& w);
+
+/* the size a construct building from the head passes:  its content's;
+ * versioned, the joined version's */
+uint64_t overwrite_size(const World& w, const LOpen& o)
 {
-  return cfg.overwrite && w.head.exists && !w.head.tracking_only() ? OVERWRITE_SIZE
-							      : 0;
+  if (!cfg.overwrite) {
+    return 0;
+  }
+  if (cfg.vattrs) {
+    auto v = w.versions.find(o.instance);
+    return v != w.versions.end() && v->second.ih.exists &&
+      !v->second.ih.id_tag.empty() ? OVERWRITE_SIZE : 0;
+  }
+  return w.head.exists && !w.head.tracking_only() ? OVERWRITE_SIZE : 0;
+}
+
+const char* const identity_attrs[] = {"uid", "gid", "mode"};
+
+/* an identity attribute's value, -1 absent;  the mode's permission bits
+ * (a chown's setid clear plays no part in a read or execute check) */
+int64_t identity_value(const cls_rgw_fsio_identity& i, const std::string& a)
+{
+  if (a == "uid") {
+    return i.has(cls_rgw_fsio_identity::UID) ? i.uid : -1;
+  }
+  if (a == "gid") {
+    return i.has(cls_rgw_fsio_identity::GID) ? i.gid : -1;
+  }
+  return i.has(cls_rgw_fsio_identity::MODE) ? (i.mode & 0777) : -1;
+}
+
+std::optional<int64_t> change_value(const cls_rgw_fsio_change& c,
+				    const std::string& a)
+{
+  if (a == "uid" && c.uid) {
+    return *c.uid;
+  }
+  if (a == "gid" && c.gid) {
+    return *c.gid;
+  }
+  if (a == "mode" && c.mode) {
+    return *c.mode & 0777;
+  }
+  return std::nullopt;
 }
 
 /* ghost:  a call of session `s` starting at `offset`:  the first below
- * its parent size takes the head's identity, the oracle's */
-void overwrite_note(World& w, const fid_t& s, uint64_t offset)
+ * its parent size takes the head's identity, the oracle's;  versioned
+ * (`inst` the version it joined, current), any a linearization of the
+ * changes to the version allows */
+void overwrite_note(World& w, const fid_t& s, uint64_t offset,
+		    const std::string& inst = {})
 {
-  if (!cfg.overwrite || w.overwrite_ident.count(s)) {
+  if (!cfg.overwrite || w.overwrite_ident.count(s) ||
+      w.overwrite_okay.count(s)) {
     return;
   }
   auto p = w.overwrite_parent.find(s);
   if (p == w.overwrite_parent.end() || offset >= p->second) {
     return;
   }
-  w.overwrite_ident[s] = w.oattrs.head.identity;
+  if (!cfg.vattrs) {
+    w.overwrite_ident[s] = w.oattrs.head.identity;
+    return;
+  }
+  auto v = w.versions.find(inst);
+  if (inst.empty() || inst != w.olh_cur || v == w.versions.end()) {
+    return;
+  }
+  std::map<std::string, std::set<int64_t>> ok;
+  for (const std::string a : identity_attrs) {
+    ceph::real_time since;
+    if (auto d = v->second.vdone.find(a); d != v->second.vdone.end()) {
+      ok[a].insert(d->second.second);
+      since = d->second.first;
+    } else {
+      ok[a].insert(identity_value(v->second.ih.attrs.identity, a));
+    }
+    for (const auto& g : w.gws) {
+      if (g.polh && g.polh->instance == inst &&
+	  g.polh->instance_mtime > since) {
+	if (auto c = change_value(g.polh->change, a)) {
+	  ok[a].insert(*c);
+	}
+      }
+    }
+  }
+  w.overwrite_okay[s] = std::move(ok);
+  w.overwrite_inst[s] = inst;
+}
+
+/* ghost:  before a change's instance call on `v`, the value it replaces,
+ * the first time */
+void vdone_before(Version& v, const cls_rgw_fsio_change& c)
+{
+  if (!cfg.overwrite) {
+    return;
+  }
+  for (const std::string a : identity_attrs) {
+    if (change_value(c, a) && !v.vdone.count(a)) {
+      v.vdone[a] = {ceph::real_time{}, identity_value(v.ih.attrs.identity, a)};
+    }
+  }
+}
+
+/* ghost:  the change's setattr returned */
+void vdone_returned(World& w, const cls_rgw_fsio_setattrs_op& op)
+{
+  if (!cfg.overwrite || op.instance.empty()) {
+    return;
+  }
+  auto v = w.versions.find(op.instance);
+  if (v == w.versions.end()) {
+    return;
+  }
+  for (const std::string a : identity_attrs) {
+    auto c = change_value(op.change, a);
+    if (!c) {
+      continue;
+    }
+    auto& d = v->second.vdone[a];
+    if (op.instance_mtime > d.first) {
+      d = {op.instance_mtime, *c};
+    }
+  }
 }
 
 size_t gw_index(const World& w, const Gw& g)
@@ -2391,6 +2521,7 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
   cls_rgw_fsio_effects fx;
   const auto save = w.head;
   const auto old = w.head_tok();
+  name_olh(w);
   if (counted_construct(w.head, g, in, out, fx) < 0) {
     w.head = save;
     failed = true;
@@ -2401,7 +2532,7 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
 		       glabel(g), o.storage, sname(out.bound));
   }
   if (in.offset) {
-    overwrite_note(w, out.bound, *in.offset);
+    overwrite_note(w, out.bound, *in.offset, o.instance);
   }
   apply_clones(w, fx, old);
   if (out.drained) {
@@ -2423,14 +2554,48 @@ void construct_action(const World& w0, size_t gi, size_t oi,
   if (!o.writer || g.did_io || writes_shadow(w0, o)) {
     return;
   }
+  /* versioned overwrite (increment 6):  the gateway reads the OLH
+   * header's identity_seq, then the joined version's identity, before its
+   * construct:  an identity change can land between */
+  const bool vread = cfg.overwrite && cfg.vattrs && !o.instance.empty();
+  if (vread && !g.did_vread) {
+    acts.push_back({fmt::format("gw{} read {}'s identity", glabel(g),
+				o.instance),
+	[gi, oi](World& w) -> std::optional<std::string> {
+	  auto& g = w.gws[gi];
+	  const auto& o = g.opens[oi];
+	  g.did_vread = 1;
+	  g.vread_seq.reset();
+	  if (w.head.hdr) {
+	    g.vread_seq = w.head.hdr->identity_seq;
+	  }
+	  g.vread_ident = cls_rgw_fsio_identity{};
+	  g.vread_mtime = ceph::real_time{};
+	  if (auto v = w.versions.find(o.instance); v != w.versions.end()) {
+	    g.vread_ident = v->second.ih.attrs.identity;
+	    for (const auto& [n, t] : v->second.vlast) {
+	      g.vread_mtime = std::max(g.vread_mtime, t);
+	    }
+	  }
+	  return std::nullopt;
+	}});
+    return;
+  }
   acts.push_back({fmt::format("gw{} construct {}", glabel(g), o.storage),
-      [gi, oi](World& w) -> std::optional<std::string> {
+      [gi, oi, vread](World& w) -> std::optional<std::string> {
 	auto& g = w.gws[gi];
 	auto& o = g.opens[oi];
+	name_olh(w);
 	fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
 	in.parent_lineage_tag = joined_lineage(w, o);
 	in.offset = overwrite_offset(gi);
-	in.parent_size = overwrite_size(w);
+	in.parent_size = overwrite_size(w, o);
+	if (vread) {
+	  in.start_identity = g.vread_ident;
+	  in.identity_seq = g.vread_seq;
+	  in.start_mtime = g.vread_mtime;
+	  g.did_vread = 0;		// a later try reads again
+	}
 	fsio::construct_out out;
 	cls_rgw_fsio_effects fx;
 	auto save = w.head;
@@ -2439,9 +2604,9 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	 * was not told of can have changed:  its attribute session's key */
 	const auto from = writer_at(w, g, o.cs);
 	const int r = counted_construct(w.head, g, in, out, fx);
-	if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	if (r == -CLS_RGW_ERR_FSIO_BUSY || (vread && r == -ECANCELED)) {
 	  w.head = save;
-	  return std::nullopt;
+	  return std::nullopt;		// tried again (ECANCELED:  read again)
 	}
 	if (r < 0) {
 	  w.head = save;
@@ -2458,7 +2623,7 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	  if (out.construct && !out.clone_from) {
 	    w.overwrite_parent[out.bound] = in.parent_size;
 	  }
-	  overwrite_note(w, out.bound, *in.offset);
+	  overwrite_note(w, out.bound, *in.offset, o.instance);
 	}
 	const auto s = sname(out.bound);
 	if (from != out.bound) {
@@ -3255,6 +3420,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.step = NONE;
 	    fsio::truncate_out out;
 	    auto save = w.head;
+	    name_olh(w);
 	    const int r = m_truncate(w.head, hd(g), g.lost_seq, cs,
 				     g.lost_to.counter, out);
 	    if (r == 0 && !out.already_applied) {
@@ -3602,10 +3768,11 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto& o = g.opens[oi];
 	    g.did_over = 1;
 	    g.over_cs = o.cs;
+	    name_olh(w);
 	    if (m_overwrite(w.head, hd(g), o.cs, 0) < 0) {
 	      return std::nullopt;           // fails to the client
 	    }
-	    overwrite_note(w, o.cs, 0);
+	    overwrite_note(w, o.cs, 0, o.instance);
 	    return std::nullopt;
 	  }});
     }
@@ -3614,6 +3781,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    g.did_over = 2;
+	    name_olh(w);
 	    (void)m_overwrite(w.head, hd(g), g.over_cs, 0);
 	    return std::nullopt;
 	  }});
@@ -3689,6 +3857,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	     * size change is a data write (§4.1), the session's last */
 	    const oa::Time now = cfg.attrs ? tick(w) : 0;
 	    fsio::truncate_out out;
+	    name_olh(w);
 	    const int r = m_truncate(w.head, hd(g), seq, o.cs, size, out,
 				     cfg.attrs ? fsio_attr::rt(now)
 					       : ceph::real_time{});
@@ -3699,7 +3868,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;           // publishing (W14):  fails
 	    }
 	    g.seq = seq;
-	    overwrite_note(w, o.cs, size);
+	    overwrite_note(w, o.cs, size, o.instance);
 	    if (cfg.attrs && w.oattrs.sessions.count(osid(w, o.cs))) {
 	      oa::apply(w.oattrs, oa::DataWrite{osid(w, o.cs),
 				  static_cast<oa::HandleId>(g.inc), true, now,
@@ -4461,6 +4630,7 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  auto& g = w.gws[gi];
 	  const auto op = *g.polh;
 	  g.polh.reset();
+	  vdone_returned(w, op);
 	  if (!w.head.exists || !w.head.olh) {
 	    return std::nullopt;	// no OLH:  nothing to write to
 	  }
@@ -4520,6 +4690,7 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		if (ih->displaced_by && !live_tag(w, *ih->displaced_by)) {
 		  i2.stale_tag = ih->displaced_by;
 		}
+		vdone_before(w.versions.at(cur), op.change);
 		const int r2 = m_setattrs_instance(cur, *ih, i2);
 		if (r2 == -CLS_RGW_ERR_FSIO_BUSY) {
 		  return std::nullopt;	// a displacing publish:  BUSY to the client
@@ -4646,6 +4817,7 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 				       inst, v.ih.displaced_by.value_or("-"),
 				       in.stale_tag.value_or("-"), pubs);
 	    }
+	    vdone_before(v, c);
 	    const int r = m_setattrs_instance(inst, v.ih, in);
 	    if (r == -CLS_RGW_ERR_FSIO_BUSY && v.ih.displaced_by &&
 		!live_tag(w, *v.ih.displaced_by)) {
@@ -7591,10 +7763,12 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  break;
 	case Counted::TRUNCATE: {
 	  fsio::truncate_out out;
+	  name_olh(w);
 	  ret = m_truncate(w.head, hd(g), r.seq, r.cs, r.size, out);
 	  break;
 	}
 	case Counted::CONSTRUCT: {
+	  name_olh(w);
 	  fsio::construct_in in{hd(g), r.seq, r.cs, r.expired};
 	  in.privileged = r.privileged;
 	  in.parent_lineage_tag = r.parent_lineage;
@@ -7783,8 +7957,13 @@ std::optional<std::string> vattr_check(const World& w);
 /* stage 4 (§4.6):  the current overwrite is the current live session's, built
  * from the head's content, with the identity the head had when the
  * session's first call below its parent size applied:  set once */
+std::optional<std::string> overwrite_check_v(const World& w);
+
 std::optional<std::string> overwrite_check(const World& w)
 {
+  if (cfg.vattrs) {
+    return overwrite_check_v(w);
+  }
   const auto got = fsio::current_overwrite(w.head);
   std::optional<oa::Identity> want;
   if (w.head.hdr && w.head.hdr->cur_shadow) {
@@ -7815,6 +7994,51 @@ std::optional<std::string> overwrite_check(const World& w)
 		       want ? show(want->present, want->uid, want->gid,
 				   want->mode)
 			    : std::string("none"));
+  }
+  return std::nullopt;
+}
+
+/* versioned (increment 6):  the current overwrite is the current
+ * session's, built from the version the OLH names, each identity
+ * attribute one a linearization of that version's changes allows */
+std::optional<std::string> overwrite_check_v(const World& w)
+{
+  auto h = w.head;
+  if (h.olh) {
+    h.olh_removed = w.olh_cur.empty();
+    h.olh_instance = w.olh_cur;
+  }
+  const auto got = fsio::current_overwrite(h);
+  const std::map<std::string, std::set<int64_t>>* want = nullptr;
+  if (h.hdr && h.hdr->cur_shadow) {
+    const auto s = *h.hdr->cur_shadow;
+    auto i = w.overwrite_inst.find(s);
+    auto k = w.overwrite_okay.find(s);
+    if (i != w.overwrite_inst.end() && k != w.overwrite_okay.end() &&
+	i->second == w.olh_cur) {
+      want = &k->second;
+    }
+  }
+  if (got && (!h.hdr || !h.hdr->cur_shadow ||
+	      got->session != *h.hdr->cur_shadow)) {
+    return fmt::format("the current overwrite names {}, not the current session",
+		       sname(got->session));
+  }
+  if (got.has_value() != (want != nullptr)) {
+    return fmt::format("the current overwrite is {}, the ghost's {}",
+		       got ? sname(got->session) : std::string("none"),
+		       want ? std::string("one") : std::string("none"));
+  }
+  if (!got) {
+    return std::nullopt;
+  }
+  for (const std::string a : identity_attrs) {
+    const auto v = identity_value(got->identity, a);
+    const auto& ok = want->at(a);
+    if (!ok.count(v)) {
+      return fmt::format("the current overwrite's {} is {:o}, a linearization "
+			 "allows {}", a, v, fmt::join(ok, ","));
+    }
   }
   return std::nullopt;
 }
@@ -8929,6 +9153,10 @@ TEST(FSIOModel, Explore)
       {"ALIAS_SOLE_WRITER_BY_HANDLE",
        cls_rgw_fsio_check::ALIAS_SOLE_WRITER_BY_HANDLE},
       {"OVERWRITE_WRITE_ONCE", cls_rgw_fsio_check::OVERWRITE_WRITE_ONCE},
+      {"V_IDENTITY_SEQ_GUARD", cls_rgw_fsio_check::V_IDENTITY_SEQ_GUARD},
+      {"V_IDENTITY_TRACKED", cls_rgw_fsio_check::V_IDENTITY_TRACKED},
+      {"V_IDENTITY_TRACKED_IN_ORDER",
+       cls_rgw_fsio_check::V_IDENTITY_TRACKED_IN_ORDER},
       {"MULTI_DRAIN_HEADER_READ", cls_rgw_fsio_check::MULTI_DRAIN_HEADER_READ},
       {"CLOSE_EINVAL_REREADS", cls_rgw_fsio_check::CLOSE_EINVAL_REREADS},
       {"UNLINK_HIDES_NAME", cls_rgw_fsio_check::UNLINK_HIDES_NAME},
@@ -8996,11 +9224,9 @@ TEST(FSIOModel, Explore)
     cfg.vattrs = true;
     cfg.attrs = false;
   }
-  ASSERT_FALSE(cfg.overwrite && !cfg.attrs)
+  ASSERT_FALSE(cfg.overwrite && !cfg.attrs && !cfg.vattrs)
     << "FSIO_MODEL_OVERWRITE needs FSIO_MODEL_ATTRS:  the identity is the "
        "oracle's identity";
-  ASSERT_FALSE(cfg.overwrite && cfg.versioned)
-    << "FSIO_MODEL_OVERWRITE is unversioned (stage 4 increment 6 is versioned)";
   ASSERT_FALSE(cfg.handoff && cfg.versioned)
     << "FSIO_MODEL_HANDOFF is unversioned:  the versioned hand-off is the "
        "unit and harness tests'";

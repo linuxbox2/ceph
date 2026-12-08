@@ -170,6 +170,15 @@ struct cls_rgw_fsio_shadow {
    * identity with nothing present is a head with none */
   uint64_t parent_size = 0;
   std::optional<cls_rgw_fsio_identity> overwrite_identity;
+  /* versioned (increment 6):  the joined version's identity, as the
+   * gateway read it under the header's identity_seq, with every later
+   * identity change to that version applied:  what overwrite_identity
+   * takes, the OLH head holding no identity of its own */
+  std::optional<cls_rgw_fsio_identity> tracked_identity;
+  /* per attribute ("uid", "gid", "mode"), the instance mtime of the last
+   * change applied to it, the read's at construct:  OLH calls may land out
+   * of their instance calls' order, which these keep (as stage 3's keys) */
+  std::map<std::string, ceph::real_time> tracked_mtimes;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(5, 2, bl);
@@ -188,6 +197,8 @@ struct cls_rgw_fsio_shadow {
     encode(many_writers, bl);
     encode(parent_size, bl);
     encode(overwrite_identity, bl);
+    encode(tracked_identity, bl);
+    encode(tracked_mtimes, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -218,6 +229,8 @@ struct cls_rgw_fsio_shadow {
       decode(many_writers, bl);
       decode(parent_size, bl);
       decode(overwrite_identity, bl);
+      decode(tracked_identity, bl);
+      decode(tracked_mtimes, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -407,6 +420,10 @@ struct cls_rgw_fsio_hdr {
   /* §3.8:  the writers an abandon removed, their generation gone:  each
    * one's close ends its last sequence number */
   std::set<cls_rgw_fsio_handle> released;
+  /* stage 4 (§4.6), versioned:  bumped by every identity change to the
+   * current version (the second fsio_setattrs), which a construct's read
+   * of that version's identity is guarded on */
+  uint64_t identity_seq = 0;
 
   cls_rgw_fsio_id draw() { return cls_rgw_fsio_id{next_counter++, nonce}; }
   cls_rgw_fsio_chunk_set* find(const cls_rgw_fsio_id& id);
@@ -429,6 +446,7 @@ struct cls_rgw_fsio_hdr {
     encode(rename_hold, bl);
     encode(created, bl);
     encode(released, bl);
+    encode(identity_seq, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -443,6 +461,7 @@ struct cls_rgw_fsio_hdr {
     decode(created, bl);
     if (struct_v >= 2) {
       decode(released, bl);
+      decode(identity_seq, bl);
     }
     DECODE_FINISH(bl);
   }

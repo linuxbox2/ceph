@@ -308,6 +308,9 @@ fn quick() -> Vec<Run> {
                                         ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
                                         ("FSIO_MODEL_ZOMBIES", "0"),
                                         ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
+    /* increment 6:  versioned, the identity read before the construct
+     * under the OLH header's identity_seq, then tracked on the session */
+    v.push(run("quick-overwrite-v-ww", V_OVER_WW));
     /* D6 amended:  an NFS unlink beside the S3 DELETE (FSIO_MODEL_UNLINK,
      * off elsewhere) */
     /* §3.6 (2026-12-04):  a create after an unlink, the unlinked file's
@@ -335,6 +338,13 @@ const V_ATTRS_WW: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1
                           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
                           ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
+
+/* stage 4, increment 6:  the versioned overwrite's identity */
+const V_OVER_WW: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                         ("FSIO_MODEL_OVERWRITE", "1"),
+                         ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+                         ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+                         ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 
 const V_ATTRS_WW_CRASH: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                 ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
@@ -408,7 +418,7 @@ fn dev(src: &Path) -> Vec<Run> {
     const PICK: &[&str] = &["smoke-wr", "quick-w+r", "quick-w+w-sizes", "smoke-w-s3",
                             "quick-w-create", "quick-w-discard", "quick-w-handoff",
                             "quick-ww-discard", "smoke-v-w", "smoke-attrs-w-s3",
-                            "quick-overwrite-ww-sizes"];
+                            "quick-overwrite-ww-sizes", "quick-overwrite-v-ww"];
     let mut v: Vec<Run> = smoke().into_iter().chain(quick())
         .filter(|r| PICK.contains(&r.name.as_str()))
         .collect();
@@ -779,6 +789,11 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_OVERWRITE", "1"), ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
            ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
+        /* increment 6:  the versioned identity's read guarded, each
+         * change tracked, in its instance calls' order */
+        ("V_IDENTITY_SEQ_GUARD", ver, V_OVER_WW, true),
+        ("V_IDENTITY_TRACKED", ver, V_OVER_WW, true),
+        ("V_IDENTITY_TRACKED_IN_ORDER", ver, V_OVER_WW, true),
         ("V_EXPIRER_UNDISPLACES_AFTER_FINALIZE", ver,
          &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
            ("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"),

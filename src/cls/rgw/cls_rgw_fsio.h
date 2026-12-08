@@ -125,6 +125,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   ALIAS_SOLE_WRITER_BY_HANDLE,         // hint, truncate, leave:  every handle that wrote recorded
   V_EXPIRER_UNDISPLACES_AFTER_FINALIZE, // the model:  the tag cleared once the publisher is dead
   OVERWRITE_WRITE_ONCE,                // construct, truncate, overwrite:  the overwrite's identity set once
+  V_IDENTITY_SEQ_GUARD,                // construct:  a stale read of the version's identity refused
+  V_IDENTITY_TRACKED,                  // setattrs_olh:  identity changes applied to live sessions
+  V_IDENTITY_TRACKED_IN_ORDER,         // setattrs_olh:  an older change than the last applied skipped
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -419,6 +422,11 @@ struct construct_in {
    * size, recorded on a shadow this call builds */
   std::optional<uint64_t> offset;
   uint64_t parent_size = 0;
+  /* versioned (increment 6):  the joined version's identity as read, and
+   * the header's identity_seq it was read under */
+  std::optional<cls_rgw_fsio_identity> start_identity;
+  std::optional<uint64_t> identity_seq;
+  ceph::real_time start_mtime;
 };
 struct construct_out {
   cls_rgw_fsio_id bound;            // the shadow its writer open is now bound to

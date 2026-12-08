@@ -332,6 +332,9 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
   }
   /* §3.5:  before the tags are moved out below */
   src->lineage_tag = fsio_lineage_tag(attrs);
+  src->identity = cls_rgw_fsio::load_head_attrs(
+    std::map<std::string, ceph::buffer::list>(attrs.begin(), attrs.end()))
+    .fields.identity;
   if (auto i = attrs.find(RGW_ATTR_ID_TAG); i != attrs.end()) {
     src->id_tag = std::move(i->second);
   }
@@ -2468,7 +2471,7 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::overwrite_first(const DoutPrefixProvider* dpp,
 				     uint64_t offset)
 {
-  if (overwriting || offset >= parent_size || counted) {
+  if (overwriting || offset >= parent_size) {
     return 0;
   }
   cls_rgw_fsio_overwrite_ret ret;
@@ -2543,8 +2546,19 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
       } else if (src.id_tag.length()) {
 	op.cmpxattr(RGW_ATTR_ID_TAG, neorados::cmp_op::eq, src.id_tag);
       }
-    } else if (int s = read_source(dpp, inst_oid, inst_ioc, &src); s < 0) {
-      return s;
+    }
+    /* stage 4, versioned (increment 6):  the OLH header's identity_seq,
+     * then the version's identity:  a change between moves the sequence,
+     * and the construct returns ECANCELED for another read */
+    std::optional<uint64_t> identity_seq;
+    if (counted) {
+      cls_rgw_fsio_hdr hdr;
+      if (int r = read_header(dpp, &hdr); r == 0) {
+	identity_seq = hdr.identity_seq;
+      }
+      if (int s = read_source(dpp, inst_oid, inst_ioc, &src); s < 0) {
+	return s;
+      }
     }
     cls_rgw_fsio_construct_op in;
     in.caller = h;
@@ -2556,9 +2570,11 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
      * parent, whose lineage tag the OLH head cannot read */
     if (counted) {
       in.parent_lineage_tag = src.lineage_tag;
-    } else {
-      in.parent_size = src.size;	// stage 4:  read under the op's guard
+      in.start_identity = src.identity;
+      in.identity_seq = identity_seq;
+      in.start_mtime = src.mtime;
     }
+    in.parent_size = src.size;	// stage 4:  read under the op's guard
     in.offset = offset;
     ldpp_dout_fmt(dpp, 10, "FSIO:  construct {} from {}:  counted {}, parent "
 		  "lineage {}", key.name, src.oid, counted,
@@ -2601,8 +2617,8 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   }
   wcs = ret.bound;
   overwriting = ret.overwriting;
-  if (ret.construct && !counted) {
-    parent_size = src.size;
+  if (ret.construct) {
+    parent_size = src.size;		// versioned too (increment 6)
     parent_size_exact = true;
   } else {
     parent_size = ret.size_hint;

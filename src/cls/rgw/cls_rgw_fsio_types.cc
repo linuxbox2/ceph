@@ -89,6 +89,15 @@ void cls_rgw_fsio_shadow::dump(ceph::Formatter *f) const
     encode_json("mode", overwrite_identity->mode, f);
     f->close_section();
   }
+  if (tracked_identity) {
+    f->open_object_section("tracked_identity");
+    encode_json("present", static_cast<int>(tracked_identity->present), f);
+    encode_json("uid", tracked_identity->uid, f);
+    encode_json("gid", tracked_identity->gid, f);
+    encode_json("mode", tracked_identity->mode, f);
+    f->close_section();
+    encode_json("tracked_mtimes", tracked_mtimes, f);
+  }
 }
 
 std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
@@ -110,6 +119,7 @@ std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
   i.many_writers = true;
   i.parent_size = 11;
   i.overwrite_identity = cls_rgw_fsio_identity{12, 13, 0644};
+  i.tracked_identity = cls_rgw_fsio_identity{14, 15, 0600};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -228,6 +238,7 @@ void cls_rgw_fsio_hdr::dump(ceph::Formatter *f) const
   encode_json("rename_hold", rename_hold, f);
   encode_json("created", created, f);
   encode_json("released", released, f);
+  encode_json("identity_seq", identity_seq, f);
 }
 
 std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
@@ -467,6 +478,7 @@ void cls_rgw_fsio_construct_op::dump(ceph::Formatter *f) const
   encode_json("privileged", privileged, f);
   encode_json("offset", offset, f);
   encode_json("parent_size", parent_size, f);
+  encode_json("identity_seq", identity_seq, f);
 }
 
 std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_instances()

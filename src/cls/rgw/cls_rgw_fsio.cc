@@ -1221,15 +1221,28 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
       sh->uncompleted_publish.reset();	// 8j
       to = sh->id;
     } else {
+      /* stage 4, versioned (increment 6):  the joined version's
+       * identity, read under the header's identity_seq:  moved since, the
+       * read is stale */
+      if (versioned && in.identity_seq &&
+	  *in.identity_seq != hdr.identity_seq &&
+	  !FSIO_SKIP_CHECK(V_IDENTITY_SEQ_GUARD)) {
+	return -ECANCELED;
+      }
       to = new_shadow(h, in.caller, versioned, in.head_data, true, fx);
       /* versioned (stage 3), the joined instance's, which the gateway
        * read:  the OLH head carries none */
       hdr.find(to)->shadow->parent_lineage_tag =
 	versioned ? in.parent_lineage_tag : h.lineage_tag;
-      if (!versioned) {
-	/* stage 4:  the size of the content it is built from, read under
-	 * the op's guard */
-	hdr.find(to)->shadow->parent_size = in.parent_size;
+      /* stage 4:  the size of the content it is built from, read under
+       * the op's guard (versioned:  the instance its count holds) */
+      hdr.find(to)->shadow->parent_size = in.parent_size;
+      if (versioned && in.start_identity) {
+	auto& sh = *hdr.find(to)->shadow;
+	sh.tracked_identity = in.start_identity;
+	for (const char* n : {"uid", "gid", "mode"}) {
+	  sh.tracked_mtimes[n] = in.start_mtime;
+	}
       }
       out.construct = true;
     }
@@ -1514,20 +1527,42 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   return 0;
 }
 
+namespace {
+
+/* the session overwrites the content the head shows:  unversioned, its
+ * parent lineage tag is the head's;  versioned (increment 6), the version
+ * it was built from is the one the OLH names.  A null version's (§2.5a):
+ * not yet */
+bool on_current_content(const cls_rgw_fsio_head& h,
+			const cls_rgw_fsio_shadow& sh)
+{
+  if (h.olh) {
+    return !h.olh_names_null() && !h.olh_removed && !sh.base.empty() &&
+      sh.base == h.olh_instance;
+  }
+  return sh.parent_lineage_tag && sh.parent_lineage_tag == h.lineage_tag;
+}
+
+} // anonymous namespace
+
 void overwrote(const cls_rgw_fsio_head& h, cls_rgw_fsio_shadow& sh,
 	       uint64_t offset)
 {
-  if (h.olh) {
-    return;				// versioned:  increment 6
-  }
   if (sh.overwrite_identity && !FSIO_SKIP_CHECK(OVERWRITE_WRITE_ONCE)) {
     return;				// the first overwriting call's identity stands
   }
-  if (!sh.parent_lineage_tag || sh.parent_lineage_tag != h.lineage_tag) {
+  if (!on_current_content(h, sh)) {
     return;			// built from content the head no longer shows
   }
   if (offset >= sh.parent_size) {
     return;				// an append, or a new file's write
+  }
+  if (h.olh) {
+    /* versioned:  the joined version's identity, its changes applied */
+    if (sh.tracked_identity) {
+      sh.overwrite_identity = *sh.tracked_identity;
+    }
+    return;
   }
   sh.overwrite_identity = h.attrs.identity;
 }
@@ -1558,7 +1593,7 @@ std::optional<cls_rgw_fsio_overwrite> current_overwrite(const cls_rgw_fsio_head&
   const auto* e = h.hdr->find(*h.hdr->cur_shadow);
   if (!e || !e->is_shadow() || !e->shadow ||
       !e->shadow->overwrite_identity ||
-      e->shadow->parent_lineage_tag != h.lineage_tag) {
+      !on_current_content(h, *e->shadow)) {
     return std::nullopt;
   }
   return cls_rgw_fsio_overwrite{e->id, *e->shadow->overwrite_identity};
@@ -2852,6 +2887,39 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
    * guard) */
   if (h.olh_removed || h.olh_instance != in.instance) {
     return -ECANCELED;
+  }
+  /* stage 4 (increment 6):  an identity change to the current version
+   * reaches every live session built from it, and moves identity_seq, which
+   * a construct's read of the identity is guarded on */
+  if (h.hdr && (in.change.uid || in.change.gid || in.change.mode)) {
+    ++h.hdr->identity_seq;
+    for (auto& e : h.hdr->chunk_sets) {
+      if (!e.is_shadow() || !e.shadow || !e.shadow->tracked_identity ||
+	  e.shadow->base != in.instance ||
+	  FSIO_SKIP_CHECK(V_IDENTITY_TRACKED)) {
+	continue;
+      }
+      auto& t = *e.shadow->tracked_identity;
+      /* a change older than the last applied to the attribute is in it */
+      auto take = [&](const char* n) {
+	auto& m = e.shadow->tracked_mtimes[n];
+	if (in.instance_mtime <= m &&
+	    !FSIO_SKIP_CHECK(V_IDENTITY_TRACKED_IN_ORDER)) {
+	  return false;
+	}
+	m = in.instance_mtime;
+	return true;
+      };
+      if (in.change.uid && take("uid")) {
+	t.set_uid(*in.change.uid);
+      }
+      if (in.change.gid && take("gid")) {
+	t.set_gid(*in.change.gid);
+      }
+      if (in.change.mode && take("mode")) {
+	t.set_mode(*in.change.mode);
+      }
+    }
   }
   const auto v = attr_view(h);
   std::set<std::string> took;
