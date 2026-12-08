@@ -26,6 +26,10 @@ namespace rgw {
     /* FSIO design §4.4:  other gateways' changes, to every mount */
     class FSIOReceiver;
     std::unique_ptr<FSIOReceiver> fsio_receiver;
+    /* FSIO_LOCKING_DESIGN.md §7.6:  this gateway's inbox messages, as
+     * lock and delegation events to its mounts */
+    class FSIOLockEvents;
+    std::unique_ptr<FSIOLockEvents> fsio_lock_events;
 
   public:
     RGWLib();

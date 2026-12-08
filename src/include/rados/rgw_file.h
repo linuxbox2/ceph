@@ -28,8 +28,8 @@ extern "C" {
 #endif
 
 #define LIBRGW_FILE_VER_MAJOR 1
-#define LIBRGW_FILE_VER_MINOR 4
-#define LIBRGW_FILE_VER_EXTRA 1
+#define LIBRGW_FILE_VER_MINOR 5
+#define LIBRGW_FILE_VER_EXTRA 0
 
 #define LIBRGW_FILE_VERSION(maj, min, extra) ((maj << 16) + (min << 8) + extra)
 #define LIBRGW_FILE_VERSION_CODE LIBRGW_FILE_VERSION(LIBRGW_FILE_VER_MAJOR, LIBRGW_FILE_VER_MINOR, LIBRGW_FILE_VER_EXTRA)
@@ -211,6 +211,34 @@ typedef void (*rgw_fh_update_callback_t)(void *handle, struct rgw_fh_hk fh_hk,
 
 int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,
 			void *arg, uint32_t flags);
+
+/*
+ register lock and delegation event callbacks (FSIO_LOCKING_DESIGN.md
+ §7.6):  GRANT, a queued lock granted (its cookie the caller's, from
+ rgw_lock);  RECALL, return a delegation (its client_id the holder's).
+ Delivered on a dedicated librgw thread holding no librgw lock, so the
+ callback may call into librgw;  one at a time, in order per file.  The
+ callback returns 0 when it takes the event, -ENOENT when it knows no such
+ request or delegation, and librgw then releases it;  with none
+ registered, the same as -ENOENT.  Registering again replaces the
+ callback;  a NULL callback unregisters.  Return quickly:  queue the work
+*/
+#define RGW_LOCK_EVENT_GRANT     1
+#define RGW_LOCK_EVENT_RECALL    2
+
+struct rgw_lock_event {
+  uint32_t event;		/* RGW_LOCK_EVENT_* */
+  struct rgw_fh_hk fh_hk;	/* the file */
+  void *cookie;			/* GRANT:  the caller's, from rgw_lock */
+  uint64_t client_id;		/* RECALL:  whose delegation */
+};
+
+typedef int (*rgw_lock_event_cb)(void *arg, const struct rgw_lock_event *ev);
+
+#define RGW_REG_LOCK_EVENTS_FLAG_NONE    0x0000
+
+int rgw_register_lock_events(struct rgw_fs *rgw_fs, rgw_lock_event_cb cb,
+			     void *arg, uint32_t flags);
 
 /*
  detach rgw namespace

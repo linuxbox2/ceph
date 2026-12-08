@@ -525,6 +525,9 @@ public:
                   std::map<std::string, std::string>* out = nullptr) override {
     return next->driver_hint(dpp, hint, params, out);
   }
+  void set_fsio_lock_sink(rgw::fsio::InboxSink* s) override {
+    next->set_fsio_lock_sink(s);
+  }
   void set_fsio_receiver(rgw::fsio::Receiver* r) override {
     next->set_fsio_receiver(r);
   }

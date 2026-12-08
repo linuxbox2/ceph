@@ -145,6 +145,7 @@ class RadosStore : public StoreDriver {
 		    std::map<std::string, std::string>* out = nullptr) override;
     /* §4.4:  to the present protocol's consumer (rgw_fsio_object.cc) */
     void set_fsio_receiver(rgw::fsio::Receiver* r) override;
+    void set_fsio_lock_sink(rgw::fsio::InboxSink* s) override;
     /* §4.4:  the notifier's barrier */
     int fsio_barrier(const DoutPrefixProvider* dpp) override;
     virtual const std::string get_name() const override {

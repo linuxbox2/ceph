@@ -46,7 +46,9 @@ edition = "2021"
 //!   cls            the core's and the content oracle's unit tests (no
 //!                  cluster), the CLS head test and the neorados CLS
 //!                  test, and libcls_rgw calling no RGW symbol (RADOS)
-//!   librgw-rados   ceph_test_librgw_file_fsio_put            (RADOS)
+//!   librgw-rados   ceph_test_librgw_file_fsio_put, then
+//!                  ceph_test_librgw_file_lock (FSIO locking's
+//!                  events on a mount)                        (RADOS)
 //!   clone-to       the neorados CLONE_TO and pool-type tests, on the
 //!                  kind's own pool parameters                (RADOS)
 //!   harness        unittest_rgw_fsio_geometry (no cluster), then
@@ -317,7 +319,8 @@ fn main() {
             targets.extend(match *s {
                 "cls" => &["cls_rgw", "unittest_cls_rgw_fsio", "unittest_fsio_content_oracle",
                            "ceph_test_cls_rgw_fsio_head", "ceph_test_neorados_cls_rgw_fsio"][..],
-                "librgw-rados" => &["rgw", "ceph_test_librgw_file_fsio_put"][..],
+                "librgw-rados" => &["rgw", "ceph_test_librgw_file_fsio_put",
+                                    "ceph_test_librgw_file_lock"][..],
                 "clone-to" => &["ceph_test_neorados_pool_type", "ceph_test_neorados_write_operations"][..],
                 "harness" => &["unittest_rgw_fsio_geometry", "ceph_test_rgw_fsio_rados",
                                "ceph_test_rgw_fsio_lock"][..],
@@ -481,11 +484,17 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     sh("cls", "cls_rgw's link_olh expectation", format!(
                         "env CEPH_CONF={conf} bin/ceph_test_cls_rgw --gtest_filter='*link_olh_expect_current/Replicated'")),
                 ],
-                "librgw-rados" => vec![sh("librgw-rados", "the librgw test", format!(
-                    "env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}' \
-                     bin/ceph_test_librgw_file_fsio_put --debug-rgw={} --log-to-stderr=true{}{gf}",
-                    o.debug_rgw.unwrap_or(10),
-                    if pool == Pool::Replicated { String::new() } else { format!(" --data-pool {EC_POOL}") }))],
+                "librgw-rados" => vec![
+                    sh("librgw-rados", "the librgw test", format!(
+                        "env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}' \
+                         bin/ceph_test_librgw_file_fsio_put --debug-rgw={} --log-to-stderr=true{}{gf}",
+                        o.debug_rgw.unwrap_or(10),
+                        if pool == Pool::Replicated { String::new() } else { format!(" --data-pool {EC_POOL}") })),
+                    sh("librgw-rados", "the locking events on a mount", format!(
+                        "env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}' \
+                         bin/ceph_test_librgw_file_lock --debug-rgw={} --log-to-stderr=true",
+                        o.debug_rgw.unwrap_or(10))),
+                ],
                 /* each kind's own parameters of the tests, which make
                  * their own pools */
                 "clone-to" => {

@@ -564,6 +564,81 @@ namespace rgw {
     }
   };
 
+  /* FSIO_LOCKING_DESIGN.md §7.6:  the inbox's sink.  It answers on the
+   * watch's callback, so it only queues;  its thread makes each message
+   * an event and hands it to every mount's callback, with no librgw lock
+   * held, one at a time, in arrival order.  No mount taking it (none
+   * registered, or each -ENOENT) means nobody holds what it names:  the
+   * release that follows is the delegation's (the plan's D1) */
+  class RGWLib::FSIOLockEvents : public rgw::fsio::InboxSink {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool stopping = false;
+    std::deque<rgw_fsio_lock_msg> work;
+    std::thread worker;
+
+  public:
+    int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
+      if (m.type != rgw_fsio_lock_msg::RECALL) {
+	return -EINVAL;
+      }
+      {
+	std::lock_guard l{mtx};
+	if (stopping) {
+	  return -ESHUTDOWN;
+	}
+	work.push_back(m);
+      }
+      cv.notify_one();
+      return 0;
+    }
+
+    void start() {
+      worker = make_named_thread("fsio_lock_events", [this] {
+	std::unique_lock l{mtx};
+	for (;;) {
+	  cv.wait(l, [this] { return stopping || !work.empty(); });
+	  if (stopping) {
+	    return;
+	  }
+	  auto m = std::move(work.front());
+	  work.pop_front();
+	  l.unlock();
+	  rgw_lock_event ev{};
+	  ev.event = RGW_LOCK_EVENT_RECALL;
+	  ev.fh_hk = rgw::fh_hk_object(m.bucket, m.key);
+	  ev.client_id = m.client_id;
+	  bool taken = false;
+	  if (auto* fe = g_rgwlib->get_fe()) {
+	    fe->get_process()->for_each_fs([&](RGWLibFS* fs) {
+	      if (fs->lock_event(ev) == 0) {
+		taken = true;
+	      }
+	    });
+	  }
+	  if (!taken) {
+	    ldout(g_ceph_context, 5) << "FSIO:  a recall of " << m.bucket
+				     << "/" << m.key << " for client "
+				     << m.client_id << " taken by no mount"
+				     << dendl;
+	  }
+	  l.lock();
+	}
+      });
+    }
+
+    void stop() {
+      {
+	std::lock_guard l{mtx};
+	stopping = true;
+      }
+      cv.notify_all();
+      if (worker.joinable()) {
+	worker.join();
+      }
+    }
+  };
+
   RGWLib::RGWLib() : main(this), fe(nullptr) {}
   RGWLib::~RGWLib() {}
 
@@ -659,6 +734,9 @@ namespace rgw {
     fsio_receiver = std::make_unique<FSIOReceiver>();
     fsio_receiver->start();
     get_driver()->set_fsio_receiver(fsio_receiver.get());
+    fsio_lock_events = std::make_unique<FSIOLockEvents>();
+    fsio_lock_events->start();
+    get_driver()->set_fsio_lock_sink(fsio_lock_events.get());
     main.init_fsio();
 #endif
 
@@ -675,6 +753,10 @@ namespace rgw {
     if (fsio_receiver) {
       get_driver()->set_fsio_receiver(nullptr);
       fsio_receiver->stop();
+    }
+    if (fsio_lock_events) {
+      get_driver()->set_fsio_lock_sink(nullptr);
+      fsio_lock_events->stop();
     }
 
     const auto finalize_async_signals = []() {

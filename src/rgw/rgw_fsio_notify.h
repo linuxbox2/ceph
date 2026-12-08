@@ -190,6 +190,16 @@ public:
   virtual void trusted(bool t) = 0;
 };
 
+/* FSIO_LOCKING_DESIGN.md §4.3:  what a gateway's inbox delivers to, a
+ * librgw process's lock events */
+class InboxSink {
+public:
+  virtual ~InboxSink() = default;
+  /* a message, from the incarnation `notifier_id` names;  returns at once,
+   * the reply's result:  0 taken, else a negative errno */
+  virtual int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) = 0;
+};
+
 /* FSIO's message, encoded in the envelope */
 ceph::buffer::list encode_notify(const rgw_fsio_notify& n);
 

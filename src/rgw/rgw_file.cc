@@ -4790,6 +4790,16 @@ int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,
 }
 
 /*
+ register lock and delegation event callbacks (FSIO_LOCKING_DESIGN.md §7.6)
+*/
+int rgw_register_lock_events(struct rgw_fs *rgw_fs, rgw_lock_event_cb cb,
+			     void *arg, uint32_t flags)
+{
+  RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
+  return fs->register_lock_events(cb, arg, flags);
+}
+
+/*
  detach rgw namespace
 */
 int rgw_umount(struct rgw_fs *rgw_fs, uint32_t flags)

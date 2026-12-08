@@ -27,15 +27,6 @@ class DoutPrefixProvider;
 
 namespace rgw::fsio {
 
-/* what an inbox delivers to */
-class InboxSink {
-public:
-  virtual ~InboxSink() = default;
-  /* a message, from the incarnation `notifier_id` names;  returns at once,
-   * the reply's result:  0 taken, else a negative errno */
-  virtual int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) = 0;
-};
-
 class Inbox : public std::enable_shared_from_this<Inbox> {
 public:
   explicit Inbox(neorados::RADOS& rados) : rados(rados) {}

@@ -1317,6 +1317,10 @@ namespace rgw {
     void *invalidate_arg;
     rgw_fh_update_callback_t update_cb{nullptr};
     void *update_arg{nullptr};
+    /* FSIO_LOCKING_DESIGN.md §7.6:  lock and delegation events */
+    std::mutex lock_cb_mtx;
+    rgw_lock_event_cb lock_cb{nullptr};
+    void *lock_cb_arg{nullptr};
     bool shutdown;
 
     mutable std::atomic<uint64_t> refcnt;
@@ -1670,6 +1674,27 @@ namespace rgw {
       update_cb = cb;
       update_arg = arg;
       return 0;
+    }
+
+    int register_lock_events(rgw_lock_event_cb cb, void *arg,
+			     uint32_t flags) {
+      std::lock_guard l{lock_cb_mtx};
+      lock_cb = cb;
+      lock_cb_arg = arg;
+      return 0;
+    }
+
+    /* §7.6:  an event to this mount's callback, called with no librgw
+     * lock held;  -ENOENT with none registered */
+    int lock_event(const rgw_lock_event& ev) {
+      rgw_lock_event_cb cb;
+      void* arg;
+      {
+	std::lock_guard l{lock_cb_mtx};
+	cb = lock_cb;
+	arg = lock_cb_arg;
+      }
+      return cb ? cb(arg, &ev) : -ENOENT;
     }
 
     /* find RGWFileHandle by id  */

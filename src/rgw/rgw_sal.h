@@ -65,7 +65,7 @@ namespace rgw {
   namespace IAM { struct Policy; }
 }
 
-namespace rgw::fsio { class Receiver; }
+namespace rgw::fsio { class Receiver; class InboxSink; }
 
 namespace rgw::restore {
   class Restore;
@@ -784,6 +784,10 @@ class Driver {
      *  a librgw process's receiver;  a driver with no notify has none to
      *  deliver */
     virtual void set_fsio_receiver(rgw::fsio::Receiver* r) {}
+    /** FSIO_LOCKING_DESIGN.md §4.3:  where this gateway's inbox delivers,
+     *  a librgw process's lock events;  a driver with no notify has no
+     *  inbox */
+    virtual void set_fsio_lock_sink(rgw::fsio::InboxSink* s) {}
     /** FSIO_RADOS_DESIGN.md §4.4:  a barrier:  returns once every FSIO
      *  change this process made before it has been applied by every live
      *  FSIO gateway;  a librgw call through a reliable export ends with

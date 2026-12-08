@@ -59,6 +59,8 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "rgw_fsio_geometry.h"
 #include "rgw_fsio_watch.h"
+#include "rgw_fsio_inbox.h"
+#include "rgw_fsio_lock.h"
 #include "rgw_fh_key.h"
 #include "rgw_fsio_hints.h"
 
@@ -1140,6 +1142,10 @@ bool RGWIndexCompletionManager::handle_completion(completion_t cb, complete_op_d
 
 void RGWRados::finalize()
 {
+  /* the inbox was stopped by RadosStore::shutdown(), while the io_context
+   * its unwatch completes on still ran */
+  fsio_inbox.reset();
+  fsio_lock_coordinator.reset();
   if (fsio_presence) {
     fsio_notifier->stop();		// sends what is pending
     svc.notify->register_fsio_cb(nullptr);
@@ -13841,6 +13847,17 @@ struct FSIONotifyTransport : rgw::fsio::Presence::Transport {
     return notify->list_watchers(dpp, key, ids);
   }
 };
+
+/* FSIO_LOCKING_DESIGN.md §4.3:  the inbox's sink, forwarding to the one
+ * librgw sets, which may come and go while the inbox is watched */
+struct FSIOLockForward : rgw::fsio::InboxSink {
+  std::atomic<rgw::fsio::InboxSink*>& to;
+  explicit FSIOLockForward(std::atomic<rgw::fsio::InboxSink*>& to) : to(to) {}
+  int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
+    auto* s = to.load();
+    return s ? s->handle(m, notifier_id) : -ESHUTDOWN;
+  }
+};
 } // anonymous namespace
 
 int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
@@ -13860,7 +13877,47 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
   svc.notify->register_fsio_cb(fsio_presence.get());
   ldpp_dout_fmt(dpp, 5, "FSIO:  the present protocol started, {}",
 		counted ? "an NFS gateway" : "S3 only");
+  /* FSIO_LOCKING_DESIGN.md §4:  an NFS gateway's inbox, and the
+   * coordinator, presence's verdict its liveness:  the watchers of the
+   * liveness objects */
+  if (counted) {
+    const auto& cp = svc.zone->get_zone_params().control_pool;
+    fsio_lock_forward = std::make_unique<FSIOLockForward>(fsio_lock_sink);
+    fsio_inbox = std::make_shared<rgw::fsio::Inbox>(driver->get_neorados());
+    if (int r = fsio_inbox->start(dpp, cp, fsio_lock_forward.get()); r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  cannot start the inbox:  {}",
+		    cpp_strerror(-r));
+      fsio_inbox.reset();
+      return r;
+    }
+    neorados::IOContext cioc;
+    try {
+      cioc = rgw::init_iocontext(dpp, driver->get_neorados(), cp,
+				 rgw::create, ceph::async::use_blocked);
+    } catch (const boost::system::system_error& e) {
+      return ceph::from_error_code(e.code());
+    }
+    const int n = cct->_conf->rgw_num_control_oids;
+    fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+      driver->get_neorados(),
+      [this, cioc, n](uint64_t incarnation) {
+	std::set<uint64_t> live;
+	NoDoutPrefix ndp(cct, dout_subsys);
+	/* unknown counts as live:  a coordinator is deposed only on
+	 * presence's verdict */
+	if (rgw::fsio::live_incarnations(&ndp, driver->get_neorados(), cioc,
+					 n, &live) < 0) {
+	  return true;
+	}
+	return live.count(incarnation) > 0;
+      });
+  }
   return 0;
+}
+
+void RGWRados::fsio_set_lock_sink(rgw::fsio::InboxSink* s)
+{
+  fsio_lock_sink.store(s);
 }
 
 void RGWRados::fsio_set_receiver(rgw::fsio::Receiver* r)

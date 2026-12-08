@@ -63,6 +63,7 @@
 #include "rgw_rest_user.h"
 #include "rgw_sal.h"
 #include "rgw_fsio_watch.h"
+#include "rgw_fsio_inbox.h"
 #include "rgw_sal_rados.h"
 #ifdef WITH_RADOSGW_LANCEDB
 #include "rgw_s3vector.h"
@@ -2881,6 +2882,11 @@ void RadosStore::shutdown(void) {
    * runs:  finalize() comes after it stops */
   if (rados && rados->fsio_watch) {
     rados->fsio_watch->stop();
+  }
+  /* FSIO_LOCKING_DESIGN.md §4.3:  the inbox likewise;  an orderly stop
+   * removes it */
+  if (rados && rados->fsio_inbox) {
+    rados->fsio_inbox->stop();
   }
   return;
 }

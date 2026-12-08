@@ -5771,6 +5771,11 @@ Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
   return FSIOResult{0, std::move(hdl)};
 }
 
+void RadosStore::set_fsio_lock_sink(rgw::fsio::InboxSink* s)
+{
+  getRados()->fsio_set_lock_sink(s);
+}
+
 void RadosStore::set_fsio_receiver(rgw::fsio::Receiver* r)
 {
   getRados()->fsio_set_receiver(r);

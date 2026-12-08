@@ -336,6 +336,24 @@ target_link_libraries(ceph_test_librgw_file_fsio_put
   )
 install(TARGETS ceph_test_librgw_file_fsio_put DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# FSIO locking's events on a mount (FSIO_LOCKING_DESIGN.md §7.6)
+add_executable(ceph_test_librgw_file_lock
+  librgw_file_lock.cc
+  )
+target_link_libraries(ceph_test_librgw_file_lock
+  rgw
+  librados
+  libneorados
+  ceph-common
+  ${UNITTEST_LIBS}
+  ${EXTRALIBS}
+  ${ALLOC_LIBS}
+  )
+target_include_directories(ceph_test_librgw_file_lock
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw"
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados")
+install(TARGETS ceph_test_librgw_file_lock DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 add_dependencies(ceph_test_librgw_file
   ceph_test_librgw_file_cd
   ceph_test_librgw_file_gp

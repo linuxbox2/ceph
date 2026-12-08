@@ -322,7 +322,7 @@ struct BILogNopHandler {
   int flush() { return 0; }
 };
 
-namespace rgw::fsio { class Watch; }
+namespace rgw::fsio { class Watch; class Inbox; class InboxSink; class LockCoordinator; }
 
 /* FSIO_RADOS_DESIGN.md §3.5:  an FSIO publish's head write:  the publisher
  * and the shadow it froze;  tags, for a tracking-only head, the content's
@@ -2003,6 +2003,14 @@ public:
   std::atomic<rgw::fsio::Receiver*> fsio_receiver{nullptr};
   void fsio_set_receiver(rgw::fsio::Receiver* r);
   int fsio_presence_start(const DoutPrefixProvider* dpp, bool counted);
+  /* FSIO_LOCKING_DESIGN.md §4.3:  an NFS gateway's inbox, delivering
+   * through a forwarder to the sink librgw sets (none:  ESHUTDOWN), and
+   * this gateway as coordinator of record (§4) */
+  std::shared_ptr<rgw::fsio::Inbox> fsio_inbox;
+  std::atomic<rgw::fsio::InboxSink*> fsio_lock_sink{nullptr};
+  std::unique_ptr<rgw::fsio::InboxSink> fsio_lock_forward;
+  std::shared_ptr<rgw::fsio::LockCoordinator> fsio_lock_coordinator;
+  void fsio_set_lock_sink(rgw::fsio::InboxSink* s);
   /* §4.4:  a change to the object `key` names in `bucket` (empty:  the
    * bucket's own directory), its view after it, to the other gateways */
   void fsio_notify_change(const rgw_bucket& bucket, std::string_view key,
