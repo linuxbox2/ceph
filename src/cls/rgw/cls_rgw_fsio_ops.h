@@ -1507,6 +1507,8 @@ struct cls_rgw_fsio_stat_ret {
   std::string id_tag;			// the head's:  none on a tracking-only one
   std::string tail_tag;
   std::map<std::string, ceph::buffer::list> xattrs;	// no FSIO records
+  /* stage 4 (§4.6):  the read gate in force, read with the attributes */
+  std::optional<cls_rgw_fsio_gate> gate;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1520,6 +1522,7 @@ struct cls_rgw_fsio_stat_ret {
     encode(id_tag, bl);
     encode(tail_tag, bl);
     encode(xattrs, bl);
+    encode(gate, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1534,6 +1537,7 @@ struct cls_rgw_fsio_stat_ret {
     decode(id_tag, bl);
     decode(tail_tag, bl);
     decode(xattrs, bl);
+    decode(gate, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

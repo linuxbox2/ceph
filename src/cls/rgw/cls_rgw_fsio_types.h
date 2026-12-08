@@ -226,6 +226,28 @@ struct cls_rgw_fsio_shadow {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_shadow)
 
+/* §4.6, stage 4:  the read gate in force:  the overwriting session, and
+ * the head's NFS identity when it began overwriting */
+struct cls_rgw_fsio_gate {
+  cls_rgw_fsio_id session;
+  cls_rgw_fsio_identity identity;
+  bool operator==(const cls_rgw_fsio_gate&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(session, bl);
+    encode(identity, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(session, bl);
+    decode(identity, bl);
+    DECODE_FINISH(bl);
+  }
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_gate)
+
 struct cls_rgw_fsio_publishing {
   cls_rgw_fsio_handle publisher;  // a writer, or a fenced finalize's finalizer
   std::string instance;

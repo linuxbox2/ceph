@@ -5001,7 +5001,8 @@ TEST(cls_rgw_fsio, gate_first_write_below_the_size_overwrites)
   EXPECT_EQ(10u, co.parent_size);	// the core's;  the reply carries none
   auto g = fsio::overwrite_gate(h);
   ASSERT_TRUE(g);
-  EXPECT_EQ((cls_rgw_fsio_identity{1000, 1000, 0600}), *g);
+  EXPECT_EQ((cls_rgw_fsio_identity{1000, 1000, 0600}), g->identity);
+  EXPECT_EQ(co.bound, g->session);
 }
 
 /* an append overwrites nothing;  a later write below the size does,
@@ -5019,7 +5020,7 @@ TEST(cls_rgw_fsio, gate_append_then_overwrite)
   ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 3));
   auto g = fsio::overwrite_gate(h);
   ASSERT_TRUE(g);
-  EXPECT_EQ(0644u, g->mode);
+  EXPECT_EQ(0644u, g->identity.mode);
 }
 
 /* set once:  a resend, or a later overwrite, after a chmod keeps the
@@ -5032,7 +5033,7 @@ TEST(cls_rgw_fsio, gate_snapshot_is_set_once)
   ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 0));
   auto g = fsio::overwrite_gate(h);
   ASSERT_TRUE(g);
-  EXPECT_EQ(0600u, g->mode);
+  EXPECT_EQ(0600u, g->identity.mode);
 }
 
 /* a truncate below the size overwrites */

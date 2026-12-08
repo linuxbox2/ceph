@@ -1708,6 +1708,7 @@ int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
   fsio::stat_out s;
   fsio::stat(h, fsio::stat_in{op.session, op.versioned}, s);
   cls_rgw_fsio_stat_ret ret;
+  ret.gate = fsio::overwrite_gate(h);
   ret.view = static_cast<uint8_t>(s.view);
   ret.hinted = s.hinted;
   ret.size_hint = s.size_hint;

@@ -5499,9 +5499,16 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
      * writers still bound;  no size report, claim or publish hint.  A
      * version already written was completed above, never discarded */
     cls_rgw_fsio_leave_ret ret;
-    if (int r = leave(dpp, wcs, true, &ret, nullptr, false, true);
-	r < 0 && r != -EINVAL) {
+    const int r = leave(dpp, wcs, true, &ret, nullptr, false, true);
+    if (r < 0 && r != -EINVAL) {
       return r;
+    }
+    if (r == 0) {
+      /* stage 4 (§4.6):  a discard ends the session as a publish does:
+       * the other gateways re-read the head, so a lifted read gate does
+       * not linger until their attributes expire */
+      store->getRados()->fsio_notify_change(info.bucket, key.name,
+					    std::nullopt);
     }
     return finished(ret.drained);
   }
@@ -6666,6 +6673,12 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
       view->has_uid = present & cls_rgw_fsio_identity::UID;
       view->has_gid = present & cls_rgw_fsio_identity::GID;
       view->has_mode = present & cls_rgw_fsio_identity::MODE;
+      view->gate.reset();		// stage 4:  read with the attributes
+      if (ret.gate) {
+	const auto& i = ret.gate->identity;
+	view->gate = FSIOGate{ret.gate->session.to_str(), i.present, i.uid,
+			      i.gid, i.mode};
+      }
     }
     if (attrs) {
       *attrs = std::move(xa);
@@ -6717,6 +6730,15 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 	  view->lineage_tag = vt.lineage_tag;
 	}
       }
+    }
+  }
+  /* stage 4:  the read gate, from the same read as the attributes */
+  if (view) {
+    view->gate.reset();
+    if (!ec && ret.gate) {
+      const auto& i = ret.gate->identity;
+      view->gate = FSIOGate{ret.gate->session.to_str(), i.present, i.uid,
+			    i.gid, i.mode};
     }
   }
   /* §3.3:  a current shadow, ready or publishing:  its hints */

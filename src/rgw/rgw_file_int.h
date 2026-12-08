@@ -356,6 +356,11 @@ namespace rgw {
       /* this handle's close published;  publish_update() sends its
        * attributes and clears it.  Under mtx */
       bool published{false};
+      /* stage 4 (§4.6):  the read gate of the view last installed,
+       * published with it by set_fsio_stat() before that view's stat
+       * reaches the caller, so a caller never holds a mode newer than the
+       * gate;  read lock-free (fsio_gate()), never under mtx */
+      std::atomic<std::shared_ptr<const rgw::sal::FSIOGate>> gate;
       /* D3:  the held slot:  readers kept on removed content when a create
        * made the name again (G9), through a held binding of fsio_hdl,
        * until the name is published again (D2:  `moves`, set by a head
@@ -1087,9 +1092,29 @@ namespace rgw {
 	  f->held->moves = true;	// D2:  published again
 	}
 	f->content_base = view.content_tag;
+	/* stage 4:  replaced only when it changed, so GETATTR allocates
+	 * nothing in the common case */
+	{
+	  const auto cur = f->gate.load(std::memory_order_relaxed);
+	  const bool same = view.gate ? (cur && *cur == *view.gate) : ! cur;
+	  if (! same) {
+	    f->gate.store(view.gate ?
+			  std::make_shared<const rgw::sal::FSIOGate>(*view.gate) :
+			  nullptr, std::memory_order_release);
+	  }
+	}
 	f->fsio_view = view;
 	f->attrs_read = ceph::mono_clock::now();
       }
+    }
+
+    /* stage 4 (§4.6):  the read gate in force as this handle last saw it;
+     * lock-free:  one load */
+    std::shared_ptr<const rgw::sal::FSIOGate> fsio_gate() const {
+      if (auto* f = std::get_if<file>(&variant_type)) {
+	return f->gate.load(std::memory_order_acquire);
+      }
+      return nullptr;
     }
 
     void set_ctime(const struct timespec &ts) {

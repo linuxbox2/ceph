@@ -1816,6 +1816,20 @@ TEST_F(FsioHead, OverwriteRecordsTheGateSnapshot)
     ASSERT_TRUE(sh.overwrite_identity);
     EXPECT_EQ((cls_rgw_fsio_identity{1000, 1000, 0100600}),
 	      *sh.overwrite_identity) << "the mode keeps the file type";
+    /* increment 2:  fsio_stat returns it with the attributes */
+    cls_rgw_fsio_stat_op sop;
+    buffer::list inbl, out;
+    encode(sop, inbl);
+    int rval = 0;
+    ObjectReadOperation op;
+    op.exec(cls::rgw::method::fsio_stat, inbl, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate(head, &op, nullptr));
+    cls_rgw_fsio_stat_ret ret;
+    auto it = out.cbegin();
+    decode(ret, it);
+    ASSERT_TRUE(ret.gate);
+    EXPECT_EQ(c.bound, ret.gate->session);
+    EXPECT_EQ(*sh.overwrite_identity, ret.gate->identity);
   }
   {
     std::string key;

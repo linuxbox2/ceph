@@ -1252,6 +1252,16 @@ struct FSIOPublished {
   bool sole_writer = false;
 };
 
+/* §4.6, stage 4:  the read gate in force on an object:  the session that
+ * overwrites (its id, opaque here), and the raw identity it began under,
+ * each member present by the mask (cls_rgw_fsio_identity's) */
+struct FSIOGate {
+  std::string session;
+  uint8_t present = 0;
+  uint32_t uid = 0, gid = 0, mode = 0;
+  bool operator==(const FSIOGate&) const = default;
+};
+
 struct FSIOView {
   std::string token;
   ceph::real_time mtime;
@@ -1269,6 +1279,8 @@ struct FSIOView {
    * `token`, its ID tag */
   std::string instance;
   std::optional<std::string> lineage_tag;
+  /* stage 4:  the read gate, read with the attributes the view installs */
+  std::optional<FSIOGate> gate;
 };
 
 class Object {

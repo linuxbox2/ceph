@@ -7799,12 +7799,18 @@ std::optional<std::string> gate_check(const World& w)
   auto show = [](uint8_t p, uint32_t u, uint32_t g, uint32_t m) {
     return fmt::format("[{:x} {}:{} {:o}]", p, u, g, m);
   };
+  const auto* gi = got ? &got->identity : nullptr;
+  if (got && (!w.head.hdr || !w.head.hdr->cur_shadow ||
+	      got->session != *w.head.hdr->cur_shadow)) {
+    return fmt::format("the read gate names {}, not the current session",
+		       sname(got->session));
+  }
   if (got.has_value() != want.has_value() ||
-      (got && (got->present != want->present || got->uid != want->uid ||
-	       got->gid != want->gid || got->mode != want->mode))) {
+      (got && (gi->present != want->present || gi->uid != want->uid ||
+	       gi->gid != want->gid || gi->mode != want->mode))) {
     return fmt::format("the read gate's snapshot is {}, the session's first "
 		       "overwrite saw the head's identity {}",
-		       got ? show(got->present, got->uid, got->gid, got->mode)
+		       got ? show(gi->present, gi->uid, gi->gid, gi->mode)
 			   : std::string("none"),
 		       want ? show(want->present, want->uid, want->gid,
 				   want->mode)

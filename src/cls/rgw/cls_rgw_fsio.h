@@ -480,8 +480,9 @@ int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	      bool* overwriting = nullptr, uint64_t* parent_size = nullptr);
 
 /* §4.6, stage 4:  the gate in force:  the current shadow, a live session
- * built from the head's content, overwriting:  its snapshot;  else none */
-std::optional<cls_rgw_fsio_identity> overwrite_gate(const cls_rgw_fsio_head& h);
+ * built from the head's content, overwriting:  it and its snapshot;  else
+ * none */
+std::optional<cls_rgw_fsio_gate> overwrite_gate(const cls_rgw_fsio_head& h);
 
 /* the constructor's clones done:  the shadow is ready, its extent the
  * runs it cloned, its hint the published object's size and mtime */

@@ -1550,7 +1550,7 @@ int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   return 0;
 }
 
-std::optional<cls_rgw_fsio_identity> overwrite_gate(const cls_rgw_fsio_head& h)
+std::optional<cls_rgw_fsio_gate> overwrite_gate(const cls_rgw_fsio_head& h)
 {
   if (!h.hdr || !h.hdr->cur_shadow) {
     return std::nullopt;
@@ -1561,7 +1561,7 @@ std::optional<cls_rgw_fsio_identity> overwrite_gate(const cls_rgw_fsio_head& h)
       e->shadow->parent_lineage_tag != h.lineage_tag) {
     return std::nullopt;
   }
-  return e->shadow->overwrite_identity;
+  return cls_rgw_fsio_gate{e->id, *e->shadow->overwrite_identity};
 }
 
 namespace {

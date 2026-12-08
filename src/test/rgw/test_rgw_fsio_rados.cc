@@ -3057,15 +3057,28 @@ TEST_F(FSIORadosAttrs, OverwriteRecordsTheGate)
     const auto* e = entry_of(*rec.hdr, *rec.hdr->cur_shadow);
     return e && e->shadow && e->shadow->overwrite_identity.has_value();
   };
+  /* increment 2:  the view a stat installs carries it */
+  auto view_gate = [&](const std::string& key) {
+    struct stat st{};
+    rgw::sal::FSIOView v;
+    EXPECT_EQ(0, bucket->fsio()->stat_view(env->dpp.get(), rgw_obj_key(key),
+					    &st, nullptr, &v, 0));
+    return v.gate;
+  };
   const auto size = MiB;
   ASSERT_EQ(0, put("over", pattern(size, 1)));
+  EXPECT_FALSE(view_gate("over"));
   {
     auto w = open("over", true);
     ASSERT_TRUE(w);
     ASSERT_EQ(0, write(w, 0, {"A"}));
     EXPECT_TRUE(gate("over")) << "a first write below the size";
+    const auto g = view_gate("over");
+    ASSERT_TRUE(g) << "the view carries the gate";
+    EXPECT_FALSE(g->session.empty());
     ASSERT_EQ(0, w->close(env->dpp.get(), 0));
     EXPECT_FALSE(gate("over")) << "lifted at the publish";
+    EXPECT_FALSE(view_gate("over"));
   }
   ASSERT_EQ(0, put("app", pattern(size, 1)));
   {
