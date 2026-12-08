@@ -2056,6 +2056,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
 	return r;
       }
       wcs = cs;
+      publish_session();
       wsize = ret.size_hint;
       wmtime_hint = ret.mtime_hint;
       reader_on_shadow = true;
@@ -2064,6 +2065,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     return 0;
   }
   wcs = ret.bound;
+  publish_session();
   /* §4.5:  the end of this handle's writes is its session's;  a handle an
    * earlier session's open kept open starts afresh, the session's size
    * from the join's hint, which carries this handle's reports */
@@ -2295,6 +2297,7 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
   cls_rgw_fsio_leave_ret ret;
   int r = leave(dpp, wcs, true, &ret);
   writing = false;
+  publish_session();
   overlay_end();
   if (r == 0 && !ret.abandoned) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_leave of the constructing {} "
@@ -2453,7 +2456,9 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
   if (ret.setid) {
     should_clear_setid = true;
   }
-  if (ret.view_switched) {
+  /* the view switched, or the write began overwriting what another
+   * gateway may show */
+  if (ret.view_switched || (ret.overwriting && !overwriting)) {
     notify_session(ret.bound);
   }
   overwriting = ret.overwriting;
@@ -2482,6 +2487,11 @@ int RadosFSIOObject::overwrite_first(const DoutPrefixProvider* dpp,
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_overwrite of {} on {}:  {}",
 		  wcs.to_str(), head_oid, cpp_strerror(-r));
     return r;
+  }
+  /* the session began overwriting the content another gateway may
+   * show:  its cached view must learn of the current overwrite */
+  if (ret.overwriting && !overwriting) {
+    notify_session(wcs);
   }
   overwriting = ret.overwriting;
   parent_size = ret.parent_size;
@@ -2616,6 +2626,8 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     }
   }
   wcs = ret.bound;
+  publish_session();
+  const bool began_overwrite = ret.overwriting && !overwriting;
   overwriting = ret.overwriting;
   if (ret.construct) {
     parent_size = src.size;		// versioned too (increment 6)
@@ -2630,7 +2642,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   if (ret.setid) {
     should_clear_setid = true;
   }
-  if (ret.view_switched) {
+  if (ret.view_switched || began_overwrite) {
     notify_session(ret.bound);
   }
   if (ret.construct) {
@@ -2933,6 +2945,7 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
       reader_on_shadow = reading;
     } else {
       wcs = ret.bound;
+      publish_session();
       rgeo = g;
       rmtime = src.mtime;
       seg_oid = src.oid;
@@ -3210,6 +3223,7 @@ int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
   Quiesce quiesced{this};			// §4.5
   const auto old = wcs;
   writing = false;
+  publish_session();
   overlay_end();
   if (int r = open(dpp, true, writer); r < 0) {
     writing = true;
@@ -5353,6 +5367,7 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
     linking.reset();
   }
   writing = false;
+  publish_session();
   overlay_end();
   if (ret.drained) {
     drain(dpp, *ret.drained);
@@ -5426,6 +5441,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
   /* the end of a write session, once its publish completed */
   auto finished = [&] (const std::optional<cls_rgw_fsio_id>& drained) {
     writing = false;
+    publish_session();
     overlay_end();
     /* §4.3:  a publish hint not yet removed goes before a drain, and with
      * the presence hint when the handle then holds nothing */

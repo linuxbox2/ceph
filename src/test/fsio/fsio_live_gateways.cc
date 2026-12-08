@@ -7,7 +7,8 @@
  * the content oracle (fsio_content_oracle.h) with A and B as two handles.
  * What crosses gateways:  NFS changes only (open, write, close, a size set,
  * a mode set);  observed, each gateway's GETATTR size and mode, each open's
- * read, and S3 GET.  Both gateways keep cached attributes for an hour, so
+ * read, its overwrite access check's identity (stage 4, §4.6), and S3
+ * GET.  Both gateways keep cached attributes for an hour, so
  * one sees the other's changes only by FSIO's invalidations (design §4.4,
  * §4.6).  Single-gateway detail -- times, xattrs, S3 HEAD -- is stage 1's
  * (fsio_live.cc).
@@ -115,6 +116,8 @@ struct Ops {
   virtual int chmod(int k, uint32_t mode) = 0;
   virtual int getattr(int k, uint64_t* size, uint32_t* mode) = 0;
   virtual int read(int k, int o, std::string* out) = 0;
+  /* §4.6, stage 4:  rgw_get_overwrite_identity() on its handle */
+  virtual int overwrite(int k, rgw_overwrite_identity* id) = 0;
   /* §4.4:  its stream flushed and applied by the other gateway */
   virtual int barrier() = 0;
   virtual int counters(uint64_t* batched, uint64_t* replaced) = 0;
@@ -204,6 +207,10 @@ public:
     *out = std::move(buf);
     return r;
   }
+  int overwrite(int k, rgw_overwrite_identity* id) override {
+    return rgw_get_overwrite_identity(fs, fhs.at(k), id,
+				      RGW_OVERWRITE_FLAG_NONE);
+  }
   int barrier() override {
     return rgw::g_rgwlib->get_driver()->fsio_barrier(&dp);
   }
@@ -272,6 +279,13 @@ public:
       int r = read(k, o, &data);
       return fmt::format("{} {}", r, hex(data));
     }
+    if (cmd == "overwrite") {
+      in >> k;
+      rgw_overwrite_identity id{};
+      int r = overwrite(k, &id);
+      return fmt::format("{} {} {} {} {}", r, id.mask, id.uid, id.gid,
+			 id.mode);
+    }
     if (cmd == "barrier") {
       return std::to_string(barrier());
     }
@@ -332,6 +346,12 @@ public:
     std::string h;
     in >> r >> h;
     *out = unhex(h);
+    return r;
+  }
+  int overwrite(int k, rgw_overwrite_identity* id) override {
+    std::istringstream in(ask(fmt::format("overwrite {}", k)));
+    int r = -5;
+    in >> r >> id->mask >> id->uid >> id->gid >> id->mode;
     return r;
   }
   int barrier() override { return rc("barrier"); }
@@ -427,6 +447,16 @@ struct Walk {
   std::vector<std::string> names;
   std::vector<co::State> st;		// the content oracle, per key
   std::vector<std::optional<uint32_t>> mode;	// the last mode set, per key
+  /* §4.6, stage 4, per key:  each shadow's parent size, the published
+   * content's when it was built;  and the current overwrite, the
+   * session's first call below it, with the mode then shown (no chmod
+   * yet:  the S3 object has no key, the handle's default, RGW_RWMODE) */
+  std::vector<std::map<co::ShadowId, uint64_t>> parent;
+  struct Over {
+    co::ShadowId sid;
+    uint32_t mode;
+  };
+  std::vector<std::optional<Over>> over;
   std::map<std::pair<int, int>, std::map<int, bool>> opens;  // (m, k) -> open -> writer
   int next_open = 1;
   uint64_t steps = 0;
@@ -512,6 +542,8 @@ struct Walk {
       st.emplace_back();
       co::apply(st.back(), co::S3Put{seed});
       mode.emplace_back();
+      parent.emplace_back();
+      over.emplace_back();
     }
     for (auto* g : gw) {
       if (int r = g->begin(tag, keys); r < 0) {
@@ -548,6 +580,47 @@ struct Walk {
     return r;
   }
 
+  /* §4.6, stage 4:  after a step on key k, the shadows it built record
+   * their parent size;  a write or size set below the parent size of the
+   * current shadow it went to begins that session's overwrite, once */
+  void follow_overwrite(const Step& s, const co::State& before) {
+    const int k = s.k;
+    const uint64_t published = co::s3_get(before).value_or("").size();
+    for (const auto& [id, sh] : st[k].shadows) {
+      if (!before.shadows.contains(id)) {
+	parent[k][id] = published;
+      }
+    }
+    if (s.op != "write" && s.op != "setsize") {
+      return;
+    }
+    /* the session it went to:  its handle's;  a size set with no write
+     * open joins the current session, truncates it and leaves (one it
+     * built itself published at once, ended) */
+    std::optional<co::ShadowId> to;
+    if (auto hh = st[k].handles.find(handle_of(s.m));
+	hh != st[k].handles.end() && hh->second.writing) {
+      to = hh->second.writing;
+    } else if (s.op == "setsize") {
+      to = st[k].cur;
+    }
+    if (!to || st[k].cur != to) {
+      return;
+    }
+    if (auto sh = st[k].shadows.find(*to);
+	sh == st[k].shadows.end() || sh->second.ended) {
+      return;
+    }
+    const auto sid = *to;
+    auto p = parent[k].find(sid);
+    const uint64_t at = s.op == "write" ? s.off : s.size;
+    if (p == parent[k].end() || at >= p->second ||
+	(over[k] && over[k]->sid == sid)) {
+      return;
+    }
+    over[k] = Over{sid, mode[k].value_or(0666)};	// RGW_RWMODE
+  }
+
   void run(const Step& s, bool sync) {
     trace.push_back(s.str());
     ++steps;
@@ -559,6 +632,7 @@ struct Walk {
       observe();
       return;
     }
+    const co::State before = st[s.k];
     if (s.op == "open") {
       expect_rc(s, g.open(s.k, s.o, s.writer), 0);
       if (!co::apply(st[s.k], co::Open{h, co::OpenId(s.o), s.writer})) {
@@ -579,6 +653,7 @@ struct Walk {
       expect_rc(s, resent(s, [&] { return g.chmod(s.k, s.mode); }), 0);
       mode[s.k] = s.mode;
     }
+    follow_overwrite(s, before);
     if (reliable || sync) {
       if (!reliable) {
 	trace.push_back("sync");
@@ -602,6 +677,44 @@ struct Walk {
 	fail(fmt::format("S3 GET key {}:  returned {} {:?}, the oracle "
 			 "expects {:?}", k, g, got, *want));
       }
+    }
+  }
+
+  /* §4.6, stage 4:  gateway m's overwrite access check identity, after
+   * its GETATTR:  the current overwrite's, as the object showed when it
+   * began, unless m writes that session (its clients read it) */
+  void check_overwrite(int m, int k, const std::string& who) {
+    std::optional<uint32_t> want;
+    if (over[k] && st[k].cur == over[k]->sid) {
+      auto sh = st[k].shadows.find(over[k]->sid);
+      auto hh = st[k].handles.find(handle_of(m));
+      const bool writes = hh != st[k].handles.end() &&
+	hh->second.writing == over[k]->sid;
+      if (sh != st[k].shadows.end() && !sh->second.ended && !writes) {
+	want = over[k]->mode;
+      }
+    }
+    rgw_overwrite_identity id{};
+    const int r = gw[m]->overwrite(k, &id);
+    if (r < 0) {
+      fail(fmt::format("{}:  rgw_get_overwrite_identity returned {}", who, r));
+    }
+    if (!want) {
+      if (r != 0) {
+	fail(fmt::format("{}:  an overwrite identity (mode 0{:o}), the oracle "
+			 "has no current overwrite this gateway does not "
+			 "write", who, id.mode & 07777));
+      }
+      return;
+    }
+    const uint32_t all = RGW_OVERWRITE_UID | RGW_OVERWRITE_GID |
+      RGW_OVERWRITE_MODE;
+    if (r != 1 || id.mask != all || id.uid != 0 || id.gid != 0 ||
+	(id.mode & 07777) != *want) {
+      fail(fmt::format("{}:  overwrite identity {} mask {:x} {}:{} 0{:o}, the "
+		       "oracle expects 0:0 0{:o} (shadow {})", who, r, id.mask,
+		       id.uid, id.gid, id.mode & 07777, *want,
+		       over[k]->sid));
     }
   }
 
@@ -631,6 +744,7 @@ struct Walk {
 	  fail(fmt::format("{}:  GETATTR mode 0{:o}, the oracle expects 0{:o}",
 			   who, md, *mode[k]));
 	}
+	check_overwrite(m, k, who);
 	for (const auto& [o, writer] : opens[{m, k}]) {
 	  std::string got;
 	  if (int rr = gw[m]->read(k, o, &got); rr < 0) {

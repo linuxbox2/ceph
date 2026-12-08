@@ -3909,6 +3909,10 @@ namespace rgw {
         if (! open && (writers == 0)) {
           /* readers may be attached, but no writer will publish this */
           f->fsio_view.valid = false;	// §3.9:  the publish moves the head
+          /* the session it leaves may live on, another's (§4.6:  an
+           * overwrite this truncate began):  GETATTR re-reads the head,
+           * as after a writer's close */
+          f->attrs_read = {};
           rc = f->fsio_hdl->end_write(
             &dp, rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE);
         }

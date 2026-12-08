@@ -309,11 +309,14 @@ extra_export() {
 }
 
 # a further instance:  its own port, and an owner and scope of its own,
-# or the client takes the two servers for one and trunks them
+# or the client takes the two servers for one and trunks them;  v4 only
+# in its core too, or it registers its own MOUNT and NFSv3 with rpcbind
+# over instance 0's, and a v3 mount reaches it
 instance_core() {
 	[[ "$INSTANCE" -ne 0 ]] || return 0
 	cat <<-EOF
 	NFS_Port = $PORT;
+	Protocols = 4;
 	Enable_NLM = false;
 	Enable_RQUOTA = false;
 	EOF

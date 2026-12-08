@@ -1297,6 +1297,16 @@ public:
 	      check_xattrs(who, L.mounts[m].fs, slot.fh, want);
 	    }
 	    check_times(who, k, sb);
+	    /* §4.6, stage 4:  the one handle is the writing gateway's, whose
+	     * clients read the session:  never restricted */
+	    struct rgw_overwrite_identity oi{};
+	    if (const int ow = rgw_get_overwrite_identity(
+		  L.mounts[m].fs, slot.fh, &oi, RGW_OVERWRITE_FLAG_NONE);
+		ow != 0) {
+	      fail(fmt::format("{}:  rgw_get_overwrite_identity returned {} "
+			       "(mode 0{:o}) on the one gateway's handle", who,
+			       ow, oi.mode));
+	    }
 	  }
 	  for (auto& [o, op] : slot.opens) {
 	    std::string buf(READ_MAX, '\0');

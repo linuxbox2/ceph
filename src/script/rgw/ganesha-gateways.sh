@@ -31,7 +31,16 @@
 # alias (design §4.6, A.6):  B's client writes and closes, and B's GETATTR
 # shows the times it showed before the close -- the values the publish's
 # update up-call installed in B's mdcache, B's librgw logging the alias;
-# A's client sees the publish;  A's chmod drops B's alias.  LOGDIR, if given, receives both gateways' logs.
+# A's client sees the publish;  A's chmod drops B's alias.  They also
+# check the overwrite access check (design §4.6, stage 4):  user U holds a
+# write open through B and writes at 0 into a mode-600 file it owns, A's
+# client widens it to 755, and on A (which does not write the session)
+# another user V's v4 read and v3 read fail EACCES, v3 ACCESS clears read
+# and execute, U's earlier read open keeps reading (the session, which a
+# reader follows);
+# once U closes, V reads the published content.  The v3 checks mount
+# gateway A (instance 0, rpcbind running).  LOGDIR, if given, receives
+# both gateways' logs.
 # Each pass stops its gateways before it counts, one check each that the
 # gateway exits cleanly:  no crash systemd-coredump recorded for its pid
 # (ganesha-vstart.sh starts it with core dumps allowed);  a crash's
@@ -143,6 +152,15 @@ stop_checked() {
 }
 
 cleanup() {
+	# the overwrite check's helpers, if the pass ended before releasing
+	# them
+	local j
+	for j in $(jobs -p); do
+		kill "$j" 2>/dev/null
+	done
+	[[ -z "${SYNC:-}" ]] || rm -rf "$SYNC"
+	umount "$MNT/a3" 2>/dev/null || umount -f -l "$MNT/a3" 2>/dev/null
+	umount "$MNT/a4" 2>/dev/null || umount -f -l "$MNT/a4" 2>/dev/null
 	umount "$A" 2>/dev/null || umount -f -l "$A" 2>/dev/null
 	umount "$B" 2>/dev/null || umount -f -l "$B" 2>/dev/null
 	stop_gateway "$BUILD_DIR/out/ganesha"
@@ -379,6 +397,136 @@ chmod 640 "$FA2"
 expect_later "A's chmod:  B's alias dropped, B's ctime later" \
 	"${after#* }" stat -c %.9Z "$FB2"
 rm -f "$FA2"
+
+# the overwrite access check (§4.6, stage 4).  expect_a WHAT WANT CMD...:
+# expect's, CMD run on A's side
+expect_a() {
+	local what="$1" want="$2" got tries=1
+	shift 2
+	[[ "$MODE" == relaxed ]] && tries=50
+	checks=$((checks + 1))
+	for ((i = 0; i < tries; i++)); do
+		got="$("$@" 2>&1)"
+		if [[ "$got" == "$want" ]]; then
+			echo "ok    $what"
+			passed=$((passed + 1))
+			return
+		fi
+		sleep 0.1
+	done
+	echo "FAIL  $what:  A shows '$got', expected '$want'"
+}
+as() { local u="$1"; shift; setpriv --reuid="$u" --regid="$u" --clear-groups "$@"; }
+# the command's output, or "denied" for EACCES
+denied() {
+	local out
+	if out="$("$@" 2>&1)"; then
+		echo "$out"
+	elif [[ "$out" == *"Permission denied"* ]]; then
+		echo denied
+	else
+		echo "error: $out"
+	fi
+}
+U=1001
+V=1002
+OW="ow-$$"
+FA3="$A/$BKT/$OW"
+FB3="$B/$BKT/$OW"
+A3="$MNT/a3"
+A4="$MNT/a4"
+SYNC="$BUILD_DIR/out/ganesha-ow-$$"
+mkdir -p "$SYNC" "$A3" "$A4"
+chmod 777 "$SYNC"
+mkfifo -m 666 "$SYNC/reader" "$SYNC/writer"
+printf original > "$FA3"
+chown "$U:$U" "$FA3"
+chmod 600 "$FA3"
+expect "the overwrite's file:  B's mode" 600 stat -c %a "$FB3"
+# U's read open on A, before the overwrite:  it reads once released
+as "$U" python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+open(sys.argv[3], "w").write("opened")
+open(sys.argv[2]).read()
+sys.stdout.write(os.pread(fd, 64, 0).decode())
+' "$FA3" "$SYNC/reader" "$SYNC/opened" > "$SYNC/reader.out" 2>&1 &
+reader=$!
+# the reader's open before the overwrite begins:  one opened during it
+# reads the session (U owns the file)
+for ((i = 0; i < 100; i++)); do
+	[[ -s "$SYNC/opened" ]] && break
+	sleep 0.1
+done
+# U's write open on B:  a write at 0, synced to B's gateway, the open
+# held until released
+as "$U" python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+os.pwrite(fd, b"SECRET", 0)
+os.fsync(fd)
+open(sys.argv[3], "w").write("written")
+open(sys.argv[2]).read()
+os.close(fd)
+' "$FB3" "$SYNC/writer" "$SYNC/written" > "$SYNC/writer.out" 2>&1 &
+writer=$!
+for ((i = 0; i < 100; i++)); do
+	[[ -s "$SYNC/written" ]] && break
+	sleep 0.1
+done
+checks=$((checks + 1))
+if [[ -s "$SYNC/written" ]]; then
+	echo "ok    U's write at 0 through B, its open held"
+	passed=$((passed + 1))
+else
+	echo "FAIL  U's write at 0 through B:  '$(cat "$SYNC/writer.out")'"
+fi
+chmod 755 "$FA3"
+expect_a "A's widening chmod during the overwrite:  A's mode" 755 stat -c %a "$FA3"
+# V's checks on A through mounts of their own with noac, so each asks the
+# gateway:  v4.2, and v3
+mount -t nfs -o vers=4.2,noac localhost:/ "$A4" ||
+	echo "FAIL  the second v4 mount of A"
+checks=$((checks + 1))
+if out="$(mount -t nfs -o vers=3,noac,nolock localhost:/ "$A3" 2>&1)"; then
+	echo "ok    the v3 mount of A"
+	passed=$((passed + 1))
+else
+	echo "FAIL  the v3 mount of A:  '$out'"
+	rpcinfo -p localhost | sed 's/^/      /'
+fi
+FA3V4="$A4/$BKT/$OW"
+expect_a "the overwrite:  V's v4 read on A" denied denied as "$V" cat "$FA3V4"
+FA3V3="$A3/$BKT/$OW"
+# ACCESS's answer;  "missing" when V cannot find the file at all
+expect_a "the overwrite:  V's v3 ACCESS on A clears read" no \
+	as "$V" sh -c "test -e '$FA3V3' || { echo missing; exit; }; test -r '$FA3V3' && echo yes || echo no"
+expect_a "the overwrite:  V's v3 ACCESS on A clears execute" no \
+	as "$V" sh -c "test -e '$FA3V3' || { echo missing; exit; }; test -x '$FA3V3' && echo yes || echo no"
+expect_a "the overwrite:  V's v3 read on A" denied denied as "$V" cat "$FA3V3"
+# release FIFO:  its helper reads it;  bounded, a helper that died early
+# never opening it
+release() { timeout 10 sh -c "echo > '$1'" || echo "FAIL  no helper read $1"; }
+release "$SYNC/reader"
+wait "$reader"
+checks=$((checks + 1))
+# a reader follows the view at its next READ (§4.7 rule 7):  the
+# session's content, which the check does not refuse it
+if [[ "$(cat "$SYNC/reader.out")" == SECRETal ]]; then
+	echo "ok    the overwrite:  U's earlier read open on A keeps reading"
+	passed=$((passed + 1))
+else
+	echo "FAIL  the overwrite:  U's earlier read open on A read '$(cat "$SYNC/reader.out")'"
+fi
+release "$SYNC/writer"
+wait "$writer"
+expect_a "the overwrite published:  V reads on A" SECRETal as "$V" cat "$FA3V4"
+expect_a "the overwrite published:  V reads through v3 on A" SECRETal \
+	as "$V" cat "$FA3V3"
+umount "$A3" 2>/dev/null
+umount "$A4" 2>/dev/null
+rm -rf "$SYNC"
+rm -f "$FA3"
 
 rm -f "$FA"
 rmdir "$A/$BKT" 2>/dev/null
