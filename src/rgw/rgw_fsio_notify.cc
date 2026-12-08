@@ -65,6 +65,42 @@ std::list<rgw_fsio_notify> rgw_fsio_notify::generate_test_instances()
   return o;
 }
 
+void rgw_fsio_lock_msg::dump(ceph::Formatter* f) const
+{
+  f->dump_unsigned("type", type);
+  f->dump_unsigned("origin", origin);
+  f->dump_string("bucket", bucket);
+  f->dump_string("key", key);
+  f->dump_unsigned("client_id", client_id);
+}
+
+std::list<rgw_fsio_lock_msg> rgw_fsio_lock_msg::generate_test_instances()
+{
+  std::list<rgw_fsio_lock_msg> o;
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::RECALL;
+  m.origin = 1;
+  m.bucket = "tenant/bucket";
+  m.key = "dir/file";
+  m.client_id = 2;
+  o.push_back(std::move(m));
+  o.emplace_back();
+  return o;
+}
+
+void rgw_fsio_lock_reply::dump(ceph::Formatter* f) const
+{
+  f->dump_int("result", result);
+}
+
+std::list<rgw_fsio_lock_reply> rgw_fsio_lock_reply::generate_test_instances()
+{
+  std::list<rgw_fsio_lock_reply> o;
+  o.push_back(rgw_fsio_lock_reply{-ENOENT});
+  o.emplace_back();
+  return o;
+}
+
 void rgw_fsio_present_ack::dump(ceph::Formatter* f) const
 {
   f->dump_unsigned("instance", instance);

@@ -62,6 +62,14 @@ template <typename Method, typename In>
 
 namespace m = ::cls::rgw::method;
 
+/* FSIO_LOCKING_DESIGN.md §4:  a coordinator's write of the lock record */
+[[nodiscard]] inline auto lockf(const cls_rgw_fsio_lockf_op& in,
+                                cls_rgw_fsio_lockf_ret* ret = nullptr,
+                                boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_lockf, in, ret, ec);
+}
+
 [[nodiscard]] inline auto join(const cls_rgw_fsio_join_op& in,
                                cls_rgw_fsio_join_ret* ret = nullptr,
                                boost::system::error_code* ec = nullptr)

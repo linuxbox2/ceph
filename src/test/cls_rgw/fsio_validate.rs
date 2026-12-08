@@ -50,7 +50,9 @@ edition = "2021"
 //!   clone-to       the neorados CLONE_TO and pool-type tests, on the
 //!                  kind's own pool parameters                (RADOS)
 //!   harness        unittest_rgw_fsio_geometry (no cluster), then
-//!                  ceph_test_rgw_fsio_rados, the driver's harness (RADOS)
+//!                  ceph_test_rgw_fsio_rados, the driver's harness, and
+//!                  ceph_test_rgw_fsio_lock, the locking inbox and
+//!                  coordinator (RADOS)
 //!   bench          the harness's benchmarks:  reads and writes by call
 //!                  size and mode, against RGW PUT and GET;  a small file's
 //!                  session by phase, with WITH_RGW_FSIO_PHASES;  an S3
@@ -317,7 +319,8 @@ fn main() {
                            "ceph_test_cls_rgw_fsio_head", "ceph_test_neorados_cls_rgw_fsio"][..],
                 "librgw-rados" => &["rgw", "ceph_test_librgw_file_fsio_put"][..],
                 "clone-to" => &["ceph_test_neorados_pool_type", "ceph_test_neorados_write_operations"][..],
-                "harness" => &["unittest_rgw_fsio_geometry", "ceph_test_rgw_fsio_rados"][..],
+                "harness" => &["unittest_rgw_fsio_geometry", "ceph_test_rgw_fsio_rados",
+                               "ceph_test_rgw_fsio_lock"][..],
                 "bench" => &["ceph_test_rgw_fsio_rados"][..],
                 "cluster-tier" | "model" => &["ceph_test_cls_rgw_fsio_model"][..],
                 "live" => &["rgw", "ceph_test_rgw_fsio_live"][..],
@@ -633,6 +636,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                 "harness" => vec![
                     sh("harness", "the chunk geometry", "bin/unittest_rgw_fsio_geometry".to_string()),
                     sh("harness", "the driver's harness", format!("env CEPH_CONF={conf}{dbg} bin/ceph_test_rgw_fsio_rados{gf}")),
+                    sh("harness", "the locking inbox and coordinator", format!("env CEPH_CONF={conf} bin/ceph_test_rgw_fsio_lock")),
                 ],
                 "cluster-tier" => {
                     let runner = match model_runner(o) {

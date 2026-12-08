@@ -238,6 +238,8 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_lc_tier.cc
   driver/rados/rgw_log_backing.cc
   driver/rados/rgw_fsio_watch.cc
+  driver/rados/rgw_fsio_inbox.cc
+  driver/rados/rgw_fsio_lock.cc
   driver/rados/rgw_fsio_presence.cc
   driver/rados/rgw_fsio_notifier.cc
   driver/rados/rgw_fsio_geometry.cc

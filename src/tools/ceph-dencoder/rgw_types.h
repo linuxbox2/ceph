@@ -132,6 +132,8 @@ TYPE(cls_rgw_fsio_view_token)
 TYPE(rgw_fsio_change)
 TYPE(rgw_fsio_notify)
 TYPE(rgw_fsio_present_ack)
+TYPE(rgw_fsio_lock_msg)
+TYPE(rgw_fsio_lock_reply)
 
 TYPE(rgw_cls_obj_prepare_op)
 TYPE(rgw_cls_obj_complete_op)

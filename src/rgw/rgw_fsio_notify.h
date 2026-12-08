@@ -105,6 +105,59 @@ struct rgw_fsio_present_ack {
 };
 WRITE_CLASS_ENCODER(rgw_fsio_present_ack)
 
+/* FSIO_LOCKING_DESIGN.md §4.3:  a message to one gateway's inbox, the
+ * object fsio.inbox.<incarnation> it alone watches.  RECALL:  return a
+ * delegation, the client's on the object (§7.4) */
+struct rgw_fsio_lock_msg {
+  static constexpr uint8_t RECALL = 1;
+  uint8_t type = 0;
+  uint64_t origin = 0;			// the sender's incarnation
+  std::string bucket;			// the bucket's full name, as fh_key hashes it
+  std::string key;			// the object's name
+  uint64_t client_id = 0;		// RECALL:  whose delegation
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(type, bl);
+    encode(origin, bl);
+    encode(bucket, bl);
+    encode(key, bl);
+    encode(client_id, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(type, bl);
+    decode(origin, bl);
+    decode(bucket, bl);
+    decode(key, bl);
+    decode(client_id, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter* f) const;
+  static std::list<rgw_fsio_lock_msg> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(rgw_fsio_lock_msg)
+
+/* the receiver's ack:  0 taken, else a negative errno */
+struct rgw_fsio_lock_reply {
+  int32_t result = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(result, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(result, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter* f) const;
+  static std::list<rgw_fsio_lock_reply> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(rgw_fsio_lock_reply)
+
 struct RGWCacheNotifyInfo;
 
 namespace rgw::fsio {

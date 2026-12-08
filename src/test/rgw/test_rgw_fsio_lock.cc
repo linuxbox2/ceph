@@ -1,0 +1,189 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
+// vim: ts=8 sw=2 smarttab
+
+/* FSIO_LOCKING_DESIGN.md §4 (the plan's D0b):  the inbox and the
+ * coordinator of record on a RADOS cluster, two gateways each its own
+ * client:  unicast with a reply;  the claim taken, cached, taken up at an
+ * epoch not cached, deposed only when its holder is dead, else EBUSY */
+
+#include <atomic>
+#include <set>
+#include <string>
+
+#include "common/dout.h"
+#include "cls/rgw/cls_rgw_fsio_ops.h"
+#include "gtest/gtest.h"
+#include "include/neorados/RADOS.hpp"
+#include "include/rados/librados.hpp"
+#include "rgw/driver/rados/rgw_fsio_inbox.h"
+#include "rgw/driver/rados/rgw_fsio_lock.h"
+#include "rgw/driver/rados/rgw_fsio_watch.h"
+#include "test/librados/test_cxx.h"
+
+namespace {
+
+class FsioLock : public ::testing::Test {
+protected:
+  static librados::Rados ra, rb;
+  static std::string pool;
+  static std::optional<neorados::RADOS> na, nb;
+  static int64_t poolid;
+  static uint64_t next;
+  neorados::IOContext ioc;
+
+  static void SetUpTestSuite() {
+    pool = get_temp_pool_name();
+    ASSERT_EQ("", create_one_pool_pp(pool, ra));
+    ASSERT_EQ("", connect_cluster_pp(rb));
+    na.emplace(neorados::RADOS::make_with_librados(ra));
+    nb.emplace(neorados::RADOS::make_with_librados(rb));
+    poolid = ra.pool_lookup(pool.c_str());
+    ASSERT_GE(poolid, 0);
+  }
+  static void TearDownTestSuite() {
+    na.reset();
+    nb.reset();
+    rb.shutdown();
+    ASSERT_EQ(0, destroy_one_pool_pp(pool, ra));
+  }
+  void SetUp() override {
+    ioc.set_pool(poolid);
+  }
+  CephContext* cct() {
+    return static_cast<CephContext*>(ra.cct());
+  }
+  /* a fresh head:  data and an ID tag */
+  std::string make_head() {
+    const auto head = fmt::format("zone.4125.1_lock{}", next++);
+    librados::IoCtx io;
+    EXPECT_EQ(0, ra.ioctx_create(pool.c_str(), io));
+    librados::ObjectWriteOperation op;
+    op.create(true);
+    ceph::buffer::list d, t;
+    d.append("old");
+    t.append("t0");
+    op.write_full(d);
+    op.setxattr("user.rgw.idtag", t);
+    EXPECT_EQ(0, io.operate(head, &op));
+    return head;
+  }
+  static cls_rgw_fsio_lockf_delta grant(uint64_t row, uint64_t inc) {
+    cls_rgw_fsio_lockf_delta d;
+    cls_rgw_fsio_lockf_client c;
+    c.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+    c.incarnation = inc;
+    c.client_id = row;
+    c.client_owner = fmt::format("host{}", row);
+    d.add_clients[row] = c;
+    d.add_delegs.push_back({row, cls_rgw_fsio_lockf_deleg::READ});
+    return d;
+  }
+};
+librados::Rados FsioLock::ra, FsioLock::rb;
+std::string FsioLock::pool;
+std::optional<neorados::RADOS> FsioLock::na, FsioLock::nb;
+int64_t FsioLock::poolid = -1;
+uint64_t FsioLock::next = 0;
+
+/* records what it was handed, and answers with `result` */
+struct Sink : rgw::fsio::InboxSink {
+  std::atomic<int> result{0};
+  std::atomic<int> handled{0};
+  rgw_fsio_lock_msg last;
+  uint64_t from = 0;
+  int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
+    last = m;
+    from = notifier_id;
+    ++handled;
+    return result;
+  }
+};
+
+} // anonymous namespace
+
+/* §4.3:  a message to one incarnation's inbox reaches its sink, and its
+ * reply comes back;  an incarnation with no inbox is ENOENT */
+TEST_F(FsioLock, InboxUnicastWithReply)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  Sink sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*nb);
+  rgw_pool cp(pool);
+  ASSERT_EQ(0, inbox->start(&dpp, cp, &sink));
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::RECALL;
+  m.origin = na->instance_id();
+  m.bucket = "b";
+  m.key = "k";
+  m.client_id = 7;
+  rgw_fsio_lock_reply reply;
+  ASSERT_EQ(0, rgw::fsio::send(&dpp, *na, ioc, nb->instance_id(), m,
+			       std::chrono::seconds(5), &reply));
+  EXPECT_EQ(0, reply.result);
+  EXPECT_EQ(1, sink.handled);
+  EXPECT_EQ("k", sink.last.key);
+  EXPECT_EQ(7u, sink.last.client_id);
+  EXPECT_EQ(na->instance_id(), sink.from) << "the sender's incarnation";
+  sink.result = -EAGAIN;
+  ASSERT_EQ(0, rgw::fsio::send(&dpp, *na, ioc, nb->instance_id(), m,
+			       std::chrono::seconds(5), &reply));
+  EXPECT_EQ(-EAGAIN, reply.result) << "the sink's answer, carried";
+  EXPECT_EQ(-ENOENT, rgw::fsio::send(&dpp, *na, ioc, 987654321, m,
+				     std::chrono::seconds(5), &reply))
+    << "no inbox";
+  inbox->stop();
+  EXPECT_EQ(-ENOENT, rgw::fsio::send(&dpp, *na, ioc, nb->instance_id(), m,
+				     std::chrono::seconds(5), &reply))
+    << "an orderly stop removes the inbox";
+}
+
+/* §4, §4.1, §4.2:  the claim taken and cached;  a live holder's is EBUSY;
+ * a dead one's deposed to the next epoch;  the deposed coordinator then
+ * finds a live holder;  an uncached claim of one's own is taken up;  an
+ * emptied record drops the cache */
+TEST_F(FsioLock, CoordinatorClaimsTakesUpAndDeposes)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id(), B = nb->instance_id();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  cls_rgw_fsio_lockf_ret ret;
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), &ret));
+  EXPECT_EQ((cls_rgw_fsio_lockf_claim{A, 1}), ret.claim);
+  EXPECT_EQ(1u, ca.cached(head).value_or(0));
+
+  rgw::fsio::LockCoordinator cb_live(*nb, [](uint64_t) { return true; });
+  EXPECT_EQ(-EBUSY, cb_live.apply(&dpp, ioc, head, "zone.4125.1",
+				  grant(2, B), &ret)) << "A is alive";
+
+  rgw::fsio::LockCoordinator cb(*nb, [A](uint64_t i) { return i != A; });
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(2, B), &ret));
+  EXPECT_EQ((cls_rgw_fsio_lockf_claim{B, 2}), ret.claim) << "A deposed";
+
+  EXPECT_EQ(-EBUSY, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(3, A),
+			     &ret)) << "the deposed coordinator is fenced";
+
+  rgw::fsio::LockCoordinator cb2(*nb, [](uint64_t) { return true; });
+  cls_rgw_fsio_lockf_delta rm;
+  rm.remove_clients = {1, 2};
+  ASSERT_EQ(0, cb2.apply(&dpp, ioc, head, "zone.4125.1", rm, &ret))
+    << "its own claim, not cached, taken up";
+  EXPECT_FALSE(ret.present);
+  EXPECT_FALSE(cb2.cached(head));
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, cb2.read(&dpp, ioc, head, &rec));
+  EXPECT_FALSE(rec) << "the emptied record went";
+}
+
+/* §4.3:  presence's verdict:  an incarnation watching a liveness object */
+TEST_F(FsioLock, LiveIncarnationsAreTheWatchers)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  auto w = std::make_shared<rgw::fsio::Watch>(*na);
+  ASSERT_EQ(0, w->start(&dpp, rgw_pool(pool), 2));
+  std::set<uint64_t> live;
+  ASSERT_EQ(0, rgw::fsio::live_incarnations(&dpp, *nb, ioc, 2, &live));
+  EXPECT_TRUE(live.count(na->instance_id()));
+  EXPECT_FALSE(live.count(nb->instance_id()));
+  w->stop();
+}

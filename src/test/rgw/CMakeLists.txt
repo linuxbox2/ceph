@@ -645,6 +645,12 @@ target_link_libraries(ceph_test_rgw_fsio_rados
   rgw_common ${rgw_libs} ${UNITTEST_LIBS})
 install(TARGETS ceph_test_rgw_fsio_rados DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# FSIO locking (the plan's D0b):  the inbox and the coordinator of record
+add_executable(ceph_test_rgw_fsio_lock test_rgw_fsio_lock.cc)
+target_link_libraries(ceph_test_rgw_fsio_lock
+  rgw_common ${rgw_libs} radostest-cxx ${UNITTEST_LIBS})
+install(TARGETS ceph_test_rgw_fsio_lock DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 if(WITH_RADOSGW_LANCEDB)
 add_executable(unittest_rgw_s3vector test_rgw_s3vector.cc)
 add_ceph_unittest(unittest_rgw_s3vector)
