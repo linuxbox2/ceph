@@ -5619,7 +5619,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
-               jspan_context& trace)
+               jspan_context& trace,
+               uint64_t fsio_origin)
 {
   int ret;
   uint64_t obj_size;
@@ -5841,6 +5842,7 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   ldpp_dout(dpp, 20) << "dest_obj=" << dest_obj << " src_obj=" << src_obj << " copy_itself=" << (int)copy_itself << dendl;
 
   RGWRados::Object dest_op_target(this, dest_bucket_info, dest_obj_ctx, dest_obj);
+  dest_op_target.set_fsio_origin(fsio_origin);
   RGWRados::Object::Write write_op(&dest_op_target);
 
   string tag;
@@ -7953,7 +7955,8 @@ void RGWRados::Object::fsio_notify() const
   } catch (const ceph::buffer::error&) {
     /* no reply:  "changed" */
   }
-  store->fsio_notify_change(bucket_info.bucket, obj.key.name, token);
+  store->fsio_notify_change(bucket_info.bucket, obj.key.name, token,
+			    fsio_origin);
 }
 
 void RGWRados::cls_obj_check_prefix_exist(ObjectOperation& op, const string& prefix, bool fail_if_exist)
@@ -13870,14 +13873,15 @@ void RGWRados::fsio_set_receiver(rgw::fsio::Receiver* r)
 
 void RGWRados::fsio_notify_change(
   const rgw_bucket& bucket, std::string_view key,
-  const std::optional<cls_rgw_fsio_view_token>& token)
+  const std::optional<cls_rgw_fsio_view_token>& token,
+  uint64_t origin_mount)
 {
   if (!fsio_notifier) {
     return;
   }
   const auto b = bucket.get_namespaced_name();
   fsio_notifier->add(key.empty() ? rgw::fh_hk_bucket(b) :
-		     rgw::fh_hk_object(b, key), token);
+		     rgw::fh_hk_object(b, key), token, origin_mount);
 }
 
 uint64_t RGWRados::fsio_incarnation()

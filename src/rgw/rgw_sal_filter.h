@@ -967,6 +967,8 @@ public:
   virtual jspan_context& get_trace() override { return next->get_trace(); }
   virtual void set_trace (jspan_context&& _trace_ctx) override { next->set_trace(std::move(_trace_ctx)); }
   virtual void set_cache_request() override {};
+  virtual void set_fsio_origin(uint64_t mount) override { next->set_fsio_origin(mount); }
+  virtual uint64_t get_fsio_origin() const override { return next->get_fsio_origin(); }
 
   virtual void print(std::ostream& out) const override { return next->print(out); }
 

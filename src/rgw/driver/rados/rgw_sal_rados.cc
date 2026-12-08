@@ -4181,6 +4181,7 @@ RadosObject::RadosDeleteOp::RadosDeleteOp(RadosObject *_source) :
 
 int RadosObject::RadosDeleteOp::delete_obj(const DoutPrefixProvider* dpp, optional_yield y, uint32_t flags)
 {
+  op_target.set_fsio_origin(source->get_fsio_origin());
   parent_op.params.bucket_owner = params.bucket_owner;
   parent_op.params.versioning_status = params.versioning_status;
   parent_op.params.obj_owner = params.obj_owner;
@@ -4300,7 +4301,8 @@ int RadosObject::copy_object(const ACLOwner& owner,
 				     dp_factory,
 				     dpp,
 				     y,
-                                     dest_object->get_trace());
+                                     dest_object->get_trace(),
+				     dest_object->get_fsio_origin());
 }
 
 int RadosObject::RadosReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs, int64_t end, RGWGetDataCB* cb, optional_yield y)

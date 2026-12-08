@@ -60,6 +60,11 @@ public:
   /* §4.4:  where other gateways' changes go, and whether cached
    * attributes may be trusted (F12) */
   void set_receiver(Receiver* r);
+  /* this gateway's own change, to its other mounts through the receiver,
+   * tagged with its origin mount;  false with no receiver (radosgw) */
+  bool local_change(const rgw_fsio_change& c, uint64_t origin_mount);
+  /* returns once every local change before it is applied */
+  void local_barrier();
 
   /* for a test:  one pass of the worker's loop, its sends and refresh */
   void run_once();

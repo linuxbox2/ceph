@@ -1386,6 +1386,17 @@ class Object {
       virtual std::optional<FSIOPublished> last_publish() const {
 	return std::nullopt;
       }
+      /* stage 4 (§4.6):  this handle writes `session` (FSIOOverwrite's),
+       * built:  its writers read the session, never the overwritten
+       * content, so the overwrite access check does not apply to them.
+       * Lock-free */
+      virtual bool writes_session(const std::string& session) const {
+	return false;
+      }
+      /* the librgw mount this handle serves, which its changes'
+       * notifications carry so that mount skips them (DECISIONS
+       * 2026-12-07);  0 for none */
+      virtual void set_origin(uint64_t mount) {}
       /* this handle's last write open returned while read opens remain:
        * the driver publishes if no writer remains, and the handle stays
        * a reader */
@@ -1865,6 +1876,11 @@ class Object {
 
     virtual jspan_context& get_trace() = 0;
     virtual void set_trace (jspan_context&& _trace_ctx) = 0;
+    /** FSIO:  the librgw mount an operation on this object serves, which
+     *  the notification of its change carries, so that mount skips it;
+     *  0 for none */
+    virtual void set_fsio_origin(uint64_t mount) {}
+    virtual uint64_t get_fsio_origin() const { return 0; }
 
     /* dang - This is temporary, until the API is completed */
     /** Get the key for this object */
@@ -1905,6 +1921,10 @@ class Object {
 class FSIODriver {
 public:
   virtual ~FSIODriver() = default;
+
+  /** the librgw mount these calls serve:  their changes' notifications,
+   *  and the handles open() returns, carry it (DECISIONS 2026-12-07) */
+  virtual void set_origin(uint64_t mount) {}
 
   /** an FSIO view on an object or object prototype */
   virtual Object::FSIOResult open(

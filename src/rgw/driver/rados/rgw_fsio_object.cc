@@ -57,18 +57,19 @@ cls_rgw_fsio_change fsio_change_of(const FSIOAttrSet& set,
 int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
 			  const RGWBucketInfo& info, const std::string& name,
 			  cls_rgw_fsio_setattrs_op in, std::string* id_tag,
-			  ceph::real_time* mtime);
+			  ceph::real_time* mtime, uint64_t origin = 0);
 /* the same op on the object `key` names:  a head, or (stage 3) a
  * version's instance head, `in.target` saying which */
 int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
 		     const RGWBucketInfo& info, const rgw_obj_key& key,
 		     cls_rgw_fsio_setattrs_op in, std::string* id_tag,
-		     ceph::real_time* mtime);
+		     ceph::real_time* mtime, uint64_t origin = 0);
 /* stage 3 (§3.9):  the OLH head's call, a change into the live sessions'
  * records;  `found` whether one took it */
 int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
 		      const RGWBucketInfo& info, const std::string& name,
-		      cls_rgw_fsio_setattrs_op in, bool* found);
+		      cls_rgw_fsio_setattrs_op in, bool* found,
+		      uint64_t origin = 0);
 
 /* stage 3 (§3.9, DECISIONS 2026-12-06):  the version an attribute call on
  * an object is made on, by what its OLH names:  the head itself (no OLH,
@@ -1742,7 +1743,7 @@ int RadosFSIOObject::clear_setid(const DoutPrefixProvider* dpp)
   cls_rgw_fsio_setattrs_op in;
   in.clear_setid = wcs;
   int r = fsio_setattrs_on_head(dpp, store, info, key.name, std::move(in),
-				&id_tag, &head_mtime);
+				&id_tag, &head_mtime, origin);
   ldpp_dout_fmt(dpp, 10, "FSIO:  the conditional setid clear on {}:  {}",
 		head_oid, r);
   return r;
@@ -2116,6 +2117,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
       published.reset();		// A.5:  a new session's
     }
     writing = true;
+    publish_session();
     binding = Binding::PUBLISHED;
     return drained ? drain(dpp, *drained) : 0;
   }
@@ -2131,6 +2133,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   unsure = false;
   wmtime_hint = ret.mtime_hint;
   writing = true;
+  publish_session();
   binding = Binding::SHADOW;
   /* Z24:  a writer joined a name with no S3 object:  a created head */
   const bool created = !counted && !src.id_tag.length() &&
@@ -2492,7 +2495,7 @@ void RadosFSIOObject::notify_session(const cls_rgw_fsio_id& session)
   cls_rgw_fsio_view_token t;
   t.k = cls_rgw_fsio_view_token::kind::session;
   t.shadow = session;
-  store->getRados()->fsio_notify_change(info.bucket, key.name, t);
+  store->getRados()->fsio_notify_change(info.bucket, key.name, t, origin);
 }
 
 int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
@@ -2649,6 +2652,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   }
   constructed = true;
   first_written = true;
+  publish_session();
   binding = Binding::SHADOW;
   return follow_own_shadow(dpp);
 }
@@ -2665,6 +2669,7 @@ int RadosFSIOObject::adopt_shadow(const DoutPrefixProvider* dpp,
   }
   wcs = id;
   constructed = true;
+  publish_session();
   binding = Binding::SHADOW;
   return 0;
 }
@@ -3192,6 +3197,7 @@ int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
   overlay_end();
   if (int r = open(dpp, true, writer); r < 0) {
     writing = true;
+    publish_session();
     return r;
   }
   if (old != wcs) {
@@ -4350,6 +4356,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
       const rgw_obj obj(info.bucket, key);
       octx.set_atomic(obj, true);
       RGWRados::Object target(store->getRados(), info, octx, obj);
+      target.set_fsio_origin(origin);
       RGWRados::Object::Write wr(&target);
       const std::string tag = gen_rand_alphanumeric(dpp->get_cct(), 32);
       wr.meta.manifest = &m;
@@ -4383,7 +4390,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
     const auto slash = key.name.rfind('/');
     store->getRados()->fsio_notify_change(
       info.bucket, slash == std::string::npos ? std::string_view{} :
-      std::string_view{key.name}.substr(0, slash), std::nullopt);
+      std::string_view{key.name}.substr(0, slash), std::nullopt, origin);
   }
   if (w == 0 && lose_reply) {
     w = -ETIMEDOUT;		// test:  applied, its reply lost
@@ -4734,6 +4741,7 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
       RGWObjectCtx octx(store);
       octx.set_atomic(obj, true);
       RGWRados::Object target(store->getRados(), info, octx, obj);
+      target.set_fsio_origin(origin);
       RGWRados::Object::Write wr(&target);
       const std::string tag = gen_rand_alphanumeric(dpp->get_cct(), 32);
       wr.meta.manifest = &p.m;
@@ -5508,7 +5516,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
        * the other gateways re-read the head, so a lifted read gate does
        * not linger until their attributes expire */
       store->getRados()->fsio_notify_change(info.bucket, key.name,
-					    std::nullopt);
+					    std::nullopt, origin);
     }
     return finished(ret.drained);
   }
@@ -6013,8 +6021,12 @@ Object::FSIOResult RadosFSIODriver::open(const DoutPrefixProvider* dpp,
 					 const rgw_owner* writer)
 {
   auto obj = bucket->get_object(key);
-  return static_cast<RadosObject*>(obj.get())->get_fsio_handle(
+  auto res = static_cast<RadosObject*>(obj.get())->get_fsio_handle(
     dpp, flags, spec, writer);
+  if (auto& h = std::get<1>(res)) {
+    h->set_origin(origin);	// its changes' notifications skip its mount
+  }
+  return res;
 }
 
 int RadosFSIODriver::stat_view(const DoutPrefixProvider* dpp,
@@ -6037,7 +6049,8 @@ namespace {
  * current, the change is written to that version too, bounded (§3.9) */
 int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
 		       const RGWBucketInfo& info, const std::string& name,
-		       const cls_rgw_fsio_setattrs_op& in, FSIOView& guard)
+		       const cls_rgw_fsio_setattrs_op& in, FSIOView& guard,
+		       uint64_t origin)
 {
   static constexpr int tries = 3;
   for (int t = 0; t < tries; ++t) {
@@ -6050,7 +6063,7 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
       auto i = in;
       i.stale_tag = stale_tag_of(dpp, store, info, name, vt.xattrs);
       return fsio_setattrs_on_head(dpp, store, info, name, std::move(i),
-				   &guard.token, &guard.mtime);
+				   &guard.token, &guard.mtime, origin);
     }
     case VersionTarget::Kind::MARKER: {
       if (!vt.olh_fsio) {
@@ -6060,7 +6073,8 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
       o.instance.clear();
       o.instance_mtime = ceph::real_clock::now();
       bool found = false;
-      return fsio_setattrs_olh(dpp, store, info, name, std::move(o), &found);
+      return fsio_setattrs_olh(dpp, store, info, name, std::move(o), &found,
+			       origin);
     }
     case VersionTarget::Kind::INSTANCE:
       break;
@@ -6081,7 +6095,7 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
     i.stale_tag = stale_tag_of(dpp, store, info, name, vt.xattrs);
     if (int r = fsio_setattrs_on(dpp, store, info,
 				 rgw_obj_key(name, vt.instance), std::move(i),
-				 &tag, &mtime); r < 0) {
+				 &tag, &mtime, origin); r < 0) {
       if (r == -EINVAL) {
 	ldpp_dout_fmt(dpp, 10, "FSIO:  {}'s version {}:  xattrs {}", name,
 		      vt.instance,
@@ -6103,7 +6117,7 @@ int setattrs_versioned(const DoutPrefixProvider* dpp, RadosStore* store,
     o.current_lineage_tag = vt.lineage_tag;
     bool found = false;
     const int r = fsio_setattrs_olh(dpp, store, info, name, std::move(o),
-				    &found);
+				    &found, origin);
     if (r == 0 && found) {
       return 0;
     }
@@ -6193,9 +6207,9 @@ int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
     (flags & SETATTRS_XATTR_REPLACE ? cls_rgw_fsio_setattrs_op::XATTR_REPLACE :
      0);
   int r = info.versioned() ?
-    setattrs_versioned(dpp, store, info, key.name, in, guard) :
+    setattrs_versioned(dpp, store, info, key.name, in, guard, origin) :
     fsio_setattrs_on_head(dpp, store, info, key.name, std::move(in),
-			  &guard.token, &guard.mtime);
+			  &guard.token, &guard.mtime, origin);
   if (r < 0) {
     return r;
   }
@@ -6223,7 +6237,8 @@ int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
 void RadosFSIODriver::entries_changed(const DoutPrefixProvider* dpp,
 				      const std::string& dir)
 {
-  store->getRados()->fsio_notify_change(bucket->get_key(), dir, std::nullopt);
+  store->getRados()->fsio_notify_change(bucket->get_key(), dir, std::nullopt,
+					origin);
 }
 
 int RadosObject::fsio_setattrs_head(const DoutPrefixProvider* dpp,
@@ -6244,16 +6259,16 @@ int RadosObject::fsio_setattrs_head(const DoutPrefixProvider* dpp,
 int fsio_setattrs_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
 			  const RGWBucketInfo& info, const std::string& name,
 			  cls_rgw_fsio_setattrs_op in, std::string* id_tag,
-			  ceph::real_time* mtime)
+			  ceph::real_time* mtime, uint64_t origin)
 {
   return fsio_setattrs_on(dpp, store, info, rgw_obj_key(name), std::move(in),
-			  id_tag, mtime);
+			  id_tag, mtime, origin);
 }
 
 int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
 		     const RGWBucketInfo& info, const rgw_obj_key& key,
 		     cls_rgw_fsio_setattrs_op in, std::string* id_tag,
-		     ceph::real_time* mtime)
+		     ceph::real_time* mtime, uint64_t origin)
 {
   const auto& name = key.name;
   auto* rados = store->getRados();
@@ -6322,7 +6337,7 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
   /* §4.4, A.5:  every fsio_setattrs reaches the other gateways;  its token
    * the view after it, unchanged by an attribute change, so their readers
    * stay as they are */
-  rados->fsio_notify_change(info.bucket, name, token);
+  rados->fsio_notify_change(info.bucket, name, token, origin);
   if (tracking_only) {
     return 0;
   }
@@ -6357,7 +6372,7 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
 
 int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
 		      const RGWBucketInfo& info, const std::string& name,
-		      cls_rgw_fsio_setattrs_op in, bool* found)
+		      cls_rgw_fsio_setattrs_op in, bool* found, uint64_t origin)
 {
   auto* rados = store->getRados();
   rgw_raw_obj raw;
@@ -6401,7 +6416,7 @@ int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
     return -CLS_RGW_ERR_FSIO_BUSY;
   }
   if (r == 0) {
-    rados->fsio_notify_change(info.bucket, name, std::nullopt);
+    rados->fsio_notify_change(info.bucket, name, std::nullopt, origin);
   }
   return r;
 }

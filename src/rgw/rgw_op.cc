@@ -6237,6 +6237,7 @@ void RGWDeleteObj::execute(optional_yield y)
 	return;
       }
 
+      s->object->set_fsio_origin(fsio_origin);
       std::unique_ptr<rgw::sal::Object::DeleteOp> del_op = s->object->get_delete_op();
       del_op->params.obj_owner = s->owner;
       del_op->params.bucket_owner = s->bucket_owner.id;
@@ -6846,6 +6847,7 @@ void RGWCopyObj::execute(optional_yield y)
   RGWCopyObjDPF copy_obj_dpf(s, obj_size, s->src_object->get_attrs(),
                               dest_compression, crypt_http_responses);
 
+  s->object->set_fsio_origin(fsio_origin);
   op_ret = s->src_object->copy_object(s->owner,
 	   s->user->get_id(),
 	   &s->info,

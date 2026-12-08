@@ -44,7 +44,8 @@ public:
   /* a change to the object `hk` names, its view after it;  none:
    * "changed" */
   void add(const rgw_fh_hk& hk,
-	   const std::optional<cls_rgw_fsio_view_token>& token);
+	   const std::optional<cls_rgw_fsio_view_token>& token,
+	   uint64_t origin_mount = 0);
 
   /* for a test:  send what is pending now */
   void flush();
@@ -79,6 +80,8 @@ private:
   /* a change added since a barrier last took the stream:  clean, a
    * barrier has nothing to flush and returns at once */
   bool dirty = false;
+  /* a local change queued since the last barrier (DECISIONS 2026-12-07) */
+  std::atomic<bool> local_dirty{false};
   std::atomic<uint64_t> n_batched{0}, n_replaced{0};
   std::chrono::steady_clock::time_point first;
   std::thread worker;

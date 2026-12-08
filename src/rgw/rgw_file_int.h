@@ -312,6 +312,9 @@ namespace rgw {
       std::unique_ptr<rgw::sal::Object> sal_object;
       /* shared so that in-flight i/o survives a concurrent close */
       std::shared_ptr<sal::Object::FSIOObject> fsio_hdl;
+      /* stage 4:  fsio_hdl, published where it is set and reset, for the
+       * overwrite access check's lock-free writer test */
+      std::atomic<std::shared_ptr<sal::Object::FSIOObject>> fsio_live;
       /* design §7:  whether this file's opens take the FSIO path, from its
        * first open's RGWOpenRequest;  read only while it has an open */
       bool fsio_path{false};
@@ -361,6 +364,9 @@ namespace rgw {
        * reaches the caller, so a caller never holds a mode newer than the
        * overwrite;  read lock-free (fsio_overwrite()), never under mtx */
       std::atomic<std::shared_ptr<const rgw::sal::FSIOOverwrite>> overwrite;
+      /* whether `overwrite` holds one:  the check's common case is this
+       * one relaxed load (libstdc++'s atomic shared_ptr takes a lock) */
+      std::atomic<bool> has_overwrite{false};
       /* D3:  the held slot:  readers kept on removed content when a create
        * made the name again (G9), through a held binding of fsio_hdl,
        * until the name is published again (D2:  `moves`, set by a head
@@ -1101,12 +1107,19 @@ namespace rgw {
 	    f->overwrite.store(view.overwrite ?
 			  std::make_shared<const rgw::sal::FSIOOverwrite>(*view.overwrite) :
 			  nullptr, std::memory_order_release);
+	    f->has_overwrite.store(view.overwrite.has_value(),
+				   std::memory_order_release);
 	  }
 	}
 	f->fsio_view = view;
 	f->attrs_read = ceph::mono_clock::now();
       }
     }
+
+    /* stage 4 (§4.6):  the overwrite access check's identity:  the current
+     * overwrite, unless this handle writes it;  1 with `id` filled, 0 for
+     * none.  Lock-free:  loads only */
+    int overwrite_identity(struct rgw_overwrite_identity* id) const;
 
     /* stage 4 (§4.6):  the current overwrite as this handle last saw it;
      * lock-free:  one load */
@@ -1620,6 +1633,19 @@ namespace rgw {
      * every live FSIO gateway has applied what it changed */
     uint32_t fsio_delivery = RGW_FSIO_DELIVERY_RELAXED;
     void fsio_barrier();
+    /* this mount's process-unique id:  its own changes' notifications
+     * carry it, and the delivery to this process's mounts skips it
+     * (DECISIONS 2026-12-07) */
+    const uint64_t mount_id = next_mount_id++;
+    static inline std::atomic<uint64_t> next_mount_id{1};
+    /* a bucket's FSIO driver, its calls this mount's */
+    rgw::sal::FSIODriver* fsio_driver(rgw::sal::Bucket* b) {
+      auto* fd = b ? b->fsio() : nullptr;
+      if (fd) {
+	fd->set_origin(mount_id);
+      }
+      return fd;
+    }
     /* what the conflicting-exports rule compares (§7):  the bucket a
      * mount serves, empty for "/" */
     std::string served_bucket() const {
@@ -1865,6 +1891,30 @@ namespace rgw {
 	       const struct rgw_call_ctx* ctx = nullptr);
 
     /* find existing RGWFileHandle */
+    /* §4.4:  the FSIO receiver's lookup:  a reference taken under the
+     * handle cache's latch alone, never the handle's mtx, which a thread
+     * holding mtx may wait on the latch for (an unlink's
+     * fh_cache.remove());  the caller locks the handle after.  nullptr
+     * when this mount holds none */
+    RGWFileHandle* lookup_handle_ref(struct rgw_fh_hk fh_hk) {
+      if (state.flags & FLAG_CLOSED) {
+	return nullptr;
+      }
+      fh_key fhk(fh_hk);
+      RGWFileHandle::FHCache::Latch lat;
+      RGWFileHandle* fh =
+	fh_cache.find_latch(fhk.fh_hk.object, fhk, lat,
+			    RGWFileHandle::FHCache::FLAG_LOCK);
+      if (fh && ! fh_lru.ref(fh, cohort::lru::FLAG_INITIAL)) {
+	fh = nullptr;
+      }
+      lat.lock->unlock();
+      if (! fh && fhk == root_fh.fh.fh_hk) {
+	fh = &root_fh;
+      }
+      return fh;
+    }
+
     RGWFileHandle* lookup_handle(struct rgw_fh_hk fh_hk) {
 
       if (state.flags & FLAG_CLOSED)
@@ -2775,6 +2825,8 @@ public:
 
   /* FSIO:  an NFS unlink, not an S3 DELETE (design §3.6, D6 amended) */
   void set_fsio_unlink() { fsio_unlink = true; }
+  /* FSIO:  the mount it serves, which skips its notification */
+  void set_fsio_origin(uint64_t mount) { fsio_origin = mount; }
 
   int op_init() override {
     // assign driver, s, and dialect_handler
@@ -3429,6 +3481,8 @@ class RGWCopyObjRequest : public RGWLibRequest,
 			  public RGWCopyObj /* RGWOp */
 {
 public:
+  /* FSIO:  the mount it serves, which skips its notification */
+  void set_fsio_origin(uint64_t mount) { fsio_origin = mount; }
   RGWFileHandle* src_parent;
   RGWFileHandle* dst_parent;
   const std::string& src_name;

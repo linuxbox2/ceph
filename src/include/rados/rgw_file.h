@@ -409,6 +409,32 @@ int rgw_getattr(struct rgw_fs *rgw_fs,
 		uint32_t flags);
 
 /*
+   the overwrite access check (FSIO):  while an unpublished overwrite of
+   the object's published content is under way, read and execute access
+   must be allowed by the identity it began under as well as by the
+   current attributes.  Returns 1 and fills `id` when one applies to this
+   handle, 0 when none does (none under way, or this handle writes it),
+   -errno on error.  Raw:  the caller applies its export's view.  Lock-free
+*/
+#define RGW_OVERWRITE_FLAG_NONE    0x0000
+
+#define RGW_OVERWRITE_UID          0x0001
+#define RGW_OVERWRITE_GID          0x0002
+#define RGW_OVERWRITE_MODE         0x0004
+
+struct rgw_overwrite_identity {
+  uint32_t mask;			/* RGW_OVERWRITE_UID, _GID, _MODE */
+  uid_t uid;
+  gid_t gid;
+  mode_t mode;
+};
+
+int rgw_get_overwrite_identity(struct rgw_fs *rgw_fs,
+			       struct rgw_file_handle *fh,
+			       struct rgw_overwrite_identity *id,
+			       uint32_t flags);
+
+/*
    rgw_getattr, and the object's change value:  for a file FSIO serves,
    twice its head's RADOS mtime in ns (the current version's, versioned),
    so always even;  compared for equality only.  0 where librgw has none

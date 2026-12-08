@@ -194,6 +194,40 @@ void Presence::handle_fsio(const DoutPrefixProvider* dpp,
   gateways[n.origin] = notifier_id;
 }
 
+bool Presence::local_change(const rgw_fsio_change& c, uint64_t origin_mount)
+{
+  auto* r = receiver.load();
+  if (!r) {
+    return false;
+  }
+  rgw_fsio_notify n;
+  n.origin = incarnation;
+  n.changes.push_back(c);
+  r->local(n, origin_mount, nullptr);
+  return true;
+}
+
+void Presence::local_barrier()
+{
+  auto* r = receiver.load();
+  if (!r) {
+    return;
+  }
+  std::mutex m;
+  std::condition_variable cv;
+  bool done = false;
+  rgw_fsio_notify n;
+  n.origin = incarnation;
+  n.reliable = true;
+  r->local(n, 0, [&] {
+    std::lock_guard l{m};
+    done = true;
+    cv.notify_all();
+  });
+  std::unique_lock l{m};
+  cv.wait(l, [&] { return done; });
+}
+
 /* every time its watches are all set again it sends a *present*, and
  * serves no attributes until that is acked (F12) */
 void Presence::set_enabled(bool status)

@@ -490,6 +490,7 @@ namespace rgw {
     struct Work {
       std::variant<rgw_fsio_notify, bool> w;
       Ack ack;
+      uint64_t origin_mount = 0;	// a local change's:  that mount skips it
     };
     std::deque<Work> work;
     std::thread worker;
@@ -509,6 +510,10 @@ namespace rgw {
     void changes(const rgw_fsio_notify& n, Ack ack) override {
       push(Work{n, std::move(ack)});
     }
+    void local(const rgw_fsio_notify& n, uint64_t origin_mount,
+	       Ack ack) override {
+      push(Work{n, std::move(ack), origin_mount});
+    }
     void trusted(bool t) override {
       push(Work{t, {}});
     }
@@ -527,6 +532,9 @@ namespace rgw {
 	  auto* fe = g_rgwlib->get_fe();
 	  if (fe) {
 	    fe->get_process()->for_each_fs([&w](RGWLibFS* fs) {
+	      if (w.origin_mount && fs->mount_id == w.origin_mount) {
+		return;			// its own change:  applied already
+	      }
 	      if (auto* n = std::get_if<rgw_fsio_notify>(&w.w)) {
 		for (const auto& c : n->changes) {
 		  fs->fsio_changed(c);

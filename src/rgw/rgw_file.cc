@@ -301,7 +301,7 @@ namespace rgw {
 	&dp, rgw_bucket(user->get_tenant(), parent->bucket_name()),
 	&sal_bucket, null_yield);
       if (rc == 0) {
-	auto* fd = sal_bucket->fsio();
+	auto* fd = fsio_driver(sal_bucket.get());
 	struct stat st;
 	rgw::sal::Attrs attrs;
 	rgw::sal::FSIOView view;
@@ -587,6 +587,7 @@ namespace rgw {
 	/* delete object w/key "<bucket>/" (uxattrs), if any */
 	string oname{"/"};
 	RGWDeleteObjRequest req(cct, user->clone(), bkt_fh->bucket_name(), oname);
+	req.set_fsio_origin(mount_id);
 	rc = g_rgwlib->get_fe()->execute_req(&req);
 	/* don't care if ENOENT */
 	unref(bkt_fh);
@@ -638,6 +639,7 @@ namespace rgw {
       }
       RGWDeleteObjRequest req(cct, user->clone(), parent->bucket_name(), oname);
       req.set_fsio_unlink();	/* the client's own removal hides the name */
+      req.set_fsio_origin(mount_id);
       rc = g_rgwlib->get_fe()->execute_req(&req);
       if (! rc) {
 	rc = req.get_ret();
@@ -808,6 +810,7 @@ namespace rgw {
       case 0:
       {
 	RGWCopyObjRequest req(cct, user->clone(), src_fh, dst_fh, src_name, dst_name);
+	req.set_fsio_origin(mount_id);
 	/* not `rc':  a local of that name here shadowed the function's, so a
 	 * failed copy returned rename()'s initial -EINVAL and the real errno
 	 * was visible only at debug_rgw=1 */
@@ -1203,7 +1206,7 @@ namespace rgw {
 	int r = g_rgwlib->get_driver()->load_bucket(
 	  &dp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()), &b,
 	  null_yield);
-	auto* fd = (r == 0) ? b->fsio() : nullptr;
+	auto* fd = (r == 0) ? fsio_driver(b.get()) : nullptr;
 	struct stat hst;
 	memset(&hst, 0, sizeof(hst));
 	rgw::sal::FSIOView view;
@@ -1301,7 +1304,7 @@ namespace rgw {
     if (rc < 0) {
       return rc;
     }
-    auto* fd = sal_bucket->fsio();
+    auto* fd = fsio_driver(sal_bucket.get());
     if (! fd) {
       return -ENOTSUP;
     }
@@ -2602,7 +2605,7 @@ namespace rgw {
 	  null_yield) < 0) {
       return false;
     }
-    auto* fd = b->fsio();
+    auto* fd = fs->fsio_driver(b.get());
     if (! fd) {
       return false;
     }
@@ -2819,7 +2822,7 @@ namespace rgw {
         if (write_open) {
           hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_WRITE;
         }
-        auto* fd = fo->sal_bucket->fsio();
+        auto* fd = fs->fsio_driver(fo->sal_bucket.get());
         sal::Object::FSIOCreateSpec* specp =
 	  make_spec(fd, fo->sal_object->get_key());
         const rgw_owner writer = fs->fsio_writer();
@@ -2832,6 +2835,7 @@ namespace rgw {
           f->sal_bucket = std::move(fo->sal_bucket);
           f->sal_object = std::move(fo->sal_object);
           f->fsio_hdl = std::move(get<1>(f_result));
+          f->fsio_live.store(f->fsio_hdl, std::memory_order_release);
         } else {
           ldpp_dout_fmt(&dp, 0, "{} {}: attempt to open FSIO handle failed rc=={}",
 			__func__, obj_name, std::get<0>(f_result));
@@ -2846,7 +2850,7 @@ namespace rgw {
         (createmode >= RGW_CREATEMODE_UNCHECKED);
       if (! creates && f->fsio_hdl && ! created &&
           f->sal_bucket && f->sal_object) {
-        if (auto* fd = f->sal_bucket->fsio()) {
+        if (auto* fd = fs->fsio_driver(f->sal_bucket.get())) {
           struct stat hst;
           rgw::sal::FSIOView v;
           const int r = fd->stat_view(&dp, f->sal_object->get_key(), &hst,
@@ -2871,7 +2875,7 @@ namespace rgw {
        * and the create begins the new file, the view (rule 8) */
       if (write_open && creates && f->fsio_hdl && ! created &&
           ! f->held && f->sal_bucket && f->sal_object) {
-        auto* fd = f->sal_bucket->fsio();
+        auto* fd = fs->fsio_driver(f->sal_bucket.get());
         struct stat hst;
         rgw::sal::FSIOView v;
         const int sr = fd ? fd->stat_view(&dp, f->sal_object->get_key(),
@@ -3218,7 +3222,7 @@ namespace rgw {
     if (! f || ! f->sal_bucket) {
       return false;
     }
-    auto* fd = f->sal_bucket->fsio();
+    auto* fd = fs->fsio_driver(f->sal_bucket.get());
     rgw::sal::FSIOView guard;
     return fd && fd->setattrs(dpp, rgw_obj_key(relative_object_name()), {},
 			      {}, nullptr, guard, nullptr, nullptr, 0) == 0;
@@ -4053,6 +4057,7 @@ namespace rgw {
           }
           /* reset fsio handles so re-opens see correct state */
           f->fsio_hdl.reset();
+          f->fsio_live.store(nullptr, std::memory_order_release);
           f->held.reset();		// D3:  closed with the handle
           f->removed = false;		// §4.7 rule 8:  its last open ended
           f->content_base.reset();
@@ -4305,8 +4310,8 @@ namespace rgw {
     if (c.key_version != rgw::fh_key_version) {
       return;				// a key no handle here has
     }
-    RGWFileHandle* fh = lookup_handle(rgw_fh_hk{c.bucket_hash,
-						c.object_hash});
+    RGWFileHandle* fh = lookup_handle_ref(rgw_fh_hk{c.bucket_hash,
+						    c.object_hash});
     if (! fh) {
       return;				// not held by this mount
     }
@@ -4344,7 +4349,7 @@ namespace rgw {
 	  null_yield) < 0) {
       return;
     }
-    if (auto* fd = b->fsio()) {
+    if (auto* fd = fsio_driver(b.get())) {
       fd->entries_changed(&dp, dir->is_bucket() ? std::string{} :
 			  dir->full_object_name(true /* omit_bucket */));
     }
@@ -4375,6 +4380,39 @@ namespace rgw {
     if (fs->invalidate_cb) {
       fs->invalidate_cb(fs->invalidate_arg, get_key().fh_hk);
     }
+  }
+
+  int RGWFileHandle::overwrite_identity(struct rgw_overwrite_identity* id) const
+  {
+    const auto* f = get_if<file>(&variant_type);
+    if (! f) {
+      return 0;
+    }
+    if (! f->has_overwrite.load(std::memory_order_relaxed)) {
+      return 0;				// none under way:  the common case
+    }
+    const auto o = f->overwrite.load(std::memory_order_acquire);
+    if (! o) {
+      return 0;
+    }
+    if (const auto h = f->fsio_live.load(std::memory_order_acquire);
+	h && h->writes_session(o->session)) {
+      return 0;				// its writers read the session
+    }
+    id->mask = 0;
+    if (o->present & cls_rgw_fsio_identity::UID) {
+      id->mask |= RGW_OVERWRITE_UID;
+      id->uid = o->uid;
+    }
+    if (o->present & cls_rgw_fsio_identity::GID) {
+      id->mask |= RGW_OVERWRITE_GID;
+      id->gid = o->gid;
+    }
+    if (o->present & cls_rgw_fsio_identity::MODE) {
+      id->mask |= RGW_OVERWRITE_MODE;
+      id->mode = o->mode;
+    }
+    return 1;
   }
 
   void RGWFileHandle::publish_update() {
@@ -4730,6 +4768,18 @@ int rgw_register_invalidate(struct rgw_fs *rgw_fs, rgw_fh_callback_t cb,
 {
   RGWLibFS *fs = static_cast<RGWLibFS*>(rgw_fs->fs_private);
   return fs->register_invalidate(cb, arg, flags);
+}
+
+int rgw_get_overwrite_identity(struct rgw_fs *rgw_fs,
+			       struct rgw_file_handle *fh,
+			       struct rgw_overwrite_identity *id,
+			       uint32_t flags)
+{
+  RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (! rgw_fh || ! id) {
+    return -EINVAL;
+  }
+  return rgw_fh->overwrite_identity(id);
 }
 
 int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,

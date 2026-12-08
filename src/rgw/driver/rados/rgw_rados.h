@@ -839,6 +839,12 @@ public:
       fsio_reply() : rval(0), version_removal(false) {}
     };
     std::optional<fsio_reply> fsio_replaced;
+    /* the librgw mount an FSIO publish's head write serves, which its
+     * notification carries (DECISIONS 2026-12-07);  0 for none */
+    uint64_t fsio_origin = 0;
+  public:
+    void set_fsio_origin(uint64_t mount) { fsio_origin = mount; }
+  protected:
     /* the head write reuses the old tail (meta.keep_tail:  an append, a
      * copy onto itself);  FSIO's supersede then records none (§3.6, Y2) */
     bool fsio_write_keeps_tail = false;
@@ -1426,7 +1432,8 @@ public:
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
-               jspan_context& trace);
+               jspan_context& trace,
+               uint64_t fsio_origin = 0);
 
   int copy_obj_data(RGWObjectCtx& obj_ctx,
                const ACLOwner& owner,
@@ -1999,7 +2006,8 @@ public:
   /* §4.4:  a change to the object `key` names in `bucket` (empty:  the
    * bucket's own directory), its view after it, to the other gateways */
   void fsio_notify_change(const rgw_bucket& bucket, std::string_view key,
-			  const std::optional<cls_rgw_fsio_view_token>& token);
+			  const std::optional<cls_rgw_fsio_view_token>& token,
+			  uint64_t origin_mount = 0);
   /* §2.2, Z4:  each FSIO view of an object a handle of its own */
   std::atomic<uint64_t> fsio_next_handle{1};
   std::optional<bool> gc_manifest_for_test;

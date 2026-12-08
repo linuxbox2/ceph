@@ -33,8 +33,11 @@ class RadosFSIODriver : public FSIODriver {
   RadosStore* store;
   RadosBucket* bucket;
 public:
+  uint64_t origin = 0;		// the librgw mount, for notifications
+public:
   RadosFSIODriver(RadosStore* store, RadosBucket* bucket)
     : store(store), bucket(bucket) {}
+  void set_origin(uint64_t mount) override { origin = mount; }
   Object::FSIOResult open(const DoutPrefixProvider* dpp,
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
@@ -119,6 +122,11 @@ public:
   std::optional<FSIOPublished> last_publish() const override {
     std::lock_guard l{state_lock};
     return published;
+  }
+  void set_origin(uint64_t mount) override { origin = mount; }
+  bool writes_session(const std::string& session) const override {
+    auto s = write_session.load(std::memory_order_acquire);
+    return s && *s == session;
   }
   /* §3.4:  the hint reported, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
@@ -673,8 +681,21 @@ private:
   void observe_head(ceph::real_time head);
   /* the end of the write session */
   void overlay_end() {
-    std::lock_guard l{state_lock};
-    overlay = {};
+    {
+      std::lock_guard l{state_lock};
+      overlay = {};
+    }
+    publish_session();
+  }
+  uint64_t origin = 0;		// the librgw mount, for notifications
+  /* stage 4 (§4.6):  the session this handle writes, built, as
+   * writes_session() reads it lock-free;  stored wherever `writing`,
+   * `constructed` or `wcs` change together */
+  std::atomic<std::shared_ptr<const std::string>> write_session;
+  void publish_session() {
+    write_session.store(writing && constructed ?
+			std::make_shared<const std::string>(wcs.to_str()) :
+			nullptr, std::memory_order_release);
   }
   ceph::mono_time last_report;
   uint64_t n_extends = 0;

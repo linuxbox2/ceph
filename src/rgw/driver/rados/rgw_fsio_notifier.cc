@@ -91,8 +91,21 @@ void Notifier::stop()
 }
 
 void Notifier::add(const rgw_fh_hk& hk,
-		   const std::optional<cls_rgw_fsio_view_token>& token)
+		   const std::optional<cls_rgw_fsio_view_token>& token,
+		   uint64_t origin_mount)
 {
+  /* this gateway's other mounts, as other gateways, but at once:  each
+   * but the origin applies it (DECISIONS 2026-12-07) */
+  {
+    rgw_fsio_change c;
+    c.bucket_hash = hk.bucket;
+    c.object_hash = hk.object;
+    c.key_version = rgw::fh_key_version;
+    c.token = token;
+    if (presence.local_change(c, origin_mount)) {
+      local_dirty = true;
+    }
+  }
   /* §4.4 (C):  alone, its own handle was updated already (T11) */
   if (presence.others() == 0) {
     return;
@@ -126,6 +139,10 @@ void Notifier::flush()
 
 int Notifier::barrier(const DoutPrefixProvider* dpp)
 {
+  /* its other mounts first:  local semantics no weaker than remote ones */
+  if (local_dirty.exchange(false)) {
+    presence.local_barrier();
+  }
   /* §4.4 (C):  alone, nobody to wait for */
   if (presence.others() == 0) {
     return 0;

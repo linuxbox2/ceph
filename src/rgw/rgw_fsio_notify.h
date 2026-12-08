@@ -125,6 +125,12 @@ public:
    * barrier event's `ack` is called once it and everything before it
    * are applied, its up-calls made;  empty for any other message */
   virtual void changes(const rgw_fsio_notify& n, Ack ack) = 0;
+  /* this gateway's own changes, for its other mounts (DECISIONS
+   * 2026-12-07):  applied in the same order as other gateways', to every
+   * mount but `origin_mount` (0:  every mount);  `ack`, when given, once
+   * it and everything before it are applied */
+  virtual void local(const rgw_fsio_notify& n, uint64_t origin_mount,
+		     Ack ack) = 0;
   /* whether cached attributes may be trusted:  not from a lost watch
    * until this gateway's *present* is acked (F12);  trusted again, every
    * handle is invalidated, the changes sent meanwhile being lost (§4.6) */

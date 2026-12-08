@@ -21,6 +21,7 @@
  */
 
 #include <cstdint>
+#include <chrono>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -499,6 +500,97 @@ TEST(FsioPut, ChangeValueMovesWithEachWrite) {
   EXPECT_EQ(c2, change()) << "a getattr alone moved it";
   ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* stage 4 (§4.6), the overwrite access check, as secret.txt:  mode
+ * 0600;  one mount's handle overwrites it;  another mount's handle widens
+ * it to 0644, its view read again with the change, which carries the
+ * overwrite:  that handle reports the identity the overwrite began under,
+ * 0600;  the writing handle reports none, and the other none after the
+ * publish.  Whatever installs a widened mode installs the overwrite with
+ * it;  a handle not yet told of the write still shows the narrow mode.
+ * The check's cost is printed:  one call with no overwrite under way, one
+ * with one */
+TEST(FsioPut, OverwriteIdentityOnTheOtherHandle) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the overwrite is FSIO's";
+  }
+  struct rgw_fs* fs2 = nullptr;
+  ASSERT_EQ(0, rgw_mount2(lrgw, uid.c_str(), access_key.c_str(),
+			  secret_key.c_str(), "/", &fs2, RGW_MOUNT_FLAG_NONE));
+  const auto name = fmt::format("overwrite-{}", getpid());
+  put(name, 'a');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  struct rgw_file_handle* b2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, fs2->root_fh, bucket_name.c_str(), &b2, &st,
+			  0, RGW_LOOKUP_FLAG_NONE));
+  struct rgw_file_handle* fh2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, b2, name.c_str(), &fh2, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  ASSERT_NE(fh, fh2) << "two mounts, two handles";
+  {
+    struct stat m{};
+    m.st_mode = 0600;
+    ASSERT_EQ(0, rgw_setattr(fs, fh, &m, RGW_SETATTR_MODE,
+			     RGW_SETATTR_FLAG_NONE));
+  }
+  struct rgw_overwrite_identity id{};
+  auto timed = [&](struct rgw_file_handle* h, int* rc) {
+    constexpr int n = 200000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; ++i) {
+      *rc = rgw_get_overwrite_identity(fs2, h, &id, RGW_OVERWRITE_FLAG_NONE);
+    }
+    return std::chrono::duration<double, std::nano>(
+      std::chrono::steady_clock::now() - t0).count() / n;
+  };
+  int rc = -1;
+  const double none_ns = timed(fh2, &rc);
+  EXPECT_EQ(0, rc) << "no overwrite under way";
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  struct iovec iov{const_cast<char*>("x"), 1};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  {
+    struct stat m{};
+    m.st_mode = 0644;			// the widening, through the other mount
+    /* §3.9 step 2:  its view predates the chmod to 0600, so the change
+     * returns EAGAIN with the view read again, and the client resends */
+    int r = -EAGAIN;
+    for (int i = 0; i < 3 && r == -EAGAIN; ++i) {
+      r = rgw_setattr(fs2, fh2, &m, RGW_SETATTR_MODE, RGW_SETATTR_FLAG_NONE);
+    }
+    ASSERT_EQ(0, r);
+  }
+  ASSERT_EQ(0, rgw_getattr(fs2, fh2, &st, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0644u, st.st_mode & 07777) << "the widened mode";
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &st, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0, rgw_get_overwrite_identity(fs, fh, &id,
+					  RGW_OVERWRITE_FLAG_NONE))
+    << "the writing handle";
+  const double some_ns = timed(fh2, &rc);
+  ASSERT_EQ(1, rc) << "the other mount's handle, its mode widened";
+  ASSERT_TRUE(id.mask & RGW_OVERWRITE_MODE);
+  EXPECT_EQ(0600u, id.mode & 07777) << "the mode the overwrite began under";
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_getattr(fs2, fh2, &st, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0, rgw_get_overwrite_identity(fs2, fh2, &id,
+					  RGW_OVERWRITE_FLAG_NONE))
+    << "ended at the publish";
+  std::cout << fmt::format("rgw_get_overwrite_identity:  {:.1f} ns with no "
+			   "overwrite under way, {:.1f} ns with one\n",
+			   none_ns, some_ns);
+  rgw_fh_rele(fs2, fh2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs2, b2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE);
 }
 
 /* A.6:  what the update callback last received */

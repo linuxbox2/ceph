@@ -244,6 +244,18 @@ struct Recorder : rgw::fsio::Receiver {
     }
   }
   void trusted(bool) override {}
+  /* this gateway's own changes, with their origin mount;  acked at once */
+  std::vector<std::pair<rgw_fsio_notify, uint64_t>> local_got;
+  size_t local_acks = 0;
+  void local(const rgw_fsio_notify& n, uint64_t origin_mount,
+	     Ack ack) override {
+    std::lock_guard l{m};
+    local_got.emplace_back(n, origin_mount);
+    if (ack) {
+      ++local_acks;
+      ack();
+    }
+  }
 };
 
 /* two NFS gateways, each counting the other */
@@ -338,3 +350,28 @@ TEST(FSIONotifier, BarrierAloneReturns)
   EXPECT_EQ(0, na.barrier(&test_dp));
   na.stop();
 }
+
+/* DECISIONS 2026-12-07:  a gateway's own change goes to its own
+ * receiver too, for its other mounts, tagged with the mount it came from;
+ * the barrier waits for that local delivery as for the remote one, and
+ * only when one was queued */
+TEST(FSIONotifier, OwnChangesReachItsOtherMounts)
+{
+  TwoGateways g;
+  Recorder ra;
+  g.a.set_receiver(&ra);
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  EXPECT_EQ(0u, ra.local_acks) << "nothing queued:  no local barrier";
+  g.na.add(TwoGateways::key("x"), std::nullopt, 7);
+  ASSERT_EQ(1u, ra.local_got.size());
+  EXPECT_EQ(7u, ra.local_got[0].second) << "its origin mount";
+  ASSERT_EQ(1u, ra.local_got[0].first.changes.size());
+  EXPECT_EQ(TwoGateways::key("x").object,
+	    ra.local_got[0].first.changes[0].object_hash);
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  EXPECT_EQ(1u, ra.local_acks) << "the barrier waited for the local delivery";
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  EXPECT_EQ(1u, ra.local_acks) << "and not again, nothing new queued";
+  g.a.set_receiver(nullptr);
+}
+
