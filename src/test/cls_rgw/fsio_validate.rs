@@ -81,9 +81,10 @@ edition = "2021"
 //!                  (its config, port 8000)                    (RADOS)
 //!   ganesha        two nfs-ganesha gateways through the kernel NFS
 //!                  client (script/rgw/ganesha-gateways.sh):  reliable,
-//!                  relaxed, the conflicting-exports rule, and FSAL_RGW's
+//!                  relaxed, the conflicting-exports rule, FSAL_RGW's
 //!                  xattr permission checks, with ganesha's gtest
-//!                  test_xattr_access from --ganesha-build DIR (an
+//!                  test_xattr_access, and MDCACHE's access restriction
+//!                  (gtest test_access_restriction), from --ganesha-build DIR (an
 //!                  nfs-ganesha build configured USE_GTEST=ON, apart from
 //!                  the one installed:  USE_GTEST links LTTng into
 //!                  libganesha_nfsd, and the daemon, which forks, then
@@ -551,6 +552,13 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         sh("ganesha", "FSAL_RGW's xattr permission checks", format!(
                             "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh xattr-access \
                              {}/ganesha-xattr-access",
+                            o.ganesha_build.as_ref().expect("checked by parse_args").display(),
+                            run_dir.display())),
+                        /* stage 4:  MDCACHE's access restriction, the overwrite
+                         * access check's hook, in process */
+                        sh("ganesha", "MDCACHE's access restriction", format!(
+                            "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh access-restriction \
+                             {}/ganesha-access-restriction",
                             o.ganesha_build.as_ref().expect("checked by parse_args").display(),
                             run_dir.display())),
                     ]

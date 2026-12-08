@@ -9,6 +9,7 @@
 # installed by ganesha-vstart.sh --rebuild):
 #   sudo ../src/script/rgw/ganesha-gateways.sh MODE [LOGDIR]
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh xattr-access [LOGDIR]
+#   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh access-restriction [LOGDIR]
 #
 #   reliable   both exports FSIO_Delivery = reliable:  each change shows on
 #              the other gateway once the call that made it returns
@@ -20,6 +21,9 @@
 #              through the kernel client (noac), the denial found in the
 #              gateway's log;  then ganesha's gtest test_xattr_access in
 #              process, from GANESHA_BUILD (see below)
+#   access-restriction  MDCACHE's access restriction (FSIO design §4.6,
+#              the overwrite access check), ganesha's gtest
+#              test_access_restriction in process, from GANESHA_BUILD
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -45,8 +49,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -180,6 +184,45 @@ if [[ "$MODE" == conflict ]]; then
 	exit
 fi
 
+# run_gtest NAME WHAT:  ganesha's gtest NAME from GANESHA_BUILD, in process
+# against a gateway ganesha-vstart.sh starts for it, one check;  killed by
+# a signal, run again under gdb for its stacks
+run_gtest() {
+	local name="$1" what="$2" gtest out rc
+	gtest="${GANESHA_BUILD:+$GANESHA_BUILD/gtest/fsal_api/$name}"
+	out="${LOGDIR:-$BUILD_DIR/out}"
+	checks=$((checks + 1))
+	if [[ -z "$gtest" || ! -x "$gtest" ]]; then
+		echo "FAIL  $what:  no ${gtest:-GANESHA_BUILD given}"
+		return
+	fi
+	mkdir -p "$out"
+	"$VSTART" --log rgw --debug-rgw 10 --gtest "$gtest" > "$out/$name.out" 2>&1
+	rc=$?
+	cp -f "$BUILD_DIR/out/ganesha.log" "$out/$name-ganesha.log" 2>/dev/null
+	if [[ $rc -eq 0 ]]; then
+		echo "ok    $what ($name)"
+		passed=$((passed + 1))
+	else
+		echo "FAIL  $what (status $rc):  see $out/$name.out"
+		grep -a "FAILED\\|Failure" "$out/$name.out" | head -20
+		if [[ $rc -gt 128 ]]; then
+			"$VSTART" --log rgw --debug-rgw 10 --gtest "$gtest" --gdb \
+				> "$out/$name-gdb.txt" 2>&1
+			echo "      its stacks:  $out/$name-gdb.txt"
+		fi
+	fi
+	chown -R "${SUDO_USER:-root}" "$out" 2>/dev/null || true
+}
+
+# access-restriction:  MDCACHE's intersection, in process
+if [[ "$MODE" == access-restriction ]]; then
+	run_gtest test_access_restriction "MDCACHE's access restriction in process"
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
 # xattr-access:  through the kernel client, only what reaches the gateway:
 # in our runs (2026-12-07) the Linux client asked ACCESS and refused a
 # denied SETXATTR, REMOVEXATTR or GETXATTR itself, sending only
@@ -188,7 +231,6 @@ fi
 # process by ganesha's gtest test_xattr_access, from GANESHA_BUILD (the
 # nfs-ganesha build directory, configured with USE_GTEST=ON)
 if [[ "$MODE" == xattr-access ]]; then
-	GTEST="${GANESHA_BUILD:+$GANESHA_BUILD/gtest/fsal_api/test_xattr_access}"
 	LOG="$BUILD_DIR/out/ganesha.log"
 	: > "$LOG"
 	"$VSTART" --log rgw --debug-rgw 10 --fsio-delivery reliable --daemon \
@@ -227,31 +269,7 @@ if [[ "$MODE" == xattr-access ]]; then
 	umount "$A"
 	stop_checked "$BUILD_DIR/out/ganesha"
 	copy_logs
-	checks=$((checks + 1))
-	if [[ -z "$GTEST" || ! -x "$GTEST" ]]; then
-		echo "FAIL  FSAL_RGW's xattr checks in process:  no ${GTEST:-GANESHA_BUILD given}"
-	else
-		OUT="${LOGDIR:-$BUILD_DIR/out}"
-		mkdir -p "$OUT"
-		"$VSTART" --log rgw --debug-rgw 10 --gtest "$GTEST" \
-			> "$OUT/test_xattr_access.out" 2>&1
-		rc=$?
-		cp -f "$BUILD_DIR/out/ganesha.log" "$OUT/test_xattr_access-ganesha.log" 2>/dev/null
-		if [[ $rc -eq 0 ]]; then
-			echo "ok    FSAL_RGW's xattr checks in process (test_xattr_access)"
-			passed=$((passed + 1))
-		else
-			echo "FAIL  FSAL_RGW's xattr checks in process (status $rc):  see $OUT/test_xattr_access.out"
-			grep -a "FAILED\|Failure" "$OUT/test_xattr_access.out" | head -20
-			# killed by a signal:  again under gdb, for its stacks
-			if [[ $rc -gt 128 ]]; then
-				"$VSTART" --log rgw --debug-rgw 10 --gtest "$GTEST" --gdb \
-					> "$OUT/test_xattr_access-gdb.txt" 2>&1
-				echo "      its stacks:  $OUT/test_xattr_access-gdb.txt"
-			fi
-		fi
-		chown -R "${SUDO_USER:-root}" "$OUT" 2>/dev/null || true
-	fi
+	run_gtest test_xattr_access "FSAL_RGW's xattr checks in process"
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit
