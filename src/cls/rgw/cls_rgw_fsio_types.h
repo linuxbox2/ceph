@@ -163,10 +163,10 @@ struct cls_rgw_fsio_shadow {
   bool only_writer(const cls_rgw_fsio_handle& h) const {
     return sole_writer && *sole_writer == h && !many_writers;
   }
-  /* §4.6, stage 4 (the read gate):  the published object's size when the
+  /* §4.6, stage 4 (the overwrite access check):  the published object's size when the
    * session was built from it, which fsio_construct's guarded source read
    * gives;  and once a write or truncate of the session started below it,
-   * the head's NFS identity then (the gate's snapshot), set once.  An
+   * the head's NFS identity then (the overwrite's identity), set once.  An
    * identity with nothing present is a head with none */
   uint64_t parent_size = 0;
   std::optional<cls_rgw_fsio_identity> overwrite_identity;
@@ -226,12 +226,12 @@ struct cls_rgw_fsio_shadow {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_shadow)
 
-/* §4.6, stage 4:  the read gate in force:  the overwriting session, and
+/* §4.6, stage 4:  the current overwrite:  the overwriting session, and
  * the head's NFS identity when it began overwriting */
-struct cls_rgw_fsio_gate {
+struct cls_rgw_fsio_overwrite {
   cls_rgw_fsio_id session;
   cls_rgw_fsio_identity identity;
-  bool operator==(const cls_rgw_fsio_gate&) const = default;
+  bool operator==(const cls_rgw_fsio_overwrite&) const = default;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -246,7 +246,7 @@ struct cls_rgw_fsio_gate {
     DECODE_FINISH(bl);
   }
 };
-WRITE_CLASS_ENCODER(cls_rgw_fsio_gate)
+WRITE_CLASS_ENCODER(cls_rgw_fsio_overwrite)
 
 struct cls_rgw_fsio_publishing {
   cls_rgw_fsio_handle publisher;  // a writer, or a fenced finalize's finalizer

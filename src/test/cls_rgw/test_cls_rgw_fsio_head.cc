@@ -1747,12 +1747,12 @@ TEST_F(FsioHead, StatShowsARemovedNamesSessionWithItsParentsAttributes)
   }
 }
 
-/* stage 4 (§4.6), the read gate:  on an OSD, a first write below the
+/* stage 4 (§4.6), the overwrite access check:  on an OSD, a first write below the
  * published size records the head's NFS identity as the session's
- * snapshot, from the S3 Files POSIX keys load_head() decodes;  an
+ * overwrite's identity, from the S3 Files POSIX keys load_head() decodes;  an
  * appender's fsio_overwrite records it later, its reply the parent size,
  * and a resend after a chmod keeps the first */
-TEST_F(FsioHead, OverwriteRecordsTheGateSnapshot)
+TEST_F(FsioHead, OverwriteRecordsItsIdentity)
 {
   auto setid = [&](const std::string& head, const char* mode) {
     ObjectWriteOperation op;
@@ -1827,9 +1827,9 @@ TEST_F(FsioHead, OverwriteRecordsTheGateSnapshot)
     cls_rgw_fsio_stat_ret ret;
     auto it = out.cbegin();
     decode(ret, it);
-    ASSERT_TRUE(ret.gate);
-    EXPECT_EQ(c.bound, ret.gate->session);
-    EXPECT_EQ(*sh.overwrite_identity, ret.gate->identity);
+    ASSERT_TRUE(ret.overwrite);
+    EXPECT_EQ(c.bound, ret.overwrite->session);
+    EXPECT_EQ(*sh.overwrite_identity, ret.overwrite->identity);
   }
   {
     std::string key;
@@ -1850,7 +1850,7 @@ TEST_F(FsioHead, OverwriteRecordsTheGateSnapshot)
     ASSERT_EQ(0, call(head, cls::rgw::method::fsio_overwrite, oop, &oret));
     const auto sh = shadow(head, c.bound);
     ASSERT_TRUE(sh.overwrite_identity);
-    EXPECT_EQ(0100600u, sh.overwrite_identity->mode) << "the first snapshot";
+    EXPECT_EQ(0100600u, sh.overwrite_identity->mode) << "the first identity";
     oop.caller = GW2;			// no writer open on it
     EXPECT_EQ(-EINVAL, call(head, cls::rgw::method::fsio_overwrite, oop,
 			    &oret, &ioctx2));

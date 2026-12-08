@@ -124,7 +124,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_STALE_TAG_CLEARED,                 // setattrs:  a dead publish's tag removed, not BUSY
   ALIAS_SOLE_WRITER_BY_HANDLE,         // hint, truncate, leave:  every handle that wrote recorded
   V_EXPIRER_UNDISPLACES_AFTER_FINALIZE, // the model:  the tag cleared once the publisher is dead
-  OVERWRITE_WRITE_ONCE,                // construct, truncate, overwrite:  the gate's snapshot set once
+  OVERWRITE_WRITE_ONCE,                // construct, truncate, overwrite:  the overwrite's identity set once
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -463,26 +463,26 @@ void add_run(std::vector<cls_rgw_fsio_run>& extent, cls_rgw_fsio_run run,
 int writer_identity(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs, const std::string& identity);
 
-/* §4.6, stage 4 (the read gate):  a write or truncate of a session
+/* §4.6, stage 4 (the overwrite access check):  a write or truncate of a session
  * starting at `offset`:  below its parent's size, on a session built from
  * the head's content (its parent lineage tag the head's), the session
- * overwrites, and the head's NFS identity becomes its snapshot, once.
+ * overwrites, and the head's NFS identity becomes the overwrite's, once.
  * Unversioned (versioned:  increment 6) */
 void overwrote(const cls_rgw_fsio_head& h, cls_rgw_fsio_shadow& sh,
 	       uint64_t offset);
 
 /* fsio_overwrite:  a later write of the caller's writer open on cs;  0
- * whether or not it set the snapshot, with whether the session overwrites
+ * whether or not it set the identity, with whether the session overwrites
  * and its parent size;  EINVAL without a writer open on a shadow.  Not
  * sequenced:  its effect is set once */
 int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	      const cls_rgw_fsio_id& cs, uint64_t offset,
 	      bool* overwriting = nullptr, uint64_t* parent_size = nullptr);
 
-/* §4.6, stage 4:  the gate in force:  the current shadow, a live session
- * built from the head's content, overwriting:  it and its snapshot;  else
- * none */
-std::optional<cls_rgw_fsio_gate> overwrite_gate(const cls_rgw_fsio_head& h);
+/* §4.6, stage 4:  the current overwrite:  the current shadow, a live
+ * session built from the head's content, overwriting:  it and its
+ * identity;  else none.  Unversioned for now (increment 6) */
+std::optional<cls_rgw_fsio_overwrite> current_overwrite(const cls_rgw_fsio_head& h);
 
 /* the constructor's clones done:  the shadow is ready, its extent the
  * runs it cloned, its hint the published object's size and mtime */

@@ -2458,10 +2458,10 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-/* §4.6, stage 4 (the read gate):  a write after the handle's first,
+/* §4.6, stage 4 (the overwrite access check):  a write after the handle's first,
  * starting below the session's parent size, records the session
  * overwriting before it replies;  the CLS decides, against the head, and
- * sets the snapshot once (DECISIONS 2026-12-07:  not sequenced) */
+ * sets the overwrite's identity once (DECISIONS 2026-12-07:  not sequenced) */
 int RadosFSIOObject::overwrite_first(const DoutPrefixProvider* dpp,
 				     uint64_t offset)
 {
@@ -6673,10 +6673,10 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
       view->has_uid = present & cls_rgw_fsio_identity::UID;
       view->has_gid = present & cls_rgw_fsio_identity::GID;
       view->has_mode = present & cls_rgw_fsio_identity::MODE;
-      view->gate.reset();		// stage 4:  read with the attributes
-      if (ret.gate) {
-	const auto& i = ret.gate->identity;
-	view->gate = FSIOGate{ret.gate->session.to_str(), i.present, i.uid,
+      view->overwrite.reset();		// stage 4:  read with the attributes
+      if (ret.overwrite) {
+	const auto& i = ret.overwrite->identity;
+	view->overwrite = FSIOOverwrite{ret.overwrite->session.to_str(), i.present, i.uid,
 			      i.gid, i.mode};
       }
     }
@@ -6732,12 +6732,12 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
       }
     }
   }
-  /* stage 4:  the read gate, from the same read as the attributes */
+  /* stage 4:  the current overwrite, from the same read as the attributes */
   if (view) {
-    view->gate.reset();
-    if (!ec && ret.gate) {
-      const auto& i = ret.gate->identity;
-      view->gate = FSIOGate{ret.gate->session.to_str(), i.present, i.uid,
+    view->overwrite.reset();
+    if (!ec && ret.overwrite) {
+      const auto& i = ret.overwrite->identity;
+      view->overwrite = FSIOOverwrite{ret.overwrite->session.to_str(), i.present, i.uid,
 			    i.gid, i.mode};
     }
   }

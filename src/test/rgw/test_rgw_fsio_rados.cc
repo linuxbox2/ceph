@@ -3047,9 +3047,9 @@ TEST_F(FSIORadosAttrs, WritersOverlay)
 /* stage 4 (§4.6), the read gate:  through the gateway's write path, a
  * first write below the published size records the session overwriting;
  * an appender's later write below it sends fsio_overwrite first */
-TEST_F(FSIORadosAttrs, OverwriteRecordsTheGate)
+TEST_F(FSIORadosAttrs, OverwriteIsRecorded)
 {
-  auto gate = [&](const std::string& key) {
+  auto recorded = [&](const std::string& key) {
     auto rec = records_of(head_of(key), 0);
     if (!rec.hdr || !rec.hdr->cur_shadow) {
       return false;
@@ -3058,36 +3058,36 @@ TEST_F(FSIORadosAttrs, OverwriteRecordsTheGate)
     return e && e->shadow && e->shadow->overwrite_identity.has_value();
   };
   /* increment 2:  the view a stat installs carries it */
-  auto view_gate = [&](const std::string& key) {
+  auto view_overwrite = [&](const std::string& key) {
     struct stat st{};
     rgw::sal::FSIOView v;
     EXPECT_EQ(0, bucket->fsio()->stat_view(env->dpp.get(), rgw_obj_key(key),
 					    &st, nullptr, &v, 0));
-    return v.gate;
+    return v.overwrite;
   };
   const auto size = MiB;
   ASSERT_EQ(0, put("over", pattern(size, 1)));
-  EXPECT_FALSE(view_gate("over"));
+  EXPECT_FALSE(view_overwrite("over"));
   {
     auto w = open("over", true);
     ASSERT_TRUE(w);
     ASSERT_EQ(0, write(w, 0, {"A"}));
-    EXPECT_TRUE(gate("over")) << "a first write below the size";
-    const auto g = view_gate("over");
-    ASSERT_TRUE(g) << "the view carries the gate";
+    EXPECT_TRUE(recorded("over")) << "a first write below the size";
+    const auto g = view_overwrite("over");
+    ASSERT_TRUE(g) << "the view carries it";
     EXPECT_FALSE(g->session.empty());
     ASSERT_EQ(0, w->close(env->dpp.get(), 0));
-    EXPECT_FALSE(gate("over")) << "lifted at the publish";
-    EXPECT_FALSE(view_gate("over"));
+    EXPECT_FALSE(recorded("over")) << "lifted at the publish";
+    EXPECT_FALSE(view_overwrite("over"));
   }
   ASSERT_EQ(0, put("app", pattern(size, 1)));
   {
     auto w = open("app", true);
     ASSERT_TRUE(w);
     ASSERT_EQ(0, write(w, size, {"B"}));
-    EXPECT_FALSE(gate("app")) << "an append";
+    EXPECT_FALSE(recorded("app")) << "an append";
     ASSERT_EQ(0, write(w, 7, {"C"}));
-    EXPECT_TRUE(gate("app")) << "a later write below the size";
+    EXPECT_TRUE(recorded("app")) << "a later write below the size";
     ASSERT_EQ(0, w->close(env->dpp.get(), 0));
   }
 }

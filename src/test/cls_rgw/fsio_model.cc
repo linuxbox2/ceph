@@ -22,7 +22,7 @@
  * elapsed);  the FSIO expirer decides a fenced finalize from one read
  * and calls it in a later step.
  *
- * The environment bounds a run:  FSIO_MODEL_GATEWAYS, or FSIO_MODEL_ROLES
+ * The environment bounds a run:  FSIO_MODEL_OVERWRITEWAYS, or FSIO_MODEL_ROLES
  * with one letter per gateway (f full, w writer only, r reader only),
  * "+" joining the next letter to the previous gateway as its second
  * handle on the head ("w+r":  one process, a writer FSIOObject and a
@@ -62,11 +62,11 @@
  * FSIO_MODEL_UNLINK=1 adds an NFS unlink beside the S3 DELETE (an S3
  * operation):  the same removal, which also hides the name until something
  * makes it again (D6 amended);  unversioned.
- * FSIO_MODEL_GATE=1, with FSIO_MODEL_ATTRS, the read gate's snapshot
+ * FSIO_MODEL_OVERWRITE=1, with FSIO_MODEL_ATTRS, the overwrite's identity
  * (stage 4, §4.6):  the published content has a size;  gateway 1's first
  * write overwrites it, every other's appends and then writes at 0, sending
  * fsio_overwrite, which it resends once;  a truncate below the size
- * overwrites too.  The gate in force must be the head's identity when the
+ * overwrites too.  The current overwrite's identity must be the head's when the
  * session's first such call applied, set once;  unversioned.
  * FSIO_MODEL_SKIP_CHECK names one check of the core to skip
  * (cls_rgw_fsio_check), to show the model finds its absence.
@@ -399,7 +399,7 @@ struct Gw {
   uint8_t pre_unlink = 0;
   std::vector<fid_t> owe_drains; // drains it owes (§3.4)
   uint8_t owe_reread = 0;        // the header read after a drain (§3.4)
-  /* FSIO_MODEL_GATE:  its later write below the parent's size sent
+  /* FSIO_MODEL_OVERWRITE:  its later write below the parent's size sent
    * fsio_overwrite (1), and its resend landed (2) */
   uint8_t did_over = 0;
   fid_t over_cs;
@@ -477,12 +477,12 @@ struct Config {
    * its oracle, off */
   bool vattrs = false;
   bool unlink = false;           // FSIO_MODEL_UNLINK:  an NFS unlink (D6 amended)
-  /* FSIO_MODEL_GATE (stage 4, §4.6):  the read gate's snapshot:  the
-   * published content has size GATE_SIZE;  gateway 1's first write is at 0,
-   * an overwrite, every other's at GATE_SIZE, an append, followed by a
+  /* FSIO_MODEL_OVERWRITE (stage 4, §4.6):  the overwrite's identity:  the
+   * published content has size OVERWRITE_SIZE;  gateway 1's first write is at 0,
+   * an overwrite, every other's at OVERWRITE_SIZE, an append, followed by a
    * write at 0 that sends fsio_overwrite, resent once;  unversioned, with
-   * FSIO_MODEL_ATTRS for the chmods a snapshot must not follow */
-  bool gate = false;
+   * FSIO_MODEL_ATTRS for the chmods the identity must not follow */
+  bool overwrite = false;
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
 
@@ -1643,11 +1643,11 @@ struct World {
   /* ghost (A.5):  per shadow, the handles a data write was acknowledged
    * to:  a publish's sole-writer bit holds only when no other is here */
   std::map<fid_t, std::set<cls_rgw_fsio_handle>> data_writers;
-  /* ghost (FSIO_MODEL_GATE):  per shadow, the parent size it was built
+  /* ghost (FSIO_MODEL_OVERWRITE):  per shadow, the parent size it was built
    * with, and the head's identity (the oracle's) when a call of the
    * session's first started below it */
-  std::map<fid_t, uint64_t> gate_parent;
-  std::map<fid_t, oa::Identity> gate_identity;
+  std::map<fid_t, uint64_t> overwrite_parent;
+  std::map<fid_t, oa::Identity> overwrite_ident;
 
   /* a gateway passes a fresh nonce with every fsio_join, used only if
    * the call creates the header (§2.2, §3.1):  the next one is available, and taken
@@ -1759,9 +1759,9 @@ struct World {
     }
     encode(drain_origin, bl);
     encode(data_writers, bl);
-    encode(gate_parent, bl);
-    encode(static_cast<uint32_t>(gate_identity.size()), bl);
-    for (const auto& [s, i] : gate_identity) {
+    encode(overwrite_parent, bl);
+    encode(static_cast<uint32_t>(overwrite_ident.size()), bl);
+    for (const auto& [s, i] : overwrite_ident) {
       encode(s, bl);
       encode(i.present, bl); encode(i.uid, bl); encode(i.gid, bl);
       encode(i.mode, bl);
@@ -2337,38 +2337,38 @@ std::optional<std::string> joined_lineage(const World& w, const LOpen& o)
 /* §3.5:  the first data write of a writer bound to a shadow already:
  * fsio_construct records its flags and builds nothing.  `failed`:  the
  * write fails to the client */
-/* FSIO_MODEL_GATE (stage 4, §4.6):  the published content's size */
-constexpr uint64_t GATE_SIZE = 10;
+/* FSIO_MODEL_OVERWRITE (stage 4, §4.6):  the published content's size */
+constexpr uint64_t OVERWRITE_SIZE = 10;
 
 /* a gateway's first write's offset:  gateway 1's overwrites, the
  * others' append */
-std::optional<uint64_t> gate_offset(size_t gi)
+std::optional<uint64_t> overwrite_offset(size_t gi)
 {
-  if (!cfg.gate) {
+  if (!cfg.overwrite) {
     return std::nullopt;
   }
-  return gi == 0 ? 0 : GATE_SIZE;
+  return gi == 0 ? 0 : OVERWRITE_SIZE;
 }
 
 /* the size a construct building from the head passes:  its content's */
-uint64_t gate_size(const World& w)
+uint64_t overwrite_size(const World& w)
 {
-  return cfg.gate && w.head.exists && !w.head.tracking_only() ? GATE_SIZE
+  return cfg.overwrite && w.head.exists && !w.head.tracking_only() ? OVERWRITE_SIZE
 							      : 0;
 }
 
 /* ghost:  a call of session `s` starting at `offset`:  the first below
  * its parent size takes the head's identity, the oracle's */
-void gate_note(World& w, const fid_t& s, uint64_t offset)
+void overwrite_note(World& w, const fid_t& s, uint64_t offset)
 {
-  if (!cfg.gate || w.gate_identity.count(s)) {
+  if (!cfg.overwrite || w.overwrite_ident.count(s)) {
     return;
   }
-  auto p = w.gate_parent.find(s);
-  if (p == w.gate_parent.end() || offset >= p->second) {
+  auto p = w.overwrite_parent.find(s);
+  if (p == w.overwrite_parent.end() || offset >= p->second) {
     return;
   }
-  w.gate_identity[s] = w.oattrs.head.identity;
+  w.overwrite_ident[s] = w.oattrs.head.identity;
 }
 
 size_t gw_index(const World& w, const Gw& g)
@@ -2386,7 +2386,7 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
   fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
   in.privileged = privileged;
   in.parent_lineage_tag = joined_lineage(w, o);
-  in.offset = gate_offset(gw_index(w, g));
+  in.offset = overwrite_offset(gw_index(w, g));
   fsio::construct_out out;
   cls_rgw_fsio_effects fx;
   const auto save = w.head;
@@ -2401,7 +2401,7 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
 		       glabel(g), o.storage, sname(out.bound));
   }
   if (in.offset) {
-    gate_note(w, out.bound, *in.offset);
+    overwrite_note(w, out.bound, *in.offset);
   }
   apply_clones(w, fx, old);
   if (out.drained) {
@@ -2429,8 +2429,8 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	auto& o = g.opens[oi];
 	fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
 	in.parent_lineage_tag = joined_lineage(w, o);
-	in.offset = gate_offset(gi);
-	in.parent_size = gate_size(w);
+	in.offset = overwrite_offset(gi);
+	in.parent_size = overwrite_size(w);
 	fsio::construct_out out;
 	cls_rgw_fsio_effects fx;
 	auto save = w.head;
@@ -2452,13 +2452,13 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	if (out.drained) {
 	  send_drains(w, {*out.drained});	// §3.4:  the caller's to send
 	}
-	if (cfg.gate) {
+	if (cfg.overwrite) {
 	  /* the current shadow it built records the size its source read
 	   * passed;  a deferred generation's, none */
 	  if (out.construct && !out.clone_from) {
-	    w.gate_parent[out.bound] = in.parent_size;
+	    w.overwrite_parent[out.bound] = in.parent_size;
 	  }
-	  gate_note(w, out.bound, *in.offset);
+	  overwrite_note(w, out.bound, *in.offset);
 	}
 	const auto s = sname(out.bound);
 	if (from != out.bound) {
@@ -3591,10 +3591,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     const auto& o = g.opens[oi];
     construct_action(w0, gi, oi, acts);
     rejoin_action(w0, gi, oi, acts);
-    /* FSIO_MODEL_GATE:  an appender's later write at 0, which sends
+    /* FSIO_MODEL_OVERWRITE:  an appender's later write at 0, which sends
      * fsio_overwrite before it replies;  then that call resent, after
      * whatever happened between (§4.6, stage 4:  not sequenced) */
-    if (cfg.gate && gi != 0 && o.writer && g.did_io && !g.did_over &&
+    if (cfg.overwrite && gi != 0 && o.writer && g.did_io && !g.did_over &&
 	writes_shadow(w0, o)) {
       acts.push_back({fmt::format("gw{} write-over {}", glabel(g), o.storage),
 	  [gi, oi](World& w) -> std::optional<std::string> {
@@ -3605,11 +3605,11 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    if (m_overwrite(w.head, hd(g), o.cs, 0) < 0) {
 	      return std::nullopt;           // fails to the client
 	    }
-	    gate_note(w, o.cs, 0);
+	    overwrite_note(w, o.cs, 0);
 	    return std::nullopt;
 	  }});
     }
-    if (cfg.gate && g.did_over == 1 && g.alive && oi == 0) {
+    if (cfg.overwrite && g.did_over == 1 && g.alive && oi == 0) {
       acts.push_back({fmt::format("gw{} resend fsio_overwrite", glabel(g)),
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
@@ -3699,7 +3699,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;           // publishing (W14):  fails
 	    }
 	    g.seq = seq;
-	    gate_note(w, o.cs, size);
+	    overwrite_note(w, o.cs, size);
 	    if (cfg.attrs && w.oattrs.sessions.count(osid(w, o.cs))) {
 	      oa::apply(w.oattrs, oa::DataWrite{osid(w, o.cs),
 				  static_cast<oa::HandleId>(g.inc), true, now,
@@ -7780,18 +7780,18 @@ void gc_actions(const World& w0, std::vector<Action>& acts)
 
 std::optional<std::string> vattr_check(const World& w);
 
-/* stage 4 (§4.6):  the gate in force is the current live session's, built
+/* stage 4 (§4.6):  the current overwrite is the current live session's, built
  * from the head's content, with the identity the head had when the
  * session's first call below its parent size applied:  set once */
-std::optional<std::string> gate_check(const World& w)
+std::optional<std::string> overwrite_check(const World& w)
 {
-  const auto got = fsio::overwrite_gate(w.head);
+  const auto got = fsio::current_overwrite(w.head);
   std::optional<oa::Identity> want;
   if (w.head.hdr && w.head.hdr->cur_shadow) {
     const auto* e = w.head.hdr->find(*w.head.hdr->cur_shadow);
     if (e && e->is_shadow() && e->shadow &&
 	e->shadow->parent_lineage_tag == w.head.lineage_tag) {
-      if (auto i = w.gate_identity.find(e->id); i != w.gate_identity.end()) {
+      if (auto i = w.overwrite_ident.find(e->id); i != w.overwrite_ident.end()) {
 	want = i->second;
       }
     }
@@ -7802,13 +7802,13 @@ std::optional<std::string> gate_check(const World& w)
   const auto* gi = got ? &got->identity : nullptr;
   if (got && (!w.head.hdr || !w.head.hdr->cur_shadow ||
 	      got->session != *w.head.hdr->cur_shadow)) {
-    return fmt::format("the read gate names {}, not the current session",
+    return fmt::format("the current overwrite names {}, not the current session",
 		       sname(got->session));
   }
   if (got.has_value() != want.has_value() ||
       (got && (gi->present != want->present || gi->uid != want->uid ||
 	       gi->gid != want->gid || gi->mode != want->mode))) {
-    return fmt::format("the read gate's snapshot is {}, the session's first "
+    return fmt::format("the current overwrite's identity is {}, the session's first "
 		       "overwrite saw the head's identity {}",
 		       got ? show(gi->present, gi->uid, gi->gid, gi->mode)
 			   : std::string("none"),
@@ -7821,8 +7821,8 @@ std::optional<std::string> gate_check(const World& w)
 
 std::optional<std::string> check_state(const World& w)
 {
-  if (cfg.gate) {
-    if (auto v = gate_check(w)) {
+  if (cfg.overwrite) {
+    if (auto v = overwrite_check(w)) {
       return v;
     }
   }
@@ -8985,7 +8985,7 @@ TEST(FSIOModel, Explore)
   cfg.discard = env_int("FSIO_MODEL_DISCARD", 0) != 0;
   cfg.attrs = env_int("FSIO_MODEL_ATTRS", 0) != 0;
   cfg.unlink = env_int("FSIO_MODEL_UNLINK", 0) != 0;
-  cfg.gate = env_int("FSIO_MODEL_GATE", 0) != 0;
+  cfg.overwrite = env_int("FSIO_MODEL_OVERWRITE", 0) != 0;
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
     for (auto m : ceph::split(d, ",")) {
       cfg.dup.emplace(m);
@@ -8996,11 +8996,11 @@ TEST(FSIOModel, Explore)
     cfg.vattrs = true;
     cfg.attrs = false;
   }
-  ASSERT_FALSE(cfg.gate && !cfg.attrs)
-    << "FSIO_MODEL_GATE needs FSIO_MODEL_ATTRS:  the snapshot is the "
+  ASSERT_FALSE(cfg.overwrite && !cfg.attrs)
+    << "FSIO_MODEL_OVERWRITE needs FSIO_MODEL_ATTRS:  the identity is the "
        "oracle's identity";
-  ASSERT_FALSE(cfg.gate && cfg.versioned)
-    << "FSIO_MODEL_GATE is unversioned (stage 4 increment 6 is versioned)";
+  ASSERT_FALSE(cfg.overwrite && cfg.versioned)
+    << "FSIO_MODEL_OVERWRITE is unversioned (stage 4 increment 6 is versioned)";
   ASSERT_FALSE(cfg.handoff && cfg.versioned)
     << "FSIO_MODEL_HANDOFF is unversioned:  the versioned hand-off is the "
        "unit and harness tests'";
@@ -9009,7 +9009,7 @@ TEST(FSIOModel, Explore)
     cfg.vstart_none = std::string(v) == "none";
     cfg.vstart_marker = std::string(v) == "marker";
   }
-  std::string roles(env_int("FSIO_MODEL_GATEWAYS", 2), 'f');
+  std::string roles(env_int("FSIO_MODEL_OVERWRITEWAYS", 2), 'f');
   if (auto r = std::getenv("FSIO_MODEL_ROLES")) {
     roles = r;
   }

@@ -4955,13 +4955,13 @@ TEST(cls_rgw_fsio, stat_own_creation_after_a_put_shows_the_creations_attributes)
   EXPECT_EQ("v28", out.attrs.user_meta["user.rgw.x-amz-meta-color"]);
 }
 
-/* --- stage 4 (§4.6):  the read gate's snapshot --- */
+/* --- stage 4 (§4.6):  the overwrite and its identity --- */
 
 namespace {
 
 /* a writer's join and first data write at `offset`, of a published object
  * of `size`, building the session;  the head's identity mode 0600 */
-cls_rgw_fsio_id gate_session(cls_rgw_fsio_head& h,
+cls_rgw_fsio_id overwrite_session(cls_rgw_fsio_head& h,
 			     std::optional<uint64_t> offset, uint64_t size,
 			     fsio::construct_out* out = nullptr)
 {
@@ -4981,7 +4981,7 @@ cls_rgw_fsio_id gate_session(cls_rgw_fsio_head& h,
   return co.bound;
 }
 
-cls_rgw_fsio_head gate_head()
+cls_rgw_fsio_head overwrite_head()
 {
   auto h = head("m");
   h.attrs.identity = cls_rgw_fsio_identity{1000, 1000, 0600};
@@ -4991,15 +4991,15 @@ cls_rgw_fsio_head gate_head()
 } // anonymous namespace
 
 /* a first write below the published size overwrites:  the head's
- * identity is the snapshot, and the reply says so */
-TEST(cls_rgw_fsio, gate_first_write_below_the_size_overwrites)
+ * identity is the overwrite's, and the reply says so */
+TEST(cls_rgw_fsio, overwrite_by_a_first_write_below_the_size)
 {
-  auto h = gate_head();
+  auto h = overwrite_head();
   fsio::construct_out co;
-  gate_session(h, 0, 10, &co);
+  overwrite_session(h, 0, 10, &co);
   EXPECT_TRUE(co.overwriting);
   EXPECT_EQ(10u, co.parent_size);	// the core's;  the reply carries none
-  auto g = fsio::overwrite_gate(h);
+  auto g = fsio::current_overwrite(h);
   ASSERT_TRUE(g);
   EXPECT_EQ((cls_rgw_fsio_identity{1000, 1000, 0600}), g->identity);
   EXPECT_EQ(co.bound, g->session);
@@ -5007,83 +5007,83 @@ TEST(cls_rgw_fsio, gate_first_write_below_the_size_overwrites)
 
 /* an append overwrites nothing;  a later write below the size does,
  * fsio_overwrite taking the identity in force then */
-TEST(cls_rgw_fsio, gate_append_then_overwrite)
+TEST(cls_rgw_fsio, overwrite_after_an_append)
 {
-  auto h = gate_head();
+  auto h = overwrite_head();
   fsio::construct_out co;
-  const auto s = gate_session(h, 10, 10, &co);
+  const auto s = overwrite_session(h, 10, 10, &co);
   EXPECT_FALSE(co.overwriting);
-  EXPECT_FALSE(fsio::overwrite_gate(h));
+  EXPECT_FALSE(fsio::current_overwrite(h));
   ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 12));
-  EXPECT_FALSE(fsio::overwrite_gate(h)) << "past the size";
+  EXPECT_FALSE(fsio::current_overwrite(h)) << "past the size";
   h.attrs.identity.set_mode(0644);	// a chmod before the overwrite
   ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 3));
-  auto g = fsio::overwrite_gate(h);
+  auto g = fsio::current_overwrite(h);
   ASSERT_TRUE(g);
   EXPECT_EQ(0644u, g->identity.mode);
 }
 
 /* set once:  a resend, or a later overwrite, after a chmod keeps the
- * first snapshot */
-TEST(cls_rgw_fsio, gate_snapshot_is_set_once)
+ * first identity */
+TEST(cls_rgw_fsio, overwrite_identity_is_set_once)
 {
-  auto h = gate_head();
-  const auto s = gate_session(h, 0, 10);
+  auto h = overwrite_head();
+  const auto s = overwrite_session(h, 0, 10);
   h.attrs.identity.set_mode(0644);
   ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 0));
-  auto g = fsio::overwrite_gate(h);
+  auto g = fsio::current_overwrite(h);
   ASSERT_TRUE(g);
   EXPECT_EQ(0600u, g->identity.mode);
 }
 
 /* a truncate below the size overwrites */
-TEST(cls_rgw_fsio, gate_truncate_below_the_size)
+TEST(cls_rgw_fsio, overwrite_by_a_truncate_below_the_size)
 {
-  auto h = gate_head();
-  const auto s = gate_session(h, 10, 10);
+  auto h = overwrite_head();
+  const auto s = overwrite_session(h, 10, 10);
   fsio::truncate_out tout;
   ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 10, {}, tout));
-  EXPECT_FALSE(fsio::overwrite_gate(h)) << "to the size";
+  EXPECT_FALSE(fsio::current_overwrite(h)) << "to the size";
   ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 4, {}, tout));
-  EXPECT_TRUE(fsio::overwrite_gate(h));
+  EXPECT_TRUE(fsio::current_overwrite(h));
 }
 
-/* a session built from content the head no longer shows gates nothing */
-TEST(cls_rgw_fsio, gate_needs_the_heads_lineage)
+/* a session built from content the head no longer shows overwrites nothing */
+TEST(cls_rgw_fsio, overwrite_needs_the_heads_lineage)
 {
-  auto h = gate_head();
-  const auto s = gate_session(h, 10, 10);
+  auto h = overwrite_head();
+  const auto s = overwrite_session(h, 10, 10);
   h.lineage_tag = "l1";			// an S3 write replaced the content
   ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 0));
-  EXPECT_FALSE(fsio::overwrite_gate(h));
+  EXPECT_FALSE(fsio::current_overwrite(h));
 }
 
 /* a new file's writes overwrite nothing */
-TEST(cls_rgw_fsio, gate_new_content_overwrites_nothing)
+TEST(cls_rgw_fsio, overwrite_none_of_new_content)
 {
-  auto h = gate_head();
+  auto h = overwrite_head();
   fsio::construct_out co;
-  gate_session(h, 0, 0, &co);
+  overwrite_session(h, 0, 0, &co);
   EXPECT_FALSE(co.overwriting);
-  EXPECT_FALSE(fsio::overwrite_gate(h));
+  EXPECT_FALSE(fsio::current_overwrite(h));
 }
 
 /* only a writer of the session sets it */
-TEST(cls_rgw_fsio, gate_overwrite_needs_a_writer_open)
+TEST(cls_rgw_fsio, overwrite_call_needs_a_writer_open)
 {
-  auto h = gate_head();
-  const auto s = gate_session(h, 10, 10);
+  auto h = overwrite_head();
+  const auto s = overwrite_session(h, 10, 10);
   EXPECT_EQ(-EINVAL, fsio::overwrite(h, GW2, s, 0));
-  EXPECT_FALSE(fsio::overwrite_gate(h));
+  EXPECT_FALSE(fsio::current_overwrite(h));
 }
 
 /* the publish lifts it */
-TEST(cls_rgw_fsio, gate_lifts_at_the_publish)
+TEST(cls_rgw_fsio, overwrite_ends_at_the_publish)
 {
-  auto h = gate_head();
-  const auto s = gate_session(h, 0, 10);
-  ASSERT_TRUE(fsio::overwrite_gate(h));
+  auto h = overwrite_head();
+  const auto s = overwrite_session(h, 0, 10);
+  ASSERT_TRUE(fsio::current_overwrite(h));
   leave_writer(h, GW1, s);
   ASSERT_EQ(0, publish(h, GW1, s));
-  EXPECT_FALSE(fsio::overwrite_gate(h));
+  EXPECT_FALSE(fsio::current_overwrite(h));
 }

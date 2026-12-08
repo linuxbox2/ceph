@@ -1238,7 +1238,7 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     return -EINVAL;
   }
   /* §4.6, stage 4:  the first data write's offset:  the session may
-   * overwrite, the snapshot the head's identity before this write's
+   * overwrite, its identity the head's before this write's
    * attribute flags */
   if (in.offset) {
     if (auto* t = hdr.find(to); t && t->shadow) {
@@ -1521,7 +1521,7 @@ void overwrote(const cls_rgw_fsio_head& h, cls_rgw_fsio_shadow& sh,
     return;				// versioned:  increment 6
   }
   if (sh.overwrite_identity && !FSIO_SKIP_CHECK(OVERWRITE_WRITE_ONCE)) {
-    return;				// the first overwrite's snapshot stands
+    return;				// the first overwriting call's identity stands
   }
   if (!sh.parent_lineage_tag || sh.parent_lineage_tag != h.lineage_tag) {
     return;			// built from content the head no longer shows
@@ -1550,7 +1550,7 @@ int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   return 0;
 }
 
-std::optional<cls_rgw_fsio_gate> overwrite_gate(const cls_rgw_fsio_head& h)
+std::optional<cls_rgw_fsio_overwrite> current_overwrite(const cls_rgw_fsio_head& h)
 {
   if (!h.hdr || !h.hdr->cur_shadow) {
     return std::nullopt;
@@ -1561,7 +1561,7 @@ std::optional<cls_rgw_fsio_gate> overwrite_gate(const cls_rgw_fsio_head& h)
       e->shadow->parent_lineage_tag != h.lineage_tag) {
     return std::nullopt;
   }
-  return cls_rgw_fsio_gate{e->id, *e->shadow->overwrite_identity};
+  return cls_rgw_fsio_overwrite{e->id, *e->shadow->overwrite_identity};
 }
 
 namespace {
