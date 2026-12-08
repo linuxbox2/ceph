@@ -20,6 +20,7 @@
 #include "include/rados/cls_traits.hpp"
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw/cls_rgw_fsio_attrs.h"
+#include "cls/rgw/cls_rgw_fsio_lockf.h"
 
 /* the claim a versioned publish or finalize carries (§4.2) */
 struct cls_rgw_fsio_intent {
@@ -198,6 +199,8 @@ struct cls_rgw_fsio_join_ret {
   uint64_t size_hint = 0;
   ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
+  /* FSIO_LOCKING_DESIGN.md §6:  the head holds a lock record */
+  bool lockf = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -210,6 +213,7 @@ struct cls_rgw_fsio_join_ret {
     encode(size_hint, bl);
     encode(mtime_hint, bl);
     encode(last_run, bl);
+    encode(lockf, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -223,6 +227,7 @@ struct cls_rgw_fsio_join_ret {
     decode(size_hint, bl);
     decode(mtime_hint, bl);
     decode(last_run, bl);
+    decode(lockf, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1557,6 +1562,62 @@ struct cls_rgw_fsio_stat_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_ret)
 
+/* fsio_lockf (FSIO_LOCKING_DESIGN.md §4):  a coordinator's write of the
+ * lock record:  its claim, or the dead claim it deposes, and a delta */
+struct cls_rgw_fsio_lockf_op {
+  uint64_t incarnation = 0;      // the caller, origin-checked
+  uint64_t epoch = 0;            // the claim it holds;  ignored when absent
+  std::optional<cls_rgw_fsio_lockf_claim> depose;
+  cls_rgw_fsio_lockf_delta delta;
+  std::string marker;            // the bucket's, for the head's effects
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(incarnation, bl);
+    encode(epoch, bl);
+    encode(depose, bl);
+    encode(delta, bl);
+    encode(marker, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(incarnation, bl);
+    decode(epoch, bl);
+    decode(depose, bl);
+    decode(delta, bl);
+    decode(marker, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_lockf_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_op)
+
+struct cls_rgw_fsio_lockf_ret {
+  bool present = false;          // the record remains
+  cls_rgw_fsio_lockf_claim claim;
+  uint64_t next_row = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(present, bl);
+    encode(claim, bl);
+    encode(next_row, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(present, bl);
+    decode(claim, bl);
+    decode(next_row, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_lockf_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_ret)
+
 namespace cls::rgw::method {
 constexpr auto fsio_join = ClsMethod<RdWrTag, ClassId>("fsio_join");
 constexpr auto fsio_construct = ClsMethod<RdWrTag, ClassId>("fsio_construct");
@@ -1596,4 +1657,5 @@ constexpr auto fsio_open_hint_remove =
 constexpr auto fsio_open_hint_list =
   ClsMethod<RdTag, ClassId>("fsio_open_hint_list");
 constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
+constexpr auto fsio_lockf = ClsMethod<RdWrTag, ClassId>("fsio_lockf");
 }

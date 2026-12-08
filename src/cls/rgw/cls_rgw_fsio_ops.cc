@@ -38,6 +38,7 @@ static constexpr std::string_view GEN = "user.rgw.fsio.gen";
 static constexpr std::string_view CLAIM = "user.rgw.fsio.claim";     // §4.2 step 1
 static constexpr std::string_view DISPLACED_BY = "user.rgw.fsio.displaced_by";  // §4.2 step 3a
 static constexpr std::string_view PM = "user.rgw.fsio.pm";
+static constexpr std::string_view LOCKF = "user.rgw.fsio.lockf";   // FSIO_LOCKING_DESIGN.md §3
 static constexpr std::string_view REFCOUNT = "refcount";       // cls_refcount's REFCOUNT_ATTR
 
 std::string opens_name(uint64_t incarnation)
@@ -110,6 +111,9 @@ int parse_head(cls_rgw_fsio_head& h, loaded& l)
 	  decode(h.replaced, it);
 	} else if (k == DISPLACED_BY) {
 	  h.displaced_by = v.to_str();
+	} else if (k == LOCKF) {
+	  h.lockf.emplace();
+	  decode(*h.lockf, it);
 	}
       }
     }
@@ -256,6 +260,18 @@ int store_head(cls_method_context_t hctx, const loaded& before,
     }
   } else if (before.fsio.count(std::string(REPLACED))) {
     if ((r = cls_cxx_rmxattr(hctx, REPLACED.data())) < 0) {
+      return r;
+    }
+  }
+  /* FSIO_LOCKING_DESIGN.md §3:  the lock record, removed when it goes */
+  if (h.lockf) {
+    ceph::buffer::list bl;
+    encode(*h.lockf, bl);
+    if ((r = set_if_changed(hctx, before, std::string(LOCKF), bl)) < 0) {
+      return r;
+    }
+  } else if (before.fsio.count(std::string(LOCKF))) {
+    if ((r = cls_cxx_rmxattr(hctx, LOCKF.data())) < 0) {
       return r;
     }
   }
@@ -584,6 +600,7 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.size_hint = jout.size_hint;
     ret.mtime_hint = jout.mtime_hint;
     ret.last_run = jout.last_run;
+    ret.lockf = h.lockf.has_value();	// FSIO_LOCKING_DESIGN.md §6
     return r;
   }, op.writer && op.create != 0);
   if (r < 0) {
@@ -1402,6 +1419,9 @@ std::map<std::string, ceph::buffer::list> records_of(const cls_rgw_fsio_head& h)
   if (!h.replaced.empty()) {
     encode(h.replaced, m[std::string(REPLACED)]);	// §2.2:  carried
   }
+  if (h.lockf) {
+    encode(*h.lockf, m[std::string(LOCKF)]);	// locks survive the replacement
+  }
   return m;
 }
 
@@ -1744,13 +1764,41 @@ int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+/* FSIO_LOCKING_DESIGN.md §4:  a coordinator's write of the lock record */
+int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
+		   ceph::buffer::list* out)
+{
+  cls_rgw_fsio_lockf_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  if (int r = check_origin(hctx, op.incarnation); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_lockf_ret ret;
+  int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
+    fsio::lockf_in lin{op.incarnation, op.epoch, op.depose, op.delta};
+    fsio::lockf_out lout;
+    int r = fsio::lockf_apply(h, lin, lout, fx);
+    ret.present = lout.present;
+    ret.claim = lout.claim;
+    ret.next_row = lout.next_row;
+    return r;
+  });
+  if (r < 0) {
+    return r;
+  }
+  encode(ret, *out);
+  return 0;
+}
+
 } // anonymous namespace
 
 void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[29];
+  static cls_method_handle_t h[30];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1782,4 +1830,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_s3_setattrs, rgw_fsio_s3_setattrs, &h[26]);
   cls.register_cxx_method(fsio_retarget, rgw_fsio_retarget, &h[27]);
   cls.register_cxx_method(fsio_overwrite, rgw_fsio_overwrite, &h[28]);
+  cls.register_cxx_method(fsio_lockf, rgw_fsio_lockf, &h[29]);
 }

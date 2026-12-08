@@ -1856,3 +1856,67 @@ TEST_F(FsioHead, OverwriteRecordsItsIdentity)
 			    &oret, &ioctx2));
   }
 }
+
+/* FSIO_LOCKING_DESIGN.md §3, §4 (the plan's D0):  the lock record on an
+ * OSD:  the first write takes the claim, origin-checked;  a join reports
+ * it;  it survives an S3 DELETE as a tracking-only head, which goes with
+ * its last lock */
+TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
+{
+  std::string key;
+  const auto head = make_head(key);
+  cls_rgw_fsio_lockf_op op;
+  op.incarnation = GW1.incarnation;
+  op.marker = MARKER;
+  cls_rgw_fsio_lockf_client c;
+  c.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+  c.incarnation = GW1.incarnation;
+  c.client_id = 1;
+  c.client_owner = "host1";
+  op.delta.add_clients[1] = c;
+  op.delta.add_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::READ});
+  cls_rgw_fsio_lockf_ret ret;
+  EXPECT_EQ(-EPERM, call(head, cls::rgw::method::fsio_lockf, op, &ret,
+			 &ioctx2)) << "origin-checked";
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
+  EXPECT_TRUE(ret.present);
+  EXPECT_EQ((cls_rgw_fsio_lockf_claim{GW1.incarnation, 1}), ret.claim);
+  EXPECT_LE(0, getxattr(head, "user.rgw.fsio.lockf"));
+  /* a stale claim fails on the OSD too */
+  auto stale = op;
+  stale.epoch = 7;
+  EXPECT_EQ(-ESTALE, call(head, cls::rgw::method::fsio_lockf, stale, &ret));
+  /* a join reports the record */
+  const auto j = join(head, 1, false);
+  EXPECT_TRUE(j.lockf);
+  cls_rgw_fsio_leave_op lop;
+  lop.caller = GW1;
+  lop.seq = 2;
+  lop.cs = j.bound;
+  cls_rgw_fsio_leave_ret lret;
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_leave, lop, &lret));
+  /* an S3 DELETE:  the head stays, tracking-only, for the record */
+  {
+    ObjectWriteOperation w;
+    buffer::list out;
+    int rval = 0;
+    auto in = replace(fsio::replace_mode::DELETE, 1003);
+    in.expected_id_tag = "t0";
+    cls_rgw_fsio_replace_head(w, in, &out, &rval);
+    ASSERT_EQ(0, ioctx.operate(head, &w, OPERATION_RETURNVEC));
+  }
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.idtag"));
+  EXPECT_LE(0, getxattr(head, "user.rgw.fsio.lockf"))
+    << "the lock record survives the DELETE";
+  /* the last lock goes, and the head with it */
+  cls_rgw_fsio_lockf_op rm;
+  rm.incarnation = GW1.incarnation;
+  rm.epoch = 1;
+  rm.marker = MARKER;
+  rm.delta.remove_clients.push_back(1);
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
+  EXPECT_FALSE(ret.present);
+  uint64_t size;
+  time_t mtime;
+  EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
+}

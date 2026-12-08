@@ -5213,3 +5213,171 @@ TEST(cls_rgw_fsio, versioned_identity_tracked_in_instance_order)
   EXPECT_EQ(0100600u, o->identity.mode) << "the later instance change";
   EXPECT_EQ(7u, o->identity.uid) << "another attribute's own order";
 }
+
+/* --- the lock record (FSIO_LOCKING_DESIGN.md §3, §4;  the plan's D0) --- */
+
+namespace {
+
+using deleg = cls_rgw_fsio_lockf_deleg;
+using deny = cls_rgw_fsio_lockf_deny;
+
+cls_rgw_fsio_lockf_client nfs4_client(uint64_t inc, uint64_t id)
+{
+  cls_rgw_fsio_lockf_client c;
+  c.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+  c.incarnation = inc;
+  c.client_id = id;
+  c.client_owner = fmt::format("host{}", id);
+  return c;
+}
+
+/* a coordinator's write:  `inc` at `epoch`, the delta */
+int lockf(cls_rgw_fsio_head& h, uint64_t inc, uint64_t epoch,
+	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
+	  cls_rgw_fsio_effects* fx = nullptr,
+	  std::optional<cls_rgw_fsio_lockf_claim> depose = std::nullopt)
+{
+  fsio::lockf_out o;
+  cls_rgw_fsio_effects f;
+  return fsio::lockf_apply(h, {inc, epoch, depose, d}, out ? *out : o,
+			   fx ? *fx : f);
+}
+
+/* a delegation to a new client row */
+cls_rgw_fsio_lockf_delta grant(uint64_t row, uint64_t inc, uint8_t type)
+{
+  cls_rgw_fsio_lockf_delta d;
+  d.add_clients[row] = nfs4_client(inc, row);
+  d.add_delegs.push_back({row, type});
+  return d;
+}
+
+/* §4.2:  the first write takes the claim;  a write under another
+ * (incarnation, epoch) changes nothing;  a depose of the live claim moves
+ * it to the next epoch, fencing the deposed coordinator */
+void lockf_fence()
+{
+  auto h = head("C0");
+  fsio::lockf_out out;
+  ASSERT_EQ(0, lockf(h, I1, 0, grant(1, I1, deleg::READ), &out));
+  ASSERT_TRUE(h.lockf);
+  EXPECT_EQ((cls_rgw_fsio_lockf_claim{I1, 1}), out.claim);
+  const auto before = *h.lockf;
+  EXPECT_EQ(-ESTALE, lockf(h, I2, 1, grant(2, I2, deleg::READ)));
+  EXPECT_EQ(before, *h.lockf) << "a stale write changes nothing";
+  EXPECT_EQ(-ESTALE, lockf(h, I2, 0, {}, nullptr, nullptr,
+			   cls_rgw_fsio_lockf_claim{I3, 1}))
+    << "a depose names the live claim";
+  ASSERT_EQ(0, lockf(h, I2, 0, grant(2, I2, deleg::READ), &out, nullptr,
+		     cls_rgw_fsio_lockf_claim{I1, 1}));
+  EXPECT_EQ((cls_rgw_fsio_lockf_claim{I2, 2}), out.claim);
+  EXPECT_EQ(-ESTALE, lockf(h, I1, 1, grant(3, I1, deleg::READ)))
+    << "the deposed coordinator is fenced";
+}
+
+/* §4, §6:  the re-check, always on:  delegations of different clients
+ * conflict unless both read;  a delegation conflicts with another
+ * incarnation's opens;  a deny with another incarnation's access */
+void lockf_recheck()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, 0, grant(1, I1, deleg::READ)));
+  EXPECT_EQ(0, lockf(h, I1, 1, grant(2, I1, deleg::READ)));
+  EXPECT_EQ(-EBUSY, lockf(h, I1, 1, grant(3, I1, deleg::WRITE)))
+    << "a write delegation against read ones";
+  /* another incarnation's reader:  no write delegation, read still */
+  auto g = head("C0");
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(g, {GW2, next_seq(), false, 1, 10}, jo, fx));
+  EXPECT_EQ(-EBUSY, lockf(g, I1, 0, grant(1, I1, deleg::WRITE)));
+  EXPECT_EQ(0, lockf(g, I1, 0, grant(1, I1, deleg::READ)));
+  /* a deny write passes another's reader;  a deny read does not */
+  cls_rgw_fsio_lockf_delta dw;
+  dw.add_denies.push_back({I1, 7, deny::WRITE_MAND});
+  EXPECT_EQ(0, lockf(g, I1, 1, dw));
+  cls_rgw_fsio_lockf_delta dr;
+  dr.add_denies.push_back({I1, 8, deny::READ});
+  EXPECT_EQ(-EBUSY, lockf(g, I1, 1, dr));
+}
+
+/* §3, §4.2:  an emptied record goes, its claim with it;  on a
+ * tracking-only head nothing else holds, the head goes with it;  while
+ * present the record keeps that head (settle()) */
+void lockf_keeps_head()
+{
+  auto h = head("C0");
+  /* a reader joins;  the object is then deleted (tracking-only, as an S3
+   * DELETE leaves it under an open), and the reader leaves:  its leave's
+   * settle() must keep the head for the lock record */
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, fx));
+  ASSERT_EQ(0, lockf(h, I2, 0, grant(1, I2, deleg::READ)));
+  h.id_tag.clear();
+  ASSERT_TRUE(h.tracking_only());
+  fsio::leave_out lo;
+  cls_rgw_fsio_effects lfx;
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), jo.bound, false, {}, lo, lfx));
+  EXPECT_FALSE(lfx.remove_head) << "the lock record keeps the head";
+  ASSERT_TRUE(h.lockf);
+  cls_rgw_fsio_lockf_delta rm;
+  rm.remove_clients.push_back(1);
+  fsio::lockf_out out;
+  cls_rgw_fsio_effects rfx;
+  ASSERT_EQ(0, lockf(h, I2, 1, rm, &out, &rfx));
+  EXPECT_FALSE(out.present);
+  EXPECT_FALSE(h.lockf);
+  EXPECT_TRUE(rfx.remove_head) << "the last of it takes the head";
+}
+
+} // anonymous namespace
+
+TEST(cls_rgw_fsio, lockf_fence) { lockf_fence(); }
+TEST(cls_rgw_fsio, lockf_recheck) { lockf_recheck(); }
+TEST(cls_rgw_fsio, lockf_keeps_head) { lockf_keeps_head(); }
+
+/* §4.1, row ids:  adds and removes are idempotent, a different value at
+ * a held row or deny is EEXIST, and a row below next_row is never reused */
+TEST(cls_rgw_fsio, lockf_delta_idempotent)
+{
+  auto h = head("C0");
+  const auto d = grant(1, I1, deleg::READ);
+  ASSERT_EQ(0, lockf(h, I1, 0, d));
+  const auto once = *h.lockf;
+  ASSERT_EQ(0, lockf(h, I1, 1, d));
+  EXPECT_EQ(once, *h.lockf) << "a resend applies nothing twice";
+  cls_rgw_fsio_lockf_delta other;
+  other.add_clients[1] = nfs4_client(I1, 99);
+  EXPECT_EQ(-EEXIST, lockf(h, I1, 1, other));
+  cls_rgw_fsio_lockf_delta rm;
+  rm.remove_clients.push_back(1);
+  ASSERT_EQ(0, lockf(h, I1, 1, rm));
+  ASSERT_FALSE(h.lockf);
+  ASSERT_EQ(0, lockf(h, I1, 0, grant(5, I1, deleg::READ)));
+  EXPECT_EQ(-EINVAL, lockf(h, I1, 1, grant(3, I1, deleg::READ)))
+    << "below next_row";
+}
+
+/* each named check guards something a test sees:  skipped, a test fails */
+TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
+{
+  const std::vector<std::pair<cls_rgw_fsio_check, void (*)()>> table = {
+    {cls_rgw_fsio_check::LOCKF_FENCE, lockf_fence},
+    {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
+    {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
+  };
+  for (const auto& [check, body] : table) {
+    fsio::skipped_check = check;
+    ::testing::TestPartResultArray results;
+    {
+      ::testing::ScopedFakeTestPartResultReporter intercept(
+	::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+	&results);
+      body();
+    }
+    fsio::skipped_check = cls_rgw_fsio_check::NONE;
+    EXPECT_GT(results.size(), 0) << "check " << int(check)
+				 << " not detected";
+  }
+}

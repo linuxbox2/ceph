@@ -411,8 +411,11 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
   /* Z22:  nor while an expired handle's last sequence number is kept:
    * its resend still in flight is answered already applied, never taken
    * as a first call on a head made since */
+  /* FSIO_LOCKING_DESIGN.md §3:  nor while it holds a lock record:  locks
+   * survive on a tracking-only head, which goes with the last of them */
   if (!h.hdr && !h.holds_opens() && h.tracking_only() &&
-      (h.opens.empty() || FSIO_SKIP_CHECK(HEAD_KEEPS_EXPIRED_SEQS))) {
+      (h.opens.empty() || FSIO_SKIP_CHECK(HEAD_KEEPS_EXPIRED_SEQS)) &&
+      (!h.lockf || FSIO_SKIP_CHECK(LOCKF_KEEPS_HEAD))) {
     fx.remove_head = true;
   }
 }
@@ -3007,6 +3010,149 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       }
     }
   }
+  return 0;
+}
+
+namespace {
+
+/* an incarnation other than `inc` holds opens on the head:  any count, or
+ * with `writers` a writer count */
+bool others_open(const cls_rgw_fsio_head& h, uint64_t inc, bool writers)
+{
+  for (const auto& [i, o] : h.opens) {
+    if (i == inc) {
+      continue;
+    }
+    for (const auto& [hd, ho] : o.handles) {
+      for (const auto& [cs, c] : ho.chunk_sets) {
+	if (c.writers > 0 || (!writers && c.readers > 0)) {
+	  return true;
+	}
+      }
+    }
+  }
+  return false;
+}
+
+/* FSIO_LOCKING_DESIGN.md §4, §6:  the always-on re-check of the
+ * whole-file table against itself and the open counts */
+int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
+{
+  using deleg = cls_rgw_fsio_lockf_deleg;
+  using deny = cls_rgw_fsio_lockf_deny;
+  for (size_t a = 0; a < l.delegs.size(); ++a) {
+    const auto& d = l.delegs[a];
+    const auto c = l.clients.find(d.row);
+    if (c == l.clients.end() || (d.type != deleg::READ &&
+				 d.type != deleg::WRITE)) {
+      return -EINVAL;
+    }
+    for (size_t b = a + 1; b < l.delegs.size(); ++b) {
+      const auto& e = l.delegs[b];
+      if (e.row != d.row &&
+	  (d.type == deleg::WRITE || e.type == deleg::WRITE)) {
+	return -EBUSY;
+      }
+    }
+    /* another incarnation's opens:  any against a write delegation, a
+     * writer against a read one;  the holder's own gateway checks its
+     * own clients */
+    if (others_open(h, c->second.incarnation, d.type == deleg::READ)) {
+      return -EBUSY;
+    }
+  }
+  for (const auto& n : l.denies) {
+    if (n.deny == 0 ||
+	(n.deny & ~(deny::READ | deny::WRITE | deny::WRITE_MAND))) {
+      return -EINVAL;
+    }
+    const bool deny_write = n.deny & (deny::WRITE | deny::WRITE_MAND);
+    /* deny read conflicts with any access, deny write with a writer */
+    if (others_open(h, n.incarnation, !(n.deny & deny::READ) && deny_write)) {
+      return -EBUSY;
+    }
+  }
+  return 0;
+}
+
+} // anonymous namespace
+
+int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
+		cls_rgw_fsio_effects& fx)
+{
+  /* §4.2:  the claim, taken when the record is absent;  else matched, or
+   * deposed when presence reported it dead (I2) */
+  cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
+  if (!h.lockf) {
+    l.claim = {in.incarnation, 1};
+  } else if (in.depose) {
+    if (*in.depose != l.claim) {
+      return -ESTALE;
+    }
+    l.claim = {in.incarnation, l.claim.epoch + 1};
+  } else if (l.claim != cls_rgw_fsio_lockf_claim{in.incarnation, in.epoch} &&
+	     !FSIO_SKIP_CHECK(LOCKF_FENCE)) {
+    return -ESTALE;
+  }
+  /* the delta:  idempotent;  an add over a different value is EEXIST */
+  const auto& d = in.delta;
+  for (const auto& [row, c] : d.add_clients) {
+    if (auto i = l.clients.find(row); i != l.clients.end()) {
+      if (i->second != c) {
+	return -EEXIST;
+      }
+      continue;
+    }
+    if (row < l.next_row) {
+      return -EINVAL;			// a row id is never reused
+    }
+    l.clients[row] = c;
+    l.next_row = row + 1;
+  }
+  for (auto row : d.remove_clients) {
+    l.clients.erase(row);
+    std::erase_if(l.delegs, [row](const auto& e) { return e.row == row; });
+  }
+  for (const auto& e : d.remove_delegs) {
+    std::erase(l.delegs, e);
+  }
+  for (const auto& e : d.add_delegs) {
+    if (std::find(l.delegs.begin(), l.delegs.end(), e) == l.delegs.end()) {
+      l.delegs.push_back(e);
+    }
+  }
+  for (const auto& e : d.remove_denies) {
+    std::erase(l.denies, e);
+  }
+  for (const auto& e : d.add_denies) {
+    auto i = std::find_if(l.denies.begin(), l.denies.end(), [&](const auto& n) {
+      return n.incarnation == e.incarnation && n.open_id == e.open_id;
+    });
+    if (i == l.denies.end()) {
+      l.denies.push_back(e);
+    } else if (*i != e) {
+      return -EEXIST;
+    }
+  }
+  if (!FSIO_SKIP_CHECK(LOCKF_RECHECK)) {
+    if (int r = lockf_recheck(h, l); r < 0) {
+      return r;
+    }
+  }
+  /* §4.2:  emptied, the record goes, and the claim with it */
+  if (l.empty()) {
+    h.lockf.reset();
+    out.present = false;
+    /* settle()'s rule:  a tracking-only head with nothing else left goes */
+    if (!h.hdr && !h.holds_opens() && h.tracking_only() && h.opens.empty()) {
+      fx.remove_head = true;
+    }
+    return 0;
+  }
+  h.lockf = std::move(l);
+  out.present = true;
+  out.claim = h.lockf->claim;
+  out.next_row = h.lockf->next_row;
   return 0;
 }
 

@@ -717,6 +717,7 @@ void cls_rgw_fsio_join_ret::dump(ceph::Formatter *f) const
   encode_json("size_hint", size_hint, f);
   encode_json("mtime_hint", mtime_hint, f);
   encode_json("last_run", last_run, f);
+  encode_json("lockf", lockf, f);
 }
 
 std::list<cls_rgw_fsio_join_ret> cls_rgw_fsio_join_ret::generate_test_instances()
@@ -732,6 +733,7 @@ std::list<cls_rgw_fsio_join_ret> cls_rgw_fsio_join_ret::generate_test_instances(
   i.size_hint = 5;
   i.mtime_hint = ceph::real_time(std::chrono::seconds(6));
   i.last_run = cls_rgw_fsio_run{7, 9};
+  i.lockf = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1430,6 +1432,176 @@ std::list<cls_rgw_fsio_stat_ret> cls_rgw_fsio_stat_ret::generate_test_instances(
   i.id_tag = "t1";
   i.tail_tag = "tt1";
   i.xattrs["user.rgw.x-amz-meta-color"].append("blue");
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+/* FSIO_LOCKING_DESIGN.md §3:  the lock record and fsio_lockf */
+
+void cls_rgw_fsio_lockf_claim::dump(ceph::Formatter *f) const
+{
+  encode_json("incarnation", incarnation, f);
+  encode_json("epoch", epoch, f);
+}
+
+std::list<cls_rgw_fsio_lockf_claim> cls_rgw_fsio_lockf_claim::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_claim> o;
+  o.push_back(cls_rgw_fsio_lockf_claim{1, 2});
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf_client::dump(ceph::Formatter *f) const
+{
+  encode_json("owner_type", owner_type, f);
+  encode_json("incarnation", incarnation, f);
+  encode_json("client_id", client_id, f);
+  encode_json("client_owner", client_owner, f);
+}
+
+std::list<cls_rgw_fsio_lockf_client> cls_rgw_fsio_lockf_client::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_client> o;
+  cls_rgw_fsio_lockf_client i;
+  i.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+  i.incarnation = 1;
+  i.client_id = 2;
+  i.client_owner = "Linux NFSv4.1 host";
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf_deleg::dump(ceph::Formatter *f) const
+{
+  encode_json("row", row, f);
+  encode_json("type", static_cast<int>(type), f);
+}
+
+std::list<cls_rgw_fsio_lockf_deleg> cls_rgw_fsio_lockf_deleg::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_deleg> o;
+  o.push_back(cls_rgw_fsio_lockf_deleg{1, cls_rgw_fsio_lockf_deleg::WRITE});
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf_deny::dump(ceph::Formatter *f) const
+{
+  encode_json("incarnation", incarnation, f);
+  encode_json("open_id", open_id, f);
+  encode_json("deny", static_cast<int>(deny), f);
+}
+
+std::list<cls_rgw_fsio_lockf_deny> cls_rgw_fsio_lockf_deny::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_deny> o;
+  o.push_back(cls_rgw_fsio_lockf_deny{1, 2, cls_rgw_fsio_lockf_deny::WRITE_MAND});
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf::dump(ceph::Formatter *f) const
+{
+  encode_json("claim", claim, f);
+  encode_json("next_row", next_row, f);
+  f->open_array_section("clients");
+  for (const auto& [row, c] : clients) {
+    f->open_object_section("client");
+    encode_json("row", row, f);
+    encode_json("client", c, f);
+    f->close_section();
+  }
+  f->close_section();
+  encode_json("delegs", delegs, f);
+  encode_json("denies", denies, f);
+}
+
+std::list<cls_rgw_fsio_lockf> cls_rgw_fsio_lockf::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf> o;
+  cls_rgw_fsio_lockf i;
+  i.claim = {1, 2};
+  i.next_row = 2;
+  i.clients[1] = cls_rgw_fsio_lockf_client::generate_test_instances().front();
+  i.delegs.push_back({1, cls_rgw_fsio_lockf_deleg::READ});
+  i.denies.push_back({1, 3, cls_rgw_fsio_lockf_deny::WRITE});
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf_delta::dump(ceph::Formatter *f) const
+{
+  f->open_array_section("add_clients");
+  for (const auto& [row, c] : add_clients) {
+    f->open_object_section("client");
+    encode_json("row", row, f);
+    encode_json("client", c, f);
+    f->close_section();
+  }
+  f->close_section();
+  encode_json("remove_clients", remove_clients, f);
+  encode_json("add_delegs", add_delegs, f);
+  encode_json("remove_delegs", remove_delegs, f);
+  encode_json("add_denies", add_denies, f);
+  encode_json("remove_denies", remove_denies, f);
+}
+
+std::list<cls_rgw_fsio_lockf_delta> cls_rgw_fsio_lockf_delta::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_delta> o;
+  cls_rgw_fsio_lockf_delta i;
+  i.add_clients[1] = cls_rgw_fsio_lockf_client::generate_test_instances().front();
+  i.remove_clients.push_back(2);
+  i.add_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::READ});
+  i.remove_delegs.push_back({2, cls_rgw_fsio_lockf_deleg::WRITE});
+  i.add_denies.push_back({1, 3, cls_rgw_fsio_lockf_deny::READ});
+  i.remove_denies.push_back({1, 4, cls_rgw_fsio_lockf_deny::WRITE});
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
+{
+  encode_json("incarnation", incarnation, f);
+  encode_json("epoch", epoch, f);
+  encode_json("depose", depose, f);
+  encode_json("delta", delta, f);
+  encode_json("marker", marker, f);
+}
+
+std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_op> o;
+  cls_rgw_fsio_lockf_op i;
+  i.incarnation = 1;
+  i.epoch = 2;
+  i.depose = cls_rgw_fsio_lockf_claim{3, 4};
+  i.delta = cls_rgw_fsio_lockf_delta::generate_test_instances().front();
+  i.marker = "zone.4125.1";
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_lockf_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("present", present, f);
+  encode_json("claim", claim, f);
+  encode_json("next_row", next_row, f);
+}
+
+std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_lockf_ret> o;
+  cls_rgw_fsio_lockf_ret i;
+  i.present = true;
+  i.claim = {1, 2};
+  i.next_row = 3;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

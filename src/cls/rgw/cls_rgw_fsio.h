@@ -18,6 +18,7 @@
 #include "include/encoding.h"
 #include "cls/rgw/cls_rgw_types.h"
 #include "cls/rgw/cls_rgw_fsio_attrs.h"
+#include "cls/rgw/cls_rgw_fsio_lockf.h"
 
 /* FSIO on RADOS:  the head's FSIO state and the transitions of the
  * fsio_* methods, as pure functions over decoded state.  The cls_rgw
@@ -128,6 +129,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_IDENTITY_SEQ_GUARD,                // construct:  a stale read of the version's identity refused
   V_IDENTITY_TRACKED,                  // setattrs_olh:  identity changes applied to live sessions
   V_IDENTITY_TRACKED_IN_ORDER,         // setattrs_olh:  an older change than the last applied skipped
+  LOCKF_KEEPS_HEAD,                    // settle:  a lock record keeps a tracking-only head
+  LOCKF_FENCE,                         // lockf_apply:  the claim's (incarnation, epoch)
+  LOCKF_RECHECK,                       // lockf_apply:  the whole-file re-check
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -171,6 +175,9 @@ struct cls_rgw_fsio_head {
    * sessions' replaced-content records by parent lineage tag */
   cls_rgw_fsio_attrs attrs;
   std::map<std::string, cls_rgw_fsio_replaced_attrs> replaced;
+  /* FSIO_LOCKING_DESIGN.md §3:  user.rgw.fsio.lockf, the lock record;
+   * while present it keeps a tracking-only head */
+  std::optional<cls_rgw_fsio_lockf> lockf;
 
   /* §2.2:  no ID tag and no OLH info */
   bool tracking_only() const { return exists && id_tag.empty() && !olh; }
@@ -199,6 +206,7 @@ struct cls_rgw_fsio_head {
     encode(olh_instance, bl);
     encode(olh_removed, bl);
     encode(displaced_by, bl);
+    encode(lockf, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -219,6 +227,7 @@ struct cls_rgw_fsio_head {
       decode(olh_instance, bl);
       decode(olh_removed, bl);
       decode(displaced_by, bl);
+      decode(lockf, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -741,6 +750,28 @@ struct s3_setattrs_out {
 int s3_setattrs(cls_rgw_fsio_head& h,
 		const std::map<std::string, ceph::buffer::list>& xattrs,
 		const s3_setattrs_in& in, s3_setattrs_out& out);
+
+/* FSIO_LOCKING_DESIGN.md §4:  a coordinator's write of the lock record.
+ * The claim is taken when the record is absent;  otherwise the caller's
+ * (incarnation, epoch) must be the claim's, or, with `depose`, the claim
+ * must be the one presence reported dead, and the caller takes it at the
+ * next epoch.  A mismatch is ESTALE (I2).  The delta is applied, then
+ * re-checked (always on):  no two conflicting delegations, no delegation
+ * against another incarnation's opens, no deny against another
+ * incarnation's access.  An emptied record goes, its claim with it */
+struct lockf_in {
+  uint64_t incarnation = 0;
+  uint64_t epoch = 0;
+  std::optional<cls_rgw_fsio_lockf_claim> depose;
+  cls_rgw_fsio_lockf_delta delta;
+};
+struct lockf_out {
+  cls_rgw_fsio_lockf_claim claim;   // the claim after the call;  none if the record went
+  bool present = false;
+  uint64_t next_row = 0;
+};
+int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
+		cls_rgw_fsio_effects& fx);
 
 /* after an incarnation's grace:  the last_seq its expired handles kept
  * goes (§4.3, Z22) */
