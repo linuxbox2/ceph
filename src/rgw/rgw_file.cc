@@ -4399,19 +4399,15 @@ namespace rgw {
 	h && h->writes_session(o->session)) {
       return 0;				// its writers read the session
     }
-    id->mask = 0;
-    if (o->present & cls_rgw_fsio_identity::UID) {
-      id->mask |= RGW_OVERWRITE_UID;
-      id->uid = o->uid;
-    }
-    if (o->present & cls_rgw_fsio_identity::GID) {
-      id->mask |= RGW_OVERWRITE_GID;
-      id->gid = o->gid;
-    }
-    if (o->present & cls_rgw_fsio_identity::MODE) {
-      id->mask |= RGW_OVERWRITE_MODE;
-      id->mode = o->mode;
-    }
+    /* each member as the object showed it when the overwrite began:  an
+     * absent key is the default a handle shows for one (the S3-native
+     * identity's per-export defaults, once built, replace these), never
+     * the object's current value, which a later change may have widened */
+    id->mask = RGW_OVERWRITE_UID | RGW_OVERWRITE_GID | RGW_OVERWRITE_MODE;
+    id->uid = (o->present & cls_rgw_fsio_identity::UID) ? o->uid : 0;
+    id->gid = (o->present & cls_rgw_fsio_identity::GID) ? o->gid : 0;
+    id->mode = (o->present & cls_rgw_fsio_identity::MODE) ? o->mode :
+      (RGW_RWMODE | S_IFREG);
     return 1;
   }
 

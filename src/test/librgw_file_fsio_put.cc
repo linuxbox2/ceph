@@ -593,6 +593,67 @@ TEST(FsioPut, OverwriteIdentityOnTheOtherHandle) {
   rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE);
 }
 
+/* stage 4, increment 5:  an overwrite that began on an object with no
+ * identity keys reports the defaults a handle shows for none, every
+ * member present, not the object's later values:  a chmod after the
+ * overwrite began leaves the identity as it was */
+TEST(FsioPut, OverwriteIdentityOfAnObjectWithNoKeys) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the overwrite is FSIO's";
+  }
+  struct rgw_fs* fs2 = nullptr;
+  ASSERT_EQ(0, rgw_mount2(lrgw, uid.c_str(), access_key.c_str(),
+			  secret_key.c_str(), "/", &fs2, RGW_MOUNT_FLAG_NONE));
+  const auto name = fmt::format("overwrite-nokeys-{}", getpid());
+  put(name, 'a');			// an S3 PUT:  no identity keys
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  struct rgw_file_handle* b2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, fs2->root_fh, bucket_name.c_str(), &b2, &st,
+			  0, RGW_LOOKUP_FLAG_NONE));
+  struct rgw_file_handle* fh2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, b2, name.c_str(), &fh2, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  /* rgw_lookup() fills no stat:  the handle's, by GETATTR */
+  ASSERT_EQ(0, rgw_getattr(fs2, fh2, &st, RGW_GETATTR_FLAG_NONE));
+  const mode_t shown = st.st_mode & 07777;	// the default for no key
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  struct iovec iov{const_cast<char*>("x"), 1};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  {
+    struct stat m{};
+    m.st_mode = 0600;			// a later chmod:  a key now
+    int r = -EAGAIN;
+    for (int i = 0; i < 3 && r == -EAGAIN; ++i) {
+      r = rgw_setattr(fs2, fh2, &m, RGW_SETATTR_MODE, RGW_SETATTR_FLAG_NONE);
+    }
+    ASSERT_EQ(0, r);
+  }
+  ASSERT_EQ(0, rgw_getattr(fs2, fh2, &st, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0600u, st.st_mode & 07777);
+  struct rgw_overwrite_identity id{};
+  ASSERT_EQ(1, rgw_get_overwrite_identity(fs2, fh2, &id,
+					  RGW_OVERWRITE_FLAG_NONE));
+  EXPECT_EQ(uint32_t(RGW_OVERWRITE_UID | RGW_OVERWRITE_GID |
+		     RGW_OVERWRITE_MODE), id.mask) << "every member reported";
+  EXPECT_EQ(shown, id.mode & 07777)
+    << "the default the object showed, not its later 0600";
+  EXPECT_EQ(0u, id.uid);
+  EXPECT_EQ(0u, id.gid);
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  rgw_fh_rele(fs2, fh2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs2, b2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE);
+}
+
 /* A.6:  what the update callback last received */
 struct Updated {
   int calls = 0;

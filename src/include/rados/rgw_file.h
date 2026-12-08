@@ -414,7 +414,9 @@ int rgw_getattr(struct rgw_fs *rgw_fs,
    must be allowed by the identity it began under as well as by the
    current attributes.  Returns 1 and fills `id` when one applies to this
    handle, 0 when none does (none under way, or this handle writes it),
-   -errno on error.  Raw:  the caller applies its export's view.  Lock-free
+   -errno on error.  Every member is reported:  one the object had no key
+   for when the overwrite began is the default a handle shows for none.
+   The caller's credentials are its own to squash.  Lock-free
 */
 #define RGW_OVERWRITE_FLAG_NONE    0x0000
 
