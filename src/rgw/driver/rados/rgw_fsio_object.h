@@ -227,7 +227,7 @@ public:
    * of its own (handle 0, the expirer's, §3.7) for the hint's head.  Its
    * writes are the incarnation acting as its own expirer while it
    * rearms:  not lease-checked */
-  void set_expiring() { expiring = true; }
+  void set_expiring();
   /* a presence hint on the head:  fsio_expire for the incarnation (its
    * opens expired, its publishes in flight taken over), every drained
    * chunk set sent and forgotten, then its kept sequence numbers dropped
@@ -240,6 +240,20 @@ public:
    * incarnation, and what drained sent and forgotten (H2) */
   int expire_own_instance(const DoutPrefixProvider* dpp,
 			  const std::string& instance);
+  /* §3.7 (DECISIONS 2026-12-08;  increment 3):  the fenced finalize of
+   * `from`, a shadow whose writers, or whose publisher, were this
+   * incarnation's:  fsio_fenced_finalize, then every chunk in its extent
+   * fenced (an absent one a fenced hole) and recloned to the finalize's
+   * new shadow, its attribute clone with it, then the new shadow
+   * published.  CONFLICT from the call:  not this pass's to finalize (the
+   * call rechecks every condition, W5), 0.  Unversioned;  a versioned
+   * bucket's is increment 3b */
+  int finalize_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from);
+  /* §3.7 step 2:  `oid` fenced:  assert_exists and the fence;  absent, an
+   * exclusive create as a fenced hole;  that create's EEXIST (a late
+   * write recreated it) fenced again.  `hole`:  a fenced hole */
+  int fence_chunk(const DoutPrefixProvider* dpp, const std::string& oid,
+		  const neorados::IOContext& ioc, bool* hole);
   /* test only:  the instance its last placeholder was for */
   const std::string& placed_instance() const { return placed; }
   /* test only:  the next n publish calls (a head or instance write, a

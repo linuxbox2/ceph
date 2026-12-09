@@ -3480,6 +3480,14 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
   return 0;
 }
 
+void RadosFSIOObject::set_expiring()
+{
+  expiring = true;
+  /* never opened:  the prefix open() sets for the calls that take no dpp
+   * (preadv(), through the publish's ETag read;  instance_obj()) */
+  ndp.emplace(store->ctx(), dout_subsys);
+}
+
 int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 				     bool* cleared)
 {
@@ -3506,6 +3514,30 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 	}
       }
     }
+    /* step 5:  a ready shadow, or one its incarnation was publishing (taken
+     * over by the expire above):  the fenced finalize, which rechecks that
+     * every writer is this incarnation's;  a finalize under way, resumed */
+    std::vector<cls_rgw_fsio_id> candidates;
+    for (const auto& c : hdr.chunk_sets) {
+      if (c.state == cls_rgw_fsio_cs_state::READY ||
+	  (c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
+	   c.publishing->publisher.incarnation == h.incarnation)) {
+	candidates.push_back(c.id);
+      }
+    }
+    for (const auto& ff : hdr.fenced_finalizes) {
+      if (std::find(candidates.begin(), candidates.end(), ff.from) ==
+	  candidates.end()) {
+	candidates.push_back(ff.from);
+      }
+    }
+    if (!info.versioned()) {
+      for (const auto& from : candidates) {
+	if (int f = finalize_own(dpp, from); f < 0) {
+	  return f;
+	}
+      }
+    }
   } else if (r != -ENOENT && r != -ENODATA) {
     return r;
   }
@@ -3519,7 +3551,9 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 		  "on {}:  {}", h.incarnation, head_oid, cpp_strerror(-r));
     return r;
   }
-  /* its opens record gone with its last count */
+  /* its opens record gone with its last count, and no shadow left that
+   * its incarnation publishes or finalizes (a versioned one:  increment
+   * 3b) */
   ceph::buffer::list bl;
   neorados::ReadOp rop;
   rop.get_xattr(fmt::format("user.rgw.fsio.m.{:016x}", h.incarnation), &bl,
@@ -3529,7 +3563,176 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 				std::move(rop), nullptr,
 				ceph::async::use_blocked[ec]);
   *cleared = !!ec;			// ENODATA, or the head gone
+  if (*cleared && read_header(dpp, &hdr) == 0) {
+    for (const auto& c : hdr.chunk_sets) {
+      if (c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
+	  c.publishing->publisher.incarnation == h.incarnation) {
+	*cleared = false;
+      }
+    }
+  }
   return 0;
+}
+
+int RadosFSIOObject::fence_chunk(const DoutPrefixProvider* dpp,
+				 const std::string& oid,
+				 const neorados::IOContext& ioc, bool* hole)
+{
+  *hole = false;
+  static constexpr std::string_view FENCE = "user.rgw.fsio.fence";
+  for (int t = 0; t < 3; ++t) {
+    neorados::WriteOp op;
+    op.assert_exists();
+    ceph::buffer::list data;
+    data.append("data");
+    op.setxattr(FENCE, std::move(data));
+    int r = exec(oid, ioc, std::move(op));
+    if (r != -ENOENT) {
+      return r;
+    }
+    neorados::WriteOp cop;
+    cop.create(true);
+    ceph::buffer::list hole_bl;
+    hole_bl.append("hole");
+    cop.setxattr(FENCE, std::move(hole_bl));
+    r = exec(oid, ioc, std::move(cop));
+    if (r != -EEXIST) {
+      *hole = r == 0;
+      return r;
+    }
+    /* a late write recreated it in between:  fenced again */
+  }
+  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fencing {}:  still changing", oid);
+  return -EAGAIN;
+}
+
+int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
+				  const cls_rgw_fsio_id& from)
+{
+  /* 1:  the call, which removes the dead writers and draws the new shadow,
+   * or, called again, takes a finalize under way over */
+  cls_rgw_fsio_finalize_op in;
+  in.finalizer = h;
+  in.from = from;
+  in.expired = {h.incarnation};
+  cls_rgw_fsio_finalize_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::fenced_finalize(in, &ret));
+  if (int r = exec_head(head_oid, head_ioc, std::move(op));
+      r == -CLS_RGW_ERR_FSIO_CONFLICT) {
+    return 0;
+  } else if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_fenced_finalize of {} on {}:  "
+		  "{}", from.to_str(), head_oid, cpp_strerror(-r));
+    return r;
+  }
+  const auto to = ret.to;
+  ldpp_dout_fmt(dpp, 1, "FSIO:  finalizing {} on {} as {}", from.to_str(),
+		head_oid, to.to_str());
+  /* the old shadow's geometry, from its attribute clone's pseudo-manifest,
+   * and its extent, frozen by the call */
+  const auto& marker = info.bucket.marker;
+  wcs = from;
+  std::string aoid;
+  neorados::IOContext aioc;
+  boost::container::flat_map<std::string, ceph::buffer::list> ax;
+  if (int r = attr_clone(dpp, &aoid, &aioc, &ax); r < 0) {
+    return r;
+  }
+  const auto pm = ax["user.rgw.fsio.pm"];
+  if (int r = make_geometry(dpp, pm, &wgeo); r < 0) {
+    return r;
+  }
+  std::vector<cls_rgw_fsio_run> extent;
+  {
+    cls_rgw_fsio_hdr hdr;
+    if (int r = read_header(dpp, &hdr); r < 0) {
+      return r;
+    }
+    for (const auto& e : hdr.chunk_sets) {
+      if (e.id == from && e.shadow) {
+	extent = e.shadow->extent;
+      }
+    }
+  }
+  uint64_t last = 0;
+  for (const auto& run : extent) {
+    last = std::max(last, run.last);
+  }
+  /* 2, 3:  each chunk fenced, then recloned unless a fenced hole;  EEXIST
+   * a reclone a resumed finalize already made.  The attribute clone,
+   * inline as chunk 0 or apart, carries the old shadow's pseudo-manifest */
+  bool attr_done = false;
+  for (FSIOChunk c = wgeo.locate(dpp, 0); !extent.empty() && c.index <= last;
+       c = wgeo.locate(dpp, c.ofs + c.capacity)) {
+    const bool in_extent = std::any_of(
+      extent.begin(), extent.end(), [&](const cls_rgw_fsio_run& run) {
+	return run.first <= c.index && c.index <= run.last;
+      });
+    if (!in_extent) {
+      continue;
+    }
+    const rgw_raw_obj raw = FSIOGeometry::named(c, marker, from);
+    neorados::IOContext ioc;
+    if (int r = ioc_for(dpp, raw, &ioc); r < 0) {
+      return r;
+    }
+    bool hole = false;
+    if (int r = fence_chunk(dpp, raw.oid, ioc, &hole); r < 0) {
+      return r;
+    }
+    if (hole) {
+      continue;
+    }
+    const bool is_attr = raw.oid == aoid;
+    neorados::WriteOp cop;
+    if (is_attr) {
+      cop.clone_to(FSIOGeometry::named(c, marker, to).oid, CLONE_DROPS,
+		   {{"user.rgw.fsio.pm", pm}});
+      attr_done = true;
+    } else {
+      cop.clone_to(FSIOGeometry::named(c, marker, to).oid, CLONE_DROPS);
+    }
+    if (int r = exec(raw.oid, ioc, std::move(cop)); r < 0 && r != -EEXIST) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  recloning {}:  {}", raw.oid,
+		    cpp_strerror(-r));
+      return r;
+    }
+  }
+  if (!attr_done) {
+    /* the attribute clone apart from the chunks:  fenced too (Y29), then
+     * recloned */
+    bool hole = false;
+    if (int r = fence_chunk(dpp, aoid, aioc, &hole); r < 0) {
+      return r;
+    }
+    const auto& base = counted ? inst_oid : head_oid;
+    neorados::WriteOp cop;
+    cop.clone_to(cls_rgw_fsio_clone_name(marker, attr_role, to, base),
+		 CLONE_DROPS, {{"user.rgw.fsio.pm", pm}});
+    if (int r = exec(aoid, aioc, std::move(cop)); r < 0 && r != -EEXIST) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  recloning {}:  {}", aoid,
+		    cpp_strerror(-r));
+      return r;
+    }
+  }
+  /* 4:  the new shadow published as its publisher, through the ordinary
+   * publish, which reads it as the writer's own:  its chunks, its
+   * attribute clone, its size over the holes */
+  wcs = to;
+  writing = true;
+  constructed = true;
+  const int r = publish(dpp);
+  writing = false;
+  constructed = false;
+  if (auto u = std::exchange(unhint, std::nullopt)) {
+    publish_hint(dpp, false, *u);
+  }
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  publishing the finalize of {} as "
+		  "{}:  {}", from.to_str(), to.to_str(), cpp_strerror(-r));
+  }
+  return r;
 }
 
 int RadosFSIOObject::expire_own_instance(const DoutPrefixProvider* dpp,

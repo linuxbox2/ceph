@@ -1156,9 +1156,10 @@ static size_t incarnation_hints(const rgw_raw_obj& head,
  * the incarnation has ended, anyone may presume it dead.  Handles from
  * before return ESTALE, a new open EAGAIN while it rearms;  after
  * rgw_fsio_op_timeout it runs the expirer's pass over its own state, then
- * watches again and serves.  The pass (increment 2) expires its reader's
- * open and drops that presence hint;  a writer that constructed keeps its
- * hint, its shadow's fenced finalize being increment 3 */
+ * watches again and serves.  The pass expires its reader's open and
+ * drops that presence hint (increment 2), and fence-finalizes the shadow
+ * its writer wrote, publishing what it acknowledged, then drops that hint
+ * too (increment 3, §3.7) */
 TEST_F(FSIORados, EveryDroppedWatchRearms)
 {
   struct Restore {
@@ -1201,8 +1202,18 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
   EXPECT_FALSE(records_of(head_of("obj"), inc).opens)
     << "the reader's open kept";
   EXPECT_EQ(0u, incarnation_hints(head_of("obj"), "obj", inc));
-  EXPECT_EQ(1u, incarnation_hints(head_of("obj2"), "obj2", inc))
-    << "the constructed writer's hint dropped before its finalize";
+  /* the written shadow fence-finalized:  its acknowledged write
+   * published, its hint dropped */
+  EXPECT_EQ(0u, incarnation_hints(head_of("obj2"), "obj2", inc))
+    << "the written shadow's hint kept";
+  {
+    std::string back;
+    ASSERT_EQ(0, get("obj2", &back));
+    auto want = pattern(9 * MiB, 2);
+    want[4 * MiB] = 'Z';
+    EXPECT_EQ(want.size(), back.size());
+    EXPECT_TRUE(want == back) << "the finalize did not publish the write";
+  }
   EXPECT_EQ(-ESTALE, r->close(env->dpp.get(), 0));
   auto r2 = open("other", false);
   ASSERT_TRUE(r2) << "no FSIO open after the rearm";
