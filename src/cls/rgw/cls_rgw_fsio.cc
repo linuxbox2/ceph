@@ -1182,14 +1182,19 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     to = e->id;
   } else if (e->state == state::RETIRED && !e->shares_tail &&
 	     (versioned || e->unlinked ||
+	      /* FSIO_LOCKING_DESIGN.md §6.3:  a write delegation's writer,
+	       * a forward proposal against what it joined */
+	      (in.delegated &&
+	       !FSIO_SKIP_CHECK(DELEGATED_WRITER_KEEPS_GENERATION)) ||
 	      (!current_shadow(hdr) &&
 	       (h.tracking_only() ||
 		(h.olh && !h.olh_names_null() &&
 		 !FSIO_SKIP_CHECK(NULL_REMOVAL_BUILDS_FROM_CLONE)))))) {
     /* a deferred generation's shadow, cloned from the leaf clone by the
      * gateway (F5);  not the current generation's.  Unversioned, only
-     * after a removal with no session, or an NFS unlink:  otherwise a
-     * writer that has not written is a reader, and moves to the current
+     * after a removal with no session, an NFS unlink, or for a writer
+     * holding a write delegation (§6.3 of the locking design):  otherwise
+     * a writer that has not written is a reader, and moves to the current
      * generation (D1, D4, below).  The null version's removal from an OLH
      * head (§2.5a) is the unversioned removal:  the head no longer holds
      * the content once the OLH names another version or a delete marker
@@ -2114,12 +2119,14 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
   }
-  /* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write waits on a
-   * delegation, which the gateway recalls;  once its wait ends it passes
-   * over a read delegation, never a write one */
-  if (in.mode == replace_mode::SUPERSEDE && h.lockf) {
+  /* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write waits on a read
+   * delegation, which the gateway recalls, and once its wait ends passes
+   * over it.  A write delegation is a forward proposal, a writer bound to
+   * the content it joined (construct):  the PUT passes it, and the
+   * delegated client's publish, if it writes, lands over the PUT */
+  if (in.mode == replace_mode::SUPERSEDE && h.lockf && !in.over_read_delegs) {
     for (const auto& d : h.lockf->delegs) {
-      if (d.type == cls_rgw_fsio_lockf_deleg::WRITE || !in.over_read_delegs) {
+      if (d.type == cls_rgw_fsio_lockf_deleg::READ) {
 	return -CLS_RGW_ERR_FSIO_DELEGATED;
       }
     }

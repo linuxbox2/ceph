@@ -1426,6 +1426,10 @@ class Object {
 			const LockClient& client, uint32_t type) {
 	return -ENOTSUP;
       }
+      /* FSIO_LOCKING_DESIGN.md §6.3:  the session's writer holds a write
+       * delegation, a forward proposal:  its first write builds from the
+       * content it joined */
+      virtual void set_write_delegated(bool d) {}
       /* the object has been unlinked:  this handle's shadow leaves the
        * name's view, where the unlink did not already take it out, and
        * still publishes at the last close, last writer wins

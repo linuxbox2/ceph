@@ -1336,7 +1336,9 @@ namespace rgw {
     /* §7.4:  the delegations this mount granted, counted by file and
      * client, so a RECALL reaches only the mount that holds it.  Under
      * lock_cb_mtx */
-    std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint32_t> delegs;
+    /* (bucket hk, object hk, client):  the count and the type */
+    std::map<std::tuple<uint64_t, uint64_t, uint64_t>,
+	     std::pair<uint32_t, uint32_t>> delegs;
     bool shutdown;
 
     mutable std::atomic<uint64_t> refcnt;
@@ -1718,15 +1720,36 @@ namespace rgw {
       return cb ? cb(arg, &ev) : -ENOENT;
     }
 
-    /* §7.4:  a delegation this mount granted, or returned */
-    void deleg_held(const rgw_fh_hk& hk, uint64_t client, bool held) {
+    /* §7.4:  a delegation this mount granted (its type), or returned */
+    void deleg_held(const rgw_fh_hk& hk, uint64_t client, bool held,
+		    uint32_t type = 0) {
       std::lock_guard l{lock_cb_mtx};
       const auto k = std::make_tuple(hk.bucket, hk.object, client);
       if (held) {
-	++delegs[k];
-      } else if (auto i = delegs.find(k); i != delegs.end() && --i->second == 0) {
+	auto& [count, t] = delegs[k];
+	++count;
+	t = type;
+      } else if (auto i = delegs.find(k);
+		 i != delegs.end() && --i->second.first == 0) {
 	delegs.erase(i);
       }
+    }
+
+    /* FSIO_LOCKING_DESIGN.md §6.3 (2026-12-09):  the clients holding a
+     * read delegation on the file:  another's change to it, which lands
+     * with no NFS writer, recalls them */
+    std::vector<uint64_t> read_delegs_on(const rgw_fh_hk& hk) {
+      std::vector<uint64_t> clients;
+      std::lock_guard l{lock_cb_mtx};
+      for (auto i = delegs.lower_bound({hk.bucket, hk.object, 0});
+	   i != delegs.end() && std::get<0>(i->first) == hk.bucket &&
+	     std::get<1>(i->first) == hk.object; ++i) {
+	if (i->second.second ==
+	    rgw::sal::Object::FSIOObject::DELEG_READ) {
+	  clients.push_back(std::get<2>(i->first));
+	}
+      }
+      return clients;
     }
 
     /* find RGWFileHandle by id  */

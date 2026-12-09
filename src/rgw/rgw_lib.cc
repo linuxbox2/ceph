@@ -538,6 +538,17 @@ namespace rgw {
 	      if (auto* n = std::get_if<rgw_fsio_notify>(&w.w)) {
 		for (const auto& c : n->changes) {
 		  fs->fsio_changed(c);
+		  /* FSIO_LOCKING_DESIGN.md §6.3 (2026-12-09):  a read
+		   * delegation holds only while the NFS view has no writer;
+		   * a change landing with none (an S3 PUT, a versioned link,
+		   * an attribute write) recalls it here */
+		  if (c.key_version != rgw::fh_key_version) {
+		    continue;
+		  }
+		  const rgw_fh_hk hk{c.bucket_hash, c.object_hash};
+		  for (const auto client : fs->read_delegs_on(hk)) {
+		    g_rgwlib->fsio_recall(hk, client, fs->mount_id);
+		  }
 		}
 	      } else {
 		fs->fsio_trust(std::get<bool>(w.w));
@@ -574,23 +585,47 @@ namespace rgw {
     std::mutex mtx;
     std::condition_variable cv;
     bool stopping = false;
-    std::deque<rgw_fsio_lock_msg> work;
+    /* an event, to the mount it names (0:  whichever holds it) */
+    struct Item {
+      rgw_lock_event ev{};
+      uint64_t mount = 0;
+    };
+    std::deque<Item> work;
     std::thread worker;
+
+    int push(Item&& i) {
+      {
+	std::lock_guard l{mtx};
+	if (stopping) {
+	  return -ESHUTDOWN;
+	}
+	work.push_back(std::move(i));
+      }
+      cv.notify_one();
+      return 0;
+    }
 
   public:
     int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
       if (m.type != rgw_fsio_lock_msg::RECALL) {
 	return -EINVAL;
       }
-      {
-	std::lock_guard l{mtx};
-	if (stopping) {
-	  return -ESHUTDOWN;
-	}
-	work.push_back(m);
-      }
-      cv.notify_one();
-      return 0;
+      Item i;
+      i.ev.event = RGW_LOCK_EVENT_RECALL;
+      i.ev.fh_hk = rgw::fh_hk_object(m.bucket, m.key);
+      i.ev.client_id = m.client_id;
+      return push(std::move(i));
+    }
+
+    /* §6.3:  a read delegation `mount` granted, recalled on another's
+     * change to its file, on the same thread as the inbox's, in order */
+    void recall(const rgw_fh_hk& hk, uint64_t client, uint64_t mount) {
+      Item i;
+      i.ev.event = RGW_LOCK_EVENT_RECALL;
+      i.ev.fh_hk = hk;
+      i.ev.client_id = client;
+      i.mount = mount;
+      (void)push(std::move(i));
     }
 
     void start() {
@@ -601,25 +636,23 @@ namespace rgw {
 	  if (stopping) {
 	    return;
 	  }
-	  auto m = std::move(work.front());
+	  auto i = std::move(work.front());
 	  work.pop_front();
 	  l.unlock();
-	  rgw_lock_event ev{};
-	  ev.event = RGW_LOCK_EVENT_RECALL;
-	  ev.fh_hk = rgw::fh_hk_object(m.bucket, m.key);
-	  ev.client_id = m.client_id;
 	  bool taken = false;
 	  if (auto* fe = g_rgwlib->get_fe()) {
 	    fe->get_process()->for_each_fs([&](RGWLibFS* fs) {
-	      if (fs->lock_event(ev) == 0) {
+	      if ((!i.mount || fs->mount_id == i.mount) &&
+		  fs->lock_event(i.ev) == 0) {
 		taken = true;
 	      }
 	    });
 	  }
 	  if (!taken) {
-	    ldout(g_ceph_context, 5) << "FSIO:  a recall of " << m.bucket
-				     << "/" << m.key << " for client "
-				     << m.client_id << " taken by no mount"
+	    ldout(g_ceph_context, 5) << "FSIO:  a recall of "
+				     << i.ev.fh_hk.bucket << ":"
+				     << i.ev.fh_hk.object << " for client "
+				     << i.ev.client_id << " taken by no mount"
 				     << dendl;
 	  }
 	  l.lock();
@@ -638,6 +671,14 @@ namespace rgw {
       }
     }
   };
+
+  void RGWLib::fsio_recall(const rgw_fh_hk& hk, uint64_t client,
+			   uint64_t mount)
+  {
+    if (fsio_lock_events) {
+      fsio_lock_events->recall(hk, client, mount);
+    }
+  }
 
   RGWLib::RGWLib() : main(this), fe(nullptr) {}
   RGWLib::~RGWLib() {}

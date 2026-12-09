@@ -13,6 +13,8 @@
 #include "include/ceph_assert.h"
 #include "rgw_main.h"
 
+struct rgw_fh_hk;
+
 class OpsLogSink;
 
 namespace rgw {
@@ -30,6 +32,9 @@ namespace rgw {
      * lock and delegation events to its mounts */
     class FSIOLockEvents;
     std::unique_ptr<FSIOLockEvents> fsio_lock_events;
+    /* FSIO_LOCKING_DESIGN.md §6.3:  a read delegation `mount` granted,
+     * recalled through the lock events, on another's change to its file */
+    void fsio_recall(const rgw_fh_hk& hk, uint64_t client, uint64_t mount);
 
   public:
     RGWLib();

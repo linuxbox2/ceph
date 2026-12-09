@@ -33,7 +33,9 @@
 #              write delegation shows on B once A's client closes;  and
 #              a local open, write and close under A's write delegation,
 #              which reaches A's gateway with no open, is published by the
-#              delegation's return, so B reads it whole.  Then
+#              delegation's return, so B reads it whole;  a read
+#              delegation of A's recalled by B's chmod, and by a versioned
+#              S3 PUT's link, each landing with no NFS writer (§6.3).  Then
 #              an S3 PUT through radosgw recalls a read delegation of A's
 #              and completes once it is returned, well before the lease.
 #              vstart's radosgw is restarted first, so it reads the fsio
@@ -459,7 +461,54 @@ if [[ "$MODE" == deleg ]]; then
 	check "A's client returned the read delegation" returned "$r"
 	check "A reads the S3 PUT's content" test "$(cat "$A/$F3")" = new
 
-	rm -f "$OUT/deleg-put-body" "$A/$F1" "$A/$F2" "$A/$F3" "$A/$F4"
+	# a read delegation holds only while the NFS view has no writer:  a
+	# change landing with none recalls it through the invalidation A
+	# receives -- B's chmod (an attribute write), and a versioned S3
+	# PUT's link (apply_olh_log)
+	F5="$BKT/read-deleg-attr"
+	printf x > "$B/$F5"
+	g=$(count "$ALOG" "FSIO:  delegation 1 for client")
+	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	cat "$A/$F5" > /dev/null
+	check "A's client's read open:  A asks librgw for a read delegation" granted "$g" 1
+	chmod 600 "$B/$F5"
+	check "B's chmod recalls A's read delegation, A's client returns it" \
+		returned "$r"
+
+	VBKT="ganesha-deleg-v-$$"
+	mkdir "$A/$VBKT" || { echo "error: mkdir of the versioned bucket failed" >&2; exit 1; }
+	printf '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>' \
+		> "$OUT/deleg-versioning"
+	code="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:default:s3" \
+		--user "$AK:$SK" -T "$OUT/deleg-versioning" "http://localhost:8000/$VBKT?versioning")"
+	check "versioning enabled on the second bucket (200, got $code)" test "$code" = 200
+	F6="$VBKT/read-deleg-versioned"
+	printf v1 > "$OUT/deleg-put-body"
+	curl -s -o /dev/null --aws-sigv4 "aws:amz:default:s3" --user "$AK:$SK" \
+		-T "$OUT/deleg-put-body" "http://localhost:8000/$F6"
+	g=$(count "$ALOG" "FSIO:  delegation 1 for client")
+	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	cat "$A/$F6" > /dev/null
+	check "A's client's read open of a version:  A asks librgw for a read delegation" \
+		granted "$g" 1
+	printf v2 > "$OUT/deleg-put-body"
+	code="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:default:s3" \
+		--user "$AK:$SK" -T "$OUT/deleg-put-body" "http://localhost:8000/$F6")"
+	check "the versioned S3 PUT completes (200, got $code)" test "$code" = 200
+	check "its link recalls A's read delegation, A's client returns it" \
+		returned "$r"
+	got="$(cat "$A/$F6")"
+	check "A reads the new current version (got '$got')" test "$got" = v2
+	if [[ "$got" != v2 ]]; then
+		# which side is stale:  A's client cache, A's gateway, or both
+		echo "      A direct:  '$(dd if="$A/$F6" iflag=direct bs=4096 status=none 2>&1)'"
+		echo "      B:         '$(cat "$B/$F6" 2>&1)'"
+		echo "      A stat:    $(stat -c '%s %Y.%y' "$A/$F6" 2>&1)"
+		echo "      B stat:    $(stat -c '%s %Y.%y' "$B/$F6" 2>&1)"
+	fi
+
+	rm -f "$OUT/deleg-put-body" "$OUT/deleg-versioning" "$A/$F1" "$A/$F2" \
+		"$A/$F3" "$A/$F4" "$A/$F5"
 	rmdir "$A/$BKT" 2>/dev/null
 	umount "$A" 2>/dev/null
 	umount "$B" 2>/dev/null

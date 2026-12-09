@@ -259,6 +259,9 @@ struct cls_rgw_fsio_construct_op {
   std::optional<cls_rgw_fsio_identity> start_identity;
   std::optional<uint64_t> identity_seq;
   ceph::real_time start_mtime;		// the version's mtime as read
+  /* the writer holds a write delegation:  it builds from the generation
+   * it joined (FSIO_LOCKING_DESIGN.md §6.3) */
+  bool delegated = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -274,6 +277,7 @@ struct cls_rgw_fsio_construct_op {
     encode(start_identity, bl);
     encode(identity_seq, bl);
     encode(start_mtime, bl);
+    encode(delegated, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -291,6 +295,7 @@ struct cls_rgw_fsio_construct_op {
       decode(start_identity, bl);
       decode(identity_seq, bl);
       decode(start_mtime, bl);
+      decode(delegated, bl);
     }
     DECODE_FINISH(bl);
   }

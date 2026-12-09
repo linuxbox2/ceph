@@ -635,6 +635,7 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     cin.start_identity = op.start_identity;
     cin.identity_seq = op.identity_seq;
     cin.start_mtime = op.start_mtime;
+    cin.delegated = op.delegated;
     cin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::construct_out cout;
     int r = fsio::construct(h, cin, cout, fx);

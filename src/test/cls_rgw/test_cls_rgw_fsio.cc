@@ -3418,6 +3418,34 @@ TEST(cls_rgw_fsio_construct, after_a_supersede_moves_to_the_current_generation)
   EXPECT_EQ(2u, h.bound(out.bound).writers);
 }
 
+/* FSIO_LOCKING_DESIGN.md §6.3 (2026-12-09):  a writer holding a write
+ * delegation is a forward proposal against what it joined:  after an S3
+ * PUT it builds from that generation's leaf clone, its parent lineage
+ * tag the joined content's, not the PUT's -- where an undelegated one
+ * moves to the current generation (above) */
+TEST(cls_rgw_fsio_construct, delegated_writer_keeps_its_generation)
+{
+  auto h = head("C0");
+  h.lineage_tag = "L0";
+  const auto p = join_writer(h, GW1);
+  ASSERT_EQ(0, supersede(h, 2000));
+  h.id_tag = "t1";
+  h.lineage_tag = "L1";                      // the PUT's
+  ASSERT_EQ(state::RETIRED, h.hdr->find(p)->state);
+  fsio::construct_in in{GW1, next_seq(), p, {}};
+  in.delegated = true;
+  fsio::construct_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::construct(h, in, out, fx));
+  EXPECT_TRUE(out.construct);
+  EXPECT_EQ(std::optional(cls_rgw_fsio_id{2000, 0}), out.clone_from)
+    << "built from the content it joined, kept as the leaf clone";
+  const auto& sh = *h.hdr->find(out.bound)->shadow;
+  EXPECT_EQ(std::optional(p), sh.parent);
+  EXPECT_EQ(std::optional<std::string>("L0"), sh.parent_lineage_tag);
+  EXPECT_EQ(1u, h.bound(out.bound).writers);
+}
+
 /* §3.8 (b):  the constructor's death abandons the shadow, whatever moved
  * writers are bound;  they go back to the published chunk set while the
  * shadow is current, and construct afresh */
@@ -5360,10 +5388,10 @@ void join_refuses_delegation()
     << "a writer against a read delegation";
 }
 
-/* FSIO_LOCKING_DESIGN.md §6.3 (D1c):  an S3 PUT's supersede finds a
- * delegation:  DELEGATED, nothing changed;  its retry once the wait ended
- * passes over a read delegation, never a write one, and keeps the lock
- * record */
+/* FSIO_LOCKING_DESIGN.md §6.3 (D1c, 2026-12-09):  an S3 PUT's supersede
+ * finds a read delegation:  DELEGATED, nothing changed;  its retry once
+ * the wait ended passes over it, and keeps the lock record.  A write
+ * delegation, a forward proposal, the supersede passes at once */
 void supersede_waits_on_delegation()
 {
   auto supersede_over = [](cls_rgw_fsio_head& h, bool over) {
@@ -5385,9 +5413,8 @@ void supersede_waits_on_delegation()
   EXPECT_EQ(1u, h.lockf->delegs.size());
   auto g = head("C0");
   ASSERT_EQ(0, lockf(g, I1, 0, grant(1, I1, deleg::WRITE)));
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, supersede_over(g, false));
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, supersede_over(g, true))
-    << "never over a write delegation";
+  EXPECT_EQ(0, supersede_over(g, false)) << "passes a write delegation";
+  ASSERT_TRUE(g.lockf) << "the lock record outlives the supersede";
 }
 
 } // anonymous namespace

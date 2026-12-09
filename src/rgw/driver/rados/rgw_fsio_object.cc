@@ -2446,6 +2446,7 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     in.cs = wcs;
     in.marker = info.bucket.marker;
     in.privileged = privileged;
+    in.delegated = write_delegated.load();
     in.offset = offset;
     ret = cls_rgw_fsio_construct_ret{};
     neorados::WriteOp op;
@@ -2603,6 +2604,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     in.cs = wcs;
     in.marker = info.bucket.marker;
     in.privileged = privileged;
+    in.delegated = write_delegated.load();
     /* stage 3 (§3.5):  versioned, the instance it joined is the session's
      * parent, whose lineage tag the OLH head cannot read */
     if (counted) {
@@ -3014,7 +3016,9 @@ int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
 	return 0;		// C8 (b):  its reads are the kept shadow's
       }
     }
-    if (before_first_write()) {
+    /* FSIO_LOCKING_DESIGN.md §6.3:  a write delegation holds its
+     * proposal against what it joined, never following the view */
+    if (before_first_write() && !write_delegated) {
       /* rule 6:  the writer to the view first, as a new open would */
       if (int r = rejoin(dpp); r < 0) {
 	return r;
@@ -3069,8 +3073,9 @@ int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
     return follow_own_shadow(dpp);
   }
   if (writing) {
-    if (before_first_write()) {
-      /* rule 6:  a writer before its first write follows the view */
+    if (before_first_write() && !write_delegated) {
+      /* rule 6:  a writer before its first write follows the view (not
+       * a write delegation's, §6.3 of the locking design) */
       if (int r = rejoin(dpp); r < 0) {
 	return r;
       }

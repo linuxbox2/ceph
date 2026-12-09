@@ -1157,6 +1157,9 @@ namespace rgw {
     if (r == 0) {
       lock_guard guard(rgw_fh->mtx);
       const uint64_t c = rgw_fh->fsio_report(st);
+      ldout_fmt(get_context(), 10, "{}: {} change {} size {} mtime {}.{:09}",
+		__func__, rgw_fh->object_name(), c, st->st_size,
+		st->st_mtim.tv_sec, st->st_mtim.tv_nsec);
       if (change) {
 	*change = c;
       }
@@ -4125,10 +4128,13 @@ namespace rgw {
     }
     const bool held = open->deleg_type != 0;
     if (t && !held) {
-      fs->deleg_held(fh.fh_hk, client.client_id, true);
+      fs->deleg_held(fh.fh_hk, client.client_id, true, t);
     } else if (!t && held) {
       fs->deleg_held(fh.fh_hk, client.client_id, false);
     }
+    /* §6.3:  a write delegation is a forward proposal against what the
+     * session joined:  its build keeps that generation (fsio_construct) */
+    f->fsio_hdl->set_write_delegated(t == FSIOObject::DELEG_WRITE);
     open->deleg_type = t;
     if (t) {
       open->deleg_client = client;
@@ -4155,6 +4161,10 @@ namespace rgw {
       }
     }
     fs->deleg_held(fh.fh_hk, open->deleg_client->client_id, false);
+    if (f && f->fsio_hdl &&
+	open->deleg_type == rgw::sal::Object::FSIOObject::DELEG_WRITE) {
+      f->fsio_hdl->set_write_delegated(false);
+    }
     open->deleg_type = 0;
     open->deleg_client.reset();
   }

@@ -214,10 +214,16 @@ struct LOpen {
    * a writer bound to a shadow already (a creation's, a built session's)
    * the call that records the first write's flags alone */
   uint8_t first = 0;
+  /* FSIO_MODEL_DELEG:  a writer holding a write delegation (the locking
+   * design's §6.3), and ghost, the content it joined, which its build must
+   * be from */
+  uint8_t delegated = 0;
+  std::string joined;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(writer, bl); encode(cs, bl); encode(storage, bl);
     encode(instance, bl); encode(first, bl);
+    encode(delegated, bl); encode(joined, bl);
   }
 };
 
@@ -492,6 +498,10 @@ struct Config {
    * write at 0 that sends fsio_overwrite, resent once;  unversioned, with
    * FSIO_MODEL_ATTRS for the chmods the identity must not follow */
   bool overwrite = false;
+  /* FSIO_MODEL_DELEG (the locking design's §6.3, 2026-12-09):  gateway
+   * 1's unversioned write open holds a write delegation, a forward
+   * proposal against the content it joined, which an S3 PUT passes */
+  bool deleg = false;
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
 
@@ -2515,6 +2525,7 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
   }
   fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
   in.privileged = privileged;
+  in.delegated = o.delegated;
   in.parent_lineage_tag = joined_lineage(w, o);
   in.offset = overwrite_offset(gw_index(w, g));
   fsio::construct_out out;
@@ -2587,6 +2598,7 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	auto& o = g.opens[oi];
 	name_olh(w);
 	fsio::construct_in in{hd(g), 0, o.cs, w.dead_for(g)};
+	in.delegated = o.delegated;
 	in.parent_lineage_tag = joined_lineage(w, o);
 	in.offset = overwrite_offset(gi);
 	in.parent_size = overwrite_size(w, o);
@@ -2679,6 +2691,14 @@ void construct_action(const World& w0, size_t gi, size_t oi,
 	    base = vi->second.tail;
 	    w.pms[s] = base;
 	  }
+	  /* the locking design's §6.3:  a write-delegated writer's build is
+	   * from the content it joined, never what an S3 PUT made since (a
+	   * tail-keeping supersede, an append onto it, builds from the head) */
+	  if (o.delegated && !cfg.keep_tail && base != o.joined) {
+	    return fmt::format("gw{}'s write-delegated writer built {} from "
+			       "{}, not the content it joined, {}", glabel(g),
+			       s, base, o.joined);
+	  }
 	  w.storage.insert(s);
 	  w.base[s] = base;
 	  g.step = CONSTRUCT;
@@ -2747,6 +2767,11 @@ void rejoin_action(const World& w0, size_t gi, size_t oi,
   if (!o.writer || o.first || g.did_rejoin || g.did_io ||
       writes_shadow(w0, o) || !w0.head.hdr || w0.head.olh ||
       !is_null_inst(o.instance)) {
+    return;
+  }
+  /* the locking design's §6.3:  a write delegation holds its proposal,
+   * never following the view (the gateway's rule 6 skips it) */
+  if (o.delegated) {
     return;
   }
   /* offered only when the view is not what it joined */
@@ -3049,6 +3074,27 @@ bool owed_drain_actions(const Gw& g, size_t gi, std::vector<Action>& acts)
       }});
   fail_actions(g, gi, acts);
   return true;
+}
+
+/* FSIO_MODEL_DELEG:  the lock record the model does not hold, as D1b and
+ * rgw_deleg enforce it:  while one gateway's open holds a write
+ * delegation, another gateway's open is refused (fsio_join) */
+bool deleg_bars(const World& w, size_t gi)
+{
+  if (!cfg.deleg) {
+    return false;
+  }
+  for (size_t i = 0; i < w.gws.size(); ++i) {
+    if (i == gi) {
+      continue;
+    }
+    for (const auto& o : w.gws[i].opens) {
+      if (o.delegated) {
+	return true;
+      }
+    }
+  }
+  return false;
 }
 
 void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
@@ -3544,7 +3590,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     return;
   }
 
-  for (int lost = 0; lost < 2 && !g.did_read && g.role != 'w'; ++lost) {
+  for (int lost = 0; lost < 2 && !g.did_read && g.role != 'w' &&
+	 !deleg_bars(w0, gi); ++lost) {
     if (lost && !(cfg.lost_reply && !g.did_lose_join)) {
       continue;
     }
@@ -3628,7 +3675,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  return std::nullopt;
 	}});
   }
-  for (int lost = 0; lost < 2 && !g.did_write && g.role != 'r'; ++lost) {
+  for (int lost = 0; lost < 2 && !g.did_write && g.role != 'r' &&
+	 !deleg_bars(w0, gi); ++lost) {
     if (lost && !(cfg.lost_reply && !g.did_lose_join)) {
       continue;
     }
@@ -3695,6 +3743,18 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	   * until its first write constructs;  a create's shadow at once */
 	  const bool shadow = on_shadow(w, out.bound);
 	  g.opens.push_back(LOpen{true, out.bound, shadow ? s : w.head_tok()});
+	  if (cfg.deleg && gw_index(w, g) == 0) {
+	    /* rgw_deleg's re-check:  granted only while no other gateway
+	     * has the file open */
+	    bool others = false;
+	    for (size_t i = 1; i < w.gws.size(); ++i) {
+	      others |= !w.gws[i].opens.empty();
+	    }
+	    if (!others) {
+	      g.opens.back().delegated = 1;
+	      g.opens.back().joined = g.opens.back().storage;
+	    }
+	  }
 	  if (cfg.sizes) {
 	    g.hwm = out.size_hint;
 	    g.hwm_epoch = out.trunc_epoch;
@@ -9344,6 +9404,8 @@ TEST(FSIOModel, Explore)
       {"NULL_REMOVAL_BUILDS_FROM_CLONE",
        cls_rgw_fsio_check::NULL_REMOVAL_BUILDS_FROM_CLONE},
       {"OLH_CLEAR_STRIPS", cls_rgw_fsio_check::OLH_CLEAR_STRIPS},
+      {"DELEGATED_WRITER_KEEPS_GENERATION",
+       cls_rgw_fsio_check::DELEGATED_WRITER_KEEPS_GENERATION},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;
@@ -9375,6 +9437,7 @@ TEST(FSIOModel, Explore)
   cfg.attrs = env_int("FSIO_MODEL_ATTRS", 0) != 0;
   cfg.unlink = env_int("FSIO_MODEL_UNLINK", 0) != 0;
   cfg.overwrite = env_int("FSIO_MODEL_OVERWRITE", 0) != 0;
+  cfg.deleg = env_int("FSIO_MODEL_DELEG", 0) != 0;
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
     for (auto m : ceph::split(d, ",")) {
       cfg.dup.emplace(m);

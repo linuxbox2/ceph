@@ -134,6 +134,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_KEEPS_HEAD,                    // settle:  a lock record keeps a tracking-only head
   LOCKF_FENCE,                         // lockf_apply:  the claim's (incarnation, epoch)
   LOCKF_RECHECK,                       // lockf_apply:  the whole-file re-check
+  DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -438,6 +439,10 @@ struct construct_in {
   std::optional<cls_rgw_fsio_identity> start_identity;
   std::optional<uint64_t> identity_seq;
   ceph::real_time start_mtime;
+  /* FSIO_LOCKING_DESIGN.md §6.3 (2026-12-09):  the writer holds a write
+   * delegation, a forward proposal against the content it joined:  it
+   * builds from that generation, never the current one an S3 PUT made */
+  bool delegated = false;
 };
 struct construct_out {
   cls_rgw_fsio_id bound;            // the shadow its writer open is now bound to

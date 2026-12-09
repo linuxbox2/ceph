@@ -2051,11 +2051,16 @@ public:
   int fsio_recall(const DoutPrefixProvider* dpp, const rgw_bucket& bucket,
 		  const std::string& key, uint64_t incarnation,
 		  uint64_t client_id);
-  /* §6.3:  the delegations on `obj`'s head, each recalled when `recall`;
-   * whether a write delegation is among them */
+  /* §6.3:  the read delegations on `obj`'s head, each recalled */
   int fsio_recall_delegs(const DoutPrefixProvider* dpp,
 			 const RGWBucketInfo& bucket_info, const rgw_obj& obj,
-			 bool recall, bool* write_held, optional_yield y);
+			 optional_yield y);
+  /* §6.4 (2026-12-09):  before a versioned key's current version changes,
+   * its read delegations recalled and waited for, at most the lease,
+   * then passed over;  `olh_obj` the key's head */
+  void fsio_recall_reads_before(const DoutPrefixProvider* dpp,
+				const RGWBucketInfo& bucket_info,
+				const rgw_obj& olh_obj, optional_yield y);
   std::atomic<rgw::fsio::InboxSink*> fsio_lock_sink{nullptr};
   std::unique_ptr<rgw::fsio::InboxSink> fsio_lock_forward;
   std::shared_ptr<rgw::fsio::LockCoordinator> fsio_lock_coordinator;

@@ -469,10 +469,10 @@ int s3_put(const std::string& name, const std::string& data)
 			  nullptr, nullptr, nullptr, nullptr, rctx, 0);
 }
 
-/* §6.3 (D1c):  an S3 PUT's head write finding another gateway's
- * delegation recalls it and waits, at most the lease:  returned, the PUT
- * completes;  a read delegation not returned is passed over;  a write
- * delegation not returned fails the PUT 503 SlowDown */
+/* §6.3 (D1c, 2026-12-09):  an S3 PUT's head write finding another
+ * gateway's read delegation recalls it and waits, at most the lease:
+ * returned, the PUT completes;  not returned, it is passed over.  A write
+ * delegation the PUT passes at once */
 TEST(FsioLock, S3PutRecallsAndWaits) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
@@ -523,17 +523,83 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
 			     &epoch))
     << "the passed-over delegation was not kept";
 
-  /* a write delegation not returned:  503 SlowDown at the lease */
+  /* a write delegation, a forward proposal (2026-12-09):  the PUT passes
+   * it at once, recalling nothing */
   ASSERT_EQ(0, foreign_deleg(hd, 63, cls_rgw_fsio_lockf_deleg::WRITE, true,
 			     &epoch));
-  EXPECT_EQ(-ERR_RATE_LIMITED, timed_put(&took));
-  EXPECT_GE(took, lease);
-  ASSERT_TRUE(sink.wait(3));
+  EXPECT_EQ(0, timed_put(&took));
+  EXPECT_LT(took, lease) << "waited on a write delegation";
+  {
+    std::lock_guard l{sink.mtx};
+    EXPECT_EQ(2u, sink.got.size()) << "recalled a write delegation";
+  }
   EXPECT_EQ(0, foreign_deleg(hd, 63, cls_rgw_fsio_lockf_deleg::WRITE, false,
 			     &epoch));
   EXPECT_EQ(0, s3_put(name, "after the return"));
   inbox->stop();
   drop_file(&f);
+}
+
+/* the file's content, through a read open of its own */
+std::string read_all(struct rgw_file_handle* fh)
+{
+  rgw_open_fd fd = nullptr;
+  if (rgw_open2(fs, fh, &fd, nullptr, O_RDONLY, RGW_OPEN_FLAG_NONE) < 0) {
+    return "<open failed>";
+  }
+  char buf[256];
+  struct iovec iov{buf, sizeof(buf)};
+  uint64_t n = 0;
+  const int r = rgw_readv(fd, &iov, 1, 0, &n, RGW_READ_FLAG_NONE);
+  (void)rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  (void)rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  return r < 0 ? "<read failed>" : std::string(buf, n);
+}
+
+/* §6.3 (2026-12-09):  a write delegation is a forward proposal, a write
+ * open from the grant, bound to the content as of then:  an S3 PUT passes
+ * it at once;  the delegated client's later write builds from the content
+ * it joined, not the PUT's, and publishes over the PUT (last writer
+ * wins);  one that wrote nothing publishes nothing, the PUT's content
+ * staying */
+TEST(FsioLock, WriteDelegationIsAForwardProposal) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_lease");
+  for (const bool writes : {true, false}) {
+    const std::string name = writes ? "forward-written" : "forward-unwritten";
+    File f;
+    make_file(name, &f, 0);
+    ASSERT_EQ(0, s3_put(name, "0123456789"));
+    rgw_open_fd fd = nullptr;
+    ASSERT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, O_RDWR,
+			   RGW_OPEN_FLAG_NONE));
+    ASSERT_EQ(0, deleg(f.fh, fd, Client{71, "host71"}, RGW_DELEG_WRITE));
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(0, s3_put(name, "SSSSSSSSSSSSSSSS"));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, lease)
+      << "the PUT waited on a write delegation";
+    if (writes) {
+      char ab[] = "ab";
+      struct iovec iov{ab, 2};
+      uint64_t n = 0;
+      ASSERT_EQ(0, rgw_writev2(fd, &iov, 1, 0, &n, nullptr,
+			       RGW_WRITE_FLAG_NONE));
+    }
+    /* the close returns the delegation, publishing first */
+    ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+    (void)rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+    if (writes) {
+      EXPECT_EQ("ab23456789", read_all(f.fh))
+	<< "the write built from the content it joined, published last";
+    } else {
+      EXPECT_EQ("SSSSSSSSSSSSSSSS", read_all(f.fh))
+	<< "a write delegation that wrote nothing reverted the PUT";
+    }
+    drop_file(&f);
+  }
 }
 
 /* §7.4:  returned by RGW_DELEG_NONE, and released when its open_fd

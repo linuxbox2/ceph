@@ -316,6 +316,13 @@ fn quick() -> Vec<Run> {
     /* §3.6 (2026-12-04):  a create after an unlink, the unlinked file's
      * session going on beside it */
     v.push(run("quick-ww-unlink-create", UNLINK_CREATE_WW));
+    /* the locking design's §6.3:  a write-delegated writer beside an S3
+     * PUT and another writer, and beside a reader */
+    v.push(run("quick-ww-deleg", DELEG_WW));
+    v.push(run("quick-wr-deleg", &[("FSIO_MODEL_DELEG", "1"), ("FSIO_MODEL_ROLES", "wr"),
+                                   ("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_ZOMBIES", "0"),
+                                   ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                                   ("FSIO_MODEL_RESENDS", "0")]));
     v.push(run("quick-wr-unlink", &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1"),
                                     ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_RESENDS", "0"),
                                     ("FSIO_MODEL_ZOMBIES", "0"),
@@ -425,7 +432,8 @@ fn dev(src: &Path) -> Vec<Run> {
     const PICK: &[&str] = &["smoke-wr", "quick-w+r", "quick-w+w-sizes", "smoke-w-s3",
                             "quick-w-create", "quick-w-discard", "quick-w-handoff",
                             "quick-ww-discard", "smoke-v-w", "smoke-attrs-w-s3",
-                            "quick-overwrite-ww-sizes", "quick-overwrite-v-ww"];
+                            "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
+                            "quick-ww-deleg"];
     let mut v: Vec<Run> = smoke().into_iter().chain(quick())
         .filter(|r| PICK.contains(&r.name.as_str()))
         .collect();
@@ -535,6 +543,14 @@ const UNLINK_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_ROLES", "ww"),
                          ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_ZOMBIES", "0"),
                          ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
                          ("FSIO_MODEL_RESENDS", "0")];
+
+/* the locking design's §6.3 (2026-12-09):  gateway 1's write open holds a
+ * write delegation, which an S3 PUT passes:  its build is from what it
+ * joined (FSIO_MODEL_DELEG) */
+const DELEG_WW: Env = &[("FSIO_MODEL_DELEG", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                        ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_ZOMBIES", "0"),
+                        ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                        ("FSIO_MODEL_RESENDS", "0")];
 
 /* an NFS unlink beside creation:  a create after an unlink (§3.6) */
 const UNLINK_CREATE_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CREATE", "1"),
@@ -823,6 +839,9 @@ fn skip_table() -> Vec<Check> {
            ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
            ("FSIO_MODEL_RESENDS", "0")], true),
+        /* the locking design's §6.3 (2026-12-09):  a write-delegated
+         * writer builds from the content it joined */
+        ("DELEGATED_WRITER_KEEPS_GENERATION", unv, DELEG_WW, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

@@ -139,6 +139,9 @@ public:
   int close(const DoutPrefixProvider* dpp, uint32_t flags) override;
   int deleg(const DoutPrefixProvider* dpp, const LockClient& client,
 	    uint32_t type) override;
+  /* FSIO_LOCKING_DESIGN.md §6.3:  passed to fsio_construct */
+  void set_write_delegated(bool d) override { write_delegated = d; }
+  std::atomic<bool> write_delegated{false};
   /* §6:  the delegations of other gateways' clients its open conflicts
    * with, recalled */
   void recall_conflicting(const DoutPrefixProvider* dpp, bool writer);

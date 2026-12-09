@@ -4088,9 +4088,10 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
   index_op.set_zones_trace(meta.zones_trace);
   
-  /* FSIO_LOCKING_DESIGN.md §6.3:  a head write that finds a delegation
-   * recalls it and waits, at most the lease, retrying;  then it passes
-   * over a read delegation and fails 503 SlowDown on a write one */
+  /* FSIO_LOCKING_DESIGN.md §6.3:  a head write that finds a read
+   * delegation recalls it and waits, at most the lease, retrying;  then
+   * it passes over it.  A write delegation, a forward proposal, the
+   * supersede passes at once (2026-12-09) */
   auto* store = target->get_store();
   const auto lease = store->ctx()->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_lease");
@@ -4114,20 +4115,14 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
       return r;
     }
     const auto& obj = target->get_obj();
-    bool write_held = false;
     const auto now = ceph::mono_clock::now();
-    if (int e = store->fsio_recall_delegs(rctx.dpp, bucket_info, obj, !until,
-					  &write_held, rctx.y); e < 0) {
-      return e;
-    }
     if (!until) {
+      if (int e = store->fsio_recall_delegs(rctx.dpp, bucket_info, obj,
+					    rctx.y); e < 0) {
+	return e;
+      }
       until = now + lease;
     } else if (now >= *until) {
-      if (write_held) {
-	ldpp_dout_fmt(rctx.dpp, 1, "FSIO:  PUT of {}:  a write delegation not "
-		      "returned in {}s:  SlowDown", obj.key.name, lease.count());
-	return -ERR_RATE_LIMITED;
-      }
       ldpp_dout_fmt(rctx.dpp, 1, "FSIO:  PUT of {}:  passing over read "
 		    "delegations not returned in {}s", obj.key.name, lease.count());
       target->fsio_over_read_delegs = true;
@@ -11392,6 +11387,13 @@ int RGWRados::apply_olh_log(const DoutPrefixProvider *dpp,
   if (need_to_link) {
     state.attrset[RGW_ATTR_OLH_INFO] = bl;
   }
+  /* FSIO design §9's invalidation row:  the current version changed, so
+   * the other gateways' cached attributes of the key go, and their read
+   * delegations on it are recalled (FSIO_LOCKING_DESIGN.md §6.4);  no
+   * view token until the versioned one exists */
+  if ((need_to_link || need_to_remove) && fsio_enabled(dpp, bucket_info, y)) {
+    fsio_notify_change(bucket_info.bucket, obj.key.name, std::nullopt);
+  }
   for (const auto& [epoch, entries] : log) {
     for (const auto& entry : entries) {
       state.attrset.erase(RGW_ATTR_OLH_PENDING_PREFIX + entry.op_tag);
@@ -11545,6 +11547,10 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
   rgw_obj olh_obj = target_obj;
   olh_obj.key.instance.clear();
 
+  /* FSIO_LOCKING_DESIGN.md §6.4:  a link makes a new current version:
+   * the key's read delegations recalled first */
+  fsio_recall_reads_before(dpp, bucket_info, olh_obj, y);
+
   RGWObjState *state = NULL;
   RGWObjManifest *manifest = nullptr;
 
@@ -11660,6 +11666,19 @@ int RGWRados::unlink_obj_instance(const DoutPrefixProvider* dpp,
     ret = get_obj_state(dpp, &obj_ctx, bucket_info, olh_obj, &state, &manifest, false, y); /* don't follow olh */
     if (ret < 0)
       return ret;
+
+    /* FSIO_LOCKING_DESIGN.md §6.4:  removing the current version makes
+     * another current:  the key's read delegations recalled first */
+    if (i == 0) {
+      if (auto oi = state->attrset.find(RGW_ATTR_OLH_INFO);
+	  oi != state->attrset.end()) {
+	RGWOLHInfo info;
+	if (decode_olh_info(dpp, cct, oi->second, &info) == 0 &&
+	    info.target.key.instance == target_obj.key.instance) {
+	  fsio_recall_reads_before(dpp, bucket_info, olh_obj, y);
+	}
+      }
+    }
 
     ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, &op_tag, y);
     if (ret < 0) {
@@ -14052,10 +14071,78 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
+					const RGWBucketInfo& bucket_info,
+					const rgw_obj& olh_obj, optional_yield y)
+{
+  if (!fsio_control_ioc || !fsio_enabled(dpp, bucket_info, y)) {
+    return;
+  }
+  rgw_rados_ref ref;
+  if (get_obj_head_ref(dpp, bucket_info, olh_obj, &ref) < 0) {
+    return;
+  }
+  const auto lease = cct->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_lease");
+  const auto until = ceph::mono_clock::now() + lease;
+  auto backoff = std::chrono::milliseconds(50);
+  bool recalled = false;
+  for (;;) {
+    ceph::buffer::list bl;
+    int xr = 0;
+    librados::ObjectReadOperation op;
+    op.getxattr("user.rgw.fsio.lockf", &bl, &xr);
+    if (rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), nullptr,
+			  y) < 0) {
+      return;				// no record:  nothing delegated
+    }
+    cls_rgw_fsio_lockf l;
+    try {
+      auto it = bl.cbegin();
+      decode(l, it);
+    } catch (const ceph::buffer::error&) {
+      return;
+    }
+    std::vector<cls_rgw_fsio_lockf_client> reads;
+    for (const auto& d : l.delegs) {
+      const auto c = l.clients.find(d.row);
+      if (d.type == cls_rgw_fsio_lockf_deleg::READ && c != l.clients.end()) {
+	reads.push_back(c->second);
+      }
+    }
+    if (reads.empty()) {
+      return;
+    }
+    if (!recalled) {
+      for (const auto& c : reads) {
+	fsio_recall(dpp, bucket_info.bucket, olh_obj.key.name, c.incarnation,
+		    c.client_id);
+      }
+      recalled = true;
+    }
+    const auto now = ceph::mono_clock::now();
+    if (now >= until) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  {}'s current version changes:  passing "
+		    "over read delegations not returned in {}s",
+		    olh_obj.key.name, lease.count());
+      return;
+    }
+    const auto wait = std::min<ceph::timespan>(backoff, until - now);
+    if (y) {
+      boost::asio::steady_timer timer(y.get_yield_context().get_executor());
+      timer.expires_after(wait);
+      boost::system::error_code ec;
+      timer.async_wait(y.get_yield_context()[ec]);
+    } else {
+      std::this_thread::sleep_for(wait);
+    }
+    backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
+  }
+}
+
 int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
 				 const RGWBucketInfo& bucket_info,
-				 const rgw_obj& obj, bool recall,
-				 bool* write_held, optional_yield y)
+				 const rgw_obj& obj, optional_yield y)
 {
   rgw_rados_ref ref;
   if (int r = get_obj_head_ref(dpp, bucket_info, obj, &ref); r < 0) {
@@ -14077,11 +14164,11 @@ int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
     return -EIO;
   }
   for (const auto& d : l.delegs) {
-    if (d.type == cls_rgw_fsio_lockf_deleg::WRITE) {
-      *write_held = true;
+    if (d.type != cls_rgw_fsio_lockf_deleg::READ) {
+      continue;			// §6.3:  a write delegation the PUT passes
     }
     const auto c = l.clients.find(d.row);
-    if (recall && c != l.clients.end()) {
+    if (c != l.clients.end()) {
       fsio_recall(dpp, bucket_info.bucket, obj.key.name,
 		  c->second.incarnation, c->second.client_id);
     }
