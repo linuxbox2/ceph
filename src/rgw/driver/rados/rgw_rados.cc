@@ -14072,14 +14072,16 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 {
   /* the FSIO expirer's pass over this incarnation (design §4.3;  plan
    * inflight/fsio-lease-and-self-expiry-plan.md):  its presence hints
-   * (increment 2);  its publish and uncompleted-publish hints are
-   * increments 3 and 4, and stay until then.  Each hint is handled
-   * through a handle of the incarnation's own, handle 0, then removed */
+   * (increment 2), their heads' shadows finalized or completed (3), then
+   * its publish hints (3b);  its uncompleted-publish hints are increment
+   * 4.  Each hint is handled through a handle of the incarnation's own,
+   * handle 0, then removed when its rule allows */
   const uint64_t inc = fsio_incarnation();
   const auto shards = static_cast<uint32_t>(
     cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
   auto& neo = driver->get_neorados();
   size_t done = 0;
+  std::vector<std::pair<std::string, cls_rgw_fsio_hint>> publishes;
   for (uint32_t i = 0; i < shards; ++i) {
     const auto shard = rgw::fsio::open_hint_shard_oid(i);
     cls_rgw_fsio_hint_list_op lop;
@@ -14100,8 +14102,14 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 	return ceph::from_error_code(ec);
       }
       for (const auto& hint : ret.hints) {
-	if (hint.kind != cls_rgw_fsio_hint_kind::PRESENCE ||
-	    hint.incarnation != inc) {
+	if (hint.incarnation != inc) {
+	  continue;
+	}
+	if (hint.kind == cls_rgw_fsio_hint_kind::PUBLISH) {
+	  publishes.emplace_back(shard, hint);
+	  continue;
+	}
+	if (hint.kind != cls_rgw_fsio_hint_kind::PRESENCE) {
 	  continue;
 	}
 	if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
@@ -14115,8 +14123,13 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
       lop.marker = ret.marker;
     }
   }
+  for (const auto& [shard, hint] : publishes) {
+    if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
+      return r;
+    }
+  }
   ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  {} presence "
-		"hints", inc, done);
+		"hints, {} publish hints", inc, done, publishes.size());
   return 0;
 }
 
@@ -14153,16 +14166,18 @@ int RGWRados::fsio_expire_own_hint(const DoutPrefixProvider* dpp,
 				cls_rgw_fsio_handle{hint.incarnation, 0});
     o.set_expiring();
     bool cleared = true;
-    const int e = on_instance ?
-      o.expire_own_instance(dpp, hint.key.instance) :
+    const int e =
+      hint.kind == cls_rgw_fsio_hint_kind::PUBLISH ?
+      o.resolve_publish_hint(dpp, hint, &cleared) :
+      on_instance ? o.expire_own_instance(dpp, hint.key.instance) :
       o.expire_own_head(dpp, &cleared);
     if (e < 0) {
       return e;			// the hint stays:  the pass is redone
     }
     if (!cleared) {
-      /* a shadow it still holds:  the fenced finalize (increment 3) */
+      /* state it still holds there:  a later pass's */
       ldpp_dout_fmt(dpp, 1, "FSIO:  {} still holds incarnation {}'s state:  "
-		    "its presence hint kept", head.oid, hint.incarnation);
+		    "its hint kept", target.oid, hint.incarnation);
       return 0;
     }
   } else if (r != -ENOENT) {

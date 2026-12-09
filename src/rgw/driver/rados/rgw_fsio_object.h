@@ -248,7 +248,27 @@ public:
    * published.  CONFLICT from the call:  not this pass's to finalize (the
    * call rechecks every condition, W5), 0.  Unversioned;  a versioned
    * bucket's is increment 3b */
-  int finalize_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from);
+  int finalize_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from,
+		   const std::string& aborted = {});
+  /* §4.2 (increment 3b):  this incarnation's versioned publish of `from`,
+   * taken over by the pass's expire, resolved by its instance head's
+   * claim:  still its token, aborted then finalized;  aborted already,
+   * finalized;  written (an ID tag), completed:  linked under the validity
+   * fence, fsio_publish with `complete`;  neither, written then removed,
+   * fsio_publish with `complete` and no link */
+  int resolve_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from);
+  /* the pass's handle bound to `cs`, as its writer was:  versioned, to the
+   * version it was built from (its shadow's `base`), beside which its
+   * clones are placed;  its attribute clone read (`pm` its pseudo-
+   * manifest) and its geometry made from it */
+  int bind_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
+		  std::string* aoid, neorados::IOContext* aioc,
+		  ceph::buffer::list* pm);
+  /* §4.3 (increment 3b):  this incarnation's publish hint, after the pass:
+   * on an instance head, W9's cases;  on a head, the leaf clone's (W21,
+   * Z2).  `drop`:  the hint may go */
+  int resolve_publish_hint(const DoutPrefixProvider* dpp,
+			   const cls_rgw_fsio_hint& hint, bool* drop);
   /* §3.7 step 2:  `oid` fenced:  assert_exists and the fence;  absent, an
    * exclusive create as a fenced hole;  that create's EEXIST (a late
    * write recreated it) fenced again.  `hole`:  a fenced hole */

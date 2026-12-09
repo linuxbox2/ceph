@@ -6631,6 +6631,71 @@ TEST_F(FSIORadosPublishWait, LapsedLeaseStopsTheLink)
   EXPECT_EQ((std::set<std::string>{i1, i2}), versions("obj"));
 }
 
+/* §4.3, §3.7, §4.2 (DECISIONS 2026-12-08;  self-expiry increment 3b):
+ * every liveness watch dropped in a versioned bucket.  The rearm's pass
+ * fence-finalizes a writer's written shadow with a placeholder and an
+ * intent, publishing a new version, and completes a publish whose
+ * instance was written but whose link stayed busy, linking it under the
+ * validity fence */
+TEST_F(FSIORadosPublishWait, EveryDroppedWatchRearmsVersioned)
+{
+  struct Restore {
+    ~Restore() { g_conf().set_val_or_die("rgw_fsio_op_timeout", "30"); }
+  } restore;
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  std::string ia, ib;
+  ASSERT_EQ(0, put("a", pattern(9 * MiB, 1), &ia));
+  ASSERT_EQ(0, put("b", pattern(9 * MiB, 2), &ib));
+  auto wa = open("a", true);
+  ASSERT_TRUE(wa);
+  ASSERT_EQ(0, write(wa, 4 * MiB, {"Z"}));	// written, never closed
+  auto wb = open("b", true);
+  ASSERT_TRUE(wb);
+  ASSERT_EQ(0, write(wb, 4 * MiB, {"Y"}));
+  auto* hb = rados_fsio(wb);
+  hb->after_instance_write([&] { hb->busy_publish_calls(1000); });
+  EXPECT_EQ(-EAGAIN, wb->end_write(env->dpp.get(), 0));	// written, not linked
+  ASSERT_TRUE(hb->linking_kept());
+  const auto placed_b = hb->placed_instance();
+  hb->busy_publish_calls(0);
+  rados->fsio_watch->inject_drop();
+  ASSERT_TRUE(rados->fsio_rearming.load());
+  const auto until = ceph::mono_clock::now() + std::chrono::seconds(30);
+  while (rados->fsio_rearming.load() && ceph::mono_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_FALSE(rados->fsio_rearming.load()) << "not rearmed";
+  /* "a":  finalized as a new version, current, with the write */
+  const auto va = versions("a");
+  EXPECT_EQ(2u, va.size());
+  EXPECT_NE(ia, olh_instance("a")) << "the written shadow not published";
+  {
+    std::string back;
+    ASSERT_EQ(0, get("a", &back));
+    auto want = pattern(9 * MiB, 1);
+    want[4 * MiB] = 'Z';
+    EXPECT_TRUE(want == back) << "the finalize did not publish the write";
+  }
+  /* "b":  its written version completed and current */
+  EXPECT_EQ(placed_b, olh_instance("b")) << "the written publish not linked";
+  EXPECT_EQ((std::set<std::string>{ib, placed_b}), versions("b"));
+  {
+    std::string back;
+    ASSERT_EQ(0, get("b", &back));
+    auto want = pattern(9 * MiB, 2);
+    want[4 * MiB] = 'Y';
+    EXPECT_TRUE(want == back);
+  }
+  const uint64_t inc = rados->fsio_incarnation();
+  EXPECT_EQ(0u, incarnation_hints(head_of("a"), "a", inc));
+  EXPECT_EQ(0u, incarnation_hints(head_of("b"), "b", inc));
+  /* the handles from before the end:  stale */
+  EXPECT_EQ(-ESTALE, wa->end_write(env->dpp.get(), 0));
+  EXPECT_EQ(-ESTALE, wb->end_write(env->dpp.get(), 0));
+}
+
 /* the uncompleted-publish hints in the head's shard (§4.3, 8j) */
 static size_t uncompleted_hints(const rgw_raw_obj& head,
 				const cls_rgw_fsio_id& cs)
