@@ -1876,6 +1876,7 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   c.client_owner = "host1";
   op.delta.add_clients[1] = c;
   op.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
+  op.seq = 1;				// a sequenced call, numbered upward
   cls_rgw_fsio_lockf_ret ret;
   EXPECT_EQ(-EPERM, call(head, cls::rgw::method::fsio_lockf, op, &ret,
 			 &ioctx2)) << "origin-checked";
@@ -1914,6 +1915,7 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   rm.incarnation = GW1.incarnation;
   rm.epoch = 1;
   rm.marker = MARKER;
+  rm.seq = 2;
   rm.delta.remove_clients.push_back(1);
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
   EXPECT_FALSE(ret.present);

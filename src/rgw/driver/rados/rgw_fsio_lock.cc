@@ -24,10 +24,22 @@ int LockCoordinator::apply(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_lockf_delta& delta,
 			   cls_rgw_fsio_lockf_ret* ret)
 {
+  std::lock_guard l{update_mtx};
+  return apply_locked(dpp, ioc, oid, marker, delta, ret);
+}
+
+int LockCoordinator::apply_locked(const DoutPrefixProvider* dpp,
+				  const neorados::IOContext& ioc,
+				  const std::string& oid,
+				  const std::string& marker,
+				  const cls_rgw_fsio_lockf_delta& delta,
+				  cls_rgw_fsio_lockf_ret* ret)
+{
   cls_rgw_fsio_lockf_op in;
   in.incarnation = rados.instance_id();
   in.marker = marker;
   in.delta = delta;
+  in.seq = ++last_seq;
   {
     std::lock_guard l{mtx};
     if (auto i = epochs.find(oid); i != epochs.end()) {
@@ -110,7 +122,7 @@ int LockCoordinator::update(
   if (!delta) {
     return 0;
   }
-  const int r = apply(dpp, ioc, oid, marker, *delta, ret);
+  const int r = apply_locked(dpp, ioc, oid, marker, *delta, ret);
   ldpp_dout_fmt(dpp, 10, "FSIO:  lock update of {}:  {}", oid, r);
   return r;
 }

@@ -3143,7 +3143,9 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 {
   /* §4.2:  the claim, taken when the record is absent;  else matched, or
    * deposed when presence reported it dead (I2) */
+  out = lockf_out{};
   cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
+  bool held = false;			// the caller's claim, already
   if (!h.lockf) {
     l.claim = {in.incarnation, 1};
   } else if (in.depose) {
@@ -3154,7 +3156,21 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   } else if (l.claim != cls_rgw_fsio_lockf_claim{in.incarnation, in.epoch} &&
 	     !FSIO_SKIP_CHECK(LOCKF_FENCE)) {
     return -ESTALE;
+  } else {
+    held = true;
   }
+  /* a sequenced call:  under the caller's claim, one not newer than the
+   * last applied is a resend, applied already;  a claim taken or moved to
+   * a new epoch starts again from this call */
+  if (held && in.seq <= l.last_seq && !FSIO_SKIP_CHECK(LOCKF_SEQ)) {
+    out.already_applied = true;
+    out.present = true;
+    out.claim = l.claim;
+    out.next_row = l.table.next_row;
+    out.last_seq = l.last_seq;
+    return 0;
+  }
+  l.last_seq = in.seq;
   /* the delta:  idempotent;  an add over a different value is EEXIST */
   const auto& d = in.delta;
   auto& t = l.table;
@@ -3170,6 +3186,31 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     }
     t.clients[row] = c;
     t.next_row = row + 1;
+  }
+  /* §3, §5:  owners, then the lock ops in order, then removals;  an
+   * owner left holding nothing is dropped */
+  for (const auto& [row, key] : d.add_owners) {
+    if (auto i = t.owners().find(row); i != t.owners().end()) {
+      if (i->second.key != key) {
+	return -EEXIST;
+      }
+      continue;
+    }
+    /* below next_row, no such client, or the owner at another row */
+    if (int r = t.add_owner(row, key); r < 0) {
+      return r;
+    }
+  }
+  for (const auto& op : d.lock_ops) {
+    /* an unlock of nothing is a no-op:  so is the resend of a write that
+     * emptied the record, which took its last_seq with it */
+    if (int r = t.apply(op);
+	r < 0 && !(r == -ENOENT && op.op == rgw::fsio::lock_op::UNLOCK)) {
+      return r;
+    }
+  }
+  for (auto row : d.remove_owners) {
+    (void)t.remove_owner(row);		// gone already:  nothing to do
   }
   for (auto row : d.remove_clients) {
     t.remove_client(row);
@@ -3195,9 +3236,43 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       return -EEXIST;
     }
   }
+  t.drop_empty_owners();
   if (!FSIO_SKIP_CHECK(LOCKF_RECHECK)) {
     if (int r = lockf_recheck(h, l); r < 0) {
       return r;
+    }
+  }
+  /* §5, §6:  no two owners' locks conflict;  no lock beside another
+   * client's write delegation, which is recalled first */
+  if (!FSIO_SKIP_CHECK(LOCKF_RANGE_RECHECK)) {
+    if (!t.consistent()) {
+      return -CLS_RGW_ERR_FSIO_CONFLICT;
+    }
+    for (const auto& dg : t.delegs) {
+      if (dg.type != rgw::fsio::lock_deleg::WRITE) {
+	continue;
+      }
+      for (const auto& [row, o] : t.owners()) {
+	if (o.key.row != dg.row) {
+	  return -CLS_RGW_ERR_FSIO_CONFLICT;
+	}
+      }
+    }
+  }
+  /* §3:  the cap, on a write that grows the record */
+  if (!FSIO_SKIP_CHECK(LOCKF_CAP) && !l.empty()) {
+    ceph::buffer::list after;
+    encode(l, after);
+    if (after.length() > CLS_RGW_FSIO_LOCKF_MAX_BYTES) {
+      size_t before = 0;
+      if (h.lockf) {
+	ceph::buffer::list b;
+	encode(*h.lockf, b);
+	before = b.length();
+      }
+      if (after.length() > before) {
+	return -ENOLCK;
+      }
     }
   }
   /* §4.2:  emptied, the record goes, and the claim with it */
@@ -3214,6 +3289,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   out.present = true;
   out.claim = h.lockf->claim;
   out.next_row = h.lockf->table.next_row;
+  out.last_seq = h.lockf->last_seq;
   return 0;
 }
 

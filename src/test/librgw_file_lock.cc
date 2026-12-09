@@ -48,6 +48,9 @@ bool ready = false;
 
 librados::Rados cluster;			// the sender, another incarnation
 std::optional<neorados::RADOS> sender;
+/* the sender's coordinator numbers its lock writes upward, as every
+ * coordinator does:  each is a sequenced call (design §4.2) */
+uint64_t foreign_seq = 0;
 neorados::IOContext control;
 
 struct {
@@ -366,6 +369,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   {
     cls_rgw_fsio_lockf_op in;
     in.incarnation = other;
+    in.seq = ++foreign_seq;
     in.marker = hd.marker;
     rgw::fsio::lock_client c;
     c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
@@ -393,6 +397,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   {
     cls_rgw_fsio_lockf_op in;
     in.incarnation = other;
+    in.seq = ++foreign_seq;
     in.epoch = lret.claim.epoch;
     in.marker = hd.marker;
     in.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
@@ -417,6 +422,7 @@ int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
   const uint64_t other = sender->instance_id();
   cls_rgw_fsio_lockf_op in;
   in.incarnation = other;
+  in.seq = ++foreign_seq;
   in.marker = hd.marker;
   if (grant) {
     rgw::fsio::lock_client c;
@@ -556,6 +562,7 @@ int foreign_deny(const Head& hd, uint8_t deny, bool add, uint64_t* epoch)
   const uint64_t other = sender->instance_id();
   cls_rgw_fsio_lockf_op in;
   in.incarnation = other;
+  in.seq = ++foreign_seq;
   in.marker = hd.marker;
   if (add) {
     in.delta.add_denies.push_back({other, 9, deny});

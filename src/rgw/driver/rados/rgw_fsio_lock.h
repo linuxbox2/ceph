@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -41,7 +42,11 @@ public:
     : rados(rados), live(std::move(live)), lease(std::move(lease)) {}
 
   /* the delta on the head `oid` in `ioc`, the bucket's `marker`;  `ret`
-   * the record as left.  -EBUSY:  a live coordinator holds it */
+   * the record as left.  -EBUSY:  a live coordinator holds it.  A
+   * sequenced call:  serialized with every other write of this
+   * coordinator, its number newer than any it used before and the same
+   * across its own retries, so a resend after a lost reply applies
+   * nothing twice */
   int apply(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	    const std::string& oid, const std::string& marker,
 	    const cls_rgw_fsio_lockf_delta& delta,
@@ -70,7 +75,19 @@ private:
   Lease lease;
   std::mutex mtx;
   std::map<std::string, uint64_t> epochs;	// by head oid
-  std::mutex update_mtx;			// update()'s
+  std::mutex update_mtx;			// every write's
+  /* the writes' numbers:  one counter for every coordinator in the
+   * process, so the numbers under any claim -- one incarnation's, and an
+   * incarnation is one process's -- only grow, whichever coordinator
+   * object writes.  One coordinator per incarnation orders its writes
+   * (update_mtx);  two writing one file at once would not be ordered */
+  static inline std::atomic<uint64_t> last_seq{0};
+
+  int apply_locked(const DoutPrefixProvider* dpp,
+		   const neorados::IOContext& ioc, const std::string& oid,
+		   const std::string& marker,
+		   const cls_rgw_fsio_lockf_delta& delta,
+		   cls_rgw_fsio_lockf_ret* ret);
 };
 
 /* presence's verdict, from the liveness objects (FSIO_RADOS_DESIGN.md

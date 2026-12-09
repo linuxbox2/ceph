@@ -789,3 +789,48 @@ TEST(FsioLockWaits, cancel_and_failed_grant) {
   EXPECT_FALSE(q.cancel(1));
   EXPECT_TRUE(q.empty());
 }
+
+/* L3a:  the invariant the object class re-checks, and lock_op */
+TEST(FsioLockTable, consistent) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.add_owner(4, SMB_A));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_lock(4, R, rng(5, 10)));
+  EXPECT_TRUE(t.consistent()) << "shared over shared";
+  ASSERT_EQ(0, t.windows_lock(4, W, rng(20, 0)));
+  ASSERT_EQ(0, t.add_owner(5, SMB_B));
+  ASSERT_EQ(0, t.windows_lock(5, W, rng(20, 0)));
+  EXPECT_TRUE(t.consistent()) << "two zero-length locks at one point";
+  ASSERT_EQ(0, t.windows_lock(4, W, rng(30, 5)));
+  ASSERT_EQ(0, t.windows_lock(4, R, rng(30, 5)));
+  EXPECT_TRUE(t.consistent()) << "one owner's locks stack";
+  /* the table's mutators grant without checking:  a conflicting grant
+   * leaves it inconsistent */
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(8, 1)));
+  EXPECT_FALSE(t.consistent());
+  ASSERT_EQ(0, t.posix_unlock(3, rng(8, 1)));
+  EXPECT_TRUE(t.consistent());
+  ASSERT_EQ(0, t.windows_lock(5, R, rng(32, 0)));
+  EXPECT_FALSE(t.consistent()) << "a zero-length lock inside an exclusive";
+}
+
+TEST(FsioLockTable, lock_op_by_the_owners_semantics) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.add_owner(4, SMB_A));
+  ASSERT_EQ(0, t.apply({lock_op::LOCK, 3, W, rng(0, 10)}));
+  ASSERT_EQ(0, t.apply({lock_op::LOCK, 4, R, rng(20, 5)}));
+  ASSERT_EQ(0, t.apply({lock_op::LOCK, 4, R, rng(20, 5)}));
+  EXPECT_EQ(2u, t.owners().at(4).records.size()) << "[MS-FSA] stacks";
+  ASSERT_EQ(0, t.apply({lock_op::UNLOCK, 3, R, rng(2, 2)}));
+  EXPECT_EQ(2u, t.owners().at(3).write.num_intervals()) << "POSIX splits";
+  EXPECT_EQ(-ENOENT, t.apply({lock_op::UNLOCK, 4, R, rng(21, 1)}))
+    << "[MS-FSA] unlocks exactly";
+  EXPECT_EQ(-ENOENT, t.apply({lock_op::LOCK, 9, R, rng(0, 1)}));
+  EXPECT_EQ(-EINVAL, t.apply({7, 3, R, rng(0, 1)})) << "no such op";
+  ASSERT_EQ(0, t.apply({lock_op::UNLOCK, 3, R, rng(0, 10)}));
+  t.drop_empty_owners();
+  EXPECT_FALSE(t.owners().contains(3));
+  EXPECT_TRUE(t.owners().contains(4));
+}

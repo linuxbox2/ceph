@@ -1585,6 +1585,8 @@ struct cls_rgw_fsio_lockf_op {
   std::optional<cls_rgw_fsio_lockf_claim> depose;
   cls_rgw_fsio_lockf_delta delta;
   std::string marker;            // the bucket's, for the head's effects
+  uint64_t seq = 0;              // a sequenced call, the claim's:  one not
+                                 // newer than the record's last_seq is a resend
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1593,6 +1595,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(depose, bl);
     encode(delta, bl);
     encode(marker, bl);
+    encode(seq, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1602,6 +1605,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(depose, bl);
     decode(delta, bl);
     decode(marker, bl);
+    decode(seq, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1613,12 +1617,16 @@ struct cls_rgw_fsio_lockf_ret {
   bool present = false;          // the record remains
   cls_rgw_fsio_lockf_claim claim;
   uint64_t next_row = 0;
+  uint64_t last_seq = 0;
+  bool already_applied = false;  // a resend:  nothing changed
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(present, bl);
     encode(claim, bl);
     encode(next_row, bl);
+    encode(last_seq, bl);
+    encode(already_applied, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1626,6 +1634,8 @@ struct cls_rgw_fsio_lockf_ret {
     decode(present, bl);
     decode(claim, bl);
     decode(next_row, bl);
+    decode(last_seq, bl);
+    decode(already_applied, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

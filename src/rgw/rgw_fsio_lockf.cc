@@ -265,6 +265,48 @@ void lock_table::cover_owner(uint64_t row, const owner_locks& o, bool add)
   }
 }
 
+int lock_table::apply(const lock_op& op)
+{
+  auto o = owners_.find(op.owner);
+  if (o == owners_.end()) {
+    return -ENOENT;
+  }
+  const bool windows = o->second.key.windows;
+  switch (op.op) {
+  case lock_op::LOCK:
+    return windows ? windows_lock(op.owner, op.type, op.range) :
+      posix_lock(op.owner, op.type, op.range);
+  case lock_op::UNLOCK:
+    return windows ? windows_unlock(op.owner, op.range) :
+      posix_unlock(op.owner, op.range);
+  }
+  return -EINVAL;
+}
+
+void lock_table::drop_empty_owners()
+{
+  std::erase_if(owners_, [](const auto& o) { return o.second.empty(); });
+}
+
+bool lock_table::consistent() const
+{
+  for (auto&& i : coverage_) {
+    const auto& v = i.get_val();
+    for (auto a = v.begin(); a != v.end(); ++a) {
+      for (auto b = std::next(a); b != v.end(); ++b) {
+	const auto& [x, xn] = *a;
+	const auto& [y, yn] = *b;
+	if (x.owner != y.owner &&
+	    (x.type == lock_type::WRITE || y.type == lock_type::WRITE) &&
+	    !(x.zero_length && y.zero_length)) {
+	  return false;
+	}
+      }
+    }
+  }
+  return true;
+}
+
 int lock_table::remove_owner(uint64_t owner)
 {
   auto o = owners_.find(owner);
@@ -502,6 +544,23 @@ std::list<lock_range> lock_range::generate_test_instances()
   std::list<lock_range> o;
   o.push_back(lock_range{10, 5, false});
   o.push_back(lock_range{20, 0, true});
+  o.emplace_back();
+  return o;
+}
+
+void lock_op::dump(ceph::Formatter *f) const
+{
+  encode_json("op", static_cast<int>(op), f);
+  encode_json("owner", owner, f);
+  encode_json("type", static_cast<int>(type), f);
+  encode_json("range", range, f);
+}
+
+std::list<lock_op> lock_op::generate_test_instances()
+{
+  std::list<lock_op> o;
+  o.push_back(lock_op{lock_op::LOCK, 3, lock_type::WRITE, {10, 5, false}});
+  o.push_back(lock_op{lock_op::UNLOCK, 3, lock_type::READ, {0, 0, true}});
   o.emplace_back();
   return o;
 }

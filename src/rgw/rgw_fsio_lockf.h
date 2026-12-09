@@ -445,6 +445,41 @@ struct lock_coverage_policy {
 using lock_coverage = interval_map<lock_pos, lock_holders,
 				   lock_coverage_policy>;
 
+/* one change to an owner's locks, as a coordinator's write carries it
+ * (the RADOS record's delta;  a sequenced call, so applied once):  a
+ * lock or an unlock, with the owner's semantics, POSIX or [MS-FSA] */
+struct lock_op {
+  static constexpr uint8_t LOCK = 1, UNLOCK = 2;
+  uint8_t op = LOCK;
+  uint64_t owner = 0;              // its row
+  lock_type type = lock_type::READ;  // LOCK's
+  lock_range range;
+
+  auto operator<=>(const lock_op&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(op, bl);
+    encode(owner, bl);
+    encode(static_cast<uint8_t>(type), bl);
+    encode(range, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(op, bl);
+    decode(owner, bl);
+    uint8_t t;
+    decode(t, bl);
+    type = static_cast<lock_type>(t);
+    decode(range, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<lock_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(lock_op)
+
 /* §7.3:  one lock a request conflicts with */
 struct lock_conflict {
   uint64_t owner = 0;              // its owner's row
@@ -517,8 +552,15 @@ public:
    * returns -ENOENT when none matches */
   int windows_lock(uint64_t owner, lock_type type, const lock_range& r);
   int windows_unlock(uint64_t owner, const lock_range& r);
+  /* `op` on its owner, by the owner's semantics;  as the mutators */
+  int apply(const lock_op& op);
   /* the owner and all its locks */
   int remove_owner(uint64_t owner);
+  /* owners left holding no lock, gone */
+  void drop_empty_owners();
+  /* no two owners' held locks conflict:  the invariant every grant keeps,
+   * and the object class's re-check (§4) */
+  bool consistent() const;
   /* the client, its delegations, and its owners with their locks */
   void remove_client(uint64_t row);
 

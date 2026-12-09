@@ -1456,6 +1456,7 @@ std::list<cls_rgw_fsio_lockf_claim> cls_rgw_fsio_lockf_claim::generate_test_inst
 void cls_rgw_fsio_lockf::dump(ceph::Formatter *f) const
 {
   encode_json("claim", claim, f);
+  encode_json("last_seq", last_seq, f);
   encode_json("table", table, f);
 }
 
@@ -1464,6 +1465,7 @@ std::list<cls_rgw_fsio_lockf> cls_rgw_fsio_lockf::generate_test_instances()
   std::list<cls_rgw_fsio_lockf> o;
   cls_rgw_fsio_lockf i;
   i.claim = {1, 2};
+  i.last_seq = 3;
   i.table = rgw::fsio::lock_table::generate_test_instances().front();
   o.push_back(std::move(i));
   o.emplace_back();
@@ -1485,6 +1487,16 @@ void cls_rgw_fsio_lockf_delta::dump(ceph::Formatter *f) const
   encode_json("remove_delegs", remove_delegs, f);
   encode_json("add_denies", add_denies, f);
   encode_json("remove_denies", remove_denies, f);
+  f->open_array_section("add_owners");
+  for (const auto& [row, o] : add_owners) {
+    f->open_object_section("owner");
+    encode_json("row", row, f);
+    encode_json("owner", o, f);
+    f->close_section();
+  }
+  f->close_section();
+  encode_json("lock_ops", lock_ops, f);
+  encode_json("remove_owners", remove_owners, f);
 }
 
 std::list<cls_rgw_fsio_lockf_delta> cls_rgw_fsio_lockf_delta::generate_test_instances()
@@ -1498,6 +1510,9 @@ std::list<cls_rgw_fsio_lockf_delta> cls_rgw_fsio_lockf_delta::generate_test_inst
   i.remove_delegs.push_back({2, rgw::fsio::lock_deleg::WRITE});
   i.add_denies.push_back({1, 3, rgw::fsio::lock_deny::READ});
   i.remove_denies.push_back({1, 4, rgw::fsio::lock_deny::WRITE});
+  i.add_owners[3] = rgw::fsio::lock_owner::generate_test_instances().front();
+  i.lock_ops = {rgw::fsio::lock_op::generate_test_instances().front()};
+  i.remove_owners.push_back(4);
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1510,6 +1525,7 @@ void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
   encode_json("depose", depose, f);
   encode_json("delta", delta, f);
   encode_json("marker", marker, f);
+  encode_json("seq", seq, f);
 }
 
 std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances()
@@ -1521,6 +1537,7 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
   i.depose = cls_rgw_fsio_lockf_claim{3, 4};
   i.delta = cls_rgw_fsio_lockf_delta::generate_test_instances().front();
   i.marker = "zone.4125.1";
+  i.seq = 5;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1531,6 +1548,8 @@ void cls_rgw_fsio_lockf_ret::dump(ceph::Formatter *f) const
   encode_json("present", present, f);
   encode_json("claim", claim, f);
   encode_json("next_row", next_row, f);
+  encode_json("last_seq", last_seq, f);
+  encode_json("already_applied", already_applied, f);
 }
 
 std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instances()
@@ -1540,6 +1559,8 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
   i.present = true;
   i.claim = {1, 2};
   i.next_row = 3;
+  i.last_seq = 4;
+  i.already_applied = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

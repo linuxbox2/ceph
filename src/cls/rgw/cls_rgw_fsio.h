@@ -134,6 +134,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_KEEPS_HEAD,                    // settle:  a lock record keeps a tracking-only head
   LOCKF_FENCE,                         // lockf_apply:  the claim's (incarnation, epoch)
   LOCKF_RECHECK,                       // lockf_apply:  the whole-file re-check
+  LOCKF_SEQ,                           // lockf_apply:  a resend of a sequenced write applied once
+  LOCKF_RANGE_RECHECK,                 // lockf_apply:  owners' locks against each other and write delegations
+  LOCKF_CAP,                           // lockf_apply:  the record's encoded size cap
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
 };
 
@@ -775,11 +778,14 @@ struct lockf_in {
   uint64_t epoch = 0;
   std::optional<cls_rgw_fsio_lockf_claim> depose;
   cls_rgw_fsio_lockf_delta delta;
+  uint64_t seq = 0;                 // the claim's sequenced call
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_claim claim;   // the claim after the call;  none if the record went
   bool present = false;
   uint64_t next_row = 0;
+  uint64_t last_seq = 0;
+  bool already_applied = false;     // a resend:  nothing changed
 };
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx);

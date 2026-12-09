@@ -54,6 +54,9 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_claim)
  * it (§4.2) */
 struct cls_rgw_fsio_lockf {
   cls_rgw_fsio_lockf_claim claim;
+  /* the newest sequenced write the claim applied:  one not newer is a
+   * resend, applied already;  a new claim or epoch starts again */
+  uint64_t last_seq = 0;
   rgw::fsio::lock_table table;
 
   bool empty() const {
@@ -64,12 +67,14 @@ struct cls_rgw_fsio_lockf {
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(claim, bl);
+    encode(last_seq, bl);
     encode(table, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(claim, bl);
+    decode(last_seq, bl);
     decode(table, bl);
     DECODE_FINISH(bl);
   }
@@ -78,9 +83,14 @@ struct cls_rgw_fsio_lockf {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf)
 
-/* §4:  a coordinator's write:  its claim, and a delta.  Adds and removes
- * are idempotent (a resend after a lost reply applies nothing twice);  a
- * removed client row takes its delegations with it */
+/* §3:  the record's cap, its encoded size:  a write that grows it past
+ * this returns -ENOLCK;  one that shrinks it is never refused */
+inline constexpr size_t CLS_RGW_FSIO_LOCKF_MAX_BYTES = 64 * 1024;
+
+/* §4:  a coordinator's write:  its claim, and a delta, in a sequenced
+ * call (a resend after a lost reply applies nothing twice).  Adds and
+ * removes of clients, delegations and denies are idempotent besides;  a
+ * removed client row takes its delegations and owners with it */
 struct cls_rgw_fsio_lockf_delta {
   /* rows the coordinator chose, each at least the record's next_row */
   std::map<uint64_t, rgw::fsio::lock_client> add_clients;
@@ -89,6 +99,12 @@ struct cls_rgw_fsio_lockf_delta {
   std::vector<rgw::fsio::lock_deleg> remove_delegs;
   std::vector<rgw::fsio::lock_deny> add_denies;
   std::vector<rgw::fsio::lock_deny> remove_denies;
+  /* owners at rows the coordinator chose, each at least next_row, of
+   * clients in the record;  then the lock ops, in order;  then removals.
+   * An owner left holding nothing is dropped */
+  std::map<uint64_t, rgw::fsio::lock_owner> add_owners;
+  std::vector<rgw::fsio::lock_op> lock_ops;
+  std::vector<uint64_t> remove_owners;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -98,6 +114,9 @@ struct cls_rgw_fsio_lockf_delta {
     encode(remove_delegs, bl);
     encode(add_denies, bl);
     encode(remove_denies, bl);
+    encode(add_owners, bl);
+    encode(lock_ops, bl);
+    encode(remove_owners, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -108,6 +127,9 @@ struct cls_rgw_fsio_lockf_delta {
     decode(remove_delegs, bl);
     decode(add_denies, bl);
     decode(remove_denies, bl);
+    decode(add_owners, bl);
+    decode(lock_ops, bl);
+    decode(remove_owners, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
