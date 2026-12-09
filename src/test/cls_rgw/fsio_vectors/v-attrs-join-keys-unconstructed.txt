@@ -1,40 +1,38 @@
 # V_JOIN_KEYS_UNCONSTRUCTED:  stage 3, built 2026-12-06 (DECISIONS
 # 2026-12-06;  the joined-but-unconstructed writer, found by the model).
-# gw2's writer joins a version and has not written when another gateway's
-# change reaches the sessions:  the join recorded the version's lineage
-# on the entry it binds, so its record takes the change, and its publish
-# carries it.  Skipped, the change is applied nowhere for it.
+# gw1's writer joins a version and has not written when a change with no
+# target (a delete marker current) reaches the sessions:  the join
+# recorded the version's lineage on the entry it binds, so its record
+# takes the change, and its publish -- here the expirer's finalize, gw1
+# partitioned -- carries it.  Skipped, the change is applied nowhere for
+# it.  Re-found 2026-12-08 (walk seed 1):  the old path removed the key's
+# only version, which now strips the head (design §2.2), leaving no OLH
+# head for the change.
 # skip: V_JOIN_KEYS_UNCONSTRUCTED
 # replay: walk
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1
-gw2 read-olh-write
-gw2 ocnt-add I1
+gw1 read-olh-write
 gw2 chmod 4711 (I1)
-gw2 open-write I1
-s3 delete-version I1
+gw1 ocnt-add I1
+gw1 open-write I1
+s3 delete
+gw1 resend fsio_join
 gw1 chmod 4755 (no target)
 gw1 setattrs-olh (no target)
-gw2 resend fsio_join
-gw2 construct C0
-gw2 ready S1.12
-gw2 ocnt-remove I1
+gw1 construct C0
+gw1 ready S1.12
+gw2 read-olh-write
 gw2 setattrs-olh I1
-gw2 ocnt-send I1
-gc C0,B1000
-gw2 close-write S1.12
-gw2 publish-hint
-gw2 placeholder I2
-gw1 crash
-gw2 close-leave S1.12
-gw2 release-abort I2
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 partition
 expirer grace 1
-gw2 publish-release S1.12
-gw2 unplace-aborted I2
-gw2 publish-hint
-gw2 placeholder I2
-gw2 close-leave S1.12
-gw2 publish-read S1.12
-gw2 displace (none)
-gw2 publish-attrs S1.12
-gw2 instance-write I2
-gw2 link I2
+expirer hint I2 for 1
+expirer ocnt I1 for 1
+expirer decide-finalize S1.12
+expirer publish-hint for S1.12
+expirer placeholder I3
+expirer fenced-finalize S1.12
+expirer reclone S1.13
+expirer instance-write I3
+expirer link I3

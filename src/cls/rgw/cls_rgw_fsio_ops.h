@@ -1618,6 +1618,51 @@ struct cls_rgw_fsio_lockf_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_ret)
 
+/* fsio_olh_clear (design §2.2, DECISIONS 2026-12-08):  clear_olh()'s and
+ * olh_cancel_modification()'s remove of an OLH head in a bucket FSIO
+ * serves:  their guards, then the head removed, or, holding FSIO state,
+ * stripped to tracking-only */
+struct cls_rgw_fsio_olh_clear_op {
+  std::string olh_tag;             // RGW_ATTR_OLH_ID_TAG, as read
+  /* clear_olh()'s RGW_ATTR_OLH_VER;  none:  olh_cancel_modification()'s
+   * guard, an empty RGW_ATTR_OLH_INFO */
+  std::optional<uint64_t> olh_ver;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(olh_tag, bl);
+    encode(olh_ver, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(olh_tag, bl);
+    decode(olh_ver, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_olh_clear_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_olh_clear_op)
+
+struct cls_rgw_fsio_olh_clear_ret {
+  bool stripped = false;           // kept as a tracking-only head
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(stripped, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(stripped, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_olh_clear_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_olh_clear_ret)
+
 namespace cls::rgw::method {
 constexpr auto fsio_join = ClsMethod<RdWrTag, ClassId>("fsio_join");
 constexpr auto fsio_construct = ClsMethod<RdWrTag, ClassId>("fsio_construct");
@@ -1658,4 +1703,5 @@ constexpr auto fsio_open_hint_list =
   ClsMethod<RdTag, ClassId>("fsio_open_hint_list");
 constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
 constexpr auto fsio_lockf = ClsMethod<RdWrTag, ClassId>("fsio_lockf");
+constexpr auto fsio_olh_clear = ClsMethod<RdWrTag, ClassId>("fsio_olh_clear");
 }

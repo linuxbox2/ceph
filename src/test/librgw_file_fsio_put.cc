@@ -1241,6 +1241,110 @@ TEST(FsioPut, RemoveNullVersionUnderAReader) {
   }
 }
 
+/* DECISIONS 2026-12-08, (a') and (b'):  a writer opens the null version,
+ * which is then removed before its first write.  Its session builds from
+ * the null version's leaf clone, and its publish starts from the removed
+ * version's attributes, read from that clone, its sibling:  the mode set
+ * on it before the removal.  Before (b'), the gateway found no parent's
+ * attributes once the head lost its ID tag, and the publish dropped them */
+TEST(FsioPut, NullVersionRemovedUnderAWriterKeepsItsAttributes) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the session is FSIO's";
+  }
+  const auto name = fmt::format("null-removed-writer-{}", getpid());
+  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_SUSPENDED, 0));
+  put(name, 'a', null_fh);		// the null version, on the head
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, null_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  {
+    struct stat m{};
+    m.st_mode = 0604;			// the parent's own, to be kept
+    ASSERT_EQ(0, rgw_setattr(fs, fh, &m, RGW_SETATTR_MODE,
+			     RGW_SETATTR_FLAG_NONE));
+  }
+  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_ENABLED, 0));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  const auto head = head_of(name);
+  /* removed under the writer, before its first write:  the key's only
+   * version, so its head is stripped to tracking-only, not removed
+   * (design §2.2) */
+  ASSERT_EQ(0, rgw_unlink_version(fs, null_fh, name.c_str(), "null", 0));
+  EXPECT_TRUE(versions_of(name, null_fh).empty());
+  ASSERT_TRUE(exists(head)) << "removed with the writer's FSIO state";
+  {
+    buffer::list bl;
+    EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.info", bl));
+    EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.idtag", bl));
+    EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.idtag", bl));
+    EXPECT_LE(0, data.getxattr(head, "user.rgw.fsio.hdr", bl));
+  }
+  struct iovec iov{const_cast<char*>("x"), 1};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));	// publishes
+  const auto v = versions_of(name, null_fh);
+  ASSERT_EQ(1u, v.size()) << "the publish's version alone";
+  EXPECT_NE("null", v[0].id);
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &st, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0604u, st.st_mode & 07777)
+    << "the removed null version's mode, from its leaf clone";
+  EXPECT_EQ(SIZE, static_cast<size_t>(st.st_size))
+    << "built from the removed content:  'x' over its 'a's";
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* design §2.2 (DECISIONS 2026-12-08):  the key's only version removed
+ * under a reader:  the head stripped to tracking-only, holding the
+ * reader's state;  the reader's close drains the retired content and the
+ * head goes with the last of it */
+TEST(FsioPut, LastVersionRemovedUnderAReaderStripsTheHead) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the open is FSIO's";
+  }
+  const auto name = fmt::format("last-under-reader-{}", getpid());
+  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_SUSPENDED, 0));
+  put(name, 'a', null_fh);		// the null version, the only one
+  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_ENABLED, 0));
+  const auto head = head_of(name);
+  const auto marker = marker_of(head, name);
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, null_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDONLY, 0));
+  char c = 0;
+  struct iovec iov{&c, 1};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_readv(fd, &iov, 1, 0, &n, RGW_READ_FLAG_NONE));
+  ASSERT_EQ(1u, n);
+  ASSERT_EQ(0, rgw_unlink_version(fs, null_fh, name.c_str(), "null", 0));
+  EXPECT_TRUE(versions_of(name, null_fh).empty());
+  ASSERT_TRUE(exists(head)) << "removed with the reader's FSIO state";
+  buffer::list bl;
+  EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.info", bl));
+  EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.idtag", bl));
+  EXPECT_EQ(1u, leaf_clones_of(marker, name).size()) << "the retired content";
+  c = 0;
+  n = 0;
+  ASSERT_EQ(0, rgw_readv(fd, &iov, 1, 0, &n, RGW_READ_FLAG_NONE));
+  ASSERT_EQ(1u, n);
+  EXPECT_EQ('a', c) << "the reader keeps the removed content";
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  EXPECT_FALSE(exists(head)) << "the head outlived its last FSIO state";
+  EXPECT_TRUE(leaf_clones_of(marker, name).empty());
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 /* the null version's removal with no FSIO open:  collected as usual,
  * the plain head kept as the OLH */
 TEST(FsioPut, RemoveNullVersionWithNoReader) {

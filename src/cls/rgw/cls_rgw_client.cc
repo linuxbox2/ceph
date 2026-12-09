@@ -210,6 +210,14 @@ void cls_rgw_fsio_remove_version(librados::ObjectWriteOperation& o,
   o.exec(method::fsio_remove_version, in, out, prval);
 }
 
+void cls_rgw_fsio_olh_clear(librados::ObjectWriteOperation& o,
+			    const cls_rgw_fsio_olh_clear_op& call)
+{
+  buffer::list in;
+  encode(call, in);
+  o.exec(method::fsio_olh_clear, in);
+}
+
 void cls_rgw_obj_store_pg_ver(librados::ObjectWriteOperation& o, const string& attr)
 {
   bufferlist in;

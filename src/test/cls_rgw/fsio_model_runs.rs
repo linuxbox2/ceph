@@ -808,6 +808,18 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ATTRS", "1"),
            ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
+        /* DECISIONS 2026-12-08:  (a') the removed null version's writer
+         * builds from its leaf clone;  the key's last version's removal
+         * strips a head holding FSIO state (both kept as vectors) */
+        ("NULL_REMOVAL_BUILDS_FROM_CLONE", null,
+         &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "2"),
+           ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+           ("FSIO_MODEL_RESENDS", "0")], true),
+        ("OLH_CLEAR_STRIPS", null,
+         &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+           ("FSIO_MODEL_RESENDS", "0")], true),
     ]
 }
 

@@ -1,0 +1,35 @@
+# NULL_REMOVAL_BUILDS_FROM_CLONE (DECISIONS 2026-12-08, (a')):  the null
+# version's removal from an OLH head is the unversioned removal:  once the
+# OLH names a delete marker or another version, the head no longer holds
+# the null content, and a writer bound to it that has not written builds
+# its session from the retired entry's leaf clone, its parent the entry's
+# lineage tag.  A writer opens the null version, the only one;  S3
+# removes it (the head stripped to tracking-only, design §2.2) and then
+# writes a delete marker (the head an OLH again, naming the marker);  the
+# writer changes the mode with no target and publishes.  Skipped, its
+# construct takes the head as the current generation, the session gets no
+# parent lineage, the no-target change lands nowhere, and the publish
+# lacks it.  First found by commit-walks-v-attrs-null (seed 1796759415);
+# after the strip, by a two-S3-operation walk (seed 3), shortened.
+# skip: NULL_REMOVAL_BUILDS_FROM_CLONE
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=null FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_SECONDS=60
+gw2 read-olh-write
+gw2 open-write null
+s3 delete-version null
+s3 delete
+gw2 construct C0
+gw2 chmod 4711 (no target)
+gc R1000,C0
+gw2 ready S1.12
+gw2 reread-drains
+gw2 write S1.12
+gw2 setattrs-olh (no target)
+gw2 close-write S1.12
+gw2 publish-hint
+gw2 placeholder I2
+gw2 close-leave S1.12
+gw2 publish-read S1.12
+gw2 displace (none)
+gw2 publish-attrs S1.12
+gw2 instance-write I2
+gw2 link I2

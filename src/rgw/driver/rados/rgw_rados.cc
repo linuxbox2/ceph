@@ -10339,10 +10339,19 @@ void RGWRados::olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWB
     // attempt to remove the OLH object if there are no pending ops,
     // its olh info attr is empty, and its tag hasn't changed
     ObjectWriteOperation rm_op;
-    bucket_index_guard_olh_op(dpp, state, rm_op);
-    rm_op.cmpxattr(RGW_ATTR_OLH_INFO, CEPH_OSD_CMPXATTR_OP_EQ, bufferlist());
-    cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true);
-    rm_op.remove();
+    if (fsio_enabled(dpp, bucket_info, y)) {
+      /* design §2.2:  the same guards, and a head holding FSIO state (a
+       * versioned new file's) stripped back to tracking-only */
+      cls_rgw_fsio_olh_clear_op call;
+      call.olh_tag = state.olh_tag.to_str();
+      cls_rgw_fsio_olh_clear(rm_op, call);
+    } else {
+      bucket_index_guard_olh_op(dpp, state, rm_op);
+      rm_op.cmpxattr(RGW_ATTR_OLH_INFO, CEPH_OSD_CMPXATTR_OP_EQ, bufferlist());
+      cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true);
+      cls_obj_check_prefix_exist(rm_op, std::string(FSIO_ATTR_PREFIX), true);
+      rm_op.remove();
+    }
     r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(rm_op), y);
   }
   if (r < 0 && (r != -ENOENT && r != -ECANCELED)) {
@@ -11398,12 +11407,23 @@ int RGWRados::clear_olh(const DoutPrefixProvider *dpp,
     }
   }
 
-  bufferlist tag_bl;
-  tag_bl.append(tag.c_str(), tag.length());
-  rm_op.cmpxattr(RGW_ATTR_OLH_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, tag_bl);
-  rm_op.cmpxattr(RGW_ATTR_OLH_VER, CEPH_OSD_CMPXATTR_OP_EQ, ver);
-  cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true); /* fail if found one of these, pending modification */
-  rm_op.remove();
+  if (fsio_enabled(dpp, bucket_info, y)) {
+    /* design §2.2:  the same guards;  a head holding FSIO state is
+     * stripped to tracking-only, not removed, and the index entry
+     * cleared as for a removal */
+    cls_rgw_fsio_olh_clear_op call;
+    call.olh_tag = tag;
+    call.olh_ver = ver;
+    cls_rgw_fsio_olh_clear(rm_op, call);
+  } else {
+    bufferlist tag_bl;
+    tag_bl.append(tag.c_str(), tag.length());
+    rm_op.cmpxattr(RGW_ATTR_OLH_ID_TAG, CEPH_OSD_CMPXATTR_OP_EQ, tag_bl);
+    rm_op.cmpxattr(RGW_ATTR_OLH_VER, CEPH_OSD_CMPXATTR_OP_EQ, ver);
+    cls_obj_check_prefix_exist(rm_op, RGW_ATTR_OLH_PENDING_PREFIX, true); /* fail if found one of these, pending modification */
+    cls_obj_check_prefix_exist(rm_op, std::string(FSIO_ATTR_PREFIX), true);
+    rm_op.remove();
+  }
 
   r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(rm_op), y);
   if (r == -ECANCELED) {

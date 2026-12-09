@@ -1920,3 +1920,78 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   time_t mtime;
   EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
 }
+
+/* design §2.2 (DECISIONS 2026-12-08):  fsio_olh_clear, clear_olh()'s and
+ * olh_cancel_modification()'s remove of an OLH head in a bucket FSIO
+ * serves:  their guards, then the head removed, or stripped to
+ * tracking-only while it holds FSIO state */
+TEST_F(FsioHead, OlhClearRemovesOrStripsTheHead)
+{
+  auto olh = [this](const std::string& head, const char* ver) {
+    ObjectWriteOperation op;
+    buffer::list t, v;
+    t.append("otag");
+    v.append(ver);
+    op.setxattr("user.rgw.olh.idtag", t);
+    op.setxattr("user.rgw.olh.ver", v);
+    ASSERT_EQ(0, ioctx.operate(head, &op));
+  };
+  auto clear = [this](const std::string& head, std::string tag,
+		      std::optional<uint64_t> ver,
+		      cls_rgw_fsio_olh_clear_ret* ret) {
+    cls_rgw_fsio_olh_clear_op op;
+    op.olh_tag = std::move(tag);
+    op.olh_ver = ver;
+    return call(head, cls::rgw::method::fsio_olh_clear, op, ret);
+  };
+  uint64_t size;
+  time_t mtime;
+  cls_rgw_fsio_olh_clear_ret ret;
+  /* no FSIO state:  the guards, then the remove */
+  {
+    std::string key;
+    const auto head = make_head(key);
+    olh(head, "3");
+    EXPECT_EQ(-ECANCELED, clear(head, "other", 3, &ret)) << "the OLH tag";
+    EXPECT_EQ(-ECANCELED, clear(head, "otag", 4, &ret)) << "the OLH version";
+    buffer::list p;
+    ASSERT_EQ(0, ioctx.setxattr(head, "user.rgw.olh.pending.x", p));
+    EXPECT_EQ(-ECANCELED, clear(head, "otag", 3, &ret)) << "a pending entry";
+    ASSERT_EQ(0, ioctx.rmxattr(head, "user.rgw.olh.pending.x"));
+    ASSERT_EQ(0, clear(head, "otag", 3, &ret));
+    EXPECT_FALSE(ret.stripped);
+    EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
+    EXPECT_EQ(-ENOENT, clear(head, "otag", 3, &ret)) << "removed already";
+  }
+  /* an empty OLH version compares as 0, as cmpxattr's u64 mode reads it;
+   * the cancel's form (no version) needs no OLH info */
+  {
+    std::string key;
+    const auto head = make_head(key);
+    olh(head, "");
+    ASSERT_EQ(0, clear(head, "otag", 0, &ret));
+    EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
+    const auto head2 = make_head(key);
+    olh(head2, "5");
+    ASSERT_EQ(0, clear(head2, "otag", std::nullopt, &ret));
+    EXPECT_EQ(-ENOENT, ioctx.stat(head2, &size, &mtime));
+  }
+  /* FSIO state (a reader's open):  stripped, the open kept */
+  {
+    std::string key;
+    const auto head = make_head(key);
+    olh(head, "3");
+    join(head, 1, false);
+    ASSERT_EQ(0, clear(head, "otag", 3, &ret));
+    EXPECT_TRUE(ret.stripped);
+    ASSERT_EQ(0, ioctx.stat(head, &size, &mtime));
+    EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.olh.idtag"));
+    EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.olh.ver"));
+    EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.idtag"));
+    EXPECT_LE(0, getxattr(head, "user.rgw.fsio.hdr"));
+    EXPECT_LE(0, getxattr(head, fmt::format("user.rgw.fsio.m.{:016x}",
+					    GW1.incarnation)));
+    /* a retried clear_olh():  ENOENT, so RGW clears the index entry */
+    EXPECT_EQ(-ENOENT, clear(head, "otag", 3, &ret));
+  }
+}

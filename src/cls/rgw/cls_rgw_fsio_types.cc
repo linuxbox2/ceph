@@ -1606,3 +1606,34 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
   o.emplace_back();
   return o;
 }
+
+/* design §2.2:  fsio_olh_clear */
+void cls_rgw_fsio_olh_clear_op::dump(ceph::Formatter *f) const
+{
+  f->dump_string("olh_tag", olh_tag);
+  if (olh_ver) {
+    f->dump_unsigned("olh_ver", *olh_ver);
+  }
+}
+
+std::list<cls_rgw_fsio_olh_clear_op> cls_rgw_fsio_olh_clear_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_olh_clear_op> o;
+  o.push_back(cls_rgw_fsio_olh_clear_op{"tag", 3});
+  o.push_back(cls_rgw_fsio_olh_clear_op{"tag", std::nullopt});
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_olh_clear_ret::dump(ceph::Formatter *f) const
+{
+  f->dump_bool("stripped", stripped);
+}
+
+std::list<cls_rgw_fsio_olh_clear_ret> cls_rgw_fsio_olh_clear_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_olh_clear_ret> o;
+  o.push_back(cls_rgw_fsio_olh_clear_ret{true});
+  o.emplace_back();
+  return o;
+}

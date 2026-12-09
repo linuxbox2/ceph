@@ -28,6 +28,10 @@ static constexpr std::string_view TAIL_TAG = "user.rgw.tail_tag";     // RGW_ATT
 static constexpr std::string_view LINEAGE_TAG = "user.rgw.lineage_tag"; // §3.5
 static constexpr std::string_view MANIFEST = "user.rgw.manifest";     // RGW_ATTR_MANIFEST
 static constexpr std::string_view OLH_INFO = "user.rgw.olh.info";     // RGW_ATTR_OLH_INFO
+static constexpr std::string_view OLH_PREFIX = "user.rgw.olh.";       // RGW_ATTR_OLH_PREFIX
+static constexpr std::string_view OLH_ID_TAG = "user.rgw.olh.idtag";  // RGW_ATTR_OLH_ID_TAG
+static constexpr std::string_view OLH_VER = "user.rgw.olh.ver";       // RGW_ATTR_OLH_VER
+static constexpr std::string_view OLH_PENDING = "user.rgw.olh.pending."; // RGW_ATTR_OLH_PENDING_PREFIX
 static constexpr std::string_view TAGS = "user.rgw.x-amz-tagging";   // RGW_ATTR_TAGS
 static constexpr std::string_view FSIO_PREFIX = "user.rgw.fsio.";
 static constexpr std::string_view HDR = "user.rgw.fsio.hdr";
@@ -1792,13 +1796,81 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+/* design §2.2, DECISIONS 2026-12-08:  clear_olh()'s and
+ * olh_cancel_modification()'s remove, with their guards as cmpxattr and
+ * cls_rgw's obj_check_attrs_prefix apply them:  the OLH tag equal, the
+ * OLH version equal as a decimal u64 (an empty one 0), or for the cancel
+ * an empty OLH info, and no pending entry, ECANCELED otherwise.  A head
+ * holding FSIO state loses its OLH attributes and ID tag, the
+ * tracking-only head settle() removes with its last state;  otherwise it
+ * is removed.  A head already stripped answers ENOENT, as an upstream
+ * remove of a removed head does, so the caller clears the index entry */
+int rgw_fsio_olh_clear(cls_method_context_t hctx, ceph::buffer::list* in,
+		       ceph::buffer::list* out)
+{
+  cls_rgw_fsio_olh_clear_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_head h;
+  loaded l;
+  if (int r = load_head(hctx, h, l); r < 0) {
+    return r;
+  }
+  if (!h.exists) {
+    return -ENOENT;
+  }
+  auto value = [&l](std::string_view k) {
+    auto i = l.all.find(std::string(k));
+    return i == l.all.end() ? std::string{} : i->second.to_str();
+  };
+  if (!l.all.count(std::string(OLH_ID_TAG)) && h.tracking_only()) {
+    return -ENOENT;
+  }
+  if (value(OLH_ID_TAG) != op.olh_tag) {
+    return -ECANCELED;
+  }
+  if (op.olh_ver) {
+    const auto v = value(OLH_VER);
+    if ((v.empty() ? 0 : std::strtoull(v.c_str(), nullptr, 10)) !=
+	*op.olh_ver) {
+      return -ECANCELED;
+    }
+  } else if (!value(OLH_INFO).empty()) {
+    return -ECANCELED;
+  }
+  if (auto i = l.all.lower_bound(std::string(OLH_PENDING));
+      i != l.all.end() && i->first.starts_with(OLH_PENDING)) {
+    return -ECANCELED;
+  }
+  cls_rgw_fsio_olh_clear_ret ret;
+  if (!fsio::olh_clear_strips(h)) {
+    if (int r = cls_cxx_remove(hctx); r < 0) {
+      return r;
+    }
+  } else {
+    for (const auto& [k, v] : l.all) {
+      if (k.starts_with(OLH_PREFIX) || k == ID_TAG) {
+	if (int r = cls_cxx_rmxattr(hctx, k.c_str()); r < 0) {
+	  CLS_ERR("ERROR: %s: cls_cxx_rmxattr %s returned %d", __func__,
+		  k.c_str(), r);
+	  return r;
+	}
+      }
+    }
+    ret.stripped = true;
+  }
+  encode(ret, *out);
+  return 0;
+}
+
 } // anonymous namespace
 
 void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[30];
+  static cls_method_handle_t h[31];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1831,4 +1903,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_retarget, rgw_fsio_retarget, &h[27]);
   cls.register_cxx_method(fsio_overwrite, rgw_fsio_overwrite, &h[28]);
   cls.register_cxx_method(fsio_lockf, rgw_fsio_lockf, &h[29]);
+  cls.register_cxx_method(fsio_olh_clear, rgw_fsio_olh_clear, &h[30]);
 }

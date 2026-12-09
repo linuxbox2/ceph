@@ -3928,7 +3928,41 @@ int RadosFSIOObject::joined_attrs(
     store->get_neorados().execute(
       neorados::Object{head_oid}, head_ioc, neorados::ReadOp{}.get_xattrs(x),
       nullptr, ceph::async::use_blocked[ec]);
-    if (ec || !x->count(RGW_ATTR_ID_TAG)) {
+    if (!ec && x->count(RGW_ATTR_ID_TAG)) {
+      return 0;
+    }
+    x->clear();
+    /* removed since the join (§2.5a):  its attributes on its leaf clone,
+     * the null version's sibling (DECISIONS 2026-12-08, (b')):  the
+     * retired entry its session was built from, or, unbuilt, the one its
+     * writer is bound to */
+    cls_rgw_fsio_hdr hdr;
+    if (read_header(dpp, &hdr) < 0) {
+      return -ENOENT;
+    }
+    /* the header's entry by id:  cls_rgw_fsio_hdr::find() is the core's,
+     * which librgw does not link */
+    auto entry = [&hdr](const cls_rgw_fsio_id& id) -> const cls_rgw_fsio_chunk_set* {
+      auto i = std::find_if(hdr.chunk_sets.begin(), hdr.chunk_sets.end(),
+			    [&id](const auto& c) { return c.id == id; });
+      return i == hdr.chunk_sets.end() ? nullptr : &*i;
+    };
+    const cls_rgw_fsio_chunk_set* e = entry(wcs);
+    if (e && e->shadow && e->shadow->parent) {
+      e = entry(*e->shadow->parent);
+    }
+    if (!e || e->state != cls_rgw_fsio_cs_state::RETIRED || !e->clone) {
+      return -ENOENT;
+    }
+    auto sioc = head_ioc;
+    sioc.set_key(head_oid);
+    const auto sibling = cls_rgw_fsio_clone_name(info.bucket.marker, 'G',
+						 *e->clone, head_oid);
+    ec.clear();
+    store->get_neorados().execute(
+      neorados::Object{sibling}, sioc, neorados::ReadOp{}.get_xattrs(x),
+      nullptr, ceph::async::use_blocked[ec]);
+    if (ec) {
       x->clear();
       return -ENOENT;
     }

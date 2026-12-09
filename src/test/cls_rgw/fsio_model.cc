@@ -4494,6 +4494,14 @@ std::optional<std::string> attr_publish_v(World& w, const fid_t& cs,
   }
   const auto sid = osid(w, cs);
   if (!w.oattrs.sessions.count(sid)) {
+    /* the same publish linked again:  the expirer's finalize, then its
+     * presumed-dead publisher's link of the same instance at the same
+     * epoch, which leaves the index and instance as they were (design
+     * §4.2 step 4;  inflight/fsio-publish-link-fence.md, F7):  published
+     * once */
+    if (w.oversion.count(inst)) {
+      return std::nullopt;
+    }
     return fmt::format("{} published as {}, no writer's join began its "
 		       "attribute session", sname(cs), inst);
   }
@@ -6795,6 +6803,34 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
   }
 }
 
+/* design §2.2 (DECISIONS 2026-12-08):  the key's last version removed,
+ * RGW's clear_olh() (or, on a head never made an OLH, its removal):
+ * fsio_olh_clear strips a head holding FSIO state to tracking-only, or
+ * removes it.  A delete marker is a version (the model never removes
+ * one);  a publish's version not yet linked has its pending OLH entry,
+ * which the clear's guard waits for */
+void clear_olh(World& w)
+{
+  if (!w.head.exists || (!w.head.id_tag.empty() && !w.head.olh) ||
+      w.marker_epoch != 0) {
+    return;
+  }
+  for (const auto& [i, v] : w.versions) {
+    if (v.ih.exists && !v.ih.id_tag.empty()) {
+      return;
+    }
+  }
+  if (fsio::olh_clear_strips(w.head)) {
+    w.head.olh = false;
+    w.head.olh_removed = false;
+    w.head.olh_instance.clear();
+    w.head.id_tag.clear();
+  } else {
+    w.head = cls_rgw_fsio_head{};
+  }
+  w.olh_cur.clear();
+}
+
 /* a versioned bucket's S3:  a PUT makes a new version, a DELETE a delete
  * marker, DELETE ?versionId= removes one (§2.5) */
 /* §2.5a:  the null version removed from the head object (DELETE
@@ -6804,6 +6840,12 @@ void remove_null(World& w)
   auto vi = w.versions.find("null");
   if (vi == w.versions.end()) {
     return;
+  }
+  /* §2.5, (b') (DECISIONS 2026-12-08):  its attributes stay on its leaf
+   * clone, the null version's sibling, for the sessions it is the parent
+   * of */
+  if (cfg.vattrs && !vi->second.lineage.empty()) {
+    w.sibs[vi->second.lineage] = vi->second.ih.attrs;
   }
   auto old = w.head_tok();
   fsio::replace_in in;
@@ -6819,6 +6861,16 @@ void remove_null(World& w)
   w.head.id_tag.clear();                 // the OLH stays, without content
   w.head.manifest.clear();
   w.versions.erase(vi);
+  /* the oracle's null version goes too, as an instance version's does
+   * (2026-12-08:  left, the oracle kept it current, and a session built
+   * from it unreplaced) */
+  if (oracle_on(w)) {
+    if (auto o = w.oversion.find("null"); o != w.oversion.end()) {
+      oa::apply(w.oattrs, oa::RemoveVersion{o->second});
+      w.oversion.erase(o);
+    }
+  }
+  clear_olh(w);
   if (w.olh_cur == "null") {
     relink(w);
   }
@@ -6955,6 +7007,7 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	      w.oversion.erase(o);
 	    }
 	  }
+	  clear_olh(w);
 	  return std::nullopt;
 	}});
     if (inst == "null") {
@@ -9183,6 +9236,9 @@ TEST(FSIOModel, Explore)
       {"Z6_RESOLUTION_TESTS_ID_TAG", cls_rgw_fsio_check::Z6_RESOLUTION_TESTS_ID_TAG},
       {"W20_RELEASE_CHECKS_PUBLISHER",
        cls_rgw_fsio_check::W20_RELEASE_CHECKS_PUBLISHER},
+      {"NULL_REMOVAL_BUILDS_FROM_CLONE",
+       cls_rgw_fsio_check::NULL_REMOVAL_BUILDS_FROM_CLONE},
+      {"OLH_CLEAR_STRIPS", cls_rgw_fsio_check::OLH_CLEAR_STRIPS},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;

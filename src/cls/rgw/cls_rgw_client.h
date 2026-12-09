@@ -165,6 +165,11 @@ struct cls_rgw_fsio_remove_version_op;
 void cls_rgw_fsio_remove_version(librados::ObjectWriteOperation& o,
 				 const cls_rgw_fsio_remove_version_op& call,
 				 ceph::buffer::list* out, int* prval);
+/* design §2.2:  an OLH head's remove in a bucket FSIO serves, in place of
+ * clear_olh()'s and olh_cancel_modification()'s guarded remove */
+struct cls_rgw_fsio_olh_clear_op;
+void cls_rgw_fsio_olh_clear(librados::ObjectWriteOperation& o,
+			    const cls_rgw_fsio_olh_clear_op& call);
 void cls_rgw_obj_store_pg_ver(librados::ObjectWriteOperation& o, const std::string& attr);
 void cls_rgw_obj_check_attrs_prefix(librados::ObjectOperation& o, const std::string& prefix, bool fail_if_exist);
 void cls_rgw_obj_check_mtime(librados::ObjectOperation& o, const ceph::real_time& mtime, bool high_precision_time, RGWCheckMTimeType type);

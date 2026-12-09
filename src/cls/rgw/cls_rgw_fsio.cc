@@ -1164,12 +1164,18 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     to = e->id;
   } else if (e->state == state::RETIRED && !e->shares_tail &&
 	     (versioned || e->unlinked ||
-	      (!current_shadow(hdr) && h.tracking_only()))) {
+	      (!current_shadow(hdr) &&
+	       (h.tracking_only() ||
+		(h.olh && !h.olh_names_null() &&
+		 !FSIO_SKIP_CHECK(NULL_REMOVAL_BUILDS_FROM_CLONE)))))) {
     /* a deferred generation's shadow, cloned from the leaf clone by the
      * gateway (F5);  not the current generation's.  Unversioned, only
      * after a removal with no session, or an NFS unlink:  otherwise a
      * writer that has not written is a reader, and moves to the current
-     * generation (D1, D4, below) */
+     * generation (D1, D4, below).  The null version's removal from an OLH
+     * head (§2.5a) is the unversioned removal:  the head no longer holds
+     * the content once the OLH names another version or a delete marker
+     * (DECISIONS 2026-12-08) */
     if (!e->clone) {
       return -EINVAL;
     }
@@ -3340,6 +3346,17 @@ int remove_version(cls_rgw_fsio_instance_head& ih, const cls_rgw_fsio_id& r,
   ih.manifest.clear();
   out.keep_tail = true;
   return 0;
+}
+
+
+bool holds_state(const cls_rgw_fsio_head& h)
+{
+  return h.hdr || h.holds_opens() || !h.opens.empty() || h.lockf;
+}
+
+bool olh_clear_strips(const cls_rgw_fsio_head& h)
+{
+  return holds_state(h) && !FSIO_SKIP_CHECK(OLH_CLEAR_STRIPS);
 }
 
 } // namespace cls_rgw_fsio

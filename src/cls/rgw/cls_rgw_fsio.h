@@ -129,6 +129,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_IDENTITY_SEQ_GUARD,                // construct:  a stale read of the version's identity refused
   V_IDENTITY_TRACKED,                  // setattrs_olh:  identity changes applied to live sessions
   V_IDENTITY_TRACKED_IN_ORDER,         // setattrs_olh:  an older change than the last applied skipped
+  NULL_REMOVAL_BUILDS_FROM_CLONE,      // construct:  the removed null version's writer builds from its clone
+  OLH_CLEAR_STRIPS,                    // olh_clear_strips:  FSIO state keeps the head, stripped to tracking-only
   LOCKF_KEEPS_HEAD,                    // settle:  a lock record keeps a tracking-only head
   LOCKF_FENCE,                         // lockf_apply:  the claim's (incarnation, epoch)
   LOCKF_RECHECK,                       // lockf_apply:  the whole-file re-check
@@ -772,6 +774,14 @@ struct lockf_out {
 };
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx);
+
+/* design §2.2, the strip (DECISIONS 2026-12-08):  FSIO state that keeps a
+ * head through settle()'s tracking-only removal:  a header, a handle's
+ * opens or kept sequence numbers, a lock record */
+bool holds_state(const cls_rgw_fsio_head& h);
+/* fsio_olh_clear's choice:  true, strip the head to tracking-only;
+ * false, remove it */
+bool olh_clear_strips(const cls_rgw_fsio_head& h);
 
 /* after an incarnation's grace:  the last_seq its expired handles kept
  * goes (§4.3, Z22) */
