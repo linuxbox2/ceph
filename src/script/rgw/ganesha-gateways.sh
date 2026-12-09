@@ -85,7 +85,7 @@ VSTART="$(dirname "$0")/ganesha-vstart.sh"
 MNT="$BUILD_DIR/out/ganesha-mnt"
 A="$MNT/a"
 B="$MNT/b"
-GANESHA_ARGS=(--log quiet --debug-rgw 10)
+GANESHA_ARGS=(--attach --log quiet --debug-rgw 10)
 
 copy_logs() {
 	[[ -n "$LOGDIR" ]] || return 0
@@ -104,7 +104,7 @@ stop_gateway() {
 	local gdir="$1" pid
 	shift
 	pid="$(cat "$gdir/ganesha.pid" 2>/dev/null || true)"
-	"$VSTART" --stop "$@" > /dev/null 2>&1
+	"$VSTART" --attach --stop "$@" > /dev/null 2>&1
 	if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
 		echo "FAIL  ganesha pid $pid did not stop;  its stacks:  ${LOGDIR:-out}/ganesha-hang-$pid.txt"
 		hung=1
@@ -229,7 +229,7 @@ run_gtest() {
 		return
 	fi
 	mkdir -p "$out"
-	"$VSTART" --log rgw --debug-rgw 10 --gtest "$gtest" > "$out/$name.out" 2>&1
+	"$VSTART" --attach --log rgw --debug-rgw 10 --gtest "$gtest" > "$out/$name.out" 2>&1
 	rc=$?
 	cp -f "$BUILD_DIR/out/ganesha.log" "$out/$name-ganesha.log" 2>/dev/null
 	if [[ $rc -eq 0 ]]; then
@@ -239,7 +239,7 @@ run_gtest() {
 		echo "FAIL  $what (status $rc):  see $out/$name.out"
 		grep -a "FAILED\\|Failure" "$out/$name.out" | head -20
 		if [[ $rc -gt 128 ]]; then
-			"$VSTART" --log rgw --debug-rgw 10 --gtest "$gtest" --gdb \
+			"$VSTART" --attach --log rgw --debug-rgw 10 --gtest "$gtest" --gdb \
 				> "$out/$name-gdb.txt" 2>&1
 			echo "      its stacks:  $out/$name-gdb.txt"
 		fi
@@ -265,7 +265,7 @@ fi
 if [[ "$MODE" == xattr-access ]]; then
 	LOG="$BUILD_DIR/out/ganesha.log"
 	: > "$LOG"
-	"$VSTART" --log rgw --debug-rgw 10 --fsio-delivery reliable --daemon \
+	"$VSTART" --attach --log rgw --debug-rgw 10 --fsio-delivery reliable --daemon \
 		> /dev/null || { echo "error: the gateway did not start" >&2; exit 1; }
 	mkdir -p "$A"
 	mount -t nfs -o vers=4.2,noac localhost:/ "$A" ||

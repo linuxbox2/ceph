@@ -2,14 +2,38 @@
 #
 # Run nfs-ganesha's FSAL_RGW against a vstart cluster's build tree.
 #
+# By default the whole stack, as rgw-vstart.sh starts its own:  stops
+# anything earlier, starts a RADOS vstart cluster, enables the zonegroup's
+# fsio and gc-manifest features, restarts radosgw on 8000 so it serves
+# them (vstart creates RGW's users only when it starts one), writes
+# s3tests.conf, and starts --ganesha N gateways, each as --attach would;
+# --stop takes it all down.  --attach runs one gateway against a cluster
+# already up, as ganesha-gateways.sh and fsio_validate.rs do.
+#
 # librgw is loaded from the build directory (lib/), so no ceph install is
 # needed.  Ganesha itself is installed under a prefix (default
 # /cache/nfs-rgw);  --rebuild builds and installs it against this tree first.
 #
 # Usage (from the build directory, as root):
 #   sudo ../src/script/rgw/ganesha-vstart.sh [OPTIONS]
+#   sudo ../src/script/rgw/ganesha-vstart.sh --stop
+#   sudo ../src/script/rgw/ganesha-vstart.sh --attach [OPTIONS]
 #
-# Options:
+# Stack options (without --attach):
+#   --ganesha N         Gateways to start, instances 0 to N-1 (default: 1;
+#                       0 for the cluster and radosgw alone)
+#   --mount             Mount each gateway, NFSv4.2, on ganesha-mnt/gN in
+#                       the build directory (default: no mounts).  Not
+#                       under out/, which vstart.sh -n empties:  a mount
+#                       left there would hang it
+#   --ramdisk           The cluster's data on /dev/shm, as fsio_validate.rs
+#                       --ramdisk puts it
+#   --vstart-debug      vstart.sh -d:  the daemons' debug logging
+#   --stop              Unmount, stop the gateways, radosgw and the
+#                       cluster, and remove the ramdisk
+#
+# Gateway options (each gateway the stack starts, or the one --attach
+# starts):
 #   --prefix DIR        Ganesha install prefix (default: /cache/nfs-rgw)
 #   --rebuild DIR       Configure, build (as $SUDO_USER) and install the
 #                       nfs-ganesha checkout DIR against this tree first;
@@ -51,7 +75,10 @@
 #                       FSIO-capable buckets through FSIO)
 #   --daemon            Run in the background and wait for port 2049
 #                       (default: foreground, stop with Ctrl-C)
-#   --stop              Stop a daemon started with --daemon
+#   --attach            One gateway against the running cluster;  with
+#                       --stop, stop that gateway alone
+#   --stop              Stop a daemon started with --daemon (--attach), or
+#                       the whole stack
 #   --dry-run           Print the configuration and commands, run nothing
 #
 # Files, all under out/ in the build directory:
@@ -79,21 +106,33 @@ INSTANCE=0
 DAEMON=false
 STOP=false
 DRY_RUN=false
+ATTACH=false
+GANESHAS=1
+MOUNT=false
+RAMDISK=false
+VSTART_DEBUG=false
+# the gateway options, which the stack passes to each gateway it starts
+GW_ARGS=()
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
-		--prefix)     PREFIX="$2"; shift 2 ;;
+		--prefix)     PREFIX="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
 		--rebuild)    REBUILD="$2"; shift 2 ;;
-		--installed)  INSTALLED=true; shift ;;
-		--conf)       CONF_IN="$2"; shift 2 ;;
-		--user)       RGW_USER="$2"; shift 2 ;;
-		--name)       CEPH_NAME="$2"; shift 2 ;;
-		--debug-rgw)  DEBUG_RGW="$2"; shift 2 ;;
-		--log)        LOG_PRESET="$2"; shift 2 ;;
-		--protocols)  PROTOCOLS="$2"; shift 2 ;;
-		--fsio-delivery) FSIO_DELIVERY="$2"; shift 2 ;;
-		--extra-export) EXTRA_EXPORT="$2"; shift 2 ;;
-		--delegations) DELEGATIONS="$2"; shift 2 ;;
+		--installed)  INSTALLED=true; GW_ARGS+=("$1"); shift ;;
+		--conf)       CONF_IN="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--user)       RGW_USER="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--name)       CEPH_NAME="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--debug-rgw)  DEBUG_RGW="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--log)        LOG_PRESET="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--protocols)  PROTOCOLS="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--fsio-delivery) FSIO_DELIVERY="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--extra-export) EXTRA_EXPORT="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--delegations) DELEGATIONS="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--attach)     ATTACH=true; shift ;;
+		--ganesha)    GANESHAS="$2"; shift 2 ;;
+		--mount)      MOUNT=true; shift ;;
+		--ramdisk)    RAMDISK=true; shift ;;
+		--vstart-debug) VSTART_DEBUG=true; shift ;;
 		--gtest)      GTEST="$2"; shift 2 ;;
 		--gdb)        GDB=true; shift ;;
 		--instance)   INSTANCE="$2"; shift 2 ;;
@@ -128,6 +167,195 @@ if ! $DRY_RUN && [[ $(id -u) -ne 0 ]]; then
 fi
 
 OWNER="${SUDO_USER:-root}"
+
+# --- the stack ---
+
+if ! $ATTACH; then
+	if [[ -n "${GTEST:-}" ]]; then
+		echo "error: --gtest runs on a running cluster:  add --attach" >&2
+		exit 1
+	fi
+	if [[ ! "$GANESHAS" =~ ^[0-9]+$ ]]; then
+		echo "error: --ganesha takes a number" >&2
+		exit 1
+	fi
+	RAMDISK_DEV=/dev/shm/fsio-validate-dev
+	MNT="$BUILD_DIR/ganesha-mnt"
+	RGW_PID="$BUILD_DIR/out/radosgw.8000.pid"
+	CEPH=("$BUILD_DIR/bin/ceph" -c "$BUILD_DIR/ceph.conf")
+	ADMIN=("$BUILD_DIR/bin/radosgw-admin" -c "$BUILD_DIR/ceph.conf")
+
+	srun() {
+		echo "+ $*" >&2
+		$DRY_RUN || "$@"
+	}
+	# radosgw-admin with a limit:  a cluster that went away is an
+	# error, never a wait
+	admin() {
+		$DRY_RUN && { echo "+ radosgw-admin $*" >&2; return 0; }
+		timeout 60 "${ADMIN[@]}" "$@" || {
+			echo "error: radosgw-admin $*:  failed or timed out" >&2
+			exit 1
+		}
+	}
+	# the files back to the invoking user, as fsio_validate.rs's
+	# rados-chown step does
+	give_back() {
+		$DRY_RUN && return 0
+		chown -R "$OWNER" "$BUILD_DIR"/{asok,dev,out,ceph.conf,keyring} \
+			"$BUILD_DIR/s3tests.conf" 2>/dev/null || true
+	}
+	stop_radosgw() {
+		local pid
+		pid="$(cat "$RGW_PID" 2>/dev/null || true)"
+		# a pid file can outlive its process, and the pid be reused
+		[[ -n "$pid" && "$(cat "/proc/$pid/comm" 2>/dev/null)" == radosgw ]] ||
+			return 0
+		srun kill "$pid"
+		$DRY_RUN || for _ in $(seq 30); do
+			kill -0 "$pid" 2>/dev/null || break
+			sleep 1
+		done
+	}
+	stop_stack() {
+		local m dir n
+		for m in "$MNT"/g*; do
+			[[ -d "$m" ]] || continue
+			mountpoint -q "$m" || continue
+			srun umount "$m" || srun umount -f -l "$m" || true
+		done
+		for dir in "$BUILD_DIR"/out/ganesha "$BUILD_DIR"/out/ganesha-[0-9]*; do
+			[[ -f "$dir/ganesha.pid" ]] || continue
+			n="${dir##*/ganesha}"
+			n="${n#-}"
+			"$0" --attach --stop --instance "${n:-0}" \
+				$($DRY_RUN && echo --dry-run) || true
+		done
+		stop_radosgw
+		srun "$SRC_DIR/src/stop.sh" > /dev/null 2>&1 || true
+	}
+
+	echo "==> stopping any earlier gateways, radosgw and cluster"
+	stop_stack
+	if $STOP; then
+		srun rm -rf "$RAMDISK_DEV"
+		give_back
+		echo "==> stopped"
+		exit 0
+	fi
+
+	VENV=(MON=1 OSD=1 RGW=1 MGR=1 MDS=0)
+	VFLAGS=(-n)
+	if $RAMDISK; then
+		srun mkdir -p "$RAMDISK_DEV"
+		VENV+=(CEPH_DEV_DIR="$RAMDISK_DEV")
+		VFLAGS+=(-o 'bluestore_block_size = 32G')
+	else
+		VFLAGS+=(-o 'bluestore_block_size = 2T')
+	fi
+	if $VSTART_DEBUG; then
+		VFLAGS+=(-d)
+	fi
+	VLOG="$BUILD_DIR/out/vstart.log"
+	echo "==> vstart.sh (${VENV[*]}), its output in $VLOG"
+	mkdir -p "$BUILD_DIR/out"
+	if ! srun env "${VENV[@]}" "$SRC_DIR/src/vstart.sh" "${VFLAGS[@]}" \
+		> "$VLOG" 2>&1; then
+		echo "error: vstart.sh failed;  its output:  $VLOG" >&2
+		give_back
+		exit 1
+	fi
+	if ! $DRY_RUN && ! timeout 60 "${CEPH[@]}" health > /dev/null 2>&1; then
+		echo "error: the cluster does not answer;  vstart.sh's output:  $VLOG" >&2
+		give_back
+		exit 1
+	fi
+
+	echo "==> the zonegroup's fsio and gc-manifest features"
+	admin zonegroup modify --rgw-zonegroup=default --enable-feature=fsio > /dev/null
+	admin zonegroup modify --rgw-zonegroup=default --enable-feature=gc-manifest > /dev/null
+	if ! $DRY_RUN && timeout 60 "${ADMIN[@]}" realm get > /dev/null 2>&1; then
+		admin period update --commit > /dev/null
+	fi
+
+	echo "==> radosgw on 8000, restarted to serve them"
+	stop_radosgw
+	srun "$BUILD_DIR/bin/radosgw" -c "$BUILD_DIR/ceph.conf" \
+		--log-file="$BUILD_DIR/out/radosgw.8000.log" \
+		--debug-rgw="$DEBUG_RGW" --debug-ms=0 \
+		--rgw_multipart_min_part_size=32 --rgw_driver_debug_apis=true \
+		--admin-socket="$BUILD_DIR/out/radosgw.8000.asok" \
+		--pid-file="$RGW_PID" -n client.rgw.8000 \
+		'--rgw_frontends=beast port=8000'
+	if ! $DRY_RUN; then
+		up=false
+		for _ in $(seq 60); do
+			if curl -s -o /dev/null http://localhost:8000; then
+				up=true
+				break
+			fi
+			sleep 1
+		done
+		if ! $up; then
+			echo "error: radosgw does not answer on 8000;  its log:  out/radosgw.8000.log" >&2
+			give_back
+			exit 1
+		fi
+	fi
+
+	SAMPLE="$SRC_DIR/qa/workunits/rgw/s3tests-rs/s3tests.conf.SAMPLE"
+	S3CONF="$BUILD_DIR/s3tests.conf"
+	if [[ -f "$SAMPLE" ]] && ! $DRY_RUN; then
+		cp "$SAMPLE" "$S3CONF"
+		sed -i "s/bucket prefix = yournamehere-/bucket prefix = $OWNER-/" "$S3CONF"
+	fi
+
+	for ((i = 0; i < GANESHAS; i++)); do
+		echo "==> gateway $i on $((2049 + i))"
+		GW=("$0" --attach --instance "$i" --daemon --no-fsio "${GW_ARGS[@]}")
+		$DRY_RUN && GW+=(--dry-run)
+		# the build, once, before the first gateway
+		[[ $i -eq 0 && -n "$REBUILD" ]] && GW+=(--rebuild "$REBUILD")
+		if ! "${GW[@]}"; then
+			echo "error: gateway $i did not start" >&2
+			give_back
+			exit 1
+		fi
+	done
+
+	if $MOUNT; then
+		for ((i = 0; i < GANESHAS; i++)); do
+			opts=vers=4.2
+			[[ $i -eq 0 ]] || opts+=",port=$((2049 + i))"
+			srun mkdir -p "$MNT/g$i"
+			echo "==> mounting gateway $i on $MNT/g$i"
+			if ! srun timeout 60 mount -t nfs -o "$opts" localhost:/ "$MNT/g$i"; then
+				echo "error: the mount of gateway $i failed" >&2
+				give_back
+				exit 1
+			fi
+		done
+	fi
+	give_back
+	$DRY_RUN && exit 0
+
+	info="$(admin user info --uid=testid)"
+	echo
+	echo "==> up:  the cluster$($RAMDISK && echo " on $RAMDISK_DEV"), radosgw on 8000, $GANESHAS gateway(s)"
+	echo "    s3:  http://localhost:8000  access $(jq -r '.keys[0].access_key' <<<"$info")  secret $(jq -r '.keys[0].secret_key' <<<"$info")"
+	[[ -f "$S3CONF" ]] && echo "    s3tests.conf:  $S3CONF"
+	for ((i = 0; i < GANESHAS; i++)); do
+		sfx=""
+		[[ $i -eq 0 ]] || sfx="-$i"
+		echo "    gateway $i:  port $((2049 + i)), logs out/ganesha$sfx.log and out/ganesha$sfx-librgw.log$($MOUNT && echo ", mounted on $MNT/g$i")"
+	done
+	if ! $MOUNT && [[ $GANESHAS -gt 0 ]]; then
+		echo "    mount:  sudo mount -t nfs -o vers=4.2 localhost:/ /mnt/rgw   (gateway N:  -o vers=4.2,port=2049+N)"
+	fi
+	echo "    stop:  sudo $0 --stop"
+	exit 0
+fi
+
 if [[ ! "$INSTANCE" =~ ^[0-9]+$ ]]; then
 	echo "error: --instance takes a number" >&2
 	exit 1
@@ -218,6 +446,13 @@ if ! $DRY_RUN; then
 	if ss -ltnH "sport = :$PORT" | grep -q .; then
 		echo "error: port $PORT is in use (kernel nfsd, or a ganesha already running?)" >&2
 		ss -ltnpH "sport = :$PORT" >&2 || true
+		exit 1
+	fi
+	# librgw and radosgw-admin wait for a monitor that is not there;  a
+	# cluster that does not answer is an error now, not a hang later
+	if ! timeout 20 "$BUILD_DIR/bin/ceph" -c "$BUILD_DIR/ceph.conf" health \
+		> /dev/null 2>&1; then
+		echo "error: no cluster answers ($BUILD_DIR/ceph.conf):  start the stack with $0, without --attach" >&2
 		exit 1
 	fi
 	if [[ "$PROTOCOLS" == *3* ]] && ! systemctl is-active --quiet rpcbind; then
@@ -446,7 +681,7 @@ $DRY_RUN && exit 0
 for _ in $(seq 1 60); do
 	if ss -ltnH "sport = :$PORT" | grep -q .; then
 		echo "==> listening on $PORT, pid $(cat "$PIDFILE")"
-		echo "    stop:  sudo $0 --stop$([[ $INSTANCE -ne 0 ]] && echo " --instance $INSTANCE")  (from $BUILD_DIR)"
+		echo "    stop:  sudo $0 --attach --stop$([[ $INSTANCE -ne 0 ]] && echo " --instance $INSTANCE")  (from $BUILD_DIR)"
 		exit 0
 	fi
 	sleep 1
