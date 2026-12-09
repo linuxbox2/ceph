@@ -432,3 +432,68 @@ TYPED_TEST(IntervalMapTest, append_buffer_in_loop) {
     }
   }
 }
+/* aggregation:  a coverage map whose segments carry the set of holders
+ * over them */
+#include <set>
+
+template <typename K>
+struct holders_policy {
+  using V = std::set<int>;
+  V split(K, K, const V& v) const { return v; }
+  bool can_merge(const V& a, const V& b) const { return a == b; }
+  V merge(V&& a, V&&) const { return std::move(a); }
+  void combine(V& into, const V& v) const { into.insert(v.begin(), v.end()); }
+  void remove(V& from, const V& v) const {
+    for (const int h : v) {
+      from.erase(h);
+    }
+  }
+  bool empty(const V& v) const { return v.empty(); }
+};
+
+template <typename K>
+using coverage = interval_map<K, std::set<int>, holders_policy<K>>;
+
+template <typename K>
+std::vector<std::tuple<K, K, std::set<int>>> segments(const coverage<K>& c)
+{
+  std::vector<std::tuple<K, K, std::set<int>>> v;
+  for (auto&& i : c) {
+    v.emplace_back(i.get_off(), i.get_len(), i.get_val());
+  }
+  return v;
+}
+
+TEST(IntervalMapAggregate, policy_without_aggregation_is_not_offered) {
+  static_assert(coverage<uint64_t>::aggregating);
+  using plain = interval_map<uint64_t, bufferlist,
+    bufferlist_test_type<uint64_t, std::true_type>::make_splitter::template
+      apply<std::true_type>>;
+  static_assert(!plain::aggregating);
+}
+
+TEST(IntervalMapAggregate, stacking_splitting_and_merging) {
+  using S = std::set<int>;
+  coverage<uint64_t> c;
+  c.aggregate_insert(0, 10, S{1});
+  c.aggregate_insert(5, 10, S{2});
+  using seg = std::tuple<uint64_t, uint64_t, S>;
+  EXPECT_EQ((std::vector<seg>{{0, 5, {1}}, {5, 5, {1, 2}}, {10, 5, {2}}}),
+	    segments(c));
+  /* the same holder again changes nothing */
+  c.aggregate_insert(2, 3, S{1});
+  EXPECT_EQ((std::vector<seg>{{0, 5, {1}}, {5, 5, {1, 2}}, {10, 5, {2}}}),
+	    segments(c));
+  /* removing 1 from the overlap merges what is left of 2 */
+  c.aggregate_erase(5, 5, S{1});
+  EXPECT_EQ((std::vector<seg>{{0, 5, {1}}, {5, 10, {2}}}), segments(c));
+  /* a hole in the middle, then filled across a gap */
+  c.aggregate_erase(7, 2, S{2});
+  EXPECT_EQ((std::vector<seg>{{0, 5, {1}}, {5, 2, {2}}, {9, 6, {2}}}),
+	    segments(c));
+  c.aggregate_insert(6, 4, S{2});
+  EXPECT_EQ((std::vector<seg>{{0, 5, {1}}, {5, 10, {2}}}), segments(c));
+  /* emptied segments go */
+  c.aggregate_erase(0, 15, S{1, 2});
+  EXPECT_TRUE(c.empty());
+}

@@ -1901,3 +1901,39 @@ TYPED_TEST(IntervalSetTest, print) {
     EXPECT_EQ("[0~5,10~5]", out.str() );
   }
 }
+
+/* a position type wider than 64 bits names its own total size type, and
+ * interval_set sums its lengths in it;  every other T keeps uint64_t */
+namespace {
+struct wide_pos {
+  unsigned __int128 v = 0;
+  using interval_size_type = wide_pos;
+  auto operator<=>(const wide_pos&) const = default;
+  bool operator==(const wide_pos&) const = default;
+  wide_pos& operator+=(const wide_pos& o) { v += o.v; return *this; }
+  wide_pos& operator-=(const wide_pos& o) { v -= o.v; return *this; }
+  friend wide_pos operator+(wide_pos a, const wide_pos& b) { return a += b; }
+  friend wide_pos operator-(wide_pos a, const wide_pos& b) { return a -= b; }
+  explicit operator bool() const { return v != 0; }
+  bool operator==(int z) const { return z == 0 && v == 0; }
+  bool operator>(int z) const { return z == 0 && v > 0; }
+};
+wide_pos w(unsigned __int128 n) { return wide_pos{n}; }
+}
+
+TEST(IntervalSetWide, size_follows_a_type_that_names_one) {
+  static_assert(std::is_same_v<interval_set<uint64_t>::total_size_type,
+			       uint64_t>);
+  static_assert(std::is_same_v<interval_set<wide_pos>::total_size_type,
+			       wide_pos>);
+  interval_set<wide_pos> s;
+  const auto past64 = w(static_cast<unsigned __int128>(1) << 65);
+  s.insert(w(1), past64 - w(1));
+  EXPECT_EQ(past64 - w(1), s.size());
+  /* an erase in the middle splits, and the sum follows */
+  s.erase(w(21), w(20));
+  EXPECT_EQ(2u, s.num_intervals());
+  EXPECT_EQ(past64 - w(21), s.size());
+  s.clear();
+  EXPECT_EQ(wide_pos{}, s.size());
+}

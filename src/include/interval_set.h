@@ -42,6 +42,18 @@
  * flat_map and btree_map).
  */
 
+/* the type interval_set sums its lengths in:  uint64_t, unless T names
+ * its own, as a position type wider than 64 bits must */
+template <typename T>
+struct interval_set_total {
+  using type = uint64_t;
+};
+template <typename T>
+  requires requires { typename T::interval_size_type; }
+struct interval_set_total<T> {
+  using type = typename T::interval_size_type;
+};
+
 template<typename T, template<typename, typename, typename ...> class C = std::map, bool strict = true>
 class interval_set {
  public:
@@ -53,6 +65,7 @@ class interval_set {
   using reference = value_type&;
   using const_reference = const value_type&;
   using size_type = typename Map::size_type;
+  using total_size_type = typename interval_set_total<T>::type;
 
   class const_iterator;
 
@@ -420,7 +433,7 @@ class interval_set {
     return _size == other._size && m == other.m;
   }
 
-  uint64_t size() const {
+  total_size_type size() const {
     return _size;
   }
 
@@ -432,14 +445,14 @@ class interval_set {
   }
   void decode(ceph::buffer::ptr::const_iterator& p) {
     denc(m, p);
-    _size = 0;
+    _size = total_size_type{};
     for (const auto& p : m) {
       _size += p.second;
     }
   }
   void decode(ceph::buffer::list::iterator& p) {
     denc(m, p);
-    _size = 0;
+    _size = total_size_type{};
     for (const auto& p : m) {
       _size += p.second;
     }
@@ -450,7 +463,7 @@ class interval_set {
   }
   void decode_nohead(int n, ceph::buffer::ptr::const_iterator& p) {
     denc_traits<Map>::decode_nohead(n, m, p);
-    _size = 0;
+    _size = total_size_type{};
     for (const auto& p : m) {
       _size += p.second;
     }
@@ -458,7 +471,7 @@ class interval_set {
 
   void clear() {
     m.clear();
-    _size = 0;
+    _size = total_size_type{};
   }
 
   bool contains(T i, T *pstart=0, T *plen=0) const {
@@ -641,7 +654,7 @@ class interval_set {
           p->second += n->second - std::min(a, b);
         }
       } else {
-        T old_len = 0;
+        T old_len{};
         T new_end = end;
         for (;p != m.end() && end >= p->first; p = m.erase(p)) {
           T pend = p->first + p->second;
@@ -964,7 +977,7 @@ class interval_set {
 
 private:
   // data
-  uint64_t _size = 0;
+  total_size_type _size{};
   Map m;   // map start -> len
 };
 

@@ -17,7 +17,9 @@
 #define INTERVAL_MAP_H
 
 #include "include/interval_set.h"
+#include <concepts>
 #include <initializer_list>
+#include <vector>
 
 /**
  * interval_map
@@ -30,6 +32,13 @@
  * for this use case.  The aggregation concept seems to assume
  * commutativity, which doesn't work if we want more recent insertions
  * to overwrite previous ones.
+ *
+ * Aggregation, where it is commutative -- adding holders to a range --
+ * is offered beside it:  with a policy that also supplies combine(),
+ * remove() and empty(), aggregate_insert() and aggregate_erase() add a
+ * value to, or take it from, every segment of a range, filling gaps and
+ * dropping emptied segments;  can_merge() then means "the same value"
+ * (a coverage map, each segment carrying the set of its holders).
  */
 template <typename K, typename V, typename S, template<typename, typename, typename ...> class C = std::map, bool nonconst_iterator = false>
 class interval_map {
@@ -67,6 +76,52 @@ class interval_map {
       ++fst;
 
     return fst;
+  }
+  /* the segment holding `pos` strictly inside it, split there */
+  void split_at(K pos) {
+    auto it = m.upper_bound(pos);
+    if (it == m.begin()) {
+      return;
+    }
+    --it;
+    const K start = it->first;
+    const K len = it->second.first;
+    if (!(start < pos && pos < start + len)) {
+      return;
+    }
+    V head = s.split(K{}, pos - start, it->second.second);
+    V tail = s.split(pos - start, start + len - pos, it->second.second);
+    m.erase(it);
+    m.insert(std::make_pair(start,
+			    std::make_pair(pos - start, std::move(head))));
+    m.insert(std::make_pair(pos,
+			    std::make_pair(start + len - pos, std::move(tail))));
+  }
+  /* adjacent segments over [off, end] and on either side, merged where
+   * the policy allows */
+  void merge_over(K off, K end) {
+    auto it = m.lower_bound(off);
+    if (it != m.begin()) {
+      --it;
+    }
+    while (it != m.end() && !(end < it->first)) {
+      auto next = it;
+      ++next;
+      if (next != m.end() && it->first + it->second.first == next->first &&
+	  s.can_merge(it->second.second, next->second.second)) {
+	const K o = it->first;
+	const K l = next->first + next->second.first - o;
+	V n = s.merge(std::move(it->second.second),
+		      std::move(next->second.second));
+	++next;
+	m.erase(it, next);
+	auto p = m.insert(std::make_pair(o, std::make_pair(l, std::move(n))));
+	ceph_assert(p.second);
+	it = p.first;
+	continue;
+      }
+      it = next;
+    }
   }
   void try_merge(Mapiter niter) {
     if (niter != m.begin()) {
@@ -203,6 +258,56 @@ public:
   bool empty() const {
     return m.empty();
   }
+
+  /* the policy offers the commutative operations aggregation needs */
+  static constexpr bool aggregating =
+    requires (S s, V& a, const V& b) {
+      s.combine(a, b);
+      s.remove(a, b);
+      { s.empty(b) } -> std::convertible_to<bool>;
+    };
+  /* `v` added to every segment of [off, off+len), the gaps filled with
+   * it;  segments with the same value merged */
+  void aggregate_insert(K off, K len, const V& v) requires (aggregating) {
+    ceph_assert(len > 0);
+    const K end = off + len;
+    split_at(off);
+    split_at(end);
+    std::vector<std::pair<K, std::pair<K, V>>> gaps;
+    K cur = off;
+    for (auto it = m.lower_bound(off); it != m.end() && it->first < end;
+	 ++it) {
+      if (cur < it->first) {
+	gaps.emplace_back(cur, std::make_pair(it->first - cur, v));
+      }
+      s.combine(it->second.second, v);
+      cur = it->first + it->second.first;
+    }
+    if (cur < end) {
+      gaps.emplace_back(cur, std::make_pair(end - cur, v));
+    }
+    m.insert(std::make_move_iterator(gaps.begin()),
+	     std::make_move_iterator(gaps.end()));
+    merge_over(off, end);
+  }
+  /* `v` removed from every segment of [off, off+len), segments left
+   * empty dropped;  segments with the same value merged */
+  void aggregate_erase(K off, K len, const V& v) requires (aggregating) {
+    ceph_assert(len > 0);
+    const K end = off + len;
+    split_at(off);
+    split_at(end);
+    for (auto it = m.lower_bound(off); it != m.end() && it->first < end;) {
+      s.remove(it->second.second, v);
+      if (s.empty(it->second.second)) {
+	it = m.erase(it);
+      } else {
+	++it;
+      }
+    }
+    merge_over(off, end);
+  }
+
   interval_set<K, C> get_interval_set() const {
     interval_set<K, C> ret;
     for (auto &&i: *this) {
