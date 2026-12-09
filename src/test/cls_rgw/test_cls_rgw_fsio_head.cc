@@ -1868,13 +1868,14 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   cls_rgw_fsio_lockf_op op;
   op.incarnation = GW1.incarnation;
   op.marker = MARKER;
-  cls_rgw_fsio_lockf_client c;
-  c.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+  rgw::fsio::lock_client c;
+  c.owner_type =
+    static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
   c.incarnation = GW1.incarnation;
   c.client_id = 1;
   c.client_owner = "host1";
   op.delta.add_clients[1] = c;
-  op.delta.add_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::READ});
+  op.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
   cls_rgw_fsio_lockf_ret ret;
   EXPECT_EQ(-EPERM, call(head, cls::rgw::method::fsio_lockf, op, &ret,
 			 &ioctx2)) << "origin-checked";

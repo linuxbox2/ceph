@@ -5246,13 +5246,14 @@ TEST(cls_rgw_fsio, versioned_identity_tracked_in_instance_order)
 
 namespace {
 
-using deleg = cls_rgw_fsio_lockf_deleg;
-using deny = cls_rgw_fsio_lockf_deny;
+using deleg = rgw::fsio::lock_deleg;
+using deny = rgw::fsio::lock_deny;
 
-cls_rgw_fsio_lockf_client nfs4_client(uint64_t inc, uint64_t id)
+rgw::fsio::lock_client nfs4_client(uint64_t inc, uint64_t id)
 {
-  cls_rgw_fsio_lockf_client c;
-  c.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+  rgw::fsio::lock_client c;
+  c.owner_type =
+    static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
   c.incarnation = inc;
   c.client_id = id;
   c.client_owner = fmt::format("host{}", id);
@@ -5410,7 +5411,7 @@ void supersede_waits_on_delegation()
   EXPECT_EQ(tag, h.id_tag) << "the refused supersede changed nothing";
   EXPECT_EQ(0, supersede_over(h, true)) << "passes over a read delegation";
   ASSERT_TRUE(h.lockf) << "the lock record outlives the supersede";
-  EXPECT_EQ(1u, h.lockf->delegs.size());
+  EXPECT_EQ(1u, h.lockf->table.delegs.size());
   auto g = head("C0");
   ASSERT_EQ(0, lockf(g, I1, 0, grant(1, I1, deleg::WRITE)));
   EXPECT_EQ(0, supersede_over(g, false)) << "passes a write delegation";
@@ -5424,7 +5425,7 @@ void supersede_waits_on_delegation()
  * presumes it dead */
 void join_refuses_share_deny()
 {
-  using deny = cls_rgw_fsio_lockf_deny;
+  using deny = rgw::fsio::lock_deny;
   auto with = [](uint8_t d) {
     auto h = head("C0");
     cls_rgw_fsio_lockf_delta dl;

@@ -367,13 +367,13 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
     cls_rgw_fsio_lockf_op in;
     in.incarnation = other;
     in.marker = hd.marker;
-    cls_rgw_fsio_lockf_client c;
+    rgw::fsio::lock_client c;
     c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = 51;
     c.client_owner = "host51";
     in.delta.add_clients[1] = c;
-    in.delta.add_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::WRITE});
+    in.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, &lret));
     ASSERT_EQ(0, sender_exec(hd, std::move(op)));
@@ -395,7 +395,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
     in.incarnation = other;
     in.epoch = lret.claim.epoch;
     in.marker = hd.marker;
-    in.delta.remove_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::WRITE});
+    in.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
     in.delta.remove_clients.push_back(1);
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
@@ -419,7 +419,7 @@ int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
   in.incarnation = other;
   in.marker = hd.marker;
   if (grant) {
-    cls_rgw_fsio_lockf_client c;
+    rgw::fsio::lock_client c;
     c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = client;
@@ -507,7 +507,7 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
   std::chrono::steady_clock::duration took;
 
   /* returned on the recall:  the PUT completes before the lease */
-  ASSERT_EQ(0, foreign_deleg(hd, 61, cls_rgw_fsio_lockf_deleg::READ, true,
+  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, true,
 			     &epoch));
   auto put = std::async(std::launch::async, timed_put, &took);
   ASSERT_TRUE(sink.wait(1)) << "no RECALL reached the holder's inbox";
@@ -517,24 +517,24 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
     EXPECT_EQ(name, sink.got.at(0).key);
     EXPECT_EQ(61u, sink.got.at(0).client_id);
   }
-  ASSERT_EQ(0, foreign_deleg(hd, 61, cls_rgw_fsio_lockf_deleg::READ, false,
+  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, false,
 			     &epoch));
   EXPECT_EQ(0, put.get());
   EXPECT_LT(took, lease) << "waited out the lease after the return";
 
   /* a read delegation not returned:  passed over at the lease, and kept */
-  ASSERT_EQ(0, foreign_deleg(hd, 62, cls_rgw_fsio_lockf_deleg::READ, true,
+  ASSERT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, true,
 			     &epoch));
   EXPECT_EQ(0, timed_put(&took));
   EXPECT_GE(took, lease) << "passed over before the lease";
   ASSERT_TRUE(sink.wait(2));
-  EXPECT_EQ(0, foreign_deleg(hd, 62, cls_rgw_fsio_lockf_deleg::READ, false,
+  EXPECT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, false,
 			     &epoch))
     << "the passed-over delegation was not kept";
 
   /* a write delegation, a forward proposal (2026-12-09):  the PUT passes
    * it at once, recalling nothing */
-  ASSERT_EQ(0, foreign_deleg(hd, 63, cls_rgw_fsio_lockf_deleg::WRITE, true,
+  ASSERT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, true,
 			     &epoch));
   EXPECT_EQ(0, timed_put(&took));
   EXPECT_LT(took, lease) << "waited on a write delegation";
@@ -542,7 +542,7 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
     std::lock_guard l{sink.mtx};
     EXPECT_EQ(2u, sink.got.size()) << "recalled a write delegation";
   }
-  EXPECT_EQ(0, foreign_deleg(hd, 63, cls_rgw_fsio_lockf_deleg::WRITE, false,
+  EXPECT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, false,
 			     &epoch));
   EXPECT_EQ(0, s3_put(name, "after the return"));
   inbox->stop();
@@ -598,7 +598,7 @@ TEST(FsioLock, AnotherGatewaysShareDenyRefusesAnOpen) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
   }
-  using deny = cls_rgw_fsio_lockf_deny;
+  using deny = rgw::fsio::lock_deny;
   struct Case {
     uint8_t d;
     uint32_t posix, flags;

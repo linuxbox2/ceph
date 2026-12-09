@@ -1437,7 +1437,7 @@ class Object {
        * content it joined */
       virtual void set_write_delegated(bool d) {}
       /* FSIO_LOCKING_DESIGN.md §7.5:  this open's share deny on the file
-       * (cls_rgw_fsio_lockf_deny's bits), replacing what it denied;  0
+       * (rgw::fsio::lock_deny's bits), replacing what it denied;  0
        * removes it.  -ETXTBSY:  another gateway's open conflicts */
       virtual int share(const DoutPrefixProvider* dpp, uint64_t open_id,
 			uint8_t deny) {

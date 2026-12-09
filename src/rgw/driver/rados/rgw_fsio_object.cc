@@ -3523,12 +3523,13 @@ void RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return;
   }
-  for (const auto& d : l.delegs) {
-    const auto c = l.clients.find(d.row);
-    if (c == l.clients.end() || c->second.incarnation == h.incarnation) {
+  const auto& t = l.table;
+  for (const auto& d : t.delegs) {
+    const auto c = t.clients.find(d.row);
+    if (c == t.clients.end() || c->second.incarnation == h.incarnation) {
       continue;
     }
-    if (d.type == cls_rgw_fsio_lockf_deleg::WRITE || writer) {
+    if (d.type == rgw::fsio::lock_deleg::WRITE || writer) {
       store->getRados()->fsio_recall(dpp, info.bucket, key.name,
 				     c->second.incarnation,
 				     c->second.client_id);
@@ -3539,7 +3540,7 @@ void RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
 			   const LockClient& client, uint32_t type)
 {
-  using deleg_t = cls_rgw_fsio_lockf_deleg;
+  using deleg_t = rgw::fsio::lock_deleg;
   auto coordinator = store->getRados()->fsio_lock_coordinator;
   ldpp_dout_fmt(dpp, 10, "FSIO:  delegation {} for client {} on {}", type,
 		client.client_id, head_oid);
@@ -3554,7 +3555,7 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
       -> std::optional<cls_rgw_fsio_lockf_delta> {
-      cls_rgw_fsio_lockf_client c;
+      rgw::fsio::lock_client c;
       c.owner_type = client.owner_type;
       c.incarnation = h.incarnation;
       c.client_id = client.client_id;
@@ -3562,12 +3563,12 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
       std::optional<uint64_t> row;
       std::optional<deleg_t> held;
       if (rec) {
-	for (const auto& [r, rc] : rec->clients) {
+	for (const auto& [r, rc] : rec->table.clients) {
 	  if (rc == c) {
 	    row = r;
 	  }
 	}
-	for (const auto& d : rec->delegs) {
+	for (const auto& d : rec->table.delegs) {
 	  if (row && d.row == *row) {
 	    held = d;
 	  }
@@ -3586,7 +3587,7 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
 	return std::nullopt;		// held already
       }
       if (!row) {
-	row = rec ? rec->next_row : 1;
+	row = rec ? rec->table.next_row : 1;
 	delta.add_clients[*row] = c;
       }
       if (held) {
@@ -3615,7 +3616,7 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
       -> std::optional<cls_rgw_fsio_lockf_delta> {
       cls_rgw_fsio_lockf_delta delta;
       if (rec) {
-	for (const auto& n : rec->denies) {
+	for (const auto& n : rec->table.denies) {
 	  if (n.incarnation == inc && n.open_id == open_id) {
 	    if (n.deny == deny) {
 	      return std::nullopt;	// held already
@@ -3625,7 +3626,7 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
 	}
       }
       if (deny) {
-	delta.add_denies.push_back(cls_rgw_fsio_lockf_deny{inc, open_id, deny});
+	delta.add_denies.push_back(rgw::fsio::lock_deny{inc, open_id, deny});
       }
       if (delta.add_denies.empty() && delta.remove_denies.empty()) {
 	return std::nullopt;

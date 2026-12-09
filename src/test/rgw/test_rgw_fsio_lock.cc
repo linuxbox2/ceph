@@ -70,13 +70,14 @@ protected:
   }
   static cls_rgw_fsio_lockf_delta grant(uint64_t row, uint64_t inc) {
     cls_rgw_fsio_lockf_delta d;
-    cls_rgw_fsio_lockf_client c;
-    c.owner_type = static_cast<uint32_t>(cls_rgw_fsio_owner_type::NFS4_CLIENT);
+    rgw::fsio::lock_client c;
+    c.owner_type =
+      static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
     c.incarnation = inc;
     c.client_id = row;
     c.client_owner = fmt::format("host{}", row);
     d.add_clients[row] = c;
-    d.add_delegs.push_back({row, cls_rgw_fsio_lockf_deleg::READ});
+    d.add_delegs.push_back({row, rgw::fsio::lock_deleg::READ});
     return d;
   }
 };
@@ -190,14 +191,15 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
 		     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
 		       -> std::optional<cls_rgw_fsio_lockf_delta> {
 		       cls_rgw_fsio_lockf_delta d;
-		       cls_rgw_fsio_lockf_client c;
+		       rgw::fsio::lock_client c;
 		       c.owner_type = static_cast<uint32_t>(
-			 cls_rgw_fsio_owner_type::NFS4_CLIENT);
+			 rgw::fsio::lock_owner_type::NFS4_CLIENT);
 		       c.incarnation = A;
 		       c.client_id = client;
-		       const uint64_t row = rec ? rec->next_row : 1;
+		       const uint64_t row = rec ? rec->table.next_row : 1;
 		       d.add_clients[row] = c;
-		       d.add_delegs.push_back({row, cls_rgw_fsio_lockf_deleg::READ});
+		       d.add_delegs.push_back(
+			 {row, rgw::fsio::lock_deleg::READ});
 		       /* both threads read before either applies, but for the
 			* mutex */
 		       std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -214,8 +216,8 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
   ASSERT_TRUE(rec);
-  EXPECT_EQ(2u, rec->clients.size()) << "two clients, on distinct rows";
-  EXPECT_EQ(2u, rec->delegs.size());
+  EXPECT_EQ(2u, rec->table.clients.size()) << "two clients, on distinct rows";
+  EXPECT_EQ(2u, rec->table.delegs.size());
 }
 
 /* §4.3:  presence's verdict:  an incarnation watching a liveness object */

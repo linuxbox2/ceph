@@ -14103,10 +14103,10 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
     } catch (const ceph::buffer::error&) {
       return;
     }
-    std::vector<cls_rgw_fsio_lockf_client> reads;
-    for (const auto& d : l.delegs) {
-      const auto c = l.clients.find(d.row);
-      if (d.type == cls_rgw_fsio_lockf_deleg::READ && c != l.clients.end()) {
+    std::vector<rgw::fsio::lock_client> reads;
+    for (const auto& d : l.table.delegs) {
+      const auto c = l.table.clients.find(d.row);
+      if (d.type == rgw::fsio::lock_deleg::READ && c != l.table.clients.end()) {
 	reads.push_back(c->second);
       }
     }
@@ -14163,12 +14163,12 @@ int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return -EIO;
   }
-  for (const auto& d : l.delegs) {
-    if (d.type != cls_rgw_fsio_lockf_deleg::READ) {
+  for (const auto& d : l.table.delegs) {
+    if (d.type != rgw::fsio::lock_deleg::READ) {
       continue;			// §6.3:  a write delegation the PUT passes
     }
-    const auto c = l.clients.find(d.row);
-    if (c != l.clients.end()) {
+    const auto c = l.table.clients.find(d.row);
+    if (c != l.table.clients.end()) {
       fsio_recall(dpp, bucket_info.bucket, obj.key.name,
 		  c->second.incarnation, c->second.client_id);
     }

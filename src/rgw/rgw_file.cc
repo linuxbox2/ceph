@@ -4164,7 +4164,7 @@ namespace rgw {
 
   int RGWFileHandle::share(file::Open* open, uint32_t rgw_deny)
   {
-    using deny_t = cls_rgw_fsio_lockf_deny;
+    using deny_t = rgw::fsio::lock_deny;
     static std::atomic<uint64_t> next_open_id{1};
     if (open->global) {
       return rgw_deny ? -EINVAL : 0;

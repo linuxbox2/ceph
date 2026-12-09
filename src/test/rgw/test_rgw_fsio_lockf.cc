@@ -1,0 +1,562 @@
+// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:nil -*-
+// vim: ts=8 sw=2 sts=2 expandtab
+
+/* FSIO_LOCKING_DESIGN.md §3, §5:  the portable lock engine -- lock
+ * positions, the coverage map over them that interval_map's aggregation
+ * builds, and the lock table */
+
+#include <random>
+#include <set>
+#include <tuple>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "common/interval_map.h"
+#include "include/buffer.h"
+#include "rgw/rgw_fsio_lockf.h"
+
+using namespace rgw::fsio;
+
+namespace {
+
+/* a segment's holders */
+struct holders {
+  using V = std::set<int>;
+  V split(lock_pos, lock_pos, const V& v) const { return v; }
+  bool can_merge(const V& a, const V& b) const { return a == b; }
+  V merge(V&& a, V&&) const { return std::move(a); }
+  void combine(V& into, const V& v) const { into.insert(v.begin(), v.end()); }
+  void remove(V& from, const V& v) const {
+    for (const int h : v) {
+      from.erase(h);
+    }
+  }
+  bool empty(const V& v) const { return v.empty(); }
+};
+using coverage = interval_map<lock_pos, std::set<int>, holders>;
+
+/* a lock [off, off+len) as lock positions:  a zero-length one is the
+ * boundary before `off` */
+std::pair<lock_pos, lock_pos> interval(uint64_t off, uint64_t len)
+{
+  return len == 0 ?
+    std::make_pair(lock_pos::boundary(off), lock_pos::span(1)) :
+    std::make_pair(lock_pos::byte(off),
+		   lock_pos::boundary(off + len) - lock_pos::byte(off));
+}
+
+} // anonymous namespace
+
+TEST(FsioLockPos, positions) {
+  EXPECT_EQ(lock_pos::byte(0), lock_pos::boundary(0) + lock_pos::span(1));
+  EXPECT_LT(lock_pos::boundary(5), lock_pos::byte(5));
+  EXPECT_LT(lock_pos::byte(5), lock_pos::boundary(6));
+  EXPECT_EQ(7u, lock_pos::byte(7).to_byte());
+  EXPECT_EQ(lock_pos::end_of_file(),
+	    lock_pos::boundary(std::numeric_limits<uint64_t>::max()) +
+	    lock_pos::span(2));
+  EXPECT_EQ(lock_pos::end_of_file(), std::numeric_limits<lock_pos>::max());
+  EXPECT_EQ("p11", fmt::format("{}", lock_pos::byte(5)));
+  EXPECT_EQ("eof", fmt::format("{}", lock_pos::end_of_file()));
+  ceph::buffer::list bl;
+  encode(lock_pos::end_of_file(), bl);
+  lock_pos d;
+  auto it = bl.cbegin();
+  decode(d, it);
+  EXPECT_EQ(lock_pos::end_of_file(), d);
+}
+
+/* a set of lock positions sums its lengths past 2^64 */
+TEST(FsioLockPos, interval_set_to_end_of_file) {
+  static_assert(std::is_same_v<interval_set<lock_pos>::total_size_type,
+			       lock_pos>);
+  interval_set<lock_pos> s;
+  const auto whole = lock_pos::end_of_file() - lock_pos::byte(0);
+  s.insert(lock_pos::byte(0), whole);
+  EXPECT_EQ(whole, s.size());
+  /* POSIX same-owner semantics:  an unlock in the middle splits */
+  const auto mid = interval(10, 10);
+  s.erase(mid.first, mid.second);
+  EXPECT_EQ(2u, s.num_intervals());
+  EXPECT_EQ(whole - mid.second, s.size());
+}
+
+TEST(FsioLockPos, coverage_to_end_of_file) {
+  using S = std::set<int>;
+  coverage c;
+  /* POSIX:  bytes 10 to end of file;  a zero-length lock at byte 3 */
+  c.aggregate_insert(lock_pos::byte(10),
+		     lock_pos::end_of_file() - lock_pos::byte(10), S{1});
+  c.aggregate_insert(lock_pos::boundary(3), lock_pos::span(1), S{2});
+  EXPECT_EQ(2u, c.ext_count());
+  EXPECT_EQ(lock_pos::end_of_file(), c.get_end_off());
+  /* byte 2^64 - 1 is covered */
+  const auto last = lock_pos::byte(std::numeric_limits<uint64_t>::max());
+  auto r = c.get_containing_range(last, lock_pos::span(1));
+  ASSERT_NE(r.first, r.second);
+  EXPECT_EQ(S{1}, r.first.get_val());
+  c.aggregate_erase(lock_pos::byte(10),
+		    lock_pos::end_of_file() - lock_pos::byte(10), S{1});
+  EXPECT_EQ(1u, c.ext_count());
+}
+
+/* [MS-FSA] 2.1.4.10:  two byte-range locks overlap when
+ * (ByteOffset <= LastByteOffset2) and (LastByteOffset1 >= LockOffset),
+ * Last = Offset + Length - 1;  {0, 0} conflicts with nothing.  As
+ * lock_pos intervals in the coverage map, over every pair at small
+ * offsets and lengths, with the one predicate rule:  two zero-length
+ * locks at one point never conflict */
+TEST(FsioLockPos, ms_fsa_overlap_exhaustive) {
+  using S = std::set<int>;
+  auto ms_fsa = [](int64_t o1, int64_t l1, int64_t o2, int64_t l2) {
+    if ((o1 == 0 && l1 == 0) || (o2 == 0 && l2 == 0)) {
+      return false;
+    }
+    const int64_t last1 = o1 + l1 - 1, last2 = o2 + l2 - 1;
+    return o1 <= last2 && last1 >= o2;
+  };
+  int pairs = 0;
+  for (uint64_t o1 = 0; o1 < 6; ++o1) {
+    for (uint64_t l1 = 0; l1 < 5; ++l1) {
+      for (uint64_t o2 = 0; o2 < 6; ++o2) {
+	for (uint64_t l2 = 0; l2 < 5; ++l2) {
+	  coverage c;
+	  const auto [a, al] = interval(o1, l1);
+	  c.aggregate_insert(a, al, S{1});
+	  const auto [b, bl] = interval(o2, l2);
+	  auto r = c.get_containing_range(b, bl);
+	  const bool zero_pair = l1 == 0 && l2 == 0 && o1 == o2;
+	  const bool ours = r.first != r.second && !zero_pair;
+	  EXPECT_EQ(ms_fsa(o1, l1, o2, l2), ours)
+	    << "{" << o1 << "," << l1 << "} against {" << o2 << "," << l2
+	    << "}";
+	  ++pairs;
+	}
+      }
+    }
+  }
+  EXPECT_EQ(900, pairs);
+}
+
+namespace {
+
+/* the holders of the coverage segment containing `p`, if any */
+lock_holders holders_at(const lock_table& t, lock_pos p)
+{
+  for (auto&& i : t.coverage()) {
+    if (i.get_off() <= p && p < i.get_off() + i.get_len()) {
+      return i.get_val();
+    }
+  }
+  return {};
+}
+
+lock_table with_clients()
+{
+  lock_table t;
+  lock_client c;
+  c.owner_type = static_cast<uint32_t>(lock_owner_type::NFS4_CLIENT);
+  c.incarnation = 1;
+  c.client_id = 7;
+  t.clients[1] = c;
+  c.owner_type = static_cast<uint32_t>(lock_owner_type::SMB);
+  c.client_id = 8;
+  t.clients[2] = c;
+  t.next_row = 3;
+  return t;
+}
+
+constexpr auto R = lock_type::READ;
+constexpr auto W = lock_type::WRITE;
+
+lock_range rng(uint64_t off, uint64_t len) { return {off, len, false}; }
+
+} // anonymous namespace
+
+/* POSIX same-owner semantics (§5):  adjacent ranges merge, a lock of the
+ * other type over part of a range upgrades or downgrades that part, an
+ * unlock splits */
+TEST(FsioLockTable, posix_merge_upgrade_split) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, {1, 10, 0, "lo", false}));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(10, 10)));
+  const auto& o = t.owners().at(3);
+  EXPECT_EQ(1u, o.read.num_intervals()) << "adjacent ranges merge";
+  EXPECT_EQ(1u, t.coverage().ext_count());
+  /* the boundary between the two halves is covered:  a single lock */
+  EXPECT_EQ((lock_holders{{{3, R}, 1}}),
+	    holders_at(t, lock_pos::boundary(10)));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(5, 10)));
+  EXPECT_EQ(2u, o.read.num_intervals());
+  EXPECT_EQ(1u, o.write.num_intervals());
+  EXPECT_EQ((lock_holders{{{3, W}, 1}}), holders_at(t, lock_pos::byte(5)));
+  EXPECT_EQ((lock_holders{{{3, R}, 1}}), holders_at(t, lock_pos::byte(4)));
+  EXPECT_TRUE(holders_at(t, lock_pos::boundary(5)).empty())
+    << "no boundary is shared between a read and a write range";
+  ASSERT_EQ(0, t.posix_unlock(3, rng(8, 4)));
+  EXPECT_EQ(2u, o.write.num_intervals()) << "an unlock splits";
+  EXPECT_TRUE(holders_at(t, lock_pos::byte(9)).empty());
+  ASSERT_EQ(0, t.posix_unlock(3, rng(0, 20)));
+  EXPECT_TRUE(t.owners().at(3).empty());
+  EXPECT_TRUE(t.coverage().empty());
+}
+
+/* [MS-FSA]'s overlap formula over POSIX locks:  a zero-length lock at the
+ * join of two merged POSIX ranges overlaps the merged lock, as it does
+ * one lock over both;  at the end of a range, it does not */
+TEST(FsioLockTable, zero_length_against_merged_posix) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, {1, 10, 0, "lo", false}));
+  ASSERT_EQ(0, t.add_owner(4, {2, 11, 5, "", true}));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(10, 10)));
+  ASSERT_EQ(0, t.windows_lock(4, R, rng(10, 0)));
+  ASSERT_EQ(0, t.windows_lock(4, R, rng(20, 0)));
+  EXPECT_EQ((lock_holders{{{3, W}, 1}, {{4, R}, 1}}),
+	    holders_at(t, lock_pos::boundary(10)));
+  EXPECT_EQ((lock_holders{{{4, R}, 1}}),
+	    holders_at(t, lock_pos::boundary(20)));
+}
+
+/* [MS-FSA]:  an owner's locks stack, and an unlock removes the first
+ * matching exclusive record, else the last matching shared one */
+TEST(FsioLockTable, windows_stack_and_unlock_order) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, {2, 11, 5, "", true}));
+  ASSERT_EQ(0, t.windows_lock(3, R, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_lock(3, W, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_lock(3, R, rng(0, 10)));
+  EXPECT_EQ((lock_holders{{{3, R}, 2}, {{3, W}, 1}}),
+	    holders_at(t, lock_pos::byte(0)));
+  ASSERT_EQ(0, t.windows_unlock(3, rng(0, 10)));
+  EXPECT_EQ((lock_holders{{{3, R}, 2}}), holders_at(t, lock_pos::byte(0)))
+    << "the exclusive record first";
+  ASSERT_EQ(0, t.windows_unlock(3, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_unlock(3, rng(0, 10)));
+  EXPECT_EQ(-ENOENT, t.windows_unlock(3, rng(0, 10)));
+  EXPECT_EQ(-ENOENT, t.windows_unlock(3, rng(0, 9))) << "exact match only";
+  EXPECT_TRUE(t.coverage().empty());
+}
+
+TEST(FsioLockTable, invalid_requests) {
+  auto t = with_clients();
+  EXPECT_EQ(-EINVAL, t.add_owner(2, {1, 10, 0, "lo", false}))
+    << "below next_row";
+  EXPECT_EQ(-EINVAL, t.add_owner(3, {9, 10, 0, "lo", false}))
+    << "an unknown client";
+  ASSERT_EQ(0, t.add_owner(3, {1, 10, 0, "lo", false}));
+  EXPECT_EQ(-EINVAL, t.add_owner(4, {1, 10, 0, "lo", false}))
+    << "the owner exists";
+  ASSERT_EQ(0, t.add_owner(4, {2, 11, 5, "", true}));
+  EXPECT_EQ(-ENOENT, t.posix_lock(9, R, rng(0, 1)));
+  EXPECT_EQ(-EINVAL, t.posix_lock(3, R, rng(0, 0))) << "POSIX length 0";
+  EXPECT_EQ(-EINVAL, t.posix_lock(4, R, rng(0, 1))) << "a Windows owner";
+  EXPECT_EQ(-EINVAL, t.windows_lock(3, R, rng(0, 1))) << "a POSIX owner";
+  EXPECT_EQ(-EINVAL, t.windows_lock(4, R, lock_range{0, 0, true}))
+    << "Windows to end of file";
+  const auto max = std::numeric_limits<uint64_t>::max();
+  EXPECT_EQ(-EINVAL, t.windows_lock(4, R, rng(max, 2))) << "past 2^64 - 1";
+  EXPECT_EQ(0, t.windows_lock(4, R, rng(max, 1))) << "the last byte";
+  EXPECT_EQ(0, t.posix_lock(3, W, rng(max - 1, 2)));
+  EXPECT_EQ(lock_pos::end_of_file(), t.coverage().get_end_off());
+}
+
+/* the stored form:  ranges as the protocols give them;  decoding rebuilds
+ * the coverage map */
+TEST(FsioLockTable, encode_round_trip) {
+  for (auto& t : lock_table::generate_test_instances()) {
+    ceph::buffer::list bl;
+    encode(t, bl);
+    lock_table d;
+    auto it = bl.cbegin();
+    decode(d, it);
+    EXPECT_EQ(t, d);
+    std::vector<std::tuple<lock_pos, lock_pos, lock_holders>> a, b;
+    for (auto&& i : t.coverage()) {
+      a.emplace_back(i.get_off(), i.get_len(), i.get_val());
+    }
+    for (auto&& i : d.coverage()) {
+      b.emplace_back(i.get_off(), i.get_len(), i.get_val());
+    }
+    EXPECT_EQ(a, b);
+  }
+  /* to end of file survives as a flag */
+  auto t = lock_table::generate_test_instances().front();
+  const auto& w = t.owners().at(3).write;
+  ASSERT_EQ(1u, w.num_intervals());
+  EXPECT_EQ(lock_pos::end_of_file(), w.range_end());
+}
+
+TEST(FsioLockTable, remove_client_takes_its_owners) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, {1, 10, 0, "lo", false}));
+  ASSERT_EQ(0, t.add_owner(4, {2, 11, 5, "", true}));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_lock(4, R, rng(5, 10)));
+  t.delegs.push_back({1, lock_deleg::READ});
+  t.remove_client(1);
+  EXPECT_FALSE(t.owners().contains(3));
+  EXPECT_TRUE(t.delegs.empty());
+  EXPECT_EQ((lock_holders{{{4, R}, 1}}), holders_at(t, lock_pos::byte(5)));
+  EXPECT_TRUE(holders_at(t, lock_pos::byte(0)).empty());
+  t.remove_client(2);
+  EXPECT_TRUE(t.empty());
+  EXPECT_TRUE(t.coverage().empty());
+}
+
+/* the coverage map against a byte-by-byte model, over random POSIX locks
+ * and unlocks by three owners:  byte b's holders are the owners holding
+ * it;  the boundary before b, those holding b-1 and b in the same type
+ * (the interior of one of their locks) */
+TEST(FsioLockTable, posix_coverage_against_byte_model) {
+  constexpr uint64_t N = 24;
+  std::mt19937 rnd(20261209);
+  auto t = with_clients();
+  for (uint64_t o = 3; o < 6; ++o) {
+    ASSERT_EQ(0, t.add_owner(o, {1, o, 0, "lo", false}));
+  }
+  /* model[o][b]:  0 none, else the lock_type */
+  std::map<uint64_t, std::vector<int>> model;
+  for (uint64_t o = 3; o < 6; ++o) {
+    model[o].assign(N, 0);
+  }
+  for (int step = 0; step < 4000; ++step) {
+    const uint64_t o = 3 + rnd() % 3;
+    const uint64_t off = rnd() % N;
+    const uint64_t len = 1 + rnd() % (N - off);
+    const int op = rnd() % 3;
+    if (op == 2) {
+      ASSERT_EQ(0, t.posix_unlock(o, rng(off, len)));
+    } else {
+      ASSERT_EQ(0, t.posix_lock(o, op ? W : R, rng(off, len)));
+    }
+    for (uint64_t b = off; b < off + len; ++b) {
+      model[o][b] = op == 2 ? 0 : static_cast<int>(op ? W : R);
+    }
+    for (uint64_t b = 0; b < N; ++b) {
+      lock_holders byte_h, bound_h;
+      for (uint64_t k = 3; k < 6; ++k) {
+	if (const int m = model[k][b]) {
+	  byte_h[{k, static_cast<lock_type>(m)}] = 1;
+	  if (b > 0 && model[k][b - 1] == m) {
+	    bound_h[{k, static_cast<lock_type>(m)}] = 1;
+	  }
+	}
+      }
+      ASSERT_EQ(byte_h, holders_at(t, lock_pos::byte(b)))
+	<< "step " << step << " byte " << b;
+      ASSERT_EQ(bound_h, holders_at(t, lock_pos::boundary(b)))
+	<< "step " << step << " boundary " << b;
+    }
+  }
+}
+
+/*
+ * Every valid POSIX range, by translation.  Positions are affine in the
+ * byte (b to 2b+1, its boundary to 2b), so translating ranges by d
+ * translates their positions by 2d, and overlap, coalescing and splitting
+ * -- which depend only on order and adjacency -- are unchanged.  A window
+ * of small offsets and lengths therefore stands for each of its
+ * translates;  only the two ends of the space are not translates of the
+ * interior:  offset 0, and the top, where boundary(2^64) is end of file
+ * and an overflow could occur.  So the same exhaustive checks run on a
+ * window at each end:  validity, the positions, the stored form, per-byte
+ * and per-boundary coverage, overlap against [MS-FSA]'s formula, and the
+ * same-owner algebra (coalesce, split, upgrade).
+ */
+namespace {
+
+using u128 = unsigned __int128;
+constexpr uint64_t K = 6;		// offsets in a window
+constexpr uint64_t L = 6;		// lengths 0 .. L-1, and to end of file
+constexpr uint64_t MAX = std::numeric_limits<uint64_t>::max();
+constexpr u128 TOP = static_cast<u128>(1) << 64;
+
+std::vector<lock_range> window_ranges(uint64_t base)
+{
+  std::vector<lock_range> v;
+  for (uint64_t k = 0; k < K; ++k) {
+    const uint64_t off = base + k;
+    for (uint64_t len = 0; len < L; ++len) {
+      v.push_back({off, len, false});
+    }
+    v.push_back({off, 0, true});
+  }
+  return v;
+}
+
+/* POSIX validity, stated independently in 128 bits */
+bool posix_valid(const lock_range& r)
+{
+  if (r.to_eof) {
+    return r.length == 0;
+  }
+  return r.length > 0 && static_cast<u128>(r.offset) + r.length <= TOP;
+}
+
+bool holds(const lock_range& r, uint64_t b)
+{
+  return r.offset <= b &&
+    (r.to_eof ||
+     static_cast<u128>(b) < static_cast<u128>(r.offset) + r.length);
+}
+
+/* the bytes a window's ranges can reach, and the last byte */
+std::vector<uint64_t> window_bytes(uint64_t base)
+{
+  std::set<uint64_t> s{MAX};
+  for (u128 b = base; b < static_cast<u128>(base) + K + L && b < TOP; ++b) {
+    s.insert(static_cast<uint64_t>(b));
+  }
+  if (base > 0) {
+    s.insert(base - 1);
+  }
+  return {s.begin(), s.end()};
+}
+
+/* [MS-FSA] 2.1.4.10, in 128 bits;  {0, 0} conflicts with nothing */
+bool ms_fsa_overlap(u128 o1, u128 last1, u128 o2, u128 l2)
+{
+  if (o2 == 0 && l2 == 0) {
+    return false;
+  }
+  using s128 = __int128;
+  const s128 last2 = static_cast<s128>(o2 + l2) - 1;
+  return static_cast<s128>(o1) <= last2 &&
+    static_cast<s128>(last1) >= static_cast<s128>(o2);
+}
+
+void check_window(uint64_t base)
+{
+  const auto ranges = window_ranges(base);
+  const auto bytes = window_bytes(base);
+  int valid = 0, pairs = 0;
+  for (const auto& r : ranges) {
+    SCOPED_TRACE(fmt::format("{{{},{},{}}}", r.offset, r.length, r.to_eof));
+    ASSERT_EQ(posix_valid(r), r.valid(false));
+    if (!r.valid(false)) {
+      continue;
+    }
+    ++valid;
+    /* positions */
+    const auto [start, len] = r.posix_interval();
+    EXPECT_EQ(2 * static_cast<u128>(r.offset), start.raw());
+    const u128 end = r.to_eof ? 2 * TOP :
+      2 * (static_cast<u128>(r.offset) + r.length);
+    EXPECT_EQ(end, (start + len).raw());
+    EXPECT_TRUE(start < start + len);
+    EXPECT_LE(start + len, lock_pos::end_of_file());
+    /* the stored form */
+    auto t = with_clients();
+    ASSERT_EQ(0, t.add_owner(3, {1, 10, 0, "lo", false}));
+    ASSERT_EQ(0, t.posix_lock(3, W, r));
+    {
+      ceph::buffer::list bl;
+      encode(t, bl);
+      lock_table d;
+      auto it = bl.cbegin();
+      decode(d, it);
+      ASSERT_EQ(t, d);
+      const auto& w = d.owners().at(3).write;
+      ASSERT_EQ(1u, w.num_intervals());
+      EXPECT_EQ(start, w.range_start());
+      EXPECT_EQ(start + len, w.range_end());
+    }
+    /* per-byte and per-boundary coverage */
+    for (const auto b : bytes) {
+      EXPECT_EQ(holds(r, b), !holders_at(t, lock_pos::byte(b)).empty())
+	<< "byte " << b;
+      const bool interior = b > 0 && holds(r, b - 1) && holds(r, b);
+      EXPECT_EQ(interior, !holders_at(t, lock_pos::boundary(b)).empty())
+	<< "boundary " << b;
+    }
+    /* overlap with another owner's [MS-FSA] lock, zero-length included */
+    const u128 last1 = r.to_eof ? TOP - 1 :
+      static_cast<u128>(r.offset) + r.length - 1;
+    for (const auto& w : ranges) {
+      if (!w.valid(true)) {
+	continue;
+      }
+      auto u = t;
+      ASSERT_EQ(0, u.add_owner(4, {2, 11, 5, "", true}));
+      ASSERT_EQ(0, u.windows_lock(4, R, w));
+      bool both = false;
+      for (auto&& i : u.coverage()) {
+	const auto& h = i.get_val();
+	both |= h.contains({3, W}) && h.contains({4, R});
+      }
+      EXPECT_EQ(ms_fsa_overlap(r.offset, last1, w.offset, w.length), both)
+	<< "against [MS-FSA] {" << w.offset << "," << w.length << "}";
+    }
+    /* the same-owner algebra:  a second range, as a lock of the same
+     * type, an unlock, and an upgrade */
+    for (const auto& r2 : ranges) {
+      if (!r2.valid(false)) {
+	continue;
+      }
+      ++pairs;
+      for (const int op : {0, 1, 2}) {
+	auto u = with_clients();
+	ASSERT_EQ(0, u.add_owner(3, {1, 10, 0, "lo", false}));
+	ASSERT_EQ(0, u.posix_lock(3, R, r));
+	if (op == 0) {
+	  ASSERT_EQ(0, u.posix_lock(3, R, r2));
+	} else if (op == 1) {
+	  ASSERT_EQ(0, u.posix_unlock(3, r2));
+	} else {
+	  ASSERT_EQ(0, u.posix_lock(3, W, r2));
+	}
+	auto model = [&](uint64_t b) -> int {
+	  if (holds(r2, b)) {
+	    return op == 0 ? static_cast<int>(R) :
+	      op == 1 ? 0 : static_cast<int>(W);
+	  }
+	  return holds(r, b) ? static_cast<int>(R) : 0;
+	};
+	for (const auto b : bytes) {
+	  lock_holders byte_h, bound_h;
+	  if (const int m = model(b)) {
+	    byte_h[{3, static_cast<lock_type>(m)}] = 1;
+	    if (b > 0 && model(b - 1) == m) {
+	      bound_h[{3, static_cast<lock_type>(m)}] = 1;
+	    }
+	  }
+	  ASSERT_EQ(byte_h, holders_at(u, lock_pos::byte(b)))
+	    << "op " << op << " with {" << r2.offset << "," << r2.length
+	    << "," << r2.to_eof << "} byte " << b;
+	  ASSERT_EQ(bound_h, holders_at(u, lock_pos::boundary(b)))
+	    << "op " << op << " with {" << r2.offset << "," << r2.length
+	    << "," << r2.to_eof << "} boundary " << b;
+	}
+	/* coalesced:  no two intervals of one set adjoin */
+	const auto& ol = u.owners().at(3);
+	for (const auto* s : {&ol.read, &ol.write}) {
+	  std::optional<lock_pos> prev_end;
+	  for (auto i = s->begin(); i != s->end(); ++i) {
+	    if (prev_end) {
+	      EXPECT_LT(*prev_end, i.get_start());
+	    }
+	    prev_end = i.get_start() + i.get_len();
+	  }
+	}
+      }
+    }
+  }
+  /* every offset in the window has a valid range */
+  EXPECT_GE(valid, static_cast<int>(K));
+  EXPECT_GT(pairs, 0);
+}
+
+} // anonymous namespace
+
+TEST(FsioLockRange, bottom_of_space) {
+  check_window(0);
+}
+
+TEST(FsioLockRange, top_of_space) {
+  /* offsets 2^64 - K .. 2^64 - 1:  ranges ending at 2^64, to end of file
+   * from the last bytes, and lengths that would pass 2^64 - 1 */
+  check_window(MAX - (K - 1));
+}

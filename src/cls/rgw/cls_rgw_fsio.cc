@@ -585,14 +585,14 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * gateway recalls it.  Its own clients' are its own to check;  a holder
    * presumed dead is passed over */
   if (h.lockf) {
-    for (const auto& d : h.lockf->delegs) {
-      const auto c = h.lockf->clients.find(d.row);
-      if (c == h.lockf->clients.end() ||
+    for (const auto& d : h.lockf->table.delegs) {
+      const auto c = h.lockf->table.clients.find(d.row);
+      if (c == h.lockf->table.clients.end() ||
 	  c->second.incarnation == in.caller.incarnation ||
 	  in.expired.count(c->second.incarnation)) {
 	continue;
       }
-      if (d.type == cls_rgw_fsio_lockf_deleg::WRITE || in.writer) {
+      if (d.type == rgw::fsio::lock_deleg::WRITE || in.writer) {
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
     }
@@ -600,8 +600,8 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
      * open, deny write a writer (DENY_WRITE not a write through the
      * global open);  as the record's re-check judges a deny against the
      * open counts.  Not recalled:  refused */
-    using deny = cls_rgw_fsio_lockf_deny;
-    for (const auto& n : h.lockf->denies) {
+    using deny = rgw::fsio::lock_deny;
+    for (const auto& n : h.lockf->table.denies) {
       if (n.incarnation == in.caller.incarnation ||
 	  in.expired.count(n.incarnation)) {
 	continue;
@@ -2141,8 +2141,8 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
    * the content it joined (construct):  the PUT passes it, and the
    * delegated client's publish, if it writes, lands over the PUT */
   if (in.mode == replace_mode::SUPERSEDE && h.lockf && !in.over_read_delegs) {
-    for (const auto& d : h.lockf->delegs) {
-      if (d.type == cls_rgw_fsio_lockf_deleg::READ) {
+    for (const auto& d : h.lockf->table.delegs) {
+      if (d.type == rgw::fsio::lock_deleg::READ) {
 	return -CLS_RGW_ERR_FSIO_DELEGATED;
       }
     }
@@ -3098,17 +3098,18 @@ bool others_open(const cls_rgw_fsio_head& h, uint64_t inc, bool writers)
  * the Objecter resends an op the OSD answers with EAGAIN */
 int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 {
-  using deleg = cls_rgw_fsio_lockf_deleg;
-  using deny = cls_rgw_fsio_lockf_deny;
-  for (size_t a = 0; a < l.delegs.size(); ++a) {
-    const auto& d = l.delegs[a];
-    const auto c = l.clients.find(d.row);
-    if (c == l.clients.end() || (d.type != deleg::READ &&
+  using deleg = rgw::fsio::lock_deleg;
+  using deny = rgw::fsio::lock_deny;
+  const auto& t = l.table;
+  for (size_t a = 0; a < t.delegs.size(); ++a) {
+    const auto& d = t.delegs[a];
+    const auto c = t.clients.find(d.row);
+    if (c == t.clients.end() || (d.type != deleg::READ &&
 				 d.type != deleg::WRITE)) {
       return -EINVAL;
     }
-    for (size_t b = a + 1; b < l.delegs.size(); ++b) {
-      const auto& e = l.delegs[b];
+    for (size_t b = a + 1; b < t.delegs.size(); ++b) {
+      const auto& e = t.delegs[b];
       if (e.row != d.row &&
 	  (d.type == deleg::WRITE || e.type == deleg::WRITE)) {
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
@@ -3121,7 +3122,7 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
-  for (const auto& n : l.denies) {
+  for (const auto& n : t.denies) {
     if (n.deny == 0 ||
 	(n.deny & ~(deny::READ | deny::WRITE | deny::WRITE_MAND))) {
       return -EINVAL;
@@ -3156,40 +3157,40 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   }
   /* the delta:  idempotent;  an add over a different value is EEXIST */
   const auto& d = in.delta;
+  auto& t = l.table;
   for (const auto& [row, c] : d.add_clients) {
-    if (auto i = l.clients.find(row); i != l.clients.end()) {
+    if (auto i = t.clients.find(row); i != t.clients.end()) {
       if (i->second != c) {
 	return -EEXIST;
       }
       continue;
     }
-    if (row < l.next_row) {
+    if (row < t.next_row) {
       return -EINVAL;			// a row id is never reused
     }
-    l.clients[row] = c;
-    l.next_row = row + 1;
+    t.clients[row] = c;
+    t.next_row = row + 1;
   }
   for (auto row : d.remove_clients) {
-    l.clients.erase(row);
-    std::erase_if(l.delegs, [row](const auto& e) { return e.row == row; });
+    t.remove_client(row);
   }
   for (const auto& e : d.remove_delegs) {
-    std::erase(l.delegs, e);
+    std::erase(t.delegs, e);
   }
   for (const auto& e : d.add_delegs) {
-    if (std::find(l.delegs.begin(), l.delegs.end(), e) == l.delegs.end()) {
-      l.delegs.push_back(e);
+    if (std::find(t.delegs.begin(), t.delegs.end(), e) == t.delegs.end()) {
+      t.delegs.push_back(e);
     }
   }
   for (const auto& e : d.remove_denies) {
-    std::erase(l.denies, e);
+    std::erase(t.denies, e);
   }
   for (const auto& e : d.add_denies) {
-    auto i = std::find_if(l.denies.begin(), l.denies.end(), [&](const auto& n) {
+    auto i = std::find_if(t.denies.begin(), t.denies.end(), [&](const auto& n) {
       return n.incarnation == e.incarnation && n.open_id == e.open_id;
     });
-    if (i == l.denies.end()) {
-      l.denies.push_back(e);
+    if (i == t.denies.end()) {
+      t.denies.push_back(e);
     } else if (*i != e) {
       return -EEXIST;
     }
@@ -3212,7 +3213,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   h.lockf = std::move(l);
   out.present = true;
   out.claim = h.lockf->claim;
-  out.next_row = h.lockf->next_row;
+  out.next_row = h.lockf->table.next_row;
   return 0;
 }
 

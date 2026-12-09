@@ -210,6 +210,7 @@ if (WITH_RADOSGW)
     rgw/cls_rgw_types.cc
     ${CMAKE_SOURCE_DIR}/src/common/ceph_json.cc
     ${CMAKE_SOURCE_DIR}/src/rgw/rgw_acl_types.cc
+    ${CMAKE_SOURCE_DIR}/src/rgw/rgw_fsio_lockf.cc
     ${CMAKE_SOURCE_DIR}/src/rgw/rgw_unix_fields.cc
     ${CMAKE_SOURCE_DIR}/src/rgw/rgw_user_types.cc)
   add_library(cls_rgw SHARED ${cls_rgw_srcs})
@@ -232,7 +233,8 @@ if (WITH_RADOSGW)
     rgw/cls_rgw_client.cc
     rgw/cls_rgw_fsio_types.cc
     rgw/cls_rgw_types.cc
-    rgw/cls_rgw_ops.cc)
+    rgw/cls_rgw_ops.cc
+    ${CMAKE_SOURCE_DIR}/src/rgw/rgw_fsio_lockf.cc)
   add_library(cls_rgw_client STATIC ${cls_rgw_client_srcs})
   target_include_directories(cls_rgw_client
 	  PUBLIC "${CMAKE_SOURCE_DIR}/src/rgw/driver/rados"

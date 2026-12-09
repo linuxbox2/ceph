@@ -258,6 +258,13 @@ target_link_libraries(unittest_rgw_fsio_geometry test_rgw_a ${rgw_libs}
   ${UNITTEST_LIBS})
 endif()
 
+# unittest_rgw_fsio_lockf:  the portable byte-range lock engine
+# (FSIO_LOCKING_DESIGN.md §3, §5), backend-neutral
+add_executable(unittest_rgw_fsio_lockf test_rgw_fsio_lockf.cc)
+add_ceph_unittest(unittest_rgw_fsio_lockf)
+target_link_libraries(unittest_rgw_fsio_lockf cls_rgw_client ceph-common
+  ${UNITTEST_LIBS})
+
 set(test_rgw_obj_srcs test_rgw_obj.cc)
 if(WITH_RADOSGW_RADOS)
 add_executable(ceph_test_rgw_obj
