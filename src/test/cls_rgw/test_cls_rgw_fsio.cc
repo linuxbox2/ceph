@@ -5417,8 +5417,58 @@ void supersede_waits_on_delegation()
   ASSERT_TRUE(g.lockf) << "the lock record outlives the supersede";
 }
 
+/* FSIO_LOCKING_DESIGN.md §6, §7.5 (D2):  another gateway's share deny
+ * refuses a join, nothing changed:  deny read any open, deny write a
+ * writer;  DENY_WRITE not a global open's write, DENY_WRITE_MAND that
+ * too;  the denying gateway's own opens pass, and so does a join that
+ * presumes it dead */
+void join_refuses_share_deny()
+{
+  using deny = cls_rgw_fsio_lockf_deny;
+  auto with = [](uint8_t d) {
+    auto h = head("C0");
+    cls_rgw_fsio_lockf_delta dl;
+    dl.add_denies.push_back({I1, 7, d});
+    EXPECT_EQ(0, lockf(h, I1, 0, dl));
+    return h;
+  };
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  {
+    auto h = with(deny::READ);
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_SHARE_DENIED,
+	      fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, fx))
+      << "deny read refuses a reader";
+    EXPECT_FALSE(h.find(GW2)) << "the refused join changed nothing";
+    EXPECT_EQ(0, fsio::join(h, {GW1, next_seq(), false, 1, 10}, jo, fx))
+      << "the denying gateway's own";
+    fsio::join_in dead{GW2, next_seq(), false, 1, 10};
+    dead.expired = {I1};
+    EXPECT_EQ(0, fsio::join(h, dead, jo, fx)) << "the denier presumed dead";
+  }
+  {
+    auto h = with(deny::WRITE);
+    EXPECT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, fx))
+      << "deny write passes a reader";
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_SHARE_DENIED,
+	      fsio::join(h, {GW3, next_seq(), true, 1, 10}, jo, fx))
+      << "deny write refuses a writer";
+    fsio::join_in g{GW3, next_seq(), true, 1, 10};
+    g.bypass_deny_write = true;
+    EXPECT_EQ(0, fsio::join(h, g, jo, fx)) << "a global open's write passes";
+  }
+  {
+    auto h = with(deny::WRITE_MAND);
+    fsio::join_in g{GW3, next_seq(), true, 1, 10};
+    g.bypass_deny_write = true;
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_SHARE_DENIED, fsio::join(h, g, jo, fx))
+      << "DENY_WRITE_MAND refuses even a global open's write";
+  }
+}
+
 } // anonymous namespace
 
+TEST(cls_rgw_fsio, join_refuses_share_deny) { join_refuses_share_deny(); }
 TEST(cls_rgw_fsio, supersede_waits_on_delegation) {
   supersede_waits_on_delegation();
 }

@@ -628,6 +628,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
     in.caller = h;
     in.seq = seq + 1;		// taken only if the call applies
     in.writer = writer;
+    in.bypass_deny_write = writer && bypass_deny_write;
     in.nonce = ceph::util::generate_random_number<uint64_t>();
     /* §6.8:  a new shadow's id sorts after the published one's */
     in.counter_seed = g->max_counter() + 1;
@@ -652,6 +653,13 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
     if (r == -ECANCELED) {
       ++t;
       continue;			// an S3 write or a relink landed:  read again
+    }
+    if (r == -CLS_RGW_ERR_FSIO_SHARE_DENIED) {
+      /* §6, §7.5:  another gateway's share deny:  refused, not waited
+       * on */
+      ldpp_dout_fmt(dpp, 10, "FSIO:  {} of {}:  share denied",
+		    writer ? "writer" : "reader", head_oid);
+      return -ETXTBSY;
     }
     if (r == -CLS_RGW_ERR_FSIO_CONFLICT) {
       /* FSIO_LOCKING_DESIGN.md §6:  another gateway's client holds a
@@ -3215,6 +3223,8 @@ int RadosFSIOObject::begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 				 const rgw_owner* writer)
 {
   Quiesce quiesced{this};			// §4.5:  a rebind moves what reads bind to
+  /* §7.5:  the global open's writer passes DENY_WRITE */
+  bypass_deny_write = flags & WRITE_FLAG_BYPASS_DENY_WRITE;
   if (writing) {
     /* §3.5 item 6:  another write open, another identity:  recorded at
      * once, not sequenced (idempotent by its effect) */
@@ -3241,6 +3251,7 @@ int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
 				  const rgw_owner* writer,
 				  const Object::FSIOCreateSpec* spec)
 {
+  bypass_deny_write = false;		// §7.5:  a create is no global write
   if (writing && constructed) {
     return begin_write(dpp, WRITE_FLAG_NONE, writer);
   }
@@ -3584,6 +3595,44 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
       delta.add_delegs.push_back(deleg_t{*row, want});
       return delta;
     });
+}
+
+int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
+			   uint8_t deny)
+{
+  auto coordinator = store->getRados()->fsio_lock_coordinator;
+  ldpp_dout_fmt(dpp, 10, "FSIO:  share deny {} for open {} on {}", deny,
+		open_id, head_oid);
+  if (!coordinator) {
+    return -EBUSY;			// no coordinator in this gateway
+  }
+  const uint64_t inc = h.incarnation;
+  /* §7.5:  the open's entry replaced;  the record's re-check judges it
+   * against other gateways' opens:  a conflict is -EAGAIN there */
+  const int r = coordinator->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
+      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      cls_rgw_fsio_lockf_delta delta;
+      if (rec) {
+	for (const auto& n : rec->denies) {
+	  if (n.incarnation == inc && n.open_id == open_id) {
+	    if (n.deny == deny) {
+	      return std::nullopt;	// held already
+	    }
+	    delta.remove_denies.push_back(n);
+	  }
+	}
+      }
+      if (deny) {
+	delta.add_denies.push_back(cls_rgw_fsio_lockf_deny{inc, open_id, deny});
+      }
+      if (delta.add_denies.empty() && delta.remove_denies.empty()) {
+	return std::nullopt;
+      }
+      return delta;
+    });
+  return r == -EAGAIN ? -ETXTBSY : r;
 }
 
 void RadosFSIOObject::set_expiring()
@@ -6801,6 +6850,7 @@ Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
 		      ? cls_rgw_fsio::create_mode::EXCLUSIVE
 		      : cls_rgw_fsio::create_mode::UNCHECKED), spec);
   }
+  hdl->bypass_deny_write = flags & FSIOObject::OPEN_FLAG_BYPASS_DENY_WRITE;
   if (int r = hdl->open(dpp, flags & FSIOObject::OPEN_FLAG_WRITE, writer);
       r < 0) {
     return FSIOResult{r, nullptr};

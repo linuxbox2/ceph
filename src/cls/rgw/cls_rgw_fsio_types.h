@@ -44,6 +44,9 @@
  * delegation:  the gateway recalls it and waits, then retries, passing
  * over a read delegation */
 #define CLS_RGW_ERR_FSIO_DELEGATED 2315
+/* FSIO_LOCKING_DESIGN.md §6, §7.5:  an open another gateway's share deny
+ * refuses */
+#define CLS_RGW_ERR_FSIO_SHARE_DENIED 2316
 
 /* §4.4:  the content a name shows:  the tail tag of published content,
  * the shadow id of a live session that is the view, or none for a removed

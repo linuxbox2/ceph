@@ -2824,6 +2824,10 @@ namespace rgw {
         }
         if (write_open) {
           hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_WRITE;
+          /* §7.5:  the global open's writer passes DENY_WRITE */
+          if (rgw_openflags & RGW_OPEN_FLAG_V3) {
+            hopen_flags |= sal::Object::FSIOObject::OPEN_FLAG_BYPASS_DENY_WRITE;
+          }
         }
         auto* fd = fs->fsio_driver(fo->sal_bucket.get());
         sal::Object::FSIOCreateSpec* specp =
@@ -2929,8 +2933,11 @@ namespace rgw {
        * OPEN_FLAG_WRITE already is) */
       if (write_open && f->fsio_hdl && ! created && (f->write_opens == 0)) {
         const rgw_owner writer = fs->fsio_writer();
+        /* §7.5:  the global open's writer passes DENY_WRITE */
         int rc = f->fsio_hdl->begin_write(
-          &dp, rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE, &writer);
+          &dp, (rgw_openflags & RGW_OPEN_FLAG_V3) ?
+	  rgw::sal::Object::FSIOObject::WRITE_FLAG_BYPASS_DENY_WRITE :
+	  rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE, &writer);
         if (!!rc) {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to establish shadow for write open",
 			__func__, obj_name);
@@ -3291,8 +3298,11 @@ namespace rgw {
     if (want_write) {
       if (f->fsio_hdl && (f->write_opens == 0)) {
         const rgw_owner writer = fs->fsio_writer();
+        /* §7.5:  the global open's writer passes DENY_WRITE */
         int rc = f->fsio_hdl->begin_write(
-          &dp, rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE, &writer);
+          &dp, open->global ?
+	  rgw::sal::Object::FSIOObject::WRITE_FLAG_BYPASS_DENY_WRITE :
+	  rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE, &writer);
         if (!! rc) {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to establish shadow for write upgrade",
 			__func__, object_name());
@@ -4059,6 +4069,14 @@ namespace rgw {
       /* §7.4:  released with its open_fd, once its writes are
        * published, while the handle is live */
       return_deleg(open);
+      /* §7.5:  its share deny with it */
+      if (open->deny && f->fsio_hdl) {
+	if (int r = f->fsio_hdl->share(&dp, open->open_id, 0); r < 0) {
+	  ldpp_dout_fmt(&dp, 0, "ERROR: {} {}:  removing open {}'s share "
+			"deny:  {}", __func__, object_name(), open->open_id, r);
+	}
+	open->deny = 0;
+      }
 
       if (should_close) {
         if (f->fsio_hdl) {
@@ -4142,6 +4160,38 @@ namespace rgw {
       open->deleg_client.reset();
     }
     return 0;
+  }
+
+  int RGWFileHandle::share(file::Open* open, uint32_t rgw_deny)
+  {
+    using deny_t = cls_rgw_fsio_lockf_deny;
+    static std::atomic<uint64_t> next_open_id{1};
+    if (open->global) {
+      return rgw_deny ? -EINVAL : 0;
+    }
+    lock_guard guard(mtx);
+    if (!open->established) {
+      return -EBADF;
+    }
+    auto* f = std::get_if<file>(&variant_type);
+    if (!f || !f->fsio_hdl) {
+      return 0;			// without FSIO the caller's alone
+    }
+    const uint8_t d = ((rgw_deny & RGW_OPEN_FLAG_DENY_READ) ? deny_t::READ : 0) |
+      ((rgw_deny & RGW_OPEN_FLAG_DENY_WRITE) ? deny_t::WRITE : 0) |
+      ((rgw_deny & RGW_OPEN_FLAG_DENY_WRITE_MAND) ? deny_t::WRITE_MAND : 0);
+    if (d == open->deny) {
+      return 0;
+    }
+    if (!open->open_id) {
+      open->open_id = next_open_id++;
+    }
+    const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw share: ");
+    const int r = f->fsio_hdl->share(&dp, open->open_id, d);
+    if (r == 0) {
+      open->deny = d;
+    }
+    return r;
   }
 
   void RGWFileHandle::return_deleg(file::Open* open)
@@ -5457,6 +5507,12 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   if (!rgw_fh->is_file())
     return -EISDIR;
 
+  /* §7.5:  share denies, on a per-open open_fd only */
+  const uint32_t deny = flags & RGW_OPEN_FLAG_DENY_MASK;
+  if (deny && (flags & RGW_OPEN_FLAG_V3)) {
+    return -EINVAL;
+  }
+  flags &= ~RGW_OPEN_FLAG_DENY_MASK;
   RGWFileHandle::file::Open* open{nullptr};
   int rc;
   if (flags & RGW_OPEN_FLAG_V3) {
@@ -5465,7 +5521,18 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   } else {
     rc = rgw_fh->open2(&open, posix_flags, flags, args);
   }
+  if (rc == 0 && deny) {
+    if (rc = rgw_fh->share(open, deny); rc < 0) {
+      /* refused:  the open not made */
+      (void)rgw_fh->close2(open, RGW_CLOSE_FLAG_NONE);
+      (void)rgw_fh->release2(open, RGW_RELEASE_FLAG_NONE);
+      open = nullptr;
+    }
+  }
   *open_fd = open_to_fd(open);
+  if (rc == -ETXTBSY) {
+    return -RGW_ERR_SHARE_DENIED;	// librgw's interface code (§7.5)
+  }
   /* §3.1 step 1:  an open is by handle -- the name was resolved by
    * rgw_lookup(), whose ENOENT a missing name gets -- so an object gone
    * since, with no create asked, is ESTALE */
@@ -5523,10 +5590,9 @@ int rgw_close(struct rgw_fs *rgw_fs,
 */
 int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags)
 {
-  /* reserved:  the access mode comes from posix_flags alone.  Refused
-   * rather than ignored, so a caller which believed a flag meant
-   * something is told otherwise */
-  if (flags != RGW_OPEN_FLAG_NONE) {
+  /* the access mode from posix_flags;  flags the share denies alone
+   * (§7.5), any other refused rather than ignored */
+  if (flags & ~RGW_OPEN_FLAG_DENY_MASK) {
     return -EINVAL;
   }
   auto open = fd_to_open(open_fd);
@@ -5538,7 +5604,11 @@ int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags)
     return -EINVAL;
   }
 
-  return open->fh.reopen2(open, posix_flags);
+  int rc = open->fh.reopen2(open, posix_flags);
+  if (rc == 0) {
+    rc = open->fh.share(open, flags & RGW_OPEN_FLAG_DENY_MASK);
+  }
+  return rc == -ETXTBSY ? -RGW_ERR_SHARE_DENIED : rc;
 }
 
 int rgw_close2(rgw_open_fd open_fd, uint32_t flags)

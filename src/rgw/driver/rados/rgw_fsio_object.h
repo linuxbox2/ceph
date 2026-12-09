@@ -142,6 +142,10 @@ public:
   /* FSIO_LOCKING_DESIGN.md §6.3:  passed to fsio_construct */
   void set_write_delegated(bool d) override { write_delegated = d; }
   std::atomic<bool> write_delegated{false};
+  int share(const DoutPrefixProvider* dpp, uint64_t open_id,
+	    uint8_t deny) override;
+  /* §7.5:  the writer joins for the global open, past DENY_WRITE */
+  bool bypass_deny_write = false;
   /* §6:  the delegations of other gateways' clients its open conflicts
    * with, recalled */
   void recall_conflicting(const DoutPrefixProvider* dpp, bool writer);

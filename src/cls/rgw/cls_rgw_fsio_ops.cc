@@ -593,6 +593,7 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     jin.creation = op.creation;
     jin.now = op.now;
     jin.lineage_tag = op.lineage_tag;
+    jin.bypass_deny_write = op.bypass_deny_write;
     jin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::join_out jout;
     int r = fsio::join(h, jin, jout, fx);

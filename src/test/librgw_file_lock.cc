@@ -195,9 +195,17 @@ int sender_exec(const Head& hd, neorados::WriteOp op)
   return ceph::from_error_code(ec);
 }
 
+int foreign_join(const std::string& name, bool writer, uint64_t handle);
+
 /* the sender, another incarnation, joins `name` as a reader:  an open of
  * another gateway, through the object class as its gateway would */
 int foreign_reader(const std::string& name)
+{
+  return foreign_join(name, false, 1);
+}
+
+/* the sender's handle `handle` joins `name`, as a writer or a reader */
+int foreign_join(const std::string& name, bool writer, uint64_t handle)
 {
   const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
   Head hd;
@@ -207,9 +215,10 @@ int foreign_reader(const std::string& name)
   const auto& raw_oid = hd.oid;
   const auto& ioc = hd.ioc;
   cls_rgw_fsio_join_op in;
-  in.caller = cls_rgw_fsio_handle{sender->instance_id(), 1};
+  in.caller = cls_rgw_fsio_handle{sender->instance_id(), handle};
   in.seq = 1;
-  in.nonce = 1;
+  in.writer = writer;
+  in.nonce = handle;
   in.counter_seed = 10;
   in.marker = hd.marker;
   neorados::WriteOp op;
@@ -538,6 +547,163 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
   EXPECT_EQ(0, s3_put(name, "after the return"));
   inbox->stop();
   drop_file(&f);
+}
+
+/* the sender's coordinator writes (`add`) or removes its open 9's share
+ * deny `deny` on hd's file;  the claim's epoch in `epoch` */
+int foreign_deny(const Head& hd, uint8_t deny, bool add, uint64_t* epoch)
+{
+  const uint64_t other = sender->instance_id();
+  cls_rgw_fsio_lockf_op in;
+  in.incarnation = other;
+  in.marker = hd.marker;
+  if (add) {
+    in.delta.add_denies.push_back({other, 9, deny});
+  } else {
+    in.epoch = *epoch;
+    in.delta.remove_denies.push_back({other, 9, deny});
+  }
+  cls_rgw_fsio_lockf_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::lockf(in, &ret));
+  if (int r = sender_exec(hd, std::move(op)); r < 0) {
+    return r;
+  }
+  if (add) {
+    *epoch = ret.claim.epoch;
+  }
+  return 0;
+}
+
+int open_fd(struct rgw_file_handle* fh, rgw_open_fd* fd, uint32_t posix,
+	    uint32_t flags)
+{
+  *fd = nullptr;
+  return rgw_open2(fs, fh, fd, nullptr, posix, flags);
+}
+
+void drop_fd(rgw_open_fd fd)
+{
+  if (fd) {
+    (void)rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+    (void)rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  }
+}
+
+/* §6, §7.5 (D2):  another gateway's share deny refuses this gateway's
+ * open, with librgw's own code:  deny read any open, deny write a write
+ * open;  DENY_WRITE not a write through the global open_fd,
+ * DENY_WRITE_MAND that too */
+TEST(FsioLock, AnotherGatewaysShareDenyRefusesAnOpen) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  using deny = cls_rgw_fsio_lockf_deny;
+  struct Case {
+    uint8_t d;
+    uint32_t posix, flags;
+    int want;
+    const char* what;
+  };
+  const Case cases[] = {
+    {deny::READ, O_RDONLY, RGW_OPEN_FLAG_NONE, -RGW_ERR_SHARE_DENIED,
+     "deny read refuses a read open"},
+    {deny::WRITE, O_RDONLY, RGW_OPEN_FLAG_NONE, 0,
+     "deny write passes a read open"},
+    {deny::WRITE, O_RDWR, RGW_OPEN_FLAG_NONE, -RGW_ERR_SHARE_DENIED,
+     "deny write refuses a write open"},
+    {deny::WRITE, O_RDWR, RGW_OPEN_FLAG_V3, 0,
+     "deny write passes the global open's write"},
+    {deny::WRITE_MAND, O_RDWR, RGW_OPEN_FLAG_V3, -RGW_ERR_SHARE_DENIED,
+     "DENY_WRITE_MAND refuses even the global open's write"},
+  };
+  int i = 0;
+  for (const auto& c : cases) {
+    const std::string name = fmt::format("denied-{}", i++);
+    File f;
+    make_file(name, &f, 0);
+    Head hd;
+    ASSERT_EQ(0, head_of(name, &hd));
+    uint64_t epoch = 0;
+    ASSERT_EQ(0, foreign_deny(hd, c.d, true, &epoch));
+    rgw_open_fd fd = nullptr;
+    EXPECT_EQ(c.want, open_fd(f.fh, &fd, c.posix, c.flags)) << c.what;
+    if (c.want == 0) {
+      if (c.flags & RGW_OPEN_FLAG_V3) {
+	fd = nullptr;			// the global:  the file's
+      }
+      drop_fd(fd);
+    } else {
+      EXPECT_EQ(nullptr, fd) << c.what << ":  an open handed back";
+    }
+    EXPECT_EQ(0, foreign_deny(hd, c.d, false, &epoch));
+    drop_file(&f);
+  }
+}
+
+/* §7.5:  this gateway's share deny refuses another gateway's join, and is
+ * refused against another gateway's open;  a downgrade (rgw_reopen2)
+ * replaces it, the close removes it;  denies on the global open_fd, or
+ * other flags on rgw_reopen2, are -EINVAL */
+TEST(FsioLock, ShareDenyAgainstAnotherGateway) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  /* refused against another gateway's reader:  the open not made */
+  {
+    File f;
+    make_file("deny-vs-reader", &f, 0);
+    ASSERT_EQ(0, foreign_join("deny-vs-reader", false, 1));
+    rgw_open_fd fd = nullptr;
+    EXPECT_EQ(-RGW_ERR_SHARE_DENIED,
+	      open_fd(f.fh, &fd, O_RDONLY, RGW_OPEN_FLAG_DENY_READ))
+      << "deny read against another gateway's reader";
+    EXPECT_EQ(nullptr, fd);
+    EXPECT_EQ(0, open_fd(f.fh, &fd, O_RDONLY, RGW_OPEN_FLAG_DENY_WRITE))
+      << "deny write beside another gateway's reader";
+    drop_fd(fd);
+    drop_file(&f);
+  }
+  /* enforced on another gateway's joins, until downgraded */
+  {
+    File f;
+    make_file("deny-enforced", &f, 0);
+    rgw_open_fd fd = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &fd, O_RDWR, RGW_OPEN_FLAG_DENY_WRITE_MAND));
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_SHARE_DENIED,
+	      foreign_join("deny-enforced", true, 2))
+      << "another gateway's writer past DENY_WRITE_MAND";
+    EXPECT_EQ(0, foreign_join("deny-enforced", false, 3))
+      << "another gateway's reader";
+    ASSERT_EQ(0, rgw_reopen2(fd, O_RDWR, RGW_OPEN_FLAG_NONE));
+    EXPECT_EQ(0, foreign_join("deny-enforced", true, 4))
+      << "the downgrade removed the deny";
+    drop_fd(fd);
+    drop_file(&f);
+  }
+  /* removed at the close */
+  {
+    File f;
+    make_file("deny-closed", &f, 0);
+    rgw_open_fd fd = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &fd, O_RDONLY, RGW_OPEN_FLAG_DENY_READ));
+    drop_fd(fd);
+    EXPECT_EQ(0, foreign_join("deny-closed", false, 5))
+      << "the close removed the deny";
+    drop_file(&f);
+  }
+  /* validation */
+  {
+    File f;
+    make_file("deny-validation", &f, 1);
+    rgw_open_fd g = nullptr;
+    EXPECT_EQ(-EINVAL, open_fd(f.fh, &g, O_RDONLY,
+			       RGW_OPEN_FLAG_V3 | RGW_OPEN_FLAG_DENY_READ))
+      << "denies on the global open_fd";
+    EXPECT_EQ(-EINVAL, rgw_reopen2(f.fds[0], O_RDONLY, RGW_OPEN_FLAG_CREATE))
+      << "a flag other than the denies on rgw_reopen2";
+    drop_file(&f);
+  }
 }
 
 /* the file's content, through a read open of its own */

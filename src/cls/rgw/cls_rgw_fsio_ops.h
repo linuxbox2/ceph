@@ -71,6 +71,9 @@ struct cls_rgw_fsio_join_op {
    * which the gateway read with it:  a writer's records before its first
    * write are keyed by it */
   std::optional<std::string> lineage_tag;
+  /* §7.5:  a write through the global open:  bypasses DENY_WRITE, not
+   * DENY_WRITE_MAND */
+  bool bypass_deny_write = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -88,6 +91,7 @@ struct cls_rgw_fsio_join_op {
     encode(creation, bl);
     encode(now, bl);
     encode(lineage_tag, bl);
+    encode(bypass_deny_write, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -107,6 +111,7 @@ struct cls_rgw_fsio_join_op {
       decode(creation, bl);
       decode(now, bl);
       decode(lineage_tag, bl);
+      decode(bypass_deny_write, bl);
     }
     DECODE_FINISH(bl);
   }

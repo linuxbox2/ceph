@@ -395,6 +395,9 @@ struct join_in {
    * writer bound to its published entry before its first write is keyed
    * by (attr_view()'s `bound`) */
   std::optional<std::string> lineage_tag;
+  /* §7.5:  a write through the global open (NLM shares, stateless I/O):
+   * past DENY_WRITE, never DENY_WRITE_MAND */
+  bool bypass_deny_write = false;
 };
 struct join_out {
   cls_rgw_fsio_id bound;

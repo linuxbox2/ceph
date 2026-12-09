@@ -269,6 +269,11 @@ namespace rgw {
          * open, returned at its close.  Under the handle's mtx */
         std::optional<rgw::sal::Object::FSIOObject::LockClient> deleg_client;
         uint32_t deleg_type{0};
+        /* §7.5:  the share deny this open holds on the file (the lock
+         * record's bits), removed at its close;  its entry's key.  Under
+         * the handle's mtx */
+        uint8_t deny{0};
+        uint64_t open_id{0};
 
         /* a global record takes no handle reference here:  it holds one
          * only while established, taken and returned explicitly */
@@ -986,6 +991,10 @@ namespace rgw {
 	      uint32_t type);
     /* the open's delegation returned, at its close;  mtx held */
     void return_deleg(file::Open* open_hdl);
+    /* §7.5:  the per-open `open_hdl`'s share deny, RGW_OPEN_FLAG_DENY_*,
+     * replacing what it denied;  -ETXTBSY for another gateway's
+     * conflicting open */
+    int share(file::Open* open_hdl, uint32_t rgw_deny);
     /* a per-open record's close, if it is not closed, and its free */
     int release2(file::Open* open_hdl, uint32_t flags);
     /* the drain's step 3 (FSIO_RADOS_DESIGN.md §4.3):  every open closed

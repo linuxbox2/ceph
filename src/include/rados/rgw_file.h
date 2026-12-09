@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 #define LIBRGW_FILE_VER_MAJOR 1
-#define LIBRGW_FILE_VER_MINOR 6
+#define LIBRGW_FILE_VER_MINOR 7
 #define LIBRGW_FILE_VER_EXTRA 0
 
 #define LIBRGW_FILE_VERSION(maj, min, extra) ((maj << 16) + (min << 8) + extra)
@@ -501,8 +501,34 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 #define RGW_OPEN_FLAG_CREATE       0x0001
 #define RGW_OPEN_FLAG_V3           0x0002 /* ops have v3 semantics */
 #define RGW_OPEN_FLAG_STATELESS    0x0002 /* alias it */
+/*
+ share denies (FSIO_LOCKING_DESIGN.md §7.5), ganesha's FSAL_O_DENY_* one
+ for one:  enforced against other gateways' opens;  the caller checks its
+ own.  DENY_WRITE does not refuse a write through the global open_fd
+ (stateless I/O, NLM shares), DENY_WRITE_MAND (NFSv4 OPEN) does.  On a
+ per-open open_fd only:  -EINVAL with RGW_OPEN_FLAG_V3.  A conflict is
+ -RGW_ERR_SHARE_DENIED, the open not made.  Returned at the open_fd's
+ close.  Without FSIO on the file they are the caller's alone
+*/
+#define RGW_OPEN_FLAG_DENY_READ       0x0004
+#define RGW_OPEN_FLAG_DENY_WRITE      0x0008
+#define RGW_OPEN_FLAG_DENY_WRITE_MAND 0x0010
+#define RGW_OPEN_FLAG_DENY_MASK (RGW_OPEN_FLAG_DENY_READ|\
+                                 RGW_OPEN_FLAG_DENY_WRITE|\
+                                 RGW_OPEN_FLAG_DENY_WRITE_MAND)
 
-#define RGW_OPEN_FLAG_MASK (RGW_OPEN_FLAG_CREATE|RGW_OPEN_FLAG_V3)
+#define RGW_OPEN_FLAG_MASK (RGW_OPEN_FLAG_CREATE|RGW_OPEN_FLAG_V3|\
+                            RGW_OPEN_FLAG_DENY_MASK)
+
+/*
+ librgw's own error codes, for conditions no errno names, returned
+ negated as errnos are.  From RGW_ERR_BASE up:  clear of the errnos, of
+ RGW's internal codes and of the kernel's MAX_ERRNO;  a consumer that does
+ not know one has an unknown error, never a wrong one.  Each call says
+ which it returns
+*/
+#define RGW_ERR_BASE          0x10000
+#define RGW_ERR_SHARE_DENIED  (RGW_ERR_BASE + 1)  /* a share deny refused it */
 
 int rgw_open(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     uint32_t posix_flags, uint32_t flags);
@@ -747,9 +773,10 @@ int rgw_release2(rgw_open_fd open_fd, uint32_t flags);
   returns the last write open publishes, exactly as closing it would:
   giving up write intent and closing both return it.
 */
-/* flags is reserved and must be RGW_OPEN_FLAG_NONE:  the access mode comes
-   entirely from posix_flags, and nothing in the open namespace applies to a
-   mode change */
+/* the access mode comes from posix_flags;  flags carries the share denies
+   (RGW_OPEN_FLAG_DENY_*), which replace the open's, as NFSv4's
+   OPEN_DOWNGRADE changes both;  any other flag is -EINVAL.  A conflict is
+   -RGW_ERR_SHARE_DENIED, the open unchanged */
 int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags);
 
 /*

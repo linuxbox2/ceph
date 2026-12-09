@@ -596,6 +596,22 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
     }
+    /* §6, §7.5:  another gateway's share deny:  deny read refuses any
+     * open, deny write a writer (DENY_WRITE not a write through the
+     * global open);  as the record's re-check judges a deny against the
+     * open counts.  Not recalled:  refused */
+    using deny = cls_rgw_fsio_lockf_deny;
+    for (const auto& n : h.lockf->denies) {
+      if (n.incarnation == in.caller.incarnation ||
+	  in.expired.count(n.incarnation)) {
+	continue;
+      }
+      const bool denies_write = (n.deny & deny::WRITE_MAND) ||
+	((n.deny & deny::WRITE) && !in.bypass_deny_write);
+      if ((n.deny & deny::READ) || (in.writer && denies_write)) {
+	return -CLS_RGW_ERR_FSIO_SHARE_DENIED;
+      }
+    }
   }
   int r = join_once(h, in, out, fx);
   if (r == 0) {

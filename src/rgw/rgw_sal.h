@@ -1308,6 +1308,9 @@ class Object {
        * writer later creates one.  OPEN_FLAG_CREATE without it creates an
        * absent object, empty, and returns a reader bound to it */
       static constexpr uint32_t OPEN_FLAG_WRITE =     0x0010;
+      /* FSIO_LOCKING_DESIGN.md §7.5:  the global open's writer:  past
+       * another gateway's DENY_WRITE, never DENY_WRITE_MAND */
+      static constexpr uint32_t OPEN_FLAG_BYPASS_DENY_WRITE = 0x0020;
 
       /* commit flags */
       static constexpr uint32_t COMMIT_FLAG_NONE =    0x0000;
@@ -1318,6 +1321,9 @@ class Object {
        * 4):  its writes are discarded if it was the last writer, and
        * otherwise left to the writers still bound */
       static constexpr uint32_t WRITE_FLAG_DISCARD =  0x0001;
+      /* FSIO_LOCKING_DESIGN.md §7.5:  begin_write() for the global open:
+       * past another gateway's DENY_WRITE, never DENY_WRITE_MAND */
+      static constexpr uint32_t WRITE_FLAG_BYPASS_DENY_WRITE = 0x0002;
       /* pwritev:  the writer is not privileged (§4.6's setid rules) */
       static constexpr uint32_t PWRITE_FLAG_UNPRIVILEGED = 0x80000000;
 
@@ -1430,6 +1436,13 @@ class Object {
        * delegation, a forward proposal:  its first write builds from the
        * content it joined */
       virtual void set_write_delegated(bool d) {}
+      /* FSIO_LOCKING_DESIGN.md §7.5:  this open's share deny on the file
+       * (cls_rgw_fsio_lockf_deny's bits), replacing what it denied;  0
+       * removes it.  -ETXTBSY:  another gateway's open conflicts */
+      virtual int share(const DoutPrefixProvider* dpp, uint64_t open_id,
+			uint8_t deny) {
+	return -ENOTSUP;
+      }
       /* the object has been unlinked:  this handle's shadow leaves the
        * name's view, where the unlink did not already take it out, and
        * still publishes at the last close, last writer wins
