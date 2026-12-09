@@ -14072,10 +14072,10 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 {
   /* the FSIO expirer's pass over this incarnation (design §4.3;  plan
    * inflight/fsio-lease-and-self-expiry-plan.md):  its presence hints
-   * (increment 2), their heads' shadows finalized or completed (3), then
-   * its publish hints (3b);  its uncompleted-publish hints are increment
-   * 4.  Each hint is handled through a handle of the incarnation's own,
-   * handle 0, then removed when its rule allows */
+   * (increment 2), their heads' shadows finalized, completed or abandoned
+   * (3, 4), then its publish hints (3b) and the uncompleted-publish hints
+   * it left (4, 8j).  Each hint is handled through a handle of the
+   * incarnation's own, handle 0, then removed when its rule allows */
   const uint64_t inc = fsio_incarnation();
   const auto shards = static_cast<uint32_t>(
     cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
@@ -14128,8 +14128,47 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
       return r;
     }
   }
+  /* 8j:  its uncompleted publishes, listed apart (keyed by head and
+   * shadow, any incarnation's);  those it left */
+  size_t uncompleted = 0;
+  for (uint32_t i = 0; i < shards; ++i) {
+    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    cls_rgw_fsio_hint_list_op lop;
+    lop.uncompleted = true;
+    std::vector<cls_rgw_fsio_hint> mine;
+    for (;;) {
+      cls_rgw_fsio_hint_list_ret ret;
+      neorados::ReadOp op;
+      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      sys::error_code ec;
+      neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+		  nullptr, ceph::async::use_blocked[ec]);
+      if (ec == sys::errc::no_such_file_or_directory) {
+	break;
+      }
+      if (ec) {
+	return ceph::from_error_code(ec);
+      }
+      for (const auto& hint : ret.hints) {
+	if (hint.incarnation == inc) {
+	  mine.push_back(hint);
+	}
+      }
+      if (!ret.truncated) {
+	break;
+      }
+      lop.marker = ret.marker;
+    }
+    for (const auto& hint : mine) {
+      if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
+	return r;
+      }
+      ++uncompleted;
+    }
+  }
   ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  {} presence "
-		"hints, {} publish hints", inc, done, publishes.size());
+		"hints, {} publish hints, {} uncompleted publishes", inc, done,
+		publishes.size(), uncompleted);
   return 0;
 }
 
@@ -14167,6 +14206,8 @@ int RGWRados::fsio_expire_own_hint(const DoutPrefixProvider* dpp,
     o.set_expiring();
     bool cleared = true;
     const int e =
+      hint.kind == cls_rgw_fsio_hint_kind::UNCOMPLETED_PUBLISH ?
+      o.resolve_uncompleted(dpp, hint, &cleared) :
       hint.kind == cls_rgw_fsio_hint_kind::PUBLISH ?
       o.resolve_publish_hint(dpp, hint, &cleared) :
       on_instance ? o.expire_own_instance(dpp, hint.key.instance) :

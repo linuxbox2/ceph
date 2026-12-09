@@ -1127,6 +1127,101 @@ TEST_F(FSIORados, OneDroppedWatchKeepsServing)
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
 }
 
+static size_t incarnation_hints(const rgw_raw_obj& head,
+				const std::string& key, uint64_t inc);
+
+/* §3.8 steps 3-4 (DECISIONS 2026-12-08;  self-expiry increment 4):  a
+ * construction this incarnation began and never finished (fsio_construct,
+ * no fsio_ready), then every liveness watch dropped:  the rearm's pass
+ * sends its GC entries and clears it, its writer's open goes, and its
+ * hint with it */
+TEST_F(FSIORados, RearmAbandonsAConstruction)
+{
+  struct Restore {
+    ~Restore() { g_conf().set_val_or_die("rgw_fsio_op_timeout", "30"); }
+  } restore;
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  const uint64_t inc = rados->fsio_incarnation();
+  const cls_rgw_fsio_handle hd{inc, 777777};
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  const auto head = head_of("obj");
+  auto& neo = store->get_neorados();
+  auto hioc = rgw::init_iocontext(env->dpp.get(), neo, head.pool,
+				  ceph::async::use_blocked);
+  auto run = [&](neorados::WriteOp op, const std::string& oid,
+		 const neorados::IOContext& ioc) {
+    boost::system::error_code ec;
+    neo.execute(neorados::Object{oid}, ioc, std::move(op),
+		ceph::async::use_blocked[ec]);
+    return ceph::from_error_code(ec);
+  };
+  /* its presence hint, as a handle adds it before joining */
+  {
+    const auto shards = static_cast<uint32_t>(
+      g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    cls_rgw_fsio_hint_op in;
+    in.hint.kind = cls_rgw_fsio_hint_kind::PRESENCE;
+    in.hint.target = cls_rgw_fsio_hint_target::HEAD;
+    in.hint.bucket = bucket->get_key();
+    in.hint.key = rgw_obj_key("obj");
+    in.hint.incarnation = inc;
+    in.hint.handle = hd.handle;
+    in.oid = head.oid;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
+    ASSERT_EQ(0, run(std::move(op), rgw::fsio::open_hint_shard_oid(
+		       rgw::fsio::open_hint_shard(head.oid, shards)),
+		     rados->fsio_hint_ioc()));
+  }
+  cls_rgw_fsio_join_ret jret;
+  {
+    cls_rgw_fsio_join_op in;
+    in.caller = hd;
+    in.seq = 1;
+    in.writer = true;
+    in.nonce = 1;
+    in.counter_seed = 10;
+    in.marker = bucket->get_marker();
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::join(in, &jret));
+    ASSERT_EQ(0, run(std::move(op), head.oid, hioc));
+  }
+  {
+    cls_rgw_fsio_construct_op in;
+    in.caller = hd;
+    in.seq = 2;
+    in.cs = jret.bound;
+    in.marker = bucket->get_marker();
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::construct(in, nullptr));
+    ASSERT_EQ(0, run(std::move(op), head.oid, hioc));
+  }
+  auto constructing = [&] {
+    auto rec = records_of(head, inc);
+    if (!rec.hdr) {
+      return false;
+    }
+    return std::any_of(rec.hdr->chunk_sets.begin(), rec.hdr->chunk_sets.end(),
+		       [&](const cls_rgw_fsio_chunk_set& c) {
+			 return c.state == cls_rgw_fsio_cs_state::CONSTRUCTING &&
+			   c.shadow && c.shadow->constructor == hd;
+		       });
+  };
+  ASSERT_TRUE(constructing());
+  rados->fsio_watch->inject_drop();
+  const auto until = ceph::mono_clock::now() + std::chrono::seconds(30);
+  while (rados->fsio_rearming.load() && ceph::mono_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_FALSE(rados->fsio_rearming.load()) << "not rearmed";
+  EXPECT_FALSE(constructing()) << "the abandoned construction kept";
+  EXPECT_FALSE(records_of(head, inc).opens) << "its writer's open kept";
+  EXPECT_EQ(0u, incarnation_hints(head, "obj", inc));
+}
+
 /* an incarnation's presence hints, any handle's, on the head of `key`,
  * in that head's shard */
 static size_t incarnation_hints(const rgw_raw_obj& head,
@@ -6750,6 +6845,46 @@ TEST_F(FSIORadosPublishWait, CloseHandsOffAnUncompletedPublish)
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_EQ('Y', now[0]);
   EXPECT_EQ('Z', now[4 * MiB]);
+}
+
+/* §4.3, 8j (DECISIONS 2026-12-08;  self-expiry increment 4):  a publish
+ * handed off, then every liveness watch dropped:  the rearm's pass takes
+ * the uncompleted publish it left and publishes it as it is, then drops
+ * its hint */
+TEST_F(FSIORadosPublishWait, RearmPublishesAnUncompletedPublish)
+{
+  struct Restore {
+    ~Restore() { g_conf().set_val_or_die("rgw_fsio_op_timeout", "30"); }
+  } restore;
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  set_versioning(0);
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
+  rados_fsio(w)->busy_publish_calls(1000);
+  EXPECT_EQ(-EAGAIN, w->close(env->dpp.get(), 0));	// handed off
+  const auto head = head_of("obj");
+  ASSERT_EQ(1u, uncompleted_hints(head, id));
+  rados->fsio_watch->inject_drop();
+  const auto until = ceph::mono_clock::now() + std::chrono::seconds(30);
+  while (rados->fsio_rearming.load() && ceph::mono_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_FALSE(rados->fsio_rearming.load()) << "not rearmed";
+  EXPECT_EQ(0u, uncompleted_hints(head, id)) << "the hint kept";
+  auto rec = records_of(head, 0);
+  if (rec.hdr) {
+    const auto* e = entry_of(*rec.hdr, id);
+    EXPECT_TRUE(!e || e->state == cls_rgw_fsio_cs_state::PUBLISHED)
+      << "the uncompleted publish not published";
+  }
+  std::string now;
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ('Z', now[4 * MiB]) << "the handed-off write not published";
 }
 
 /* versioned:  a written version whose link cannot complete is handed

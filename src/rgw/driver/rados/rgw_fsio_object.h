@@ -269,6 +269,19 @@ public:
    * Z2).  `drop`:  the hint may go */
   int resolve_publish_hint(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_hint& hint, bool* drop);
+  /* §3.8 steps 3-4 (increment 4):  a constructing shadow this incarnation
+   * drew, its grace passed:  its GC entries, then the second fsio_expire
+   * with `clear` (A29 rechecks the constructor), then what drained */
+  int abandon_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
+		  const std::vector<cls_rgw_fsio_run>& extent,
+		  const std::string& base);
+  /* §4.3, 8j (increment 4):  an uncompleted-publish hint this incarnation
+   * left:  the shadow gone or published, the hint goes;  retired and
+   * drained, drained;  publishing under this incarnation, resolved or
+   * finalized;  ready with no writer, taken (fsio_expire's `uncompleted`,
+   * with a claim when versioned) and published as it is */
+  int resolve_uncompleted(const DoutPrefixProvider* dpp,
+			  const cls_rgw_fsio_hint& hint, bool* drop);
   /* §3.7 step 2:  `oid` fenced:  assert_exists and the fence;  absent, an
    * exclusive create as a fenced hole;  that create's EEXIST (a late
    * write recreated it) fenced again.  `hole`:  a fenced hole */
