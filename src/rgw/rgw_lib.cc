@@ -628,6 +628,16 @@ namespace rgw {
       (void)push(std::move(i));
     }
 
+    /* §7.2:  a queued lock `mount` asked for, granted */
+    void grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount) {
+      Item i;
+      i.ev.event = RGW_LOCK_EVENT_GRANT;
+      i.ev.fh_hk = hk;
+      i.ev.cookie = cookie;
+      i.mount = mount;
+      (void)push(std::move(i));
+    }
+
     void start() {
       worker = make_named_thread("fsio_lock_events", [this] {
 	std::unique_lock l{mtx};
@@ -648,7 +658,7 @@ namespace rgw {
 	      }
 	    });
 	  }
-	  if (!taken) {
+	  if (!taken && i.ev.event == RGW_LOCK_EVENT_RECALL) {
 	    ldout(g_ceph_context, 5) << "FSIO:  a recall of "
 				     << i.ev.fh_hk.bucket << ":"
 				     << i.ev.fh_hk.object << " for client "
@@ -677,6 +687,13 @@ namespace rgw {
   {
     if (fsio_lock_events) {
       fsio_lock_events->recall(hk, client, mount);
+    }
+  }
+
+  void RGWLib::fsio_grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount)
+  {
+    if (fsio_lock_events) {
+      fsio_lock_events->grant(hk, cookie, mount);
     }
   }
 

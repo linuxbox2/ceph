@@ -40,6 +40,10 @@ namespace rgw {
     RGWLib();
     ~RGWLib();
 
+    /* FSIO_LOCKING_DESIGN.md §7.2:  a queued lock of `mount`'s granted:
+     * its GRANT event, through the lock events */
+    void fsio_grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount);
+
     rgw::sal::Driver* get_driver() { return main.get_driver(); }
 
     RGWLibFrontend* get_fe() { return fe; }

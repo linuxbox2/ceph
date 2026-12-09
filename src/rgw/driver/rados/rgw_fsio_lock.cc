@@ -111,19 +111,22 @@ int LockCoordinator::update(
   const std::string& oid, const std::string& marker,
   fu2::function_view<std::optional<cls_rgw_fsio_lockf_delta>(
     const std::optional<cls_rgw_fsio_lockf>&)> fn,
-  cls_rgw_fsio_lockf_ret* ret)
+  cls_rgw_fsio_lockf_ret* ret, fu2::function_view<void(int)> done)
 {
   std::lock_guard l{update_mtx};
   std::optional<cls_rgw_fsio_lockf> rec;
   if (int r = read(dpp, ioc, oid, &rec); r < 0) {
+    done(r);
     return r;
   }
   const auto delta = fn(rec);
   if (!delta) {
+    done(0);
     return 0;
   }
   const int r = apply_locked(dpp, ioc, oid, marker, *delta, ret);
   ldpp_dout_fmt(dpp, 10, "FSIO:  lock update of {}:  {}", oid, r);
+  done(r);
   return r;
 }
 

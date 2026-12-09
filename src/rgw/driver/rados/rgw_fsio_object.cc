@@ -3537,6 +3537,110 @@ void RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
   }
 }
 
+namespace {
+
+using rgw::fsio::lock_table;
+
+/* §7.1:  a lock owner's client in the record:  a v4 lock or open owner's
+ * is its v4 client, whose row its delegations share */
+rgw::fsio::lock_client lock_client_of(
+  const rgw::sal::Object::FSIOObject::LockClient& c, uint64_t incarnation)
+{
+  using t = rgw::fsio::lock_owner_type;
+  rgw::fsio::lock_client l;
+  const auto type = static_cast<t>(c.owner_type);
+  l.owner_type = (type == t::NFS4_LOCK || type == t::NFS4_OPEN) ?
+    static_cast<uint32_t>(t::NFS4_CLIENT) : c.owner_type;
+  l.incarnation = incarnation;
+  l.client_id = c.client_id;
+  l.client = c.client;
+  l.client_owner = c.client_owner;
+  return l;
+}
+
+std::optional<uint64_t> client_row(const lock_table& t,
+				   const rgw::fsio::lock_client& c)
+{
+  for (const auto& [row, rc] : t.clients) {
+    if (rc == c) {
+      return row;
+    }
+  }
+  return std::nullopt;
+}
+
+/* the owner's key;  row 0 while its client is not in the record */
+rgw::fsio::lock_owner key_of(
+  const lock_table& t, const rgw::fsio::lock_client& c,
+  const rgw::sal::Object::FSIOObject::LockOwner& o)
+{
+  return {client_row(t, c).value_or(0), o.open_id, o.owner_id, o.owner,
+	  o.windows};
+}
+
+/* the owner's row, its client and it added to `t` and `d` when new */
+uint64_t stage_owner(lock_table& t, cls_rgw_fsio_lockf_delta& d,
+		     const rgw::fsio::lock_client& c,
+		     rgw::fsio::lock_owner key)
+{
+  auto row = client_row(t, c);
+  if (!row) {
+    row = t.next_row;
+    t.clients[*row] = c;
+    t.next_row = *row + 1;
+    d.add_clients[*row] = c;
+  }
+  key.row = *row;
+  if (auto o = t.find_owner(key)) {
+    return *o;
+  }
+  const uint64_t orow = t.next_row;
+  (void)t.add_owner(orow, key);		// a fresh row, a known client
+  d.add_owners[orow] = key;
+  return orow;
+}
+
+/* §5, (a):  the waiters `owner`'s shrinking unblocks, granted into `t`
+ * and `d`;  their ids appended to `granted` */
+void wake_into(rgw::fsio::LockCoordinator& co, lock_table& t,
+	       cls_rgw_fsio_lockf_delta& d, rgw::fsio::lock_waits& w,
+	       uint64_t owner, std::vector<uint64_t>& granted)
+{
+  auto ids = w.wake(t, owner, [&](lock_table& tt,
+				  const rgw::fsio::lock_request& q) {
+    auto wi = co.waiters().find(q.id);
+    if (wi == co.waiters().end()) {
+      return -ENOENT;
+    }
+    const uint64_t orow = stage_owner(tt, d, wi->second.client, q.key);
+    const rgw::fsio::lock_op op{rgw::fsio::lock_op::LOCK, orow, q.type,
+				q.range};
+    if (int e = tt.apply(op); e < 0) {
+      return e;
+    }
+    d.lock_ops.push_back(op);
+    return 0;
+  });
+  granted.insert(granted.end(), ids.begin(), ids.end());
+}
+
+/* the grants a write made, out of the waiters once it applied:  their
+ * callbacks, to call with no lock held */
+std::vector<std::function<void()>> take_granted(
+  rgw::fsio::LockCoordinator& co, const std::vector<uint64_t>& ids)
+{
+  std::vector<std::function<void()>> v;
+  for (auto id : ids) {
+    if (auto wi = co.waiters().find(id); wi != co.waiters().end()) {
+      v.push_back(std::move(wi->second.granted));
+      co.waiters().erase(wi);
+    }
+  }
+  return v;
+}
+
+} // anonymous namespace
+
 int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
 			   const LockClient& client, uint32_t type)
 {
@@ -3555,11 +3659,7 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
       -> std::optional<cls_rgw_fsio_lockf_delta> {
-      rgw::fsio::lock_client c;
-      c.owner_type = client.owner_type;
-      c.incarnation = h.incarnation;
-      c.client_id = client.client_id;
-      c.client_owner = client.client_owner;
+      const auto c = lock_client_of(client, h.incarnation);
       std::optional<uint64_t> row;
       std::optional<deleg_t> held;
       if (rec) {
@@ -3634,6 +3734,264 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
       return delta;
     });
   return r == -EAGAIN ? -ETXTBSY : r;
+}
+
+int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
+			  uint8_t type, const rgw::fsio::lock_range& r,
+			  uint64_t wait_id, LockGranted granted,
+			  rgw::fsio::lock_conflict* conflict)
+{
+  auto co = store->getRados()->fsio_lock_coordinator;
+  if (!co) {
+    return -EBUSY;
+  }
+  const auto c = lock_client_of(o.client, h.incarnation);
+  const auto t = static_cast<rgw::fsio::lock_type>(type);
+  int result = 0;
+  std::optional<rgw::fsio::lock_waits> staged;
+  std::vector<uint64_t> ids;
+  std::vector<std::function<void()>> grants;
+  const int rr = co->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
+      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      /* §6:  no other gateway's write delegation is here:  the open this
+       * lock comes under broke it (fsio_join recalls one, D1b), and while
+       * the open stands none is granted.  The record's re-check keeps
+       * the state, whatever the order */
+      lock_table tab = rec ? rec->table : lock_table{};
+      const auto key = key_of(tab, c, o);
+      rgw::fsio::lock_check chk;
+      if (int e = tab.check(key, t, r, &chk); e < 0) {
+	result = e;
+	return std::nullopt;
+      }
+      if (!chk.clear()) {
+	if (conflict && chk.first) {
+	  *conflict = *chk.first;
+	}
+	if (!wait_id) {
+	  result = -EAGAIN;
+	  return std::nullopt;
+	}
+	staged = co->waits_of(head_oid);
+	if (int e = staged->enqueue({wait_id, key, t, r, chk.blockers});
+	    e < 0) {
+	  staged.reset();
+	  result = e;
+	  return std::nullopt;
+	}
+	result = -EINPROGRESS;
+	return std::nullopt;
+      }
+      cls_rgw_fsio_lockf_delta d;
+      const uint64_t orow = stage_owner(tab, d, c, key);
+      d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, orow, t, r});
+      if (int e = tab.apply(d.lock_ops.back()); e < 0) {
+	result = e;
+	return std::nullopt;
+      }
+      /* the owner's own lock may have shrunk what it held (a downgrade) */
+      staged = co->waits_of(head_oid);
+      wake_into(*co, tab, d, *staged, orow, ids);
+      return d;
+    }, nullptr,
+    [&](int e) {
+      if (e < 0 || !staged) {
+	return;
+      }
+      if (result == -EINPROGRESS) {
+	co->waiters()[wait_id] = {c, std::move(granted)};
+      }
+      co->set_waits(head_oid, std::move(*staged));
+      grants = take_granted(*co, ids);
+    });
+  for (auto& g : grants) {
+    g();
+  }
+  ldpp_dout_fmt(dpp, 10, "FSIO:  lock {} [{}, {}{}) for open {} on {}:  {}",
+		type, r.offset, r.to_eof ? "eof" : "+",
+		r.to_eof ? 0 : r.length, o.open_id, head_oid,
+		rr < 0 ? rr : result);
+  return rr < 0 ? rr : result;
+}
+
+int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
+			    const rgw::fsio::lock_range& r)
+{
+  auto co = store->getRados()->fsio_lock_coordinator;
+  if (!co) {
+    return -EBUSY;
+  }
+  const auto c = lock_client_of(o.client, h.incarnation);
+  int result = 0;
+  std::optional<rgw::fsio::lock_waits> staged;
+  std::vector<uint64_t> ids;
+  std::vector<std::function<void()>> grants;
+  const int rr = co->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
+      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      lock_table tab = rec ? rec->table : lock_table{};
+      const auto orow = tab.find_owner(key_of(tab, c, o));
+      if (!orow) {
+	result = o.windows ? -ENOENT : 0;	// POSIX:  nothing held there
+	return std::nullopt;
+      }
+      cls_rgw_fsio_lockf_delta d;
+      d.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, *orow,
+			    rgw::fsio::lock_type::READ, r});
+      if (int e = tab.apply(d.lock_ops.back()); e < 0) {
+	result = e;
+	return std::nullopt;
+      }
+      staged = co->waits_of(head_oid);
+      wake_into(*co, tab, d, *staged, *orow, ids);
+      return d;
+    }, nullptr,
+    [&](int e) {
+      if (e < 0 || !staged) {
+	return;
+      }
+      co->set_waits(head_oid, std::move(*staged));
+      grants = take_granted(*co, ids);
+    });
+  for (auto& g : grants) {
+    g();
+  }
+  return rr < 0 ? rr : result;
+}
+
+int RadosFSIOObject::lock_test(const DoutPrefixProvider* dpp,
+			       const LockOwner& o, uint8_t type,
+			       const rgw::fsio::lock_range& r,
+			       rgw::fsio::lock_conflict* conflict)
+{
+  /* §7.2:  from a read of the record, no coordinator needed */
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{head_oid}, head_ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl), nullptr,
+    ceph::async::use_blocked[ec]);
+  lock_table tab;
+  if (!ec) {
+    cls_rgw_fsio_lockf l;
+    try {
+      auto it = bl.cbegin();
+      decode(l, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    tab = std::move(l.table);
+  } else if (ec != sys::errc::no_such_file_or_directory &&
+	     ec != sys::errc::no_message_available) {
+    return ceph::from_error_code(ec);
+  }
+  const auto c = lock_client_of(o.client, h.incarnation);
+  rgw::fsio::lock_check chk;
+  if (int e = tab.check(key_of(tab, c, o),
+			static_cast<rgw::fsio::lock_type>(type), r, &chk);
+      e < 0) {
+    return e;
+  }
+  if (chk.clear()) {
+    return 0;
+  }
+  if (conflict && chk.first) {
+    *conflict = *chk.first;
+  }
+  return -EAGAIN;
+}
+
+int RadosFSIOObject::lock_cancel(const DoutPrefixProvider* dpp,
+				 uint64_t wait_id)
+{
+  auto co = store->getRados()->fsio_lock_coordinator;
+  if (!co) {
+    return -ENOENT;
+  }
+  int result = -ENOENT;
+  (void)co->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>&)
+      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      return std::nullopt;
+    }, nullptr,
+    [&](int) {
+      auto w = co->waits_of(head_oid);
+      if (w.cancel(wait_id)) {
+	co->set_waits(head_oid, std::move(w));
+	co->waiters().erase(wait_id);
+	result = 0;
+      }
+    });
+  return result;
+}
+
+int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
+				  uint64_t open_id)
+{
+  auto co = store->getRados()->fsio_lock_coordinator;
+  if (!co) {
+    return 0;
+  }
+  std::optional<rgw::fsio::lock_waits> staged;
+  std::vector<uint64_t> ids, cancelled;
+  std::vector<std::function<void()>> grants;
+  const int rr = co->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
+      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      staged = co->waits_of(head_oid);
+      /* its queued requests, gone:  no GRANT after the close */
+      for (const auto& q : staged->requests()) {
+	if (q.key.open_id == open_id) {
+	  cancelled.push_back(q.id);
+	}
+      }
+      for (auto id : cancelled) {
+	staged->cancel(id);
+      }
+      if (!rec) {
+	return std::nullopt;
+      }
+      lock_table tab = rec->table;
+      cls_rgw_fsio_lockf_delta d;
+      std::vector<uint64_t> released;
+      for (const auto& [row, ol] : tab.owners()) {
+	auto ci = tab.clients.find(ol.key.row);
+	if (ol.key.open_id == open_id && ci != tab.clients.end() &&
+	    ci->second.incarnation == h.incarnation) {
+	  released.push_back(row);
+	}
+      }
+      if (released.empty()) {
+	return std::nullopt;
+      }
+      for (auto row : released) {
+	d.remove_owners.push_back(row);
+	(void)tab.remove_owner(row);
+      }
+      for (auto row : released) {
+	wake_into(*co, tab, d, *staged, row, ids);
+      }
+      return d;
+    }, nullptr,
+    [&](int e) {
+      if (e < 0 || !staged) {
+	return;
+      }
+      for (auto id : cancelled) {
+	co->waiters().erase(id);
+      }
+      co->set_waits(head_oid, std::move(*staged));
+      grants = take_granted(*co, ids);
+    });
+  for (auto& g : grants) {
+    g();
+  }
+  return rr;
 }
 
 void RadosFSIOObject::set_expiring()

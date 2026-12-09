@@ -4069,6 +4069,13 @@ namespace rgw {
       /* §7.4:  released with its open_fd, once its writes are
        * published, while the handle is live */
       return_deleg(open);
+      /* §7.2:  a per-open open_fd's locks and queued requests with it */
+      if (!open->global && open->open_id && f->fsio_hdl) {
+	if (int r = f->fsio_hdl->lock_release(&dp, open->open_id); r < 0) {
+	  ldpp_dout_fmt(&dp, 0, "ERROR: {} {}:  releasing open {}'s locks:  "
+			"{}", __func__, object_name(), open->open_id, r);
+	}
+      }
       /* §7.5:  its share deny with it */
       if (open->deny && f->fsio_hdl) {
 	if (int r = f->fsio_hdl->share(&dp, open->open_id, 0); r < 0) {
@@ -4165,7 +4172,6 @@ namespace rgw {
   int RGWFileHandle::share(file::Open* open, uint32_t rgw_deny)
   {
     using deny_t = rgw::fsio::lock_deny;
-    static std::atomic<uint64_t> next_open_id{1};
     if (open->global) {
       return rgw_deny ? -EINVAL : 0;
     }
@@ -4183,15 +4189,112 @@ namespace rgw {
     if (d == open->deny) {
       return 0;
     }
-    if (!open->open_id) {
-      open->open_id = next_open_id++;
-    }
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw share: ");
-    const int r = f->fsio_hdl->share(&dp, open->open_id, d);
+    const int r = f->fsio_hdl->share(&dp, open_id_of(open), d);
     if (r == 0) {
       open->deny = d;
     }
     return r;
+  }
+
+  uint64_t RGWFileHandle::open_id_of(file::Open* open)
+  {
+    static std::atomic<uint64_t> next_open_id{1};
+    if (!open->open_id) {
+      open->open_id = next_open_id++;
+    }
+    return open->open_id;
+  }
+
+  int RGWFileHandle::lock(file::Open* open,
+			  const rgw::sal::Object::FSIOObject::LockOwner& o_in,
+			  uint32_t op, uint8_t type,
+			  const rgw::fsio::lock_range& r, void* cookie,
+			  bool wait, rgw::fsio::lock_conflict* conflict)
+  {
+    lock_guard guard(mtx);
+    if (!open->established) {
+      return -EBADF;
+    }
+    auto* f = std::get_if<file>(&variant_type);
+    if (!f || !f->fsio_hdl) {
+      return -ENOTSUP;
+    }
+    const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw lock: ");
+    auto o = o_in;
+    o.open_id = open_id_of(open);
+    switch (op) {
+    case RGW_LOCK_OP_TEST:
+      return f->fsio_hdl->lock_test(&dp, o, type, r, conflict);
+    case RGW_LOCK_OP_UNLOCK:
+      return f->fsio_hdl->unlock(&dp, o, r);
+    case RGW_LOCK_OP_LOCK:
+      break;
+    default:
+      return -EINVAL;
+    }
+    if (!wait) {
+      return f->fsio_hdl->lock(&dp, o, type, r, 0, {}, conflict);
+    }
+    /* pending before it is queued:  its GRANT may come at once */
+    if (int e = fs->pending_add(cookie, {this, open, o, r}); e < 0) {
+      return e;
+    }
+    const rgw_fh_hk hk = fh.fh_hk;
+    const uint64_t mount = fs->mount_id;
+    const int ret = f->fsio_hdl->lock(
+      &dp, o, type, r, reinterpret_cast<uintptr_t>(cookie),
+      [hk, cookie, mount] { g_rgwlib->fsio_grant(hk, cookie, mount); },
+      conflict);
+    if (ret != -EINPROGRESS) {
+      fs->pending_remove(cookie);
+    }
+    return ret;
+  }
+
+  int RGWFileHandle::lock_cancel(file::Open* open, void* cookie)
+  {
+    lock_guard guard(mtx);
+    auto* f = std::get_if<file>(&variant_type);
+    if (!f || !f->fsio_hdl) {
+      return -ENOENT;
+    }
+    const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw lock: ");
+    return f->fsio_hdl->lock_cancel(&dp, reinterpret_cast<uintptr_t>(cookie));
+  }
+
+  int RGWLibFS::grant_event(const rgw_lock_event& ev)
+  {
+    rgw_lock_event_cb cb;
+    void* arg;
+    {
+      std::lock_guard l{pending_mtx};
+      auto i = pending_locks.find(ev.cookie);
+      if (i == pending_locks.end()) {
+	return 0;			// cancelled, or its open closed
+      }
+      i->second.delivering = true;
+    }
+    {
+      std::lock_guard l{lock_cb_mtx};
+      cb = lock_cb;
+      arg = lock_cb_arg;
+    }
+    const int r = cb ? cb(arg, &ev) : -ENOENT;
+    PendingLock p;
+    {
+      std::lock_guard l{pending_mtx};
+      auto i = pending_locks.find(ev.cookie);
+      p = std::move(i->second);
+      pending_locks.erase(i);
+    }
+    pending_cv.notify_all();
+    if (r == -ENOENT) {
+      /* nobody waits for it:  the grant released */
+      (void)p.fh->lock(p.open, p.owner, RGW_LOCK_OP_UNLOCK, 0, p.range,
+		       nullptr, false, nullptr);
+    }
+    return 0;
   }
 
   void RGWFileHandle::return_deleg(file::Open* open)
@@ -5624,6 +5727,10 @@ int rgw_close2(rgw_open_fd open_fd, uint32_t flags)
   auto& rgw_fh = open->fh;
   auto fs = rgw_fh.get_fs();
 
+  /* §7.2:  no GRANT after the close, one in delivery waited for */
+  if (!open->global) {
+    fs->pending_drain(open);
+  }
   int rc = rgw_fh.close2(open, flags);
   fs->fsio_barrier();			// a publish
 
@@ -5672,6 +5779,92 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 }
 
 /*
+   a byte-range lock (FSIO_LOCKING_DESIGN.md §7.2)
+*/
+int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
+	     rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	     uint32_t op, uint32_t type, uint64_t offset, uint64_t length,
+	     struct rgw_lock_conflict *conflict, void *cookie,
+	     uint32_t flags)
+{
+  constexpr uint32_t known = RGW_LOCK_WINDOWS | RGW_LOCK_WAIT |
+    RGW_LOCK_TO_EOF;
+  if ((flags & ~known) || !owner || op < RGW_LOCK_OP_LOCK ||
+      op > RGW_LOCK_OP_CANCEL) {
+    return -EINVAL;			// MANDATORY, RECLAIM:  not yet
+  }
+  const bool wait = flags & RGW_LOCK_WAIT;
+  if ((op == RGW_LOCK_OP_LOCK || op == RGW_LOCK_OP_TEST) &&
+      type != RGW_LOCK_READ && type != RGW_LOCK_WRITE) {
+    return -EINVAL;
+  }
+  if ((wait && (op != RGW_LOCK_OP_LOCK || !cookie)) ||
+      (op == RGW_LOCK_OP_CANCEL && !cookie)) {
+    return -EINVAL;
+  }
+  auto bad = [](uint32_t len, const char* p) {
+    return len > RGW_LOCK_OWNER_MAX || (len && !p);
+  };
+  if (owner->owner_type < RGW_LOCK_OWNER_NFS4_LOCK ||
+      owner->owner_type > RGW_LOCK_OWNER_SMB ||
+      bad(owner->client_len, owner->client) ||
+      bad(owner->owner_len, owner->owner) ||
+      bad(owner->reclaim_len, owner->reclaim)) {
+    return -EINVAL;
+  }
+  const bool windows = flags & RGW_LOCK_WINDOWS;
+  const bool to_eof = flags & RGW_LOCK_TO_EOF;
+  const rgw::fsio::lock_range r{offset, to_eof ? 0 : length, to_eof};
+  if (!r.valid(windows)) {
+    return -EINVAL;
+  }
+  auto open = fd_to_open(open_fd);
+  if (! open) {
+    return -EBADF;
+  }
+  RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (&open->fh != rgw_fh) {
+    return -EINVAL;
+  }
+  rgw::sal::Object::FSIOObject::LockOwner o;
+  o.client.owner_type = owner->owner_type;
+  o.client.client_id = owner->client_id;
+  if (owner->client_len) {
+    o.client.client.assign(owner->client, owner->client_len);
+  }
+  if (owner->reclaim_len) {
+    o.client.client_owner.assign(owner->reclaim, owner->reclaim_len);
+  }
+  o.owner_id = owner->owner_id;
+  if (owner->owner_len) {
+    o.owner.assign(owner->owner, owner->owner_len);
+  }
+  o.windows = windows;
+  if (op == RGW_LOCK_OP_CANCEL) {
+    /* §7.2:  queued, removed;  granted (or never queued), released;  no
+     * GRANT for cookie after this returns */
+    auto fs = rgw_fh->get_fs();
+    if (fs->pending_cancel(cookie) && rgw_fh->lock_cancel(open, cookie) == 0) {
+      return 0;
+    }
+    (void)rgw_fh->lock(open, o, RGW_LOCK_OP_UNLOCK, 0, r, nullptr, false,
+		       nullptr);
+    return 0;
+  }
+  rgw::fsio::lock_conflict c;
+  const int ret = rgw_fh->lock(open, o, op, type, r, cookie, wait, &c);
+  if (ret == -EAGAIN && conflict) {
+    conflict->type = static_cast<uint32_t>(c.type);
+    conflict->offset = c.range.offset;
+    conflict->length = c.range.length;
+    conflict->flags = (c.range.to_eof ? RGW_LOCK_CONFLICT_TO_EOF : 0) |
+      (!c.range.to_eof && c.range.length == 0 ?
+       RGW_LOCK_CONFLICT_ZERO_LENGTH : 0);
+  }
+  return ret;
+}
+
+/*
    free a per-open open_fd
 */
 int rgw_release2(rgw_open_fd open_fd, uint32_t flags)
@@ -5687,6 +5880,7 @@ int rgw_release2(rgw_open_fd open_fd, uint32_t flags)
     /* the file owns it */
     return -EINVAL;
   }
+  open->fh.get_fs()->pending_drain(open);
   return open->fh.release2(open, RGW_CLOSE_FLAG_NONE);
 }
 

@@ -995,6 +995,18 @@ namespace rgw {
      * replacing what it denied;  -ETXTBSY for another gateway's
      * conflicting open */
     int share(file::Open* open_hdl, uint32_t rgw_deny);
+    /* §7.2:  a byte-range lock op (RGW_LOCK_OP_LOCK, _TEST, _UNLOCK;
+     * CANCEL is rgw_lock()'s) for `o` under `open_hdl`;  `cookie` with
+     * RGW_LOCK_WAIT */
+    int lock(file::Open* open_hdl,
+	     const rgw::sal::Object::FSIOObject::LockOwner& o, uint32_t op,
+	     uint8_t type, const rgw::fsio::lock_range& r, void* cookie,
+	     bool wait, rgw::fsio::lock_conflict* conflict);
+    /* `cookie`'s queued request removed;  -ENOENT, not queued */
+    int lock_cancel(file::Open* open_hdl, void* cookie);
+    /* the open's id in the lock record (its deny's and locks' key),
+     * assigned at first use;  mtx held */
+    uint64_t open_id_of(file::Open* open_hdl);
     /* a per-open record's close, if it is not closed, and its free */
     int release2(file::Open* open_hdl, uint32_t flags);
     /* the drain's step 3 (FSIO_RADOS_DESIGN.md §4.3):  every open closed
@@ -1348,6 +1360,20 @@ namespace rgw {
     /* (bucket hk, object hk, client):  the count and the type */
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>,
 	     std::pair<uint32_t, uint32_t>> delegs;
+    /* §7.2:  this mount's queued lock requests, by cookie, until their
+     * GRANT is delivered or they are cancelled;  a GRANT is delivered
+     * only while its request is here, so none follows a CANCEL's or a
+     * close's return */
+    struct PendingLock {
+      RGWFileHandle* fh;
+      RGWFileHandle::file::Open* open;
+      rgw::sal::Object::FSIOObject::LockOwner owner;
+      rgw::fsio::lock_range range;
+      bool delivering = false;
+    };
+    std::mutex pending_mtx;
+    std::condition_variable pending_cv;
+    std::map<void*, PendingLock> pending_locks;
     bool shutdown;
 
     mutable std::atomic<uint64_t> refcnt;
@@ -1715,6 +1741,9 @@ namespace rgw {
      * lock held;  -ENOENT with none registered, or for a RECALL of a
      * delegation this mount does not hold */
     int lock_event(const rgw_lock_event& ev) {
+      if (ev.event == RGW_LOCK_EVENT_GRANT) {
+	return grant_event(ev);
+      }
       rgw_lock_event_cb cb;
       void* arg;
       {
@@ -1727,6 +1756,51 @@ namespace rgw {
 	arg = lock_cb_arg;
       }
       return cb ? cb(arg, &ev) : -ENOENT;
+    }
+    /* §7.2, §7.6:  a GRANT, delivered while its request is pending;  the
+     * callee not taking it (-ENOENT, or none registered), the grant is
+     * released */
+    int grant_event(const rgw_lock_event& ev);
+
+    /* §7.2:  a queued request, recorded before it is queued (its GRANT
+     * may come at once);  -EEXIST for a cookie already waiting */
+    int pending_add(void* cookie, PendingLock p) {
+      std::lock_guard l{pending_mtx};
+      return pending_locks.emplace(cookie, std::move(p)).second ? 0 : -EEXIST;
+    }
+    void pending_remove(void* cookie) {
+      std::lock_guard l{pending_mtx};
+      pending_locks.erase(cookie);
+    }
+    /* `cookie` no longer pending, a delivery in progress waited for:
+     * true when it was pending and not delivered */
+    bool pending_cancel(void* cookie) {
+      std::unique_lock l{pending_mtx};
+      auto i = pending_locks.find(cookie);
+      if (i == pending_locks.end()) {
+	return false;
+      }
+      if (i->second.delivering) {
+	pending_cv.wait(l, [&] { return !pending_locks.count(cookie); });
+	return false;
+      }
+      pending_locks.erase(i);
+      return true;
+    }
+    /* at `open`'s close:  its requests no longer pending, deliveries in
+     * progress waited for */
+    void pending_drain(RGWFileHandle::file::Open* open) {
+      std::unique_lock l{pending_mtx};
+      pending_cv.wait(l, [&] {
+	return std::none_of(pending_locks.begin(), pending_locks.end(),
+			    [open](const auto& p) {
+			      return p.second.open == open &&
+				p.second.delivering;
+			    });
+      });
+      std::erase_if(pending_locks, [open](const auto& p) {
+	return p.second.open == open;
+      });
     }
 
     /* §7.4:  a delegation this mount granted (its type), or returned */

@@ -834,6 +834,323 @@ TEST(FsioLock, DelegationValidation) {
   drop_file(&f);
 }
 
+/* --- byte-range locks (FSIO_LOCKING_DESIGN.md §7.2, §7.3;  L3b) --- */
+
+namespace {
+
+/* a lock owner, as FSAL_RGW passes one:  v4 by default */
+struct Locker {
+  uint32_t type = RGW_LOCK_OWNER_NFS4_LOCK;
+  uint64_t client_id = 0;
+  std::string owner;
+  uint64_t owner_id = 0;
+  std::string client;
+  rgw_lock_owner get() const {
+    rgw_lock_owner o{};
+    o.owner_type = type;
+    o.client_id = client_id;
+    o.owner_id = owner_id;
+    o.owner_len = owner.size();
+    o.owner = owner.data();
+    o.client_len = client.size();
+    o.client = client.data();
+    return o;
+  }
+};
+
+int lk(rgw_open_fd fd, struct rgw_file_handle* fh, const Locker& who,
+       uint32_t op, uint32_t type, uint64_t off, uint64_t len,
+       uint32_t flags = RGW_LOCK_FLAG_NONE, void* cookie = nullptr,
+       rgw_lock_conflict* c = nullptr)
+{
+  const auto o = who.get();
+  return rgw_lock(fs, fh, fd, &o, op, type, off, len, c, cookie, flags);
+}
+
+/* the GRANT events seen for `cookie` */
+size_t grants_for(void* cookie)
+{
+  std::lock_guard l{seen.mtx};
+  return std::count_if(seen.events.begin(), seen.events.end(),
+		       [cookie](const rgw_lock_event& e) {
+			 return e.event == RGW_LOCK_EVENT_GRANT &&
+			   e.cookie == cookie;
+		       });
+}
+
+bool wait_grant(void* cookie, std::chrono::seconds for_ =
+		std::chrono::seconds(10))
+{
+  std::unique_lock l{seen.mtx};
+  return seen.cv.wait_for(l, for_, [cookie] {
+    return std::any_of(seen.events.begin(), seen.events.end(),
+		       [cookie](const rgw_lock_event& e) {
+			 return e.event == RGW_LOCK_EVENT_GRANT &&
+			   e.cookie == cookie;
+		       });
+  });
+}
+
+} // anonymous namespace
+
+/* §7.2, §7.3:  a conflict returns -EAGAIN with the lock in the way;  TEST
+ * answers alike and takes nothing;  POSIX same-owner semantics (a
+ * downgrade, then the other owner's read fits) */
+TEST(FsioLock, LocksConflictAndReport) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  File f;
+  make_file("ranges", &f, 2);
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 101, "a"};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 102, "b"};
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  rgw_lock_conflict c{};
+  EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
+			5, 10, RGW_LOCK_FLAG_NONE, nullptr, &c));
+  EXPECT_EQ(static_cast<uint32_t>(RGW_LOCK_WRITE), c.type);
+  EXPECT_EQ(0u, c.offset);
+  EXPECT_EQ(10u, c.length);
+  EXPECT_EQ(0u, c.flags);
+  EXPECT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 10, 10))
+    << "adjacent";
+  EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
+			9, 1));
+  EXPECT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 10, 10))
+    << "TEST took nothing;  the adjacent range is free";
+  /* a's downgrade:  b's read now fits beside it */
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
+  EXPECT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 5, 5));
+  /* to end of file:  from 15 it meets b's write at [10, 20), from 100 not;
+   * a lock to end of file reported as such */
+  EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			15, 0, RGW_LOCK_TO_EOF, nullptr, &c));
+  EXPECT_EQ(static_cast<uint32_t>(RGW_LOCK_WRITE), c.type);
+  EXPECT_EQ(10u, c.offset);
+  EXPECT_EQ(10u, c.length);
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_UNLOCK, 0, 0, 0,
+		  RGW_LOCK_TO_EOF));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 100, 0,
+		  RGW_LOCK_TO_EOF));
+  EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
+			1000, 1, RGW_LOCK_FLAG_NONE, nullptr, &c));
+  EXPECT_EQ(RGW_LOCK_CONFLICT_TO_EOF, c.flags);
+  EXPECT_EQ(100u, c.offset);
+  drop_file(&f);
+}
+
+/* §7.2:  WAIT queues a conflicting request, and its GRANT, with its
+ * cookie, follows the release that unblocks it;  a later request is
+ * granted past a waiting one ((a));  the grant holds */
+TEST(FsioLock, WaitedForAndGranted) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  File f;
+  make_file("waited", &f, 3);
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 111, "a"};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 112, "b"};
+  const Locker r{RGW_LOCK_OWNER_NFS4_LOCK, 113, "r"};
+  int cookie = 0;
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &cookie));
+  EXPECT_EQ(0, lk(f.fds[2], f.fh, r, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10))
+    << "(a):  a reader past the waiting writer";
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  EXPECT_FALSE(wait_grant(&cookie, std::chrono::seconds(2)))
+    << "still blocked by the second reader";
+  ASSERT_EQ(0, lk(f.fds[2], f.fh, r, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  ASSERT_TRUE(wait_grant(&cookie));
+  EXPECT_EQ(1u, grants_for(&cookie));
+  EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
+			0, 1)) << "the waiter holds its write";
+  drop_file(&f);
+}
+
+/* §7.2:  CANCEL of a queued request removes it, and no GRANT follows;
+ * CANCEL after the grant releases the range */
+TEST(FsioLock, CancelBeforeAndAfterTheGrant) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  File f;
+  make_file("cancelled", &f, 2);
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 121, "a"};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 122, "b"};
+  int before = 0, after = 0;
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &before));
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_CANCEL, RGW_LOCK_WRITE, 0,
+		  10, RGW_LOCK_FLAG_NONE, &before));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  EXPECT_FALSE(wait_grant(&before, std::chrono::seconds(2)));
+  EXPECT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 0, 10))
+    << "the cancelled request holds nothing";
+  /* granted, then cancelled:  released */
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &after));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  ASSERT_TRUE(wait_grant(&after));
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_CANCEL, RGW_LOCK_WRITE, 0,
+		  10, RGW_LOCK_FLAG_NONE, &after));
+  EXPECT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 0, 10))
+    << "the granted range released";
+  drop_file(&f);
+}
+
+/* §7.6:  a GRANT the callee does not take (-ENOENT) is released */
+TEST(FsioLock, GrantNotTakenIsReleased) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  File f;
+  make_file("untaken", &f, 2);
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 131, "a"};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 132, "b"};
+  int cookie = 0;
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &cookie));
+  {
+    std::lock_guard l{seen.mtx};
+    seen.result = -ENOENT;
+  }
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  ASSERT_TRUE(wait_grant(&cookie));
+  {
+    std::lock_guard l{seen.mtx};
+    seen.result = 0;
+  }
+  /* released after the callback returned */
+  bool clear = false;
+  for (int i = 0; i < 100 && !clear; ++i) {
+    clear = lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 0,
+	       10) == 0;
+    if (!clear) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+  EXPECT_TRUE(clear) << "the untaken grant was not released";
+  drop_file(&f);
+}
+
+/* §7.2:  a per-open open_fd's close releases its locks, granting what
+ * they blocked, and its queued requests, which get no GRANT */
+TEST(FsioLock, ReleasedAtClose) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  File f;
+  make_file("closed", &f, 3);
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 141, "a"};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 142, "b"};
+  const Locker w{RGW_LOCK_OWNER_NFS4_LOCK, 143, "w"};
+  int unblocked = 0, closed = 0;
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT,
+			     &unblocked));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[2], f.fh, w, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &closed));
+  /* the third's queued request goes with its open */
+  ASSERT_EQ(0, rgw_close2(f.fds[2], RGW_CLOSE_FLAG_NONE));
+  /* the first's lock goes with its:  the second is granted */
+  ASSERT_EQ(0, rgw_close2(f.fds[0], RGW_CLOSE_FLAG_NONE));
+  ASSERT_TRUE(wait_grant(&unblocked));
+  EXPECT_FALSE(wait_grant(&closed, std::chrono::seconds(2)));
+  ASSERT_EQ(0, rgw_close2(f.fds[1], RGW_CLOSE_FLAG_NONE));
+  /* every lock gone with its open:  a fresh open locks the whole file */
+  rgw_open_fd g = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &g, nullptr, O_RDONLY, RGW_OPEN_FLAG_NONE));
+  f.fds.push_back(g);
+  EXPECT_EQ(0, lk(g, f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 0,
+		  RGW_LOCK_TO_EOF));
+  drop_file(&f);
+}
+
+/* §5:  POSIX and [MS-FSA] owners on one file:  a zero-length SMB lock
+ * inside a POSIX range conflicts with its write, at its end does not;
+ * an SMB owner's exclusive over its own shared fails */
+TEST(FsioLock, PosixAndWindowsOwners) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  File f;
+  make_file("mixed", &f, 2);
+  const Locker p{RGW_LOCK_OWNER_NFS4_LOCK, 151, "p"};
+  Locker s{RGW_LOCK_OWNER_SMB, 152, "", 7, "smbclient"};
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, p, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  rgw_lock_conflict c{};
+  EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
+			5, 0, RGW_LOCK_WINDOWS, nullptr, &c));
+  EXPECT_EQ(0, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 10, 0,
+		  RGW_LOCK_WINDOWS));
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 20, 5,
+		  RGW_LOCK_WINDOWS));
+  EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			20, 5, RGW_LOCK_WINDOWS))
+    << "[MS-FSA]:  exclusive over its own shared";
+  EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, p, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE,
+			22, 1)) << "a POSIX write over the SMB shared lock";
+  EXPECT_EQ(0, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_UNLOCK, 0, 20, 5,
+		  RGW_LOCK_WINDOWS));
+  EXPECT_EQ(-ENOENT, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_UNLOCK, 0, 20, 5,
+			RGW_LOCK_WINDOWS)) << "[MS-FSA]:  unlocks exactly";
+  drop_file(&f);
+}
+
+/* §7.2:  the arguments' checks;  the global open_fd takes locks (NLM) */
+TEST(FsioLock, LockValidation) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  File f;
+  make_file("lockchecks", &f);
+  Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 161, "a"};
+  int cookie = 0;
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 1, RGW_LOCK_MANDATORY)) << "not yet";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 1, RGW_LOCK_RECLAIM)) << "not yet";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 1, RGW_LOCK_WAIT)) << "WAIT without a cookie";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE,
+			0, 1, RGW_LOCK_WAIT, &cookie)) << "WAIT on a TEST";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 0)) << "a zero-length POSIX lock";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 0, RGW_LOCK_WINDOWS | RGW_LOCK_TO_EOF))
+    << "[MS-FSA] to end of file";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, 3, 0, 1))
+    << "no such type";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, 9, RGW_LOCK_WRITE, 0, 1))
+    << "no such op";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			std::numeric_limits<uint64_t>::max(), 2))
+    << "past the last byte";
+  a.type = 9;
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 1)) << "no such owner type";
+  /* NLM through the global open_fd */
+  rgw_open_fd g = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &g, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3));
+  const Locker n{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlmhost"};
+  EXPECT_EQ(0, lk(g, f.fh, n, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  EXPECT_EQ(0, lk(g, f.fh, n, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  drop_file(&f);
+}
+
 /* unregistered, a RECALL is still accepted by the inbox but reaches no
  * callback */
 TEST(FsioLock, UnregisteredReachesNoCallback) {

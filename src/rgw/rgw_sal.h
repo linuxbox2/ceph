@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <boost/intrusive_ptr.hpp>
 #include <boost/smart_ptr/intrusive_ref_counter.hpp>
@@ -29,6 +30,7 @@
 #include "rgw_notify_event_type.h"
 #include "rgw_req_context.h"
 #include "include/function2.hpp"
+#include "rgw_fsio_lockf.h"
 
 // FIXME: following subclass dependencies
 #include "driver/rados/rgw_datalog_notify.h"
@@ -1426,8 +1428,54 @@ class Object {
       struct LockClient {
 	uint32_t owner_type = 0;	// rgw_file.h's RGW_LOCK_OWNER_*
 	uint64_t client_id = 0;
+	std::string client;		// NLM caller name;  SMB opaque part
 	std::string client_owner;	// the long-form identity
       };
+      /* FSIO_LOCKING_DESIGN.md §7.1, §7.2:  who holds byte-range locks:  a
+       * client's lock owner, under one open, POSIX or [MS-FSA] */
+      struct LockOwner {
+	LockClient client;
+	uint64_t open_id = 0;		// the open the locks come under
+	uint64_t owner_id = 0;		// NLM svid;  SMB lock key
+	std::string owner;		// lock_owner4/open_owner4;  SMB opaque
+	bool windows = false;
+      };
+      /* a queued lock granted:  called once, with no lock held */
+      using LockGranted = std::function<void()>;
+      /* §7.2:  `type` (rgw::fsio::lock_type) over `r` for `o`.  0
+       * granted;  -EAGAIN a conflict, `conflict` filled;  with `wait_id`
+       * (non-zero, unique while queued) -EINPROGRESS:  queued, and
+       * `granted` is called once it is.  -EBUSY:  no coordinator */
+      virtual int lock(const DoutPrefixProvider* dpp, const LockOwner& o,
+		       uint8_t type, const rgw::fsio::lock_range& r,
+		       uint64_t wait_id, LockGranted granted,
+		       rgw::fsio::lock_conflict* conflict) {
+	return -ENOTSUP;
+      }
+      /* the range released;  [MS-FSA]:  -ENOENT for no such lock */
+      virtual int unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
+			 const rgw::fsio::lock_range& r) {
+	return -ENOTSUP;
+      }
+      /* the check alone, from the record:  0 clear, -EAGAIN a conflict */
+      virtual int lock_test(const DoutPrefixProvider* dpp,
+			    const LockOwner& o, uint8_t type,
+			    const rgw::fsio::lock_range& r,
+			    rgw::fsio::lock_conflict* conflict) {
+	return -ENOTSUP;
+      }
+      /* `wait_id`'s queued request removed:  0;  -ENOENT, not queued
+       * (granted, or never) */
+      virtual int lock_cancel(const DoutPrefixProvider* dpp,
+			      uint64_t wait_id) {
+	return -ENOTSUP;
+      }
+      /* §7.2:  every lock and queued request of this gateway's open
+       * `open_id`, released at its close */
+      virtual int lock_release(const DoutPrefixProvider* dpp,
+			       uint64_t open_id) {
+	return -ENOTSUP;
+      }
       virtual int deleg(const DoutPrefixProvider* dpp,
 			const LockClient& client, uint32_t type) {
 	return -ENOTSUP;

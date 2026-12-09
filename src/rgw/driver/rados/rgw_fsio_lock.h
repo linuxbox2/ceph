@@ -55,12 +55,35 @@ public:
   /* the delta `fn` makes from the record as read (none, absent),
    * applied:  a read and an apply under one mutex, so two writes from
    * this process do not choose the same row;  `fn` returning no delta,
-   * nothing written (0) */
+   * nothing written (0).  `done`, with the result, under the same mutex:
+   * where what the write decided is kept (the waiters, §5) */
   int update(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	     const std::string& oid, const std::string& marker,
 	     fu2::function_view<std::optional<cls_rgw_fsio_lockf_delta>(
 	       const std::optional<cls_rgw_fsio_lockf>&)> fn,
-	     cls_rgw_fsio_lockf_ret* ret = nullptr);
+	     cls_rgw_fsio_lockf_ret* ret = nullptr,
+	     fu2::function_view<void(int)> done = [](int) {});
+
+  /* §5, §7.2:  a queued lock request's client and its grant callback */
+  struct Waiter {
+    rgw::fsio::lock_client client;
+    std::function<void()> granted;
+  };
+  /* the waiting requests of the head `oid` (a copy, to stage changes
+   * on), kept again by set_waits();  every waiter by request id.  Only
+   * within update()'s `fn` and `done`, under its mutex */
+  rgw::fsio::lock_waits waits_of(const std::string& oid) const {
+    auto i = waits.find(oid);
+    return i == waits.end() ? rgw::fsio::lock_waits{} : i->second;
+  }
+  void set_waits(const std::string& oid, rgw::fsio::lock_waits w) {
+    if (w.empty()) {
+      waits.erase(oid);
+    } else {
+      waits[oid] = std::move(w);
+    }
+  }
+  std::map<uint64_t, Waiter>& waiters() { return waiters_; }
 
   /* the head's record as stored;  none when absent */
   int read(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
@@ -82,6 +105,9 @@ private:
    * object writes.  One coordinator per incarnation orders its writes
    * (update_mtx);  two writing one file at once would not be ordered */
   static inline std::atomic<uint64_t> last_seq{0};
+  /* under update_mtx */
+  std::map<std::string, rgw::fsio::lock_waits> waits;	// by head oid
+  std::map<uint64_t, Waiter> waiters_;			// by request id
 
   int apply_locked(const DoutPrefixProvider* dpp,
 		   const neorados::IOContext& ioc, const std::string& oid,

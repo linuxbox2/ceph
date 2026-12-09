@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 #define LIBRGW_FILE_VER_MAJOR 1
-#define LIBRGW_FILE_VER_MINOR 7
+#define LIBRGW_FILE_VER_MINOR 8
 #define LIBRGW_FILE_VER_EXTRA 0
 
 #define LIBRGW_FILE_VERSION(maj, min, extra) ((maj << 16) + (min << 8) + extra)
@@ -753,6 +753,63 @@ struct rgw_lock_owner {
 int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	      rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
 	      uint32_t type, uint32_t flags);
+
+/*
+ a byte-range lock on the file of open_fd (FSIO_LOCKING_DESIGN.md §7.2,
+ §7.3), for owner, which open_fd's open holds it under:  v4, the open the
+ lock comes under;  NLM, the global open_fd;  SMB, the handle's.  op:
+   RGW_LOCK_OP_LOCK    type over [offset, offset+length);  0 granted;
+                       -EAGAIN a conflict, *conflict filled;  with
+                       RGW_LOCK_WAIT, -EINPROGRESS:  queued, and one
+                       RGW_LOCK_EVENT_GRANT with cookie follows
+   RGW_LOCK_OP_TEST    the same check, nothing taken, never queued;
+                       answered from the record, no coordinator needed
+   RGW_LOCK_OP_UNLOCK  the range released (POSIX:  whatever owner holds
+                       there;  RGW_LOCK_WINDOWS:  the exact lock, -ENOENT
+                       for none)
+   RGW_LOCK_OP_CANCEL  cookie's queued request removed;  if granted
+                       already, the range released;  0 either way, and no
+                       GRANT for cookie follows its return
+ type RGW_LOCK_READ (shared) or RGW_LOCK_WRITE (exclusive).  Flags:
+ RGW_LOCK_WINDOWS, [MS-FSA] semantics (the owner's, for all its locks);
+ RGW_LOCK_TO_EOF, length ignored, POSIX only;  RGW_LOCK_WAIT.  Length 0
+ is a zero-length lock (WINDOWS only).  -EBUSY:  no coordinator to write
+ it:  retry;
+ -ENOLCK:  the record's cap;  -EINVAL:  a bad range or flags;  -EBADF:  a
+ closed open_fd.  A per-open open_fd's locks are released at its close;
+ the global open_fd's only by UNLOCK.  conflict:  the lock first found in
+ the way, no owner;  NULL allowed
+*/
+#define RGW_LOCK_OP_LOCK      1
+#define RGW_LOCK_OP_TEST      2
+#define RGW_LOCK_OP_UNLOCK    3
+#define RGW_LOCK_OP_CANCEL    4
+
+#define RGW_LOCK_READ         1
+#define RGW_LOCK_WRITE        2
+
+#define RGW_LOCK_FLAG_NONE    0x0000
+#define RGW_LOCK_MANDATORY    0x0001 /* reserved (L4):  -EINVAL */
+#define RGW_LOCK_WINDOWS      0x0002
+#define RGW_LOCK_WAIT         0x0004
+#define RGW_LOCK_RECLAIM      0x0008 /* reserved (recovery):  -EINVAL */
+#define RGW_LOCK_TO_EOF       0x0010
+
+#define RGW_LOCK_CONFLICT_TO_EOF       0x0001
+#define RGW_LOCK_CONFLICT_ZERO_LENGTH  0x0002
+
+struct rgw_lock_conflict {
+  uint32_t type;		/* RGW_LOCK_READ, _WRITE */
+  uint64_t offset;
+  uint64_t length;		/* 0 with a flag below */
+  uint32_t flags;		/* RGW_LOCK_CONFLICT_* */
+};
+
+int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
+	     rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	     uint32_t op, uint32_t type, uint64_t offset, uint64_t length,
+	     struct rgw_lock_conflict *conflict, void *cookie,
+	     uint32_t flags);
 
 /*
   free a per-open open_fd, closing it first if it is not closed.  Every

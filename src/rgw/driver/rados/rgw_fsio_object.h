@@ -142,6 +142,18 @@ public:
   /* FSIO_LOCKING_DESIGN.md §6.3:  passed to fsio_construct */
   void set_write_delegated(bool d) override { write_delegated = d; }
   std::atomic<bool> write_delegated{false};
+  /* FSIO_LOCKING_DESIGN.md §5, §7.2:  byte-range locks through the
+   * coordinator;  its waiters, granted in the write that unblocks them */
+  int lock(const DoutPrefixProvider* dpp, const LockOwner& o, uint8_t type,
+	   const rgw::fsio::lock_range& r, uint64_t wait_id,
+	   LockGranted granted, rgw::fsio::lock_conflict* conflict) override;
+  int unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
+	     const rgw::fsio::lock_range& r) override;
+  int lock_test(const DoutPrefixProvider* dpp, const LockOwner& o,
+		uint8_t type, const rgw::fsio::lock_range& r,
+		rgw::fsio::lock_conflict* conflict) override;
+  int lock_cancel(const DoutPrefixProvider* dpp, uint64_t wait_id) override;
+  int lock_release(const DoutPrefixProvider* dpp, uint64_t open_id) override;
   int share(const DoutPrefixProvider* dpp, uint64_t open_id,
 	    uint8_t deny) override;
   /* §7.5:  the writer joins for the global open, past DENY_WRITE */
