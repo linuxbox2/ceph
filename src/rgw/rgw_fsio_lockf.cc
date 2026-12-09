@@ -23,6 +23,98 @@ std::optional<uint64_t> lock_table::find_owner(const lock_owner& key) const
   return std::nullopt;
 }
 
+namespace {
+
+/* a request's coverage, as a lock over `r` would hold it */
+std::pair<lock_pos, lock_pos> request_interval(const lock_range& r,
+					       bool windows)
+{
+  if (windows) {
+    return r.windows_interval();
+  }
+  const auto [start, len] = r.posix_interval();
+  return {start + lock_pos::span(1), len - lock_pos::span(1)};
+}
+
+bool overlaps(lock_pos a, lock_pos al, lock_pos b, lock_pos bl)
+{
+  return a < b + bl && b < a + al;
+}
+
+/* a POSIX set interval [a, a+l) as the range it was given as */
+lock_range posix_range(lock_pos a, lock_pos l)
+{
+  lock_range r;
+  r.offset = a.boundary_byte();
+  if (a + l == lock_pos::end_of_file()) {
+    r.to_eof = true;
+  } else {
+    r.length = static_cast<uint64_t>(l.raw() / 2);
+  }
+  return r;
+}
+
+} // anonymous namespace
+
+int lock_table::check(const lock_owner& key, lock_type type,
+		      const lock_range& r, lock_check* out) const
+{
+  if (!r.valid(key.windows) ||
+      (type != lock_type::READ && type != lock_type::WRITE)) {
+    return -EINVAL;
+  }
+  *out = {};
+  const auto self = find_owner(key);
+  const bool zero = key.windows && r.length == 0;
+  const auto [off, len] = request_interval(r, key.windows);
+  const auto [b, e] = coverage_.get_containing_range(off, len);
+  for (auto i = b; i != e; ++i) {
+    for (const auto& [h, n] : i.get_val()) {
+      if (zero && h.zero_length) {
+	continue;
+      }
+      const bool conflict = self && h.owner == *self ?
+	key.windows && type == lock_type::WRITE :
+	type == lock_type::WRITE || h.type == lock_type::WRITE;
+      if (!conflict) {
+	continue;
+      }
+      out->blockers.insert(h.owner);
+      if (!out->first) {
+	out->first = lock_conflict{h.owner, h.type,
+				   lock_over(h, i.get_off(), i.get_len())};
+      }
+    }
+  }
+  return 0;
+}
+
+lock_range lock_table::lock_over(const lock_holder& h, lock_pos off,
+				 lock_pos len) const
+{
+  const auto& o = owners_.at(h.owner);
+  if (!o.key.windows) {
+    const auto& s = h.type == lock_type::READ ? o.read : o.write;
+    for (auto i = s.begin(); i != s.end(); ++i) {
+      const auto a = i.get_start() + lock_pos::span(1);
+      if (overlaps(a, i.get_len() - lock_pos::span(1), off, len)) {
+	return posix_range(i.get_start(), i.get_len());
+      }
+    }
+  } else {
+    for (const auto& w : o.records) {
+      if (w.type != h.type || (w.range.length == 0) != h.zero_length) {
+	continue;
+      }
+      const auto [a, al] = w.range.windows_interval();
+      if (overlaps(a, al, off, len)) {
+	return w.range;
+      }
+    }
+  }
+  return {};
+}
+
 int lock_table::add_owner(uint64_t row, const lock_owner& key)
 {
   if (row < next_row || !clients.contains(key.row) || find_owner(key)) {
@@ -33,10 +125,10 @@ int lock_table::add_owner(uint64_t row, const lock_owner& key)
   return 0;
 }
 
-void lock_table::cover(uint64_t owner, lock_type type, lock_pos off,
-		       lock_pos len, bool add)
+void lock_table::cover(const lock_holder& h, lock_pos off, lock_pos len,
+		       bool add)
 {
-  const lock_holders v{{lock_holder{owner, type}, 1}};
+  const lock_holders v{{h, 1}};
   if (add) {
     coverage_.aggregate_insert(off, len, v);
   } else {
@@ -49,7 +141,8 @@ void lock_table::cover_posix(uint64_t owner, lock_type type, lock_pos start,
 {
   /* [2s, 2e) covers [2s+1, 2e):  the bytes, and the boundaries between
    * them, where another owner's zero-length lock overlaps */
-  cover(owner, type, start + lock_pos::span(1), len - lock_pos::span(1), add);
+  cover({owner, type, false}, start + lock_pos::span(1),
+	len - lock_pos::span(1), add);
 }
 
 int lock_table::posix_change(uint64_t owner, std::optional<lock_type> type,
@@ -127,7 +220,7 @@ int lock_table::windows_lock(uint64_t owner, lock_type type,
   }
   o->second.records.push_back({r, type});
   const auto [off, len] = r.windows_interval();
-  cover(owner, type, off, len, true);
+  cover({owner, type, r.length == 0}, off, len, true);
   return 0;
 }
 
@@ -154,7 +247,7 @@ int lock_table::windows_unlock(uint64_t owner, const lock_range& r)
   const auto type = i->type;
   recs.erase(i);
   const auto [off, len] = r.windows_interval();
-  cover(owner, type, off, len, false);
+  cover({owner, type, r.length == 0}, off, len, false);
   return 0;
 }
 
@@ -168,7 +261,7 @@ void lock_table::cover_owner(uint64_t row, const owner_locks& o, bool add)
   }
   for (const auto& w : o.records) {
     const auto [off, len] = w.range.windows_interval();
-    cover(row, w.type, off, len, add);
+    cover({row, w.type, w.range.length == 0}, off, len, add);
   }
 }
 
@@ -204,16 +297,7 @@ std::vector<lock_range> posix_ranges(const owner_locks::posix_set& s)
 {
   std::vector<lock_range> v;
   for (auto i = s.begin(); i != s.end(); ++i) {
-    const auto a = i.get_start();
-    const auto b = a + i.get_len();
-    lock_range r;
-    r.offset = a.boundary_byte();
-    if (b == lock_pos::end_of_file()) {
-      r.to_eof = true;
-    } else {
-      r.length = static_cast<uint64_t>(i.get_len().raw() / 2);
-    }
-    v.push_back(r);
+    v.push_back(posix_range(i.get_start(), i.get_len()));
   }
   return v;
 }
@@ -297,6 +381,57 @@ void lock_table::decode(ceph::buffer::list::const_iterator& bl)
   for (const auto& [row, o] : owners_) {
     cover_owner(row, o, true);
   }
+}
+
+int lock_waits::enqueue(lock_request r)
+{
+  if (find(r.id)) {
+    return -EEXIST;
+  }
+  queue.push_back(std::move(r));
+  return 0;
+}
+
+bool lock_waits::cancel(uint64_t id)
+{
+  return std::erase_if(queue, [id](const auto& q) { return q.id == id; }) > 0;
+}
+
+const lock_request* lock_waits::find(uint64_t id) const
+{
+  auto i = std::find_if(queue.begin(), queue.end(),
+			[id](const auto& q) { return q.id == id; });
+  return i == queue.end() ? nullptr : &*i;
+}
+
+std::vector<uint64_t> lock_waits::wake(
+  lock_table& t, uint64_t owner,
+  const std::function<int(lock_table&, const lock_request&)>& grant)
+{
+  std::vector<uint64_t> granted;
+  for (auto i = queue.begin(); i != queue.end();) {
+    if (!i->blockers.contains(owner)) {
+      ++i;
+      continue;
+    }
+    lock_check c;
+    if (t.check(i->key, i->type, i->range, &c) < 0) {
+      ++i;				// enqueued valid;  never here
+      continue;
+    }
+    if (!c.clear()) {
+      i->blockers = std::move(c.blockers);
+      ++i;
+      continue;
+    }
+    if (grant(t, *i) < 0) {
+      ++i;
+      continue;
+    }
+    granted.push_back(i->id);
+    i = queue.erase(i);
+  }
+  return granted;
 }
 
 void lock_client::dump(ceph::Formatter *f) const

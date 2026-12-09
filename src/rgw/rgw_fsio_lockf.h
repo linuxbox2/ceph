@@ -6,11 +6,13 @@
 
 #include <compare>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -397,11 +399,15 @@ struct owner_locks {
   }
 };
 
-/* a coverage map segment's holder:  an owner row, in one lock type;
- * counted, since [MS-FSA] locks of one owner stack */
+/* a coverage map segment's holder:  an owner row, in one lock type,
+ * and whether by a zero-length [MS-FSA] lock (two zero-length locks at
+ * one point never conflict, and the segment alone cannot tell such a
+ * lock from a range with the point inside it);  counted, since [MS-FSA]
+ * locks of one owner stack */
 struct lock_holder {
   uint64_t owner = 0;
   lock_type type = lock_type::READ;
+  bool zero_length = false;
 
   auto operator<=>(const lock_holder&) const = default;
 };
@@ -439,6 +445,25 @@ struct lock_coverage_policy {
 using lock_coverage = interval_map<lock_pos, lock_holders,
 				   lock_coverage_policy>;
 
+/* §7.3:  one lock a request conflicts with */
+struct lock_conflict {
+  uint64_t owner = 0;              // its owner's row
+  lock_type type = lock_type::READ;
+  lock_range range;
+
+  auto operator<=>(const lock_conflict&) const = default;
+};
+
+/* a request checked against the table:  the owners whose locks block it
+ * (the wait edges, §5), and one of their conflicting locks;  none, the
+ * request may be granted */
+struct lock_check {
+  std::set<uint64_t> blockers;
+  std::optional<lock_conflict> first;
+
+  bool clear() const { return blockers.empty(); }
+};
+
 /*
  * lock_table
  *
@@ -471,6 +496,15 @@ public:
   const lock_coverage& coverage() const { return coverage_; }
   std::optional<uint64_t> find_owner(const lock_owner& key) const;
 
+  /* whether `key` may hold `type` over `r` (§5, [MS-FSA] 2.1.4.10):
+   * another owner's lock conflicts when either is WRITE (exclusive);
+   * a POSIX owner's own locks never do (it replaces them);  an [MS-FSA]
+   * owner's own locks do when the request is exclusive;  a zero-length
+   * request never conflicts with a zero-length lock.  `key` may hold
+   * nothing yet.  -EINVAL for a range invalid for its semantics */
+  int check(const lock_owner& key, lock_type type, const lock_range& r,
+	    lock_check* out) const;
+
   /* a new owner at `row`, at least next_row, of a client in the table */
   int add_owner(uint64_t row, const lock_owner& key);
   /* POSIX same-owner semantics:  `type` over the range replaces what the
@@ -498,8 +532,10 @@ private:
   std::map<uint64_t, owner_locks> owners_;   // by row
   lock_coverage coverage_;
 
-  void cover(uint64_t owner, lock_type type, lock_pos off, lock_pos len,
-	     bool add);
+  void cover(const lock_holder& h, lock_pos off, lock_pos len, bool add);
+  /* one of `h`'s locks over the segment [off, off+len) */
+  lock_range lock_over(const lock_holder& h, lock_pos off,
+		       lock_pos len) const;
   /* a POSIX set interval's coverage:  its bytes and interior boundaries */
   void cover_posix(uint64_t owner, lock_type type, lock_pos start,
 		   lock_pos len, bool add);
@@ -508,6 +544,51 @@ private:
   void cover_owner(uint64_t row, const owner_locks& o, bool add);
 };
 WRITE_CLASS_ENCODER(lock_table)
+
+/* a lock request waiting (§5, §7.2's RGW_LOCK_WAIT):  memory-only */
+struct lock_request {
+  uint64_t id = 0;                 // the caller's
+  lock_owner key;
+  lock_type type = lock_type::READ;
+  lock_range range;
+  std::set<uint64_t> blockers;     // owner rows, from lock_table::check()
+
+  bool operator==(const lock_request&) const = default;
+};
+
+/*
+ * lock_waits
+ *
+ * One file's waiting lock requests, in arrival order, each with the
+ * owners that block it (wait edges point at owners, not locks, §5).  A
+ * request is granted as soon as no held lock conflicts, whatever earlier
+ * waiters wait for (DECISIONS 2026-12-09, (a)).  Memory-only:  never
+ * stored.
+ */
+class lock_waits {
+public:
+  /* -EEXIST for an id already waiting */
+  int enqueue(lock_request r);
+  /* the request, gone;  false when not waiting */
+  bool cancel(uint64_t id);
+  const lock_request* find(uint64_t id) const;
+  const std::vector<lock_request>& requests() const { return queue; }
+  bool empty() const { return queue.empty(); }
+
+  /* after `owner`'s locks shrank (unlock, downgrade, removal):  the
+   * requests it blocked, re-checked against `t` in arrival order.  A
+   * clear one is handed to `grant`, which applies it to `t` (so later
+   * ones are checked against it) and returns 0, and leaves the queue;
+   * `grant` failing leaves it waiting, unchanged.  One still blocked
+   * keeps its place, with its new blockers.  Returns the granted ids, in
+   * order */
+  std::vector<uint64_t> wake(
+    lock_table& t, uint64_t owner,
+    const std::function<int(lock_table&, const lock_request&)>& grant);
+
+private:
+  std::vector<lock_request> queue;
+};
 
 } // namespace rgw::fsio
 

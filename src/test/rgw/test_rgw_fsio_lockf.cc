@@ -214,9 +214,9 @@ TEST(FsioLockTable, zero_length_against_merged_posix) {
   ASSERT_EQ(0, t.posix_lock(3, W, rng(10, 10)));
   ASSERT_EQ(0, t.windows_lock(4, R, rng(10, 0)));
   ASSERT_EQ(0, t.windows_lock(4, R, rng(20, 0)));
-  EXPECT_EQ((lock_holders{{{3, W}, 1}, {{4, R}, 1}}),
+  EXPECT_EQ((lock_holders{{{3, W, false}, 1}, {{4, R, true}, 1}}),
 	    holders_at(t, lock_pos::boundary(10)));
-  EXPECT_EQ((lock_holders{{{4, R}, 1}}),
+  EXPECT_EQ((lock_holders{{{4, R, true}, 1}}),
 	    holders_at(t, lock_pos::boundary(20)));
 }
 
@@ -485,7 +485,8 @@ void check_window(uint64_t base)
       bool both = false;
       for (auto&& i : u.coverage()) {
 	const auto& h = i.get_val();
-	both |= h.contains({3, W}) && h.contains({4, R});
+	both |= h.contains({3, W, false}) &&
+	  h.contains({4, R, w.length == 0});
       }
       EXPECT_EQ(ms_fsa_overlap(r.offset, last1, w.offset, w.length), both)
 	<< "against [MS-FSA] {" << w.offset << "," << w.length << "}";
@@ -559,4 +560,232 @@ TEST(FsioLockRange, top_of_space) {
   /* offsets 2^64 - K .. 2^64 - 1:  ranges ending at 2^64, to end of file
    * from the last bytes, and lengths that would pass 2^64 - 1 */
   check_window(MAX - (K - 1));
+}
+
+/*
+ * L2:  the conflict check.  Every pair of one held lock and one request,
+ * each POSIX or [MS-FSA], READ or WRITE, by another owner or (same
+ * semantics) the same one, over both windows' ranges (the translation
+ * argument above), against [MS-FSA]'s overlap formula and the type rules
+ * stated independently
+ */
+namespace {
+
+/* [MS-FSA] 2.1.4.10 for two ranges, in 128 bits:  Last = Offset + Length
+ * - 1, to end of file last byte 2^64 - 1;  {0, 0} conflicts with nothing */
+bool fsa_overlap(const lock_range& a, const lock_range& b)
+{
+  using s128 = __int128;
+  auto last = [](const lock_range& r) -> s128 {
+    return r.to_eof ? static_cast<s128>(TOP) - 1 :
+      static_cast<s128>(r.offset) + r.length - 1;
+  };
+  if ((a.offset == 0 && a.length == 0 && !a.to_eof) ||
+      (b.offset == 0 && b.length == 0 && !b.to_eof)) {
+    return false;
+  }
+  return static_cast<s128>(a.offset) <= last(b) &&
+    last(a) >= static_cast<s128>(b.offset);
+}
+
+/* the type rules:  §5's table */
+bool type_conflict(bool same, bool windows, lock_type held, lock_type req)
+{
+  if (same) {
+    return windows && req == W;
+  }
+  return req == W || held == W;
+}
+
+int grant_into(lock_table& t, const lock_request& q)
+{
+  auto row = t.find_owner(q.key);
+  if (!row) {
+    row = t.next_row;
+    if (int r = t.add_owner(*row, q.key); r < 0) {
+      return r;
+    }
+  }
+  return q.key.windows ? t.windows_lock(*row, q.type, q.range) :
+    t.posix_lock(*row, q.type, q.range);
+}
+
+/* a POSIX range reaching 2^64 is the same lock as to end of file from
+ * its offset, and the table reports and stores it so;  an [MS-FSA]
+ * record is kept as given */
+lock_range canonical(const lock_range& r)
+{
+  if (!r.to_eof && r.length > 0 &&
+      static_cast<u128>(r.offset) + r.length == TOP) {
+    return {r.offset, 0, true};
+  }
+  return r;
+}
+
+const lock_owner POSIX_A{1, 10, 0, "a", false};
+const lock_owner POSIX_B{1, 10, 0, "b", false};
+const lock_owner SMB_A{2, 11, 5, "", true};
+const lock_owner SMB_B{2, 11, 6, "", true};
+
+void check_rules_window(uint64_t base)
+{
+  const auto ranges = window_ranges(base);
+  int checks = 0, conflicts = 0;
+  for (const bool hw : {false, true}) {
+    for (const auto ht : {R, W}) {
+      for (const auto& hr : ranges) {
+	if (!hr.valid(hw)) {
+	  continue;
+	}
+	auto t = with_clients();
+	const auto& hkey = hw ? SMB_A : POSIX_A;
+	ASSERT_EQ(0, t.add_owner(3, hkey));
+	ASSERT_EQ(0, hw ? t.windows_lock(3, ht, hr) : t.posix_lock(3, ht, hr));
+	for (const bool rw : {false, true}) {
+	  for (const bool same : {false, true}) {
+	    if (same && rw != hw) {
+	      continue;			// one owner has one semantics
+	    }
+	    const auto& rkey = same ? hkey : rw ? SMB_B : POSIX_B;
+	    for (const auto rt : {R, W}) {
+	      for (const auto& rr : ranges) {
+		lock_check c;
+		if (!rr.valid(rw)) {
+		  ASSERT_EQ(-EINVAL, t.check(rkey, rt, rr, &c));
+		  continue;
+		}
+		ASSERT_EQ(0, t.check(rkey, rt, rr, &c));
+		const bool want = fsa_overlap(hr, rr) &&
+		  type_conflict(same, rw, ht, rt);
+		++checks;
+		ASSERT_EQ(want, !c.clear())
+		  << "held " << (hw ? "smb " : "posix ") << int(ht) << " {"
+		  << hr.offset << "," << hr.length << "," << hr.to_eof
+		  << "} requested " << (rw ? "smb " : "posix ") << int(rt)
+		  << (same ? " same" : " other") << " {" << rr.offset << ","
+		  << rr.length << "," << rr.to_eof << "}";
+		if (want) {
+		  ++conflicts;
+		  EXPECT_EQ(std::set<uint64_t>{3}, c.blockers);
+		  ASSERT_TRUE(c.first);
+		  EXPECT_EQ((lock_conflict{3, ht, hw ? hr : canonical(hr)}),
+			    *c.first);
+		}
+	      }
+	    }
+	  }
+	}
+      }
+    }
+  }
+  EXPECT_GT(conflicts, 0);
+  EXPECT_LT(conflicts, checks);
+}
+
+} // anonymous namespace
+
+TEST(FsioLockCheck, rules_bottom_of_space) {
+  check_rules_window(0);
+}
+
+TEST(FsioLockCheck, rules_top_of_space) {
+  check_rules_window(MAX - (K - 1));
+}
+
+TEST(FsioLockCheck, every_blocking_owner) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.add_owner(4, SMB_A));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_lock(4, R, rng(5, 10)));
+  lock_check c;
+  ASSERT_EQ(0, t.check(POSIX_B, W, rng(0, 20), &c));
+  EXPECT_EQ((std::set<uint64_t>{3, 4}), c.blockers);
+  ASSERT_EQ(0, t.check(POSIX_B, R, rng(0, 20), &c));
+  EXPECT_TRUE(c.clear()) << "shared over shared";
+  /* zero-length:  a zero-length request at a zero-length lock's point is
+   * clear, at a range's interior point blocked */
+  ASSERT_EQ(0, t.windows_lock(4, W, rng(30, 0)));
+  ASSERT_EQ(0, t.check(SMB_B, W, rng(30, 0), &c));
+  EXPECT_TRUE(c.clear());
+  ASSERT_EQ(0, t.windows_lock(4, W, rng(40, 10)));
+  ASSERT_EQ(0, t.check(SMB_B, R, rng(45, 0), &c));
+  EXPECT_EQ(std::set<uint64_t>{4}, c.blockers);
+  EXPECT_EQ((lock_conflict{4, W, rng(40, 10)}), *c.first);
+}
+
+/* (a):  a request is granted as soon as no held lock conflicts, whatever
+ * earlier waiters wait for */
+TEST(FsioLockWaits, granted_past_an_earlier_waiter) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
+  lock_waits q;
+  lock_check c;
+  ASSERT_EQ(0, t.check(POSIX_B, W, rng(0, 10), &c));
+  ASSERT_EQ(std::set<uint64_t>{3}, c.blockers);
+  ASSERT_EQ(0, q.enqueue({1, POSIX_B, W, rng(0, 10), c.blockers}));
+  /* a reader past the waiting writer */
+  const lock_owner reader{1, 10, 0, "c", false};
+  ASSERT_EQ(0, t.check(reader, R, rng(0, 10), &c));
+  EXPECT_TRUE(c.clear());
+  ASSERT_EQ(0, grant_into(t, {2, reader, R, rng(0, 10), {}}));
+  const uint64_t reader_row = *t.find_owner(reader);
+  /* the first reader goes:  the writer is still blocked, now by the
+   * second */
+  ASSERT_EQ(0, t.posix_unlock(3, rng(0, 10)));
+  EXPECT_TRUE(q.wake(t, 3, grant_into).empty());
+  EXPECT_EQ(std::set<uint64_t>{reader_row}, q.find(1)->blockers);
+  ASSERT_EQ(0, t.posix_unlock(reader_row, rng(0, 10)));
+  EXPECT_EQ(std::vector<uint64_t>{1}, q.wake(t, reader_row, grant_into));
+  EXPECT_TRUE(q.empty());
+  lock_check after;
+  ASSERT_EQ(0, t.check(reader, R, rng(0, 10), &after));
+  EXPECT_FALSE(after.clear()) << "the writer holds it";
+}
+
+TEST(FsioLockWaits, arrival_order_and_regrant_checks) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
+  lock_waits q;
+  const lock_owner c1{1, 10, 0, "c1", false}, c2{1, 10, 0, "c2", false};
+  ASSERT_EQ(0, q.enqueue({7, c1, W, rng(0, 5), {3}}));
+  ASSERT_EQ(0, q.enqueue({8, c2, W, rng(2, 5), {3}}));
+  EXPECT_EQ(-EEXIST, q.enqueue({7, c2, R, rng(0, 1), {3}}));
+  ASSERT_EQ(0, t.posix_unlock(3, rng(0, 10)));
+  /* the first is granted;  the second, checked after it, now waits on it */
+  EXPECT_EQ(std::vector<uint64_t>{7}, q.wake(t, 3, grant_into));
+  ASSERT_TRUE(q.find(8));
+  EXPECT_EQ(std::set<uint64_t>{*t.find_owner(c1)}, q.find(8)->blockers);
+}
+
+TEST(FsioLockWaits, downgrade_wakes_readers) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
+  lock_waits q;
+  ASSERT_EQ(0, q.enqueue({1, POSIX_B, R, rng(0, 10), {3}}));
+  ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
+  EXPECT_EQ(std::vector<uint64_t>{1}, q.wake(t, 3, grant_into));
+}
+
+TEST(FsioLockWaits, cancel_and_failed_grant) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, POSIX_A));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
+  lock_waits q;
+  ASSERT_EQ(0, q.enqueue({1, POSIX_B, R, rng(0, 10), {3}}));
+  ASSERT_EQ(0, q.enqueue({2, SMB_B, R, rng(0, 10), {3}}));
+  ASSERT_EQ(0, t.posix_unlock(3, rng(0, 10)));
+  /* a grant that fails leaves its request waiting, unchanged */
+  auto refuse = [](lock_table&, const lock_request& r) {
+    return r.id == 1 ? -ENOLCK : 0;
+  };
+  EXPECT_EQ(std::vector<uint64_t>{2}, q.wake(t, 3, refuse));
+  ASSERT_TRUE(q.find(1));
+  EXPECT_EQ(std::set<uint64_t>{3}, q.find(1)->blockers);
+  EXPECT_TRUE(q.cancel(1));
+  EXPECT_FALSE(q.cancel(1));
+  EXPECT_TRUE(q.empty());
 }
