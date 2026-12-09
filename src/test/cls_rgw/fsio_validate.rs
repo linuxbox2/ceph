@@ -88,7 +88,9 @@ edition = "2021"
 //!                  relaxed, the conflicting-exports rule, FSAL_RGW's
 //!                  xattr permission checks, with ganesha's gtest
 //!                  test_xattr_access, and MDCACHE's access restriction
-//!                  (gtest test_access_restriction), from --ganesha-build DIR (an
+//!                  (gtest test_access_restriction), NFSv4 delegations
+//!                  recalled by the other gateway's opens and an S3 PUT
+//!                  (deleg), from --ganesha-build DIR (an
 //!                  nfs-ganesha build configured USE_GTEST=ON, apart from
 //!                  the one installed:  USE_GTEST links LTTng into
 //!                  libganesha_nfsd, and the daemon, which forks, then
@@ -561,6 +563,9 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         pass("reliable", "two ganesha gateways, reliable"),
                         pass("relaxed", "the same, relaxed"),
                         pass("conflict", "a relaxed export beside a reliable one"),
+                        /* FSIO_LOCKING_DESIGN.md §6, §6.3:  delegations
+                         * recalled across gateways and by an S3 PUT */
+                        pass("deleg", "NFSv4 delegations, recalled by the other gateway and S3"),
                         sh("ganesha", "FSAL_RGW's xattr permission checks", format!(
                             "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh xattr-access \
                              {}/ganesha-xattr-access",

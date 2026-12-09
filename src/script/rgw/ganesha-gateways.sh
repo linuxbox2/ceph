@@ -24,6 +24,20 @@
 #   access-restriction  MDCACHE's access restriction (FSIO design §4.6,
 #              the overwrite access check), ganesha's gtest
 #              test_access_restriction in process, from GANESHA_BUILD
+#   deleg      NFSv4 delegations across gateways (FSIO_LOCKING_DESIGN.md
+#              §6, §6.3, §7.4):  A grants delegations (Delegations = RW),
+#              B none, both reliable.  Client A's read delegation, then
+#              its write delegation on a file it holds open, each recalled
+#              by an open through B:  B's open waits (NFS4ERR_DELAY) until
+#              A's client returns it, and the content written under the
+#              write delegation shows on B once A's client closes;  and
+#              a local open, write and close under A's write delegation,
+#              which reaches A's gateway with no open, is published by the
+#              delegation's return, so B reads it whole.  Then
+#              an S3 PUT through radosgw recalls a read delegation of A's
+#              and completes once it is returned, well before the lease.
+#              vstart's radosgw is restarted first, so it reads the fsio
+#              feature;  it logs to LOGDIR/deleg-radosgw.log
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -58,8 +72,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access|access-restriction) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction|deleg) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -288,6 +302,169 @@ if [[ "$MODE" == xattr-access ]]; then
 	stop_checked "$BUILD_DIR/out/ganesha"
 	copy_logs
 	run_gtest test_xattr_access "FSAL_RGW's xattr checks in process"
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
+# deleg:  delegations granted by A, recalled by B's opens and an S3 PUT
+if [[ "$MODE" == deleg ]]; then
+	OUT="${LOGDIR:-$BUILD_DIR/out}"
+	mkdir -p "$OUT"
+	RGWLOG="$OUT/deleg-radosgw.log"
+	pid="$(cat "$BUILD_DIR/out/radosgw.8000.pid" 2>/dev/null || true)"
+	if [[ -n "$pid" ]]; then
+		kill "$pid"
+		for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+	fi
+	"$BUILD_DIR/bin/radosgw" -c "$BUILD_DIR/ceph.conf" --log-file="$RGWLOG" \
+		--debug-rgw=10 --debug-ms=0 \
+		--admin-socket="$BUILD_DIR/out/radosgw.8000.asok" \
+		--pid-file="$BUILD_DIR/out/radosgw.8000.pid" \
+		-n client.rgw.8000 '--rgw_frontends=beast port=8000' ||
+		{ echo "error: radosgw did not start" >&2; exit 1; }
+	for _ in $(seq 60); do curl -s -o /dev/null http://localhost:8000 && break; sleep 1; done
+	# A at the rgw log preset:  its STATE and EXPORT lines (every export
+	# reference taken and dropped, with its caller) are the record of
+	# what it holds at shutdown
+	"$VSTART" "${GANESHA_ARGS[@]}" --log rgw --fsio-delivery reliable \
+		--delegations RW --daemon > /dev/null ||
+		{ echo "error: gateway A did not start" >&2; exit 1; }
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --instance 1 \
+		--daemon > /dev/null ||
+		{ echo "error: gateway B did not start" >&2; exit 1; }
+	ALOG="$BUILD_DIR/out/ganesha-librgw.log"
+	BLOG="$BUILD_DIR/out/ganesha-1-librgw.log"
+	mkdir -p "$A" "$B"
+	mount -t nfs -o vers=4.2 localhost:/ "$A" ||
+		{ echo "error: client A's mount failed" >&2; exit 1; }
+	BKT="ganesha-deleg-$$"
+	mkdir "$A/$BKT" || { echo "error: mkdir of the bucket failed" >&2; exit 1; }
+	mount -t nfs -o vers=4.2,port=2050,noac localhost:/ "$B" ||
+		{ echo "error: client B's mount failed" >&2; exit 1; }
+
+	# check WHAT COND...:  COND, a command, holds
+	check() {
+		local what="$1"
+		shift
+		checks=$((checks + 1))
+		if "$@"; then
+			echo "ok    $what"
+			passed=$((passed + 1))
+		else
+			echo "FAIL  $what"
+		fi
+	}
+	# count LOG PATTERN:  the lines of LOG matching PATTERN
+	count() { grep -ac -- "$2" "$1"; }
+	# granted N TYPE:  A's librgw logged more than N requests of TYPE
+	# (1 read, 2 write), within 10 s;  the recall that follows shows the
+	# grant held
+	granted() {
+		for _ in $(seq 100); do
+			[[ $(count "$ALOG" "FSIO:  delegation $2 for client") -gt $1 ]] && return 0
+			sleep 0.1
+		done
+		return 1
+	}
+	# returned N:  A's librgw logged more than N returns, within 10 s
+	returned() {
+		for _ in $(seq 100); do
+			[[ $(count "$ALOG" "FSIO:  delegation 0 for client") -gt $1 ]] && return 0
+			sleep 0.1
+		done
+		return 1
+	}
+	# within S CMD...:  CMD succeeds in under S seconds
+	within() {
+		local s="$1" t0 t1
+		shift
+		t0=$(date +%s)
+		timeout "$s" "$@" || return 1
+		t1=$(date +%s)
+		[[ $((t1 - t0)) -lt $s ]]
+	}
+
+	# a read delegation, recalled by a write open through B
+	F1="$BKT/read-deleg"
+	printf hello > "$B/$F1"
+	g=$(count "$ALOG" "FSIO:  delegation 1 for client")
+	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	rc=$(count "$BLOG" "FSIO:  recalled client")
+	cat "$A/$F1" > /dev/null
+	check "A's client's read open:  A asks librgw for a read delegation" granted "$g" 1
+	check "B's write open waits for the recall and completes" \
+		within 60 sh -c "printf more >> '$B/$F1'"
+	check "B's gateway sent the RECALL" \
+		test "$(count "$BLOG" "FSIO:  recalled client")" -gt "$rc"
+	check "A's client returned the read delegation" returned "$r"
+	check "A reads B's append" test "$(cat "$A/$F1")" = hellomore
+
+	# a write delegation on a file A's client holds open, recalled by a
+	# read open through B
+	F2="$BKT/write-deleg"
+	printf x > "$B/$F2"
+	g=$(count "$ALOG" "FSIO:  delegation 2 for client")
+	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	exec 7>> "$A/$F2"
+	printf abc >&7
+	check "A's client's write open:  A asks librgw for a write delegation" granted "$g" 2
+	check "B's read open waits for the recall and completes" \
+		within 60 sh -c "cat '$B/$F2' > /dev/null"
+	check "A's client returned the write delegation" returned "$r"
+	exec 7>&-
+	check "A's close publishes:  B reads what A wrote under the delegation" \
+		test "$(cat "$B/$F2")" = xabc
+
+	# a write delegation is a kind of write open:  A's client opens,
+	# writes and closes, then does it again locally under the delegation,
+	# whose writes reach the gateway with no open of theirs (the client's
+	# close does not wait for them, under ganesha's 100 KiB space limit);
+	# B's read open recalls the delegation, and its return publishes them
+	F4="$BKT/write-deleg-local"
+	printf x > "$B/$F4"
+	g=$(count "$ALOG" "FSIO:  delegation 2 for client")
+	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	printf abc >> "$A/$F4"
+	check "A's client's write open:  A asks librgw for a write delegation" granted "$g" 2
+	printf def >> "$A/$F4"
+	check "B's read open waits for the recall and completes" \
+		within 60 sh -c "cat '$B/$F4' > /dev/null"
+	check "A's client returned the write delegation" returned "$r"
+	check "the return published A's local writes:  B reads all of them" \
+		test "$(cat "$B/$F4")" = xabcdef
+
+	# an S3 PUT recalls a read delegation of A's and completes once it
+	# is returned
+	F3="$BKT/s3-deleg"
+	printf old > "$B/$F3"
+	info="$("$BUILD_DIR/bin/radosgw-admin" -c "$BUILD_DIR/ceph.conf" user info --uid=testid 2>/dev/null)"
+	AK="$(jq -r '.keys[0].access_key' <<<"$info")"
+	SK="$(jq -r '.keys[0].secret_key' <<<"$info")"
+	g=$(count "$ALOG" "FSIO:  delegation 1 for client")
+	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	rc=$(count "$RGWLOG" "FSIO:  recalled client")
+	cat "$A/$F3" > /dev/null
+	check "A's client's read open:  A asks librgw for a read delegation" granted "$g" 1
+	printf new > "$OUT/deleg-put-body"
+	t0=$(date +%s)
+	code="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:default:s3" \
+		--user "$AK:$SK" -T "$OUT/deleg-put-body" "http://localhost:8000/$F3")"
+	t1=$(date +%s)
+	check "the S3 PUT completes (200, got $code)" test "$code" = 200
+	check "the S3 PUT completes before the lease (took $((t1 - t0)) s)" \
+		test $((t1 - t0)) -lt 15
+	check "radosgw sent the RECALL" \
+		test "$(count "$RGWLOG" "FSIO:  recalled client")" -gt "$rc"
+	check "A's client returned the read delegation" returned "$r"
+	check "A reads the S3 PUT's content" test "$(cat "$A/$F3")" = new
+
+	rm -f "$OUT/deleg-put-body" "$A/$F1" "$A/$F2" "$A/$F3" "$A/$F4"
+	rmdir "$A/$BKT" 2>/dev/null
+	umount "$A" 2>/dev/null
+	umount "$B" 2>/dev/null
+	stop_checked "$BUILD_DIR/out/ganesha"
+	stop_checked "$BUILD_DIR/out/ganesha-1" --instance 1
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit

@@ -4009,7 +4009,11 @@ namespace rgw {
         if (f->write_opens == 0) {
           if (f->fsio_hdl && ! deleted()) {
             write_unix_attrs();
-            if (f->read_opens > 0 || held_opens) {
+            /* a delegation held on this open is returned below, before
+             * the handle closes, and after what was written under it is
+             * published (FSIO_LOCKING_DESIGN.md §7.4):  the publish
+             * first, with the handle live */
+            if (f->read_opens > 0 || held_opens || open->deleg_type) {
               publish_rc = f->fsio_hdl->end_write(&dp, write_flags);
               if (!!publish_rc) {
                 ldpp_dout_fmt(&dp, 0, "{} {} failed to publish fsio handle ",
@@ -4048,6 +4052,10 @@ namespace rgw {
           }
         }
       }
+
+      /* §7.4:  released with its open_fd, once its writes are
+       * published, while the handle is live */
+      return_deleg(open);
 
       if (should_close) {
         if (f->fsio_hdl) {
@@ -4173,7 +4181,6 @@ namespace rgw {
     if (! open->established) {
       return 0;			/* closed already */
     }
-    return_deleg(open);		// §7.4:  with its open_fd
     int rc = finalize_open(open, flags, false, &last_open);
     open->established = false;
     return rc;
@@ -4186,7 +4193,6 @@ namespace rgw {
     {
       lock_guard guard(mtx);
       if (open->established) {
-	return_deleg(open);		// §7.4:  with its open_fd
 	rc = finalize_open(open, flags, false, &last_open);
 	open->established = false;
       }

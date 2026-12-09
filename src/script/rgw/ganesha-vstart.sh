@@ -24,11 +24,15 @@
 #                       default: librgw's own default
 #   --debug-rgw N       librgw debug level (default: 20)
 #   --log PRESET        Ganesha log components:  quiet (Ganesha's
-#                       defaults), rgw (FSAL, protocol, state at
-#                       FULL_DEBUG;  the default), full (ALL=FULL_DEBUG)
+#                       defaults), rgw (FSAL, protocol, state,
+#                       callbacks and up-calls at FULL_DEBUG;  the
+#                       default), full (ALL=FULL_DEBUG)
 #   --protocols LIST    NFS protocols to export (default: 3,4)
 #   --fsio-delivery M   The export's FSIO_Delivery, relaxed or reliable
 #                       (default:  none written, FSAL_RGW's relaxed)
+#   --delegations D     NFSv4 delegations:  NFSV4 Delegations = true and
+#                       the export's Delegations = D, R or RW (default:
+#                       none written, ganesha's none)
 #   --extra-export M    A second export of "/" (Export_Id 78, pseudo
 #                       /extra) with FSIO_Delivery M:  differing from the
 #                       first's, librgw's conflicting-exports rule fails it
@@ -70,6 +74,7 @@ PROTOCOLS=3,4
 FSIO=true
 FSIO_DELIVERY=""
 EXTRA_EXPORT=""
+DELEGATIONS=""
 INSTANCE=0
 DAEMON=false
 STOP=false
@@ -88,6 +93,7 @@ while [[ $# -gt 0 ]]; do
 		--protocols)  PROTOCOLS="$2"; shift 2 ;;
 		--fsio-delivery) FSIO_DELIVERY="$2"; shift 2 ;;
 		--extra-export) EXTRA_EXPORT="$2"; shift 2 ;;
+		--delegations) DELEGATIONS="$2"; shift 2 ;;
 		--gtest)      GTEST="$2"; shift 2 ;;
 		--gdb)        GDB=true; shift ;;
 		--instance)   INSTANCE="$2"; shift 2 ;;
@@ -98,6 +104,11 @@ while [[ $# -gt 0 ]]; do
 		*) echo "unknown option: $1" >&2; exit 1 ;;
 	esac
 done
+
+case "$DELEGATIONS" in
+	""|R|RW) ;;
+	*) echo "error: --delegations must be R or RW" >&2; exit 1 ;;
+esac
 
 case "$LOG_PRESET" in
 	quiet|rgw|full) ;;
@@ -257,6 +268,8 @@ log_components() {
 				NFS_V4 = FULL_DEBUG;
 				NFS_V4_LOCK = FULL_DEBUG;
 				STATE = FULL_DEBUG;
+				NFS_CB = FULL_DEBUG;
+				FSAL_UP = FULL_DEBUG;
 				NLM = FULL_DEBUG;
 				NFS_READDIR = FULL_DEBUG;
 				CACHE_INODE = FULL_DEBUG;
@@ -278,6 +291,13 @@ log_components() {
 
 INIT_ARGS="--debug-rgw=$DEBUG_RGW --log-file=$RLOG"
 [[ -n "$CEPH_NAME" ]] && INIT_ARGS="--name=$CEPH_NAME $INIT_ARGS"
+
+DELEG_EXPORT=""
+DELEG_V4=""
+if [[ -n "$DELEGATIONS" ]]; then
+	DELEG_EXPORT=$'\n''Delegations = '"$DELEGATIONS;"
+	DELEG_V4=$'\n''Delegations = true;'
+fi
 
 DELIVERY_LINE=""
 if [[ -n "$FSIO_DELIVERY" ]]; then
@@ -342,7 +362,7 @@ generate_conf() {
 		SecType = "sys";
 		Protocols = $PROTOCOLS;
 		Transports = TCP;
-		Squash = No_Root_Squash;
+		Squash = No_Root_Squash;$DELEG_EXPORT
 		FSAL {
 			Name = RGW;
 			User_Id = "$RGW_USER";
@@ -371,7 +391,7 @@ generate_conf() {
 	NFSV4 {
 		Graceless = true;
 		Allow_Numeric_Owners = true;
-		Only_Numeric_Owners = true;
+		Only_Numeric_Owners = true;$DELEG_V4
 	$(instance_v4)
 	}
 	EOF
