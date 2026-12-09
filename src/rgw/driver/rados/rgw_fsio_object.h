@@ -222,6 +222,24 @@ public:
   /* test only:  called by each binding change once it holds its Quiesce
    * (§4.7 open question 4) */
   void on_quiesced(fu2::unique_function<void()> f) { quiesce_hook = std::move(f); }
+  /* §4.3 (DECISIONS 2026-12-08;  self-expiry, increment 2):  the FSIO
+   * expirer's pass over this gateway's own incarnation, through a handle
+   * of its own (handle 0, the expirer's, §3.7) for the hint's head.  Its
+   * writes are the incarnation acting as its own expirer while it
+   * rearms:  not lease-checked */
+  void set_expiring() { expiring = true; }
+  /* a presence hint on the head:  fsio_expire for the incarnation (its
+   * opens expired, its publishes in flight taken over), every drained
+   * chunk set sent and forgotten, then its kept sequence numbers dropped
+   * (steps 1, 5, 6;  grace has passed, the rearm waited it).  `cleared`:
+   * the head holds none of its state now, so its hint may go;  a shadow
+   * it still holds (a writer that constructed) is step 5's fenced
+   * finalize, increment 3, and keeps the hint */
+  int expire_own_head(const DoutPrefixProvider* dpp, bool* cleared);
+  /* a presence hint on an instance head:  fsio_ocnt_expire for the
+   * incarnation, and what drained sent and forgotten (H2) */
+  int expire_own_instance(const DoutPrefixProvider* dpp,
+			  const std::string& instance);
   /* test only:  the instance its last placeholder was for */
   const std::string& placed_instance() const { return placed; }
   /* test only:  the next n publish calls (a head or instance write, a
@@ -599,6 +617,7 @@ private:
    * state is the pass's over that incarnation (§4.3);  its destruction is
    * a close, not one while open */
   std::atomic<bool> stale{false};
+  bool expiring = false;	// set_expiring()
   /* §2.2:  an op to a head, an instance head or an OLH head that is not
    * an S3 write:  an explicit zero mtime, so the head's RADOS mtime (S3's
    * Last-Modified, RADOS's change attribute) does not move */

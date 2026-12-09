@@ -1127,12 +1127,38 @@ TEST_F(FSIORados, OneDroppedWatchKeepsServing)
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
 }
 
+/* an incarnation's presence hints, any handle's, on the head of `key`,
+ * in that head's shard */
+static size_t incarnation_hints(const rgw_raw_obj& head,
+				const std::string& key, uint64_t inc)
+{
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto shards = static_cast<uint32_t>(
+    g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+  cls_rgw_fsio_hint_list_op in;
+  in.incarnation = inc;
+  cls_rgw_fsio_hint_list_ret ret;
+  neorados::ReadOp op;
+  op.exec(neorados::cls::rgw_fsio::open_hint_list(in, &ret));
+  static_cast<rgw::sal::RadosStore*>(env->driver)->get_neorados().execute(
+    neorados::Object{rgw::fsio::open_hint_shard_oid(
+	rgw::fsio::open_hint_shard(head.oid, shards))},
+    rados->fsio_hint_ioc(), std::move(op), nullptr, ceph::async::use_blocked);
+  return std::count_if(ret.hints.begin(), ret.hints.end(),
+		       [&](const cls_rgw_fsio_hint& h) {
+			 return h.kind == cls_rgw_fsio_hint_kind::PRESENCE &&
+			   h.target == cls_rgw_fsio_hint_target::HEAD &&
+			   h.incarnation == inc && h.key.name == key;
+		       });
+}
+
 /* §4.3, the lease (DECISIONS 2026-12-08):  every liveness watch dropped:
- * the incarnation has ended, anyone may presume it dead.  A handle from
- * before returns ESTALE, a new open EAGAIN while it rearms;  after
- * rgw_fsio_op_timeout and its pass over its own state it watches again
- * and serves.  (The pass is plan increments 2-4:  until then the old
- * handle's state stays, and the purge strips it) */
+ * the incarnation has ended, anyone may presume it dead.  Handles from
+ * before return ESTALE, a new open EAGAIN while it rearms;  after
+ * rgw_fsio_op_timeout it runs the expirer's pass over its own state, then
+ * watches again and serves.  The pass (increment 2) expires its reader's
+ * open and drops that presence hint;  a writer that constructed keeps its
+ * hint, its shadow's fenced finalize being increment 3 */
 TEST_F(FSIORados, EveryDroppedWatchRearms)
 {
   struct Restore {
@@ -1141,12 +1167,18 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
   g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
   auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
   ASSERT_TRUE(rados->fsio_watch);
+  const uint64_t inc = rados->fsio_incarnation();
   const auto g = rados->fsio_watch->generation();
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  ASSERT_EQ(0, put("obj2", pattern(9 * MiB, 2)));
   ASSERT_EQ(0, put("other", "data"));
-  auto w = open("obj", true);
+  auto r = open("obj", false);
+  ASSERT_TRUE(r);
+  auto w = open("obj2", true);
   ASSERT_TRUE(w);
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_TRUE(records_of(head_of("obj"), inc).opens);
+  ASSERT_EQ(1u, incarnation_hints(head_of("obj"), "obj", inc));
   rados->fsio_watch->inject_drop();
   EXPECT_EQ(g + 1, rados->fsio_watch->generation());
   EXPECT_TRUE(rados->fsio_rearming.load());
@@ -1154,9 +1186,9 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
     << "a handle from before the end served";
   {
     auto obj = bucket->get_object(rgw_obj_key("other"));
-    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(),
-			     rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
-    EXPECT_EQ(-EAGAIN, r) << "a new open served while rearming";
+    auto [rc, fh] = fsio_open(obj.get(), env->dpp.get(),
+			      rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
+    EXPECT_EQ(-EAGAIN, rc) << "a new open served while rearming";
   }
   const auto until = ceph::mono_clock::now() + std::chrono::seconds(20);
   while (rados->fsio_rearming.load() && ceph::mono_clock::now() < until) {
@@ -1165,6 +1197,13 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
   ASSERT_FALSE(rados->fsio_rearming.load()) << "not rearmed";
   EXPECT_EQ(g + 1, rados->fsio_watch->generation());
   ASSERT_TRUE(rados->fsio_watch->since_confirmed());
+  /* the pass:  the reader's open expired, its hint dropped */
+  EXPECT_FALSE(records_of(head_of("obj"), inc).opens)
+    << "the reader's open kept";
+  EXPECT_EQ(0u, incarnation_hints(head_of("obj"), "obj", inc));
+  EXPECT_EQ(1u, incarnation_hints(head_of("obj2"), "obj2", inc))
+    << "the constructed writer's hint dropped before its finalize";
+  EXPECT_EQ(-ESTALE, r->close(env->dpp.get(), 0));
   auto r2 = open("other", false);
   ASSERT_TRUE(r2) << "no FSIO open after the rearm";
   ASSERT_EQ(0, r2->close(env->dpp.get(), 0));

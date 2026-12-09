@@ -148,6 +148,9 @@ bool is_null(const std::string& instance)
 
 int RadosFSIOObject::leased()
 {
+  if (expiring) {
+    return 0;
+  }
   auto* rados = store->getRados();
   uint64_t unset = std::numeric_limits<uint64_t>::max();
   lease_gen.compare_exchange_strong(unset, rados->fsio_lease_gen());
@@ -3475,6 +3478,80 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
   fop.exec(neorados::cls::rgw_fsio::ocnt_forget(in));
   (void)exec_head(inst_oid, inst_ioc, std::move(fop));
   return 0;
+}
+
+int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
+				     bool* cleared)
+{
+  *cleared = true;
+  cls_rgw_fsio_expire_op in;
+  in.caller = h;
+  in.expired = {h.incarnation};
+  cls_rgw_fsio_expire_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::expire(in, &ret));
+  if (int r = exec_head(head_oid, head_ioc, std::move(op)); r == -ENOENT) {
+    return 0;				// the head gone, the state with it
+  } else if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_expire of incarnation {} on "
+		  "{}:  {}", h.incarnation, head_oid, cpp_strerror(-r));
+    return r;
+  }
+  cls_rgw_fsio_hdr hdr;
+  if (int r = read_header(dpp, &hdr); r == 0) {
+    for (const auto& c : hdr.chunk_sets) {
+      if (c.drained) {
+	if (int d = drain(dpp, c.id); d < 0) {
+	  return d;
+	}
+      }
+    }
+  } else if (r != -ENOENT && r != -ENODATA) {
+    return r;
+  }
+  cls_rgw_fsio_drop_seqs_op dop;
+  dop.incarnation = h.incarnation;
+  neorados::WriteOp dw;
+  dw.exec(neorados::cls::rgw_fsio::drop_seqs(dop));
+  if (int r = exec_head(head_oid, head_ioc, std::move(dw));
+      r < 0 && r != -ENOENT) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_drop_seqs of incarnation {} "
+		  "on {}:  {}", h.incarnation, head_oid, cpp_strerror(-r));
+    return r;
+  }
+  /* its opens record gone with its last count */
+  ceph::buffer::list bl;
+  neorados::ReadOp rop;
+  rop.get_xattr(fmt::format("user.rgw.fsio.m.{:016x}", h.incarnation), &bl,
+		nullptr);
+  sys::error_code ec;
+  store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				std::move(rop), nullptr,
+				ceph::async::use_blocked[ec]);
+  *cleared = !!ec;			// ENODATA, or the head gone
+  return 0;
+}
+
+int RadosFSIOObject::expire_own_instance(const DoutPrefixProvider* dpp,
+					 const std::string& instance)
+{
+  inst = instance;
+  if (int r = instance_obj(instance, &inst_oid, &inst_ioc); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_ocnt_op in;
+  in.expired = {h.incarnation};
+  cls_rgw_fsio_flags_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::ocnt_expire(in, &ret));
+  if (int r = exec_head(inst_oid, inst_ioc, std::move(op)); r == -ENOENT) {
+    return 0;				// the version gone, its count with it
+  } else if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ocnt_expire of incarnation {} "
+		  "on {}:  {}", h.incarnation, inst_oid, cpp_strerror(-r));
+    return r;
+  }
+  return ret.drained ? drain_count(dpp) : 0;
 }
 
 RadosFSIOObject::~RadosFSIOObject()

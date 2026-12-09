@@ -2013,6 +2013,12 @@ public:
   void fsio_rearm_shutdown();
   /* the pass over this incarnation's own state (plan, increments 2-4) */
   int fsio_expire_own(const DoutPrefixProvider* dpp);
+  int fsio_expire_own_hint(const DoutPrefixProvider* dpp,
+			   const std::string& shard,
+			   const cls_rgw_fsio_hint& hint);
+  /* a hint removed from its shard;  `oid` the target that keys it */
+  int fsio_drop_hint(const DoutPrefixProvider* dpp, const std::string& shard,
+		     const cls_rgw_fsio_hint& hint, const std::string& oid);
 private:
   void fsio_rearm(uint64_t gen);
   std::thread fsio_rearm_thread;

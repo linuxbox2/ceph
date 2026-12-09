@@ -63,6 +63,7 @@
 #include "rgw_fsio_lock.h"
 #include "rgw_fh_key.h"
 #include "rgw_fsio_hints.h"
+#include "rgw_fsio_object.h"
 
 #include "rgw_tools.h"
 #include "rgw_coroutine.h"
@@ -14070,10 +14071,128 @@ void RGWRados::fsio_rearm_shutdown()
 int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 {
   /* the FSIO expirer's pass over this incarnation (design §4.3;  plan
-   * inflight/fsio-lease-and-self-expiry-plan.md, increments 2-4):  not
-   * yet built, so its state stays until then */
-  ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  not built",
-		fsio_incarnation());
+   * inflight/fsio-lease-and-self-expiry-plan.md):  its presence hints
+   * (increment 2);  its publish and uncompleted-publish hints are
+   * increments 3 and 4, and stay until then.  Each hint is handled
+   * through a handle of the incarnation's own, handle 0, then removed */
+  const uint64_t inc = fsio_incarnation();
+  const auto shards = static_cast<uint32_t>(
+    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+  auto& neo = driver->get_neorados();
+  size_t done = 0;
+  for (uint32_t i = 0; i < shards; ++i) {
+    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    cls_rgw_fsio_hint_list_op lop;
+    lop.incarnation = inc;
+    for (;;) {
+      cls_rgw_fsio_hint_list_ret ret;
+      neorados::ReadOp op;
+      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      sys::error_code ec;
+      neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+		  nullptr, ceph::async::use_blocked[ec]);
+      if (ec == sys::errc::no_such_file_or_directory) {
+	break;
+      }
+      if (ec) {
+	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  listing {}:  {}", shard,
+		      ec.message());
+	return ceph::from_error_code(ec);
+      }
+      for (const auto& hint : ret.hints) {
+	if (hint.kind != cls_rgw_fsio_hint_kind::PRESENCE ||
+	    hint.incarnation != inc) {
+	  continue;
+	}
+	if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
+	  return r;
+	}
+	++done;
+      }
+      if (!ret.truncated) {
+	break;
+      }
+      lop.marker = ret.marker;
+    }
+  }
+  ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  {} presence "
+		"hints", inc, done);
+  return 0;
+}
+
+int RGWRados::fsio_expire_own_hint(const DoutPrefixProvider* dpp,
+				   const std::string& shard,
+				   const cls_rgw_fsio_hint& hint)
+{
+  /* the target's oid, which keys the hint, as the handle that added it
+   * named it */
+  std::string oid;
+  std::unique_ptr<rgw::sal::Bucket> bucket;
+  if (int r = driver->load_bucket(dpp, hint.bucket, &bucket, null_yield);
+      r == 0) {
+    const auto& info = bucket->get_info();
+    const bool on_instance =
+      hint.target == cls_rgw_fsio_hint_target::INSTANCE_HEAD;
+    rgw_raw_obj head, target;
+    obj_to_raw(info.placement_rule,
+	       rgw_obj(info.bucket, rgw_obj_key(hint.key.name)), &head);
+    target = head;
+    if (on_instance) {
+      obj_to_raw(info.placement_rule, rgw_obj(info.bucket, hint.key), &target);
+    }
+    oid = target.oid;
+    neorados::IOContext ioc;
+    try {
+      ioc = rgw::init_iocontext(dpp, driver->get_neorados(), head.pool,
+				ceph::async::use_blocked);
+    } catch (const sys::system_error& e) {
+      return ceph::from_error_code(e.code());
+    }
+    rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
+				head.oid, std::move(ioc),
+				cls_rgw_fsio_handle{hint.incarnation, 0});
+    o.set_expiring();
+    bool cleared = true;
+    const int e = on_instance ?
+      o.expire_own_instance(dpp, hint.key.instance) :
+      o.expire_own_head(dpp, &cleared);
+    if (e < 0) {
+      return e;			// the hint stays:  the pass is redone
+    }
+    if (!cleared) {
+      /* a shadow it still holds:  the fenced finalize (increment 3) */
+      ldpp_dout_fmt(dpp, 1, "FSIO:  {} still holds incarnation {}'s state:  "
+		    "its presence hint kept", head.oid, hint.incarnation);
+      return 0;
+    }
+  } else if (r != -ENOENT) {
+    return r;
+  } else {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the bucket of a presence hint on {} is "
+		  "gone:  the hint dropped", hint.key.name);
+    return fsio_drop_hint(dpp, shard, hint, {});
+  }
+  return fsio_drop_hint(dpp, shard, hint, oid);
+}
+
+int RGWRados::fsio_drop_hint(const DoutPrefixProvider* dpp,
+			     const std::string& shard,
+			     const cls_rgw_fsio_hint& hint,
+			     const std::string& oid)
+{
+  cls_rgw_fsio_hint_op in;
+  in.hint = hint;
+  in.oid = oid;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::open_hint_remove(in));
+  sys::error_code ec;
+  driver->get_neorados().execute(neorados::Object{shard}, fsio_hint_ioc(),
+				 std::move(op), ceph::async::use_blocked[ec]);
+  if (ec && ec != sys::errc::no_such_file_or_directory) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  dropping a hint from {}:  {}",
+		  shard, ec.message());
+    return ceph::from_error_code(ec);
+  }
   return 0;
 }
 
