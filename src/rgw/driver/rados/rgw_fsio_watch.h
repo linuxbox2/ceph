@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,13 +39,22 @@ public:
 	    int n);
   /* unwatches each, and waits for its callbacks:  orderly shutdown */
   void stop();
+  /* after an end (below):  watches each again */
+  void restart();
+
+  /* §4.3, the lease (DECISIONS 2026-12-08):  a dropped watch is watched
+   * again while another is registered, the incarnation still live in that
+   * object's listing;  when none is, it has *ended*:  anyone may presume
+   * it dead.  It then watches nothing until restart(), its generation
+   * moves, and `on_end` is called once, from the watch's strand */
+  void set_on_end(std::function<void()> f) { on_end = std::move(f); }
+  uint64_t generation() const { return gen.load(); }
+  /* test only:  the OSD's drop of watch i, or of every watch */
+  void inject_drop(std::optional<int> i = std::nullopt);
 
   /* the lease (§4.3, item 1):  the time since the most recently confirmed
    * of its watches;  nullopt when none is registered */
   std::optional<ceph::timespan> since_confirmed();
-  /* the watches lost so far:  a handle open across a loss may have had
-   * its state expired by a presumption of death (§4.3, the lease) */
-  uint64_t losses() const { return lost.load(); }
 
   static std::string oid(int i) { return fmt::format("fsio.live.{}", i); }
 
@@ -59,8 +69,11 @@ private:
 		    ceph::buffer::list&& bl);
   };
 
-  std::atomic<uint64_t> lost{0};
+  std::atomic<uint64_t> gen{0};
+  std::function<void()> on_end;
   std::chrono::seconds timeout{0};	// each watch's, set by start()
+  /* an error delivered for watch i, its cookie `cookie` */
+  void dropped(int i, uint64_t cookie);
   void watch(int i);			// asynchronous:  records the cookie
   void retry(int i);			// mtx held:  watch(i) after a second
 
@@ -69,6 +82,7 @@ private:
   std::mutex mtx;
   std::vector<uint64_t> cookies;	// 0:  not registered
   bool stopping = false;
+  bool ended = false;			// every watch dropped;  until restart()
 };
 
 } // namespace rgw::fsio

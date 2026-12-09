@@ -152,7 +152,11 @@ int RadosFSIOObject::leased()
   uint64_t unset = std::numeric_limits<uint64_t>::max();
   lease_gen.compare_exchange_strong(unset, rados->fsio_lease_gen());
   DoutPrefix p(store->ctx(), dout_subsys, "rgw fsio: ");
-  return rados->fsio_lease(&p, lease_gen.load());
+  const int r = rados->fsio_lease(&p, lease_gen.load());
+  if (r == -ESTALE) {
+    stale = true;
+  }
+  return r;
 }
 
 int RadosFSIOObject::exec(const std::string& oid,
@@ -3475,6 +3479,9 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
 
 RadosFSIOObject::~RadosFSIOObject()
 {
+  if (stale) {
+    return;			// its state the pass's (§4.3)
+  }
   if (!reading && !writing) {
     if (kept) {
       /* §4.1, C8 (b):  the handle released:  its kept binding with it */

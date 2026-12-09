@@ -4,7 +4,9 @@
 #pragma once
 
 #include <iostream>
+#include <condition_variable>
 #include <functional>
+#include <thread>
 #include <type_traits>
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
@@ -2002,6 +2004,22 @@ public:
   int fsio_lease(const DoutPrefixProvider* dpp,
 		 std::optional<uint64_t> gen = std::nullopt);
   uint64_t fsio_lease_gen() const;
+  /* §4.3 (DECISIONS 2026-12-08):  rearming after every liveness watch was
+   * dropped:  writes return EAGAIN (ESTALE for an older handle) while a
+   * thread waits rgw_fsio_op_timeout, runs the FSIO expirer's pass over
+   * this incarnation, then watches again */
+  std::atomic<bool> fsio_rearming{false};
+  void fsio_rearm_begin();
+  void fsio_rearm_shutdown();
+  /* the pass over this incarnation's own state (plan, increments 2-4) */
+  int fsio_expire_own(const DoutPrefixProvider* dpp);
+private:
+  void fsio_rearm(uint64_t gen);
+  std::thread fsio_rearm_thread;
+  std::mutex fsio_rearm_mtx;
+  std::condition_variable fsio_rearm_cv;
+  bool fsio_rearm_stop = false;
+public:
   /* §4.4 (C):  the *present* protocol over the notify service, when the
    * zonegroup has the fsio feature;  `counted` for an NFS gateway */
   std::unique_ptr<rgw::fsio::Presence::Transport> fsio_transport;

@@ -595,6 +595,10 @@ private:
    * writes are not checked:  they meet the shadow's fence, harmless late */
   int leased();
   std::atomic<uint64_t> lease_gen{std::numeric_limits<uint64_t>::max()};
+  /* ESTALE returned once:  its incarnation ended since its open, and its
+   * state is the pass's over that incarnation (§4.3);  its destruction is
+   * a close, not one while open */
+  std::atomic<bool> stale{false};
   /* §2.2:  an op to a head, an instance head or an OLH head that is not
    * an S3 write:  an explicit zero mtime, so the head's RADOS mtime (S3's
    * Last-Modified, RADOS's change attribute) does not move */

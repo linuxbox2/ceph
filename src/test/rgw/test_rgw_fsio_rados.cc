@@ -1107,6 +1107,69 @@ TEST_F(FSIORados, FirstWriteBeforeTheRejoin)
  * object's bytes depend on their offset, so a misplaced read shows */
 static constexpr uint64_t MiB = 1 << 20;
 
+/* §4.3, the lease (DECISIONS 2026-12-08):  one liveness watch dropped by
+ * the OSD while others stay registered:  the incarnation is still live in
+ * their listings, so nothing ends;  the watch is watched again and the
+ * gateway keeps serving */
+TEST_F(FSIORados, OneDroppedWatchKeepsServing)
+{
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  const auto g = rados->fsio_watch->generation();
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  rados->fsio_watch->inject_drop(0);
+  EXPECT_EQ(g, rados->fsio_watch->generation())
+    << "ended with other watches registered";
+  EXPECT_FALSE(rados->fsio_rearming.load());
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+}
+
+/* §4.3, the lease (DECISIONS 2026-12-08):  every liveness watch dropped:
+ * the incarnation has ended, anyone may presume it dead.  A handle from
+ * before returns ESTALE, a new open EAGAIN while it rearms;  after
+ * rgw_fsio_op_timeout and its pass over its own state it watches again
+ * and serves.  (The pass is plan increments 2-4:  until then the old
+ * handle's state stays, and the purge strips it) */
+TEST_F(FSIORados, EveryDroppedWatchRearms)
+{
+  struct Restore {
+    ~Restore() { g_conf().set_val_or_die("rgw_fsio_op_timeout", "30"); }
+  } restore;
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  const auto g = rados->fsio_watch->generation();
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  ASSERT_EQ(0, put("other", "data"));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  rados->fsio_watch->inject_drop();
+  EXPECT_EQ(g + 1, rados->fsio_watch->generation());
+  EXPECT_TRUE(rados->fsio_rearming.load());
+  EXPECT_EQ(-ESTALE, w->end_write(env->dpp.get(), 0))
+    << "a handle from before the end served";
+  {
+    auto obj = bucket->get_object(rgw_obj_key("other"));
+    auto [r, fh] = fsio_open(obj.get(), env->dpp.get(),
+			     rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
+    EXPECT_EQ(-EAGAIN, r) << "a new open served while rearming";
+  }
+  const auto until = ceph::mono_clock::now() + std::chrono::seconds(20);
+  while (rados->fsio_rearming.load() && ceph::mono_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_FALSE(rados->fsio_rearming.load()) << "not rearmed";
+  EXPECT_EQ(g + 1, rados->fsio_watch->generation());
+  ASSERT_TRUE(rados->fsio_watch->since_confirmed());
+  auto r2 = open("other", false);
+  ASSERT_TRUE(r2) << "no FSIO open after the rearm";
+  ASSERT_EQ(0, r2->close(env->dpp.get(), 0));
+}
+
 /* rgw_sal.h:  a handle destroyed while still open is closed, which
  * publishes its write and gives up its open */
 TEST_F(FSIORados, DestroyedWhileOpenPublishes)

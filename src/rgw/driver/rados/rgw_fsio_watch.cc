@@ -3,6 +3,8 @@
 
 #include "rgw_fsio_watch.h"
 
+#include <algorithm>
+
 #include <boost/asio/steady_timer.hpp>
 #include <boost/system/errc.hpp>
 #include <boost/system/system_error.hpp>
@@ -118,24 +120,74 @@ void Watch::Callback::operator()(sys::error_code ec,
 			{}, [](sys::error_code) {});
     return;
   }
-  /* the watch failed:  unregister it, then watch again;  counted lost */
+  w->dropped(i, cookie);
+}
+
+void Watch::dropped(int i, uint64_t cookie)
+{
+  /* the OSD dropped it (an error is delivered exactly then:  ENOTCONN on
+   * a reconnect or ping, or a disconnect):  unregister it;  watch it
+   * again while another is registered, else the incarnation has ended */
+  bool end = false;
   {
-    std::lock_guard l{w->mtx};
-    if (w->stopping) {
+    std::lock_guard l{mtx};
+    if (stopping || cookies[i] != cookie) {
       return;
     }
-    w->cookies[i] = 0;
+    cookies[i] = 0;
+    if (!ended && std::all_of(cookies.begin(), cookies.end(),
+			      [](uint64_t c) { return c == 0; })) {
+      ended = true;
+      ++gen;
+      end = true;
+    }
   }
-  ++w->lost;
-  w->rados.unwatch(cookie, w->ioc,
-		   [w = w, i = i](sys::error_code) { w->watch(i); });
+  rados.unwatch(cookie, ioc, [w = shared_from_this(), i](sys::error_code) {
+    w->watch(i);			// a no-op once ended
+  });
+  if (end && on_end) {
+    on_end();
+  }
+}
+
+void Watch::restart()
+{
+  std::vector<int> idle;
+  {
+    std::lock_guard l{mtx};
+    ended = false;
+    for (int i = 0; i < static_cast<int>(cookies.size()); ++i) {
+      if (!cookies[i]) {
+	idle.push_back(i);
+      }
+    }
+  }
+  for (int i : idle) {
+    watch(i);
+  }
+}
+
+void Watch::inject_drop(std::optional<int> i)
+{
+  std::vector<std::pair<int, uint64_t>> drop;
+  {
+    std::lock_guard l{mtx};
+    for (int k = 0; k < static_cast<int>(cookies.size()); ++k) {
+      if (cookies[k] && (!i || *i == k)) {
+	drop.emplace_back(k, cookies[k]);
+      }
+    }
+  }
+  for (const auto& [k, c] : drop) {
+    dropped(k, c);
+  }
 }
 
 void Watch::watch(int i)
 {
   {
     std::lock_guard l{mtx};
-    if (stopping) {
+    if (stopping || ended) {
       return;
     }
   }
@@ -143,7 +195,7 @@ void Watch::watch(int i)
 	      Callback{shared_from_this(), i},
 	      [w = shared_from_this(), i](sys::error_code ec, uint64_t cookie) {
 		std::lock_guard l{w->mtx};
-		if (w->stopping) {
+		if (w->stopping || w->ended) {
 		  if (!ec) {
 		    w->rados.unwatch(cookie, w->ioc, [](sys::error_code) {});
 		  }
@@ -159,7 +211,7 @@ void Watch::watch(int i)
 
 void Watch::retry(int i)
 {
-  if (stopping) {
+  if (stopping || ended) {
     return;
   }
   auto t = std::make_shared<boost::asio::steady_timer>(rados.get_executor(),

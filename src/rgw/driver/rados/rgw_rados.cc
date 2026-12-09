@@ -1588,6 +1588,7 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
     }
     fsio_decide_placements(dpp);
     fsio_watch = std::make_shared<rgw::fsio::Watch>(driver->get_neorados());
+    fsio_watch->set_on_end([this] { fsio_rearm_begin(); });
     ret = fsio_watch->start(dpp, svc.zone->get_zone_params().control_pool,
 			    cct->_conf->rgw_num_control_oids);
     if (ret < 0) {
@@ -13976,6 +13977,11 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
   if (!fsio_watch) {
     return 0;
   }
+  if (fsio_rearming.load()) {
+    /* ended:  until rearmed, nothing is written;  a handle from before
+     * the end is stale for good */
+    return gen && *gen != fsio_watch->generation() ? -ESTALE : -EAGAIN;
+  }
   const auto lease = cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_lease");
   const auto t = fsio_watch->since_confirmed();
   if (!t || *t >= lease) {
@@ -13983,8 +13989,8 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
 		  "confirmed within {}s", lease.count());
     return -EAGAIN;
   }
-  if (gen && fsio_watch->losses() != *gen) {
-    ldpp_dout_fmt(dpp, 1, "FSIO:  a liveness watch was lost since the "
+  if (gen && fsio_watch->generation() != *gen) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the incarnation ended since the "
 		  "handle's open:  its state may be expired");
     return -ESTALE;
   }
@@ -13993,7 +13999,82 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
 
 uint64_t RGWRados::fsio_lease_gen() const
 {
-  return fsio_watch ? fsio_watch->losses() : 0;
+  return fsio_watch ? fsio_watch->generation() : 0;
+}
+
+void RGWRados::fsio_rearm_begin()
+{
+  fsio_rearming = true;
+  std::lock_guard l{fsio_rearm_mtx};
+  if (fsio_rearm_stop) {
+    return;
+  }
+  if (fsio_rearm_thread.joinable()) {
+    fsio_rearm_thread.join();		// the last rearm, done restarting
+  }
+  fsio_rearm_thread = std::thread([this, g = fsio_watch->generation()] {
+    fsio_rearm(g);
+  });
+}
+
+void RGWRados::fsio_rearm(uint64_t gen)
+{
+  const DoutPrefix dp(cct, dout_subsys, "rgw fsio rearm: ");
+  const auto grace =
+    cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_op_timeout");
+  ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  incarnation {} lost every liveness "
+		"watch (generation {}):  presumable dead;  rearming after {}s",
+		fsio_incarnation(), gen, grace.count());
+  auto wait = [this](ceph::timespan t) {
+    std::unique_lock l{fsio_rearm_mtx};
+    return !fsio_rearm_cv.wait_for(l, t, [this] { return fsio_rearm_stop; });
+  };
+  /* its own ops in flight bounded, as far as the bound goes (§4.3, the
+   * lease's item 2) */
+  if (!wait(grace)) {
+    return;
+  }
+  for (;;) {
+    if (int r = fsio_expire_own(&dp); r == 0) {
+      break;
+    } else {
+      ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  the pass over incarnation {}:  "
+		    "{};  again", fsio_incarnation(), cpp_strerror(-r));
+    }
+    if (!wait(std::chrono::seconds(1))) {
+      return;
+    }
+  }
+  fsio_watch->restart();
+  while (!fsio_watch->since_confirmed()) {
+    if (!wait(std::chrono::milliseconds(100))) {
+      return;
+    }
+  }
+  fsio_rearming = false;
+  ldpp_dout_fmt(&dp, 0, "FSIO:  incarnation {} rearmed", fsio_incarnation());
+}
+
+void RGWRados::fsio_rearm_shutdown()
+{
+  {
+    std::lock_guard l{fsio_rearm_mtx};
+    fsio_rearm_stop = true;
+  }
+  fsio_rearm_cv.notify_all();
+  if (fsio_rearm_thread.joinable()) {
+    fsio_rearm_thread.join();
+  }
+}
+
+int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
+{
+  /* the FSIO expirer's pass over this incarnation (design §4.3;  plan
+   * inflight/fsio-lease-and-self-expiry-plan.md, increments 2-4):  not
+   * yet built, so its state stays until then */
+  ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  not built",
+		fsio_incarnation());
+  return 0;
 }
 
 uint64_t RGWRados::fsio_incarnation()
