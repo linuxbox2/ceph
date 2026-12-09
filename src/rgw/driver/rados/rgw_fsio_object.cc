@@ -146,9 +146,21 @@ bool is_null(const std::string& instance)
 }
 } // anonymous namespace
 
+int RadosFSIOObject::leased()
+{
+  auto* rados = store->getRados();
+  uint64_t unset = std::numeric_limits<uint64_t>::max();
+  lease_gen.compare_exchange_strong(unset, rados->fsio_lease_gen());
+  DoutPrefix p(store->ctx(), dout_subsys, "rgw fsio: ");
+  return rados->fsio_lease(&p, lease_gen.load());
+}
+
 int RadosFSIOObject::exec(const std::string& oid,
 			  const neorados::IOContext& ioc, neorados::WriteOp op)
 {
+  if (int r = leased(); r < 0) {
+    return r;
+  }
   sys::error_code ec;
   store->get_neorados().execute(neorados::Object{oid}, ioc, std::move(op),
 				ceph::async::use_blocked[ec]);
@@ -4856,7 +4868,7 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
   if (instance_written) {
     instance_written();
   }
-  return complete_versioned(dpp, intent, epoch, until, &p, &tags);
+  return complete_versioned(dpp, intent, epoch, until, p, tags);
 }
 
 int RadosFSIOObject::displace(const DoutPrefixProvider* dpp,
@@ -4924,8 +4936,19 @@ int RadosFSIOObject::settle_displaced(const DoutPrefixProvider* dpp,
 {
   for (int t = 0; t < 3; ++t) {
     p->expect = olh_current(dpp);
-    std::string want = intent.displaced;
-    if (p->expect) {
+    if (!p->expect) {
+      return -EIO;			// logged
+    }
+    std::string want;
+    if (!p->expect->exists) {
+      /* no OLH entry:  the head itself, a plain null version if it holds
+       * content (written while suspended), else no version */
+      VersionTarget vt;
+      if (int r = resolve_version(dpp, store, info, key.name, &vt); r < 0) {
+	return r;
+      }
+      want = displaced_of(dpp, store, info, key.name, vt);
+    } else {
       if (p->expect->delete_marker) {
 	VersionTarget vt;
 	vt.kind = VersionTarget::Kind::MARKER;
@@ -4957,10 +4980,10 @@ int RadosFSIOObject::settle_displaced(const DoutPrefixProvider* dpp,
     }
     intent.displaced = want;
     if (!want.empty()) {
+      /* held by another publish (G6):  BUSY, never linked over a version
+       * its attributes were not derived from (DECISIONS 2026-12-08) */
       if (int r = displace(dpp, intent, want); r < 0) {
-	intent.displaced.clear();	// held by another:  linked as it is
-	p->expect.reset();
-	return 0;
+	return r;
       }
       *tagged = true;
     }
@@ -4972,12 +4995,19 @@ std::optional<rgw_bucket_olh_current> RadosFSIOObject::olh_current(
   const DoutPrefixProvider* dpp)
 {
   rgw_bucket_olh_entry e;
-  if (store->getRados()->bi_get_olh(
+  rgw_bucket_olh_current c;		// nothing current (DECISIONS 2026-12-08)
+  if (int r = store->getRados()->bi_get_olh(
 	dpp, info, rgw_obj(info.bucket, rgw_obj_key(key.name)), &e,
-	null_yield) < 0 || !e.exists) {
+	null_yield); r == -ENOENT) {
+    return c;
+  } else if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the OLH entry of {}:  {}", key.name,
+		  cpp_strerror(-r));
     return std::nullopt;
   }
-  rgw_bucket_olh_current c;
+  if (!e.exists) {
+    return c;
+  }
   c.exists = true;
   c.key = e.key;
   c.delete_marker = e.delete_marker;
@@ -5158,14 +5188,21 @@ void RadosFSIOObject::log_publish(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
 					const cls_rgw_fsio_intent& intent_in,
 					uint64_t epoch, ceph::mono_time until,
-					Prepared* p, ceph::buffer::list* tags)
+					Prepared& pr, ceph::buffer::list& tr)
 {
+  Prepared* const p = &pr;
+  ceph::buffer::list* const tags = &tr;
   /* a retarget changes the version displaced (§4.2) */
   auto intent = intent_in;
   std::string ioid;
   neorados::IOContext iioc;
+  /* written, not linked:  kept for the next end_write(), with its
+   * attributes, so its link expects what they were derived from (W10) */
+  auto keep = [&] {
+    linking.emplace(Linking{intent, epoch, std::move(pr), std::move(tr)});
+  };
   if (int r = instance_obj(intent.instance, &ioid, &iioc); r < 0) {
-    linking.emplace(intent, epoch);
+    keep();
     return r;
   }
   const rgw_obj obj(info.bucket, rgw_obj_key(key.name, intent.instance));
@@ -5189,21 +5226,34 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
    * (recorded first, G2), the attributes computed again against it and
    * rewritten on the published instance, guarded on what the instance
    * write left (a change made to it since is read, not overwritten), then
-   * linked again;  after a few, linked as it is */
+   * linked again.  Every link carries its expectation:  one made over a
+   * version its attributes were not derived from would skip a version
+   * sequenced before it.  The retargets end because a version linked
+   * after the publish's epoch was drawn is sequenced after it;  only a
+   * version with an earlier epoch, linked after step 3a (clock skew, a
+   * publish in flight), moves it, and those are few:  bounded by `until`,
+   * then BUSY (DECISIONS 2026-12-08).  A taken-over publish (CONFLICT)
+   * is the expirer's:  not kept */
   int l = 0;
-  for (int t = 0; ; ++t) {
-    std::optional<rgw_bucket_olh_current> expect;
-    if (p && tags && p->expect && t < 3) {
-      expect = p->expect;
+  bool taken_over = false;
+  for (;;) {
+    if (!p->expect) {
+      l = -EIO;				// the OLH entry unread:  logged
+      break;
     }
+    const auto expect = *p->expect;
     l = publish_wait(dpp, until, [&] {
       RGWObjectCtx lctx(store);
       return store->getRados()->set_olh(dpp, lctx, info, obj, false, nullptr,
 					epoch, ceph::real_time(), false,
 					null_yield, nullptr, false, false,
-					expect ? &*expect : nullptr);
+					&expect);
     });
     if (l != -CLS_RGW_ERR_FSIO_RETARGET) {
+      break;
+    }
+    if (ceph::mono_clock::now() >= until) {
+      l = -CLS_RGW_ERR_FSIO_BUSY;
       break;
     }
     VersionTarget now;
@@ -5230,16 +5280,26 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
 	op.exec(neorados::cls::rgw_fsio::retarget(rin));
 	if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
 	  l = r;
+	  taken_over = r == -CLS_RGW_ERR_FSIO_CONFLICT;
 	  break;
 	}
 	intent.displaced.clear();
-	p->expect.reset();
-	continue;			// linked as it is
+	/* linked non-current, still expecting the later version:  if it
+	 * goes first, this publish may be current again, and retargets */
+	rgw_bucket_olh_current later;
+	later.exists = cur.exists;
+	if (cur.exists) {
+	  later.key = cur.key;
+	  later.delete_marker = cur.delete_marker;
+	}
+	p->expect = later;
+	continue;
       }
     }
     ldpp_dout_fmt(dpp, 5, "FSIO:  {} of {} retargets from {} to {}",
 		  intent.instance, head_oid, intent.displaced,
 		  next.empty() ? "no version" : next);
+    ++retargets;
     undisplace(dpp, intent, intent.displaced);
     {
       cls_rgw_fsio_retarget_op rin;
@@ -5250,24 +5310,27 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
       op.exec(neorados::cls::rgw_fsio::retarget(rin));
       if (int r = exec_head(head_oid, head_ioc, std::move(op)); r < 0) {
 	l = r;
+	taken_over = r == -CLS_RGW_ERR_FSIO_CONFLICT;
 	break;
       }
     }
     intent.displaced = next;
     bool tagged = false;
     if (!next.empty()) {
+      /* held by another publish (G6):  BUSY, kept;  its expectation is
+       * still the version it was derived from, so the next attempt
+       * retargets again */
       if (int r = displace(dpp, intent, next); r < 0) {
-	intent.displaced.clear();	// held by another:  linked as it is
-      } else {
-	tagged = true;
-      }
-    }
-    p->expect.reset();
-    if (!intent.displaced.empty()) {
-      if (int r = settle_displaced(dpp, intent, p, &tagged); r < 0) {
 	l = r;
 	break;
       }
+      tagged = true;
+    }
+    /* the expectation read with the attributes, whichever version (or
+     * none) they are now derived from */
+    if (int r = settle_displaced(dpp, intent, p, &tagged); r < 0) {
+      l = r;
+      break;
     }
     /* the attributes again, against the version now current, over what
      * the instance write left */
@@ -5310,14 +5373,21 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   if ((l < 0 && l != -ENOENT) || (l == -ENOENT && written())) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  linking {} of {}:  {}",
 		  intent.instance, head_oid, cpp_strerror(-l));
-    linking.emplace(intent, epoch);	// written:  never released (W10)
+    if (!taken_over) {
+      keep();				// written:  never released (W10)
+    } else {
+      publish_taken_over(dpp, intent.instance);
+    }
     return (l == -ERR_BUSY_RESHARDING || l == -EAGAIN) ? -EAGAIN : l;
   }
   if (l == 0 && !written()) {
     /* Z34:  a link that succeeded over a version removed since:  its
      * entry goes, as the removal's did */
     RGWObjectCtx uctx(store);
-    if (int u = store->getRados()->unlink_obj_instance(
+    if (int u = leased(); u < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  unlinking the removed {}:  {}",
+		    intent.instance, cpp_strerror(-u));
+    } else if (int u = store->getRados()->unlink_obj_instance(
 	  dpp, uctx, info, obj, 0, null_yield, 0, false); u < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  unlinking the removed {}:  {}",
 		    intent.instance, cpp_strerror(-u));
@@ -5347,13 +5417,17 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
       }); r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish of {} on {}:  {}",
 		  wcs.to_str(), head_oid, cpp_strerror(-r));
-    linking.emplace(intent, epoch);	// keeps its hint (H1)
+    if (r != -CLS_RGW_ERR_FSIO_CONFLICT) {
+      keep();				// keeps its hint (H1)
+    } else {
+      publish_taken_over(dpp, intent.instance);	// the expirer's (F2)
+    }
     return (r == -ERR_BUSY_RESHARDING || r == -EAGAIN) ? -EAGAIN : r;
   }
   instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH, intent.instance,
 		h);
   log_publish(dpp, intent.instance, p);
-  if (p) {
+  {
     std::lock_guard l{state_lock};
     published = FSIOPublished{p->mtime, p->displaced_mtime, ret.sole_writer};
   }
@@ -5361,6 +5435,22 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
     drain(dpp, *ret.drained);
   }
   return 0;
+}
+
+void RadosFSIOObject::publish_taken_over(const DoutPrefixProvider* dpp,
+					 const std::string& instance)
+{
+  ldpp_dout_fmt(dpp, 1, "FSIO:  the publish of {} on {} was taken over",
+		wcs.to_str(), head_oid);
+  instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH, instance, h);
+  writing = false;
+  publish_session();
+  overlay_end();
+  if (!reading) {
+    ocnt_remove(dpp);
+    hinted = false;
+    presence_hint(dpp, false, false);
+  }
 }
 
 int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
@@ -5397,7 +5487,7 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
    * leads the expirer to it now */
   if (linking) {
     instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH,
-		  linking->first.instance, h);
+		  linking->intent.instance, h);
     linking.reset();
   }
   writing = false;
@@ -5425,8 +5515,8 @@ int RadosFSIOObject::publish_wait(const DoutPrefixProvider* dpp,
     if (busy_calls > 0) {
       --busy_calls;
       r = -ERR_BUSY_RESHARDING;	// test:  busy_publish_calls()
-    } else {
-      r = call();
+    } else if (r = leased(); r == 0) {
+      r = call();			// the lease checked before each (§4.3)
     }
     if (r != -ERR_BUSY_RESHARDING && r != -EAGAIN) {
       return r;
@@ -5509,11 +5599,12 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
   if (linking) {
     /* W10:  written, not linked:  steps 5-6 again, never a second
      * instance;  kept again if they do not complete */
-    const auto [i, e] = std::move(*linking);
+    auto k = std::move(*linking);
     linking.reset();
     const auto until = ceph::mono_clock::now() +
       dpp->get_cct()->_conf.get_val<std::chrono::seconds>("rgw_fsio_publish_wait");
-    if (int p = complete_versioned(dpp, i, e, until); p < 0) {
+    if (int p = complete_versioned(dpp, k.intent, k.epoch, until, k.p,
+				   k.tags); p < 0) {
       return p;
     }
     return finished(std::nullopt);
@@ -6379,6 +6470,10 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
   int r;
   std::optional<cls_rgw_fsio_view_token> token;
   for (;;) {
+    /* §4.3, the lease, before each write */
+    if (r = store->getRados()->fsio_lease(dpp); r < 0) {
+      break;
+    }
     cls_rgw_fsio_setattrs_ret ret;
     sys::error_code ec, cec;
     neorados::WriteOp op;
@@ -6465,6 +6560,10 @@ int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
     dpp->get_cct()->_conf.get_val<std::chrono::seconds>("rgw_fsio_join_wait");
   int r;
   for (;;) {
+    /* §4.3, the lease, before each write */
+    if (r = store->getRados()->fsio_lease(dpp); r < 0) {
+      break;
+    }
     cls_rgw_fsio_setattrs_ret ret;
     sys::error_code ec, cec;
     neorados::WriteOp op;

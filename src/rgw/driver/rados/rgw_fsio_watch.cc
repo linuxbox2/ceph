@@ -35,6 +35,11 @@ int Watch::start(const DoutPrefixProvider* dpp,
     cookies.assign(n, 0);
     stopping = false;
   }
+  /* sent with each watch, so the OSD drops it after the timeout the
+   * lease's startup check compares rgw_fsio_lease with, not its own
+   * osd_client_watch_timeout (§4.3) */
+  timeout = std::chrono::seconds(
+    dpp->get_cct()->_conf->osd_client_watch_timeout);
   int registered = 0;
   for (int i = 0; i < n; ++i) {
     sys::error_code ec;
@@ -50,7 +55,7 @@ int Watch::start(const DoutPrefixProvider* dpp,
       continue;
     }
     ec.clear();
-    auto cookie = rados.watch(neorados::Object{oid(i)}, ioc, std::nullopt,
+    auto cookie = rados.watch(neorados::Object{oid(i)}, ioc, timeout,
 			      Callback{shared_from_this(), i},
 			      ceph::async::use_blocked[ec]);
     std::lock_guard l{mtx};
@@ -113,7 +118,7 @@ void Watch::Callback::operator()(sys::error_code ec,
 			{}, [](sys::error_code) {});
     return;
   }
-  /* the watch failed:  unregister it, then watch again */
+  /* the watch failed:  unregister it, then watch again;  counted lost */
   {
     std::lock_guard l{w->mtx};
     if (w->stopping) {
@@ -121,6 +126,7 @@ void Watch::Callback::operator()(sys::error_code ec,
     }
     w->cookies[i] = 0;
   }
+  ++w->lost;
   w->rados.unwatch(cookie, w->ioc,
 		   [w = w, i = i](sys::error_code) { w->watch(i); });
 }
@@ -133,7 +139,7 @@ void Watch::watch(int i)
       return;
     }
   }
-  rados.watch(neorados::Object{oid(i)}, ioc, std::nullopt,
+  rados.watch(neorados::Object{oid(i)}, ioc, timeout,
 	      Callback{shared_from_this(), i},
 	      [w = shared_from_this(), i](sys::error_code ec, uint64_t cookie) {
 		std::lock_guard l{w->mtx};

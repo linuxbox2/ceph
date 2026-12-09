@@ -1993,6 +1993,15 @@ public:
   /* its watches on the zone's FSIO liveness objects, when the zonegroup
    * has the fsio feature */
   std::shared_ptr<rgw::fsio::Watch> fsio_watch;
+  /* §4.3, the lease:  0 while one of its watches was confirmed within
+   * rgw_fsio_lease, EAGAIN otherwise;  ESTALE when a watch was lost since
+   * `gen` (a handle's fsio_lease_gen() at its open), whose state a
+   * presumption of death may have expired.  Called before every FSIO
+   * write, on either client;  reads change nothing a late one could race.
+   * No watch (FSIO not started):  0 */
+  int fsio_lease(const DoutPrefixProvider* dpp,
+		 std::optional<uint64_t> gen = std::nullopt);
+  uint64_t fsio_lease_gen() const;
   /* §4.4 (C):  the *present* protocol over the notify service, when the
    * zonegroup has the fsio feature;  `counted` for an NFS gateway */
   std::unique_ptr<rgw::fsio::Presence::Transport> fsio_transport;

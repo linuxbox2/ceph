@@ -6085,6 +6085,79 @@ TEST_F(FSIORadosVersionedAttrs, RetargetOntoAnOlderEpochsVersion)
   EXPECT_FALSE(xattr_of(instance_of("obj", i2), "user.rgw.fsio.displaced_by"));
 }
 
+/* DECISIONS 2026-12-08, the validity fence (F1):  a publish whose link
+ * was busy past the wait keeps its attributes and the link's expectation;
+ * a version linked meanwhile at an older epoch than the publish's moves
+ * the current version, so the retry retargets onto it and is current.
+ * Linked without its expectation, it would be current with attributes
+ * derived from a version no longer current */
+TEST_F(FSIORadosVersionedAttrs, RetryKeepsTheLinksExpectation)
+{
+  std::string i1, i2;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  auto* hdl = rados_fsio(w);
+  hdl->after_instance_write([&] { hdl->busy_publish_calls(1000); });
+  EXPECT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
+  ASSERT_TRUE(hdl->linking_kept());
+  hdl->busy_publish_calls(0);
+  ASSERT_EQ(0, put_at("obj", "synced", publish_epoch() - 1, &i2));
+  EXPECT_EQ(i2, olh_instance("obj"));
+  const int before = hdl->retarget_count();
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  EXPECT_EQ(before + 1, hdl->retarget_count())
+    << "the retry linked without its expectation";
+  EXPECT_FALSE(hdl->linking_kept());
+  const auto mine = hdl->placed_instance();
+  EXPECT_EQ(mine, olh_instance("obj"));
+  EXPECT_EQ((std::set<std::string>{i1, i2, mine}), versions("obj"));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"));
+  EXPECT_FALSE(xattr_of(instance_of("obj", i2), "user.rgw.fsio.displaced_by"));
+}
+
+/* DECISIONS 2026-12-08, the validity fence (F2):  a written publish whose
+ * publisher was taken over (an expirer's fsio_expire naming its
+ * incarnation) is the expirer's:  its fsio_publish returns CONFLICT, and
+ * it is not kept to link again at the next end_write() */
+TEST_F(FSIORadosVersionedAttrs, TakenOverPublishIsNotKept)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  auto* hdl = rados_fsio(w);
+  hdl->after_instance_write([&] { hdl->busy_publish_calls(1000); });
+  EXPECT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
+  ASSERT_TRUE(hdl->linking_kept());
+  hdl->busy_publish_calls(0);
+  /* the takeover:  another handle of this incarnation, as an expirer
+   * would, names the incarnation presumed dead */
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  auto& neo = static_cast<rgw::sal::RadosStore*>(env->driver)->get_neorados();
+  const uint64_t inc = rados->fsio_incarnation();
+  auto obj = bucket->get_object(rgw_obj_key("obj"));
+  rgw_raw_obj head;
+  static_cast<rgw::sal::RadosObject*>(obj.get())->get_raw_obj(&head);
+  auto hioc = rgw::init_iocontext(env->dpp.get(), neo, head.pool,
+				  ceph::async::use_blocked);
+  {
+    cls_rgw_fsio_expire_op in;
+    in.caller = cls_rgw_fsio_handle{inc, 999999};
+    in.expired = {inc};
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::expire(in));
+    boost::system::error_code ec;
+    neo.execute(neorados::Object{head.oid}, hioc, std::move(op),
+		ceph::async::use_blocked[ec]);
+    ASSERT_EQ(0, ceph::from_error_code(ec));
+  }
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, w->end_write(env->dpp.get(), 0));
+  EXPECT_FALSE(hdl->linking_kept()) << "kept to relink a taken-over publish";
+}
+
 /* §4.2:  a later PUT's version, at a newer epoch, wins:  the publish links
  * non-current with the attributes it was published with, holding nothing */
 TEST_F(FSIORadosVersionedAttrs, LaterVersionWinsTheLink)
@@ -6347,6 +6420,7 @@ protected:
   }
   void TearDown() override {
     g_conf().set_val_or_die("rgw_fsio_publish_wait", "30");
+    g_conf().set_val_or_die("rgw_fsio_lease", "20");	// LapsedLeaseStopsTheLink
     FSIORadosVersionedPublish::TearDown();
   }
 };
@@ -6413,6 +6487,33 @@ TEST_F(FSIORadosPublishWait, BusyLinkPastTheWait)
   const auto i2 = hdl->placed_instance();
   hdl->busy_publish_calls(0);
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  EXPECT_EQ(i2, olh_instance("obj"));
+  EXPECT_EQ((std::set<std::string>{i1, i2}), versions("obj"));
+}
+
+/* §4.3, the lease (DECISIONS 2026-12-08):  a gateway none of whose
+ * liveness watches was confirmed within rgw_fsio_lease issues no FSIO
+ * write.  A publish written before the lapse does not link during it
+ * (EAGAIN, kept for the next end_write()), and links once the lease
+ * holds again */
+TEST_F(FSIORadosPublishWait, LapsedLeaseStopsTheLink)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  auto* hdl = rados_fsio(w);
+  /* lapsed:  no watch confirmed within 0 s */
+  hdl->after_instance_write([] {
+    g_conf().set_val_or_die("rgw_fsio_lease", "0");
+  });
+  EXPECT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
+  g_conf().set_val_or_die("rgw_fsio_lease", "20");
+  EXPECT_TRUE(hdl->linking_kept());
+  EXPECT_EQ(i1, olh_instance("obj")) << "linked while the lease had lapsed";
+  ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+  const auto i2 = hdl->placed_instance();
   EXPECT_EQ(i2, olh_instance("obj"));
   EXPECT_EQ((std::set<std::string>{i1, i2}), versions("obj"));
 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -41,6 +42,9 @@ public:
   /* the lease (§4.3, item 1):  the time since the most recently confirmed
    * of its watches;  nullopt when none is registered */
   std::optional<ceph::timespan> since_confirmed();
+  /* the watches lost so far:  a handle open across a loss may have had
+   * its state expired by a presumption of death (§4.3, the lease) */
+  uint64_t losses() const { return lost.load(); }
 
   static std::string oid(int i) { return fmt::format("fsio.live.{}", i); }
 
@@ -55,6 +59,8 @@ private:
 		    ceph::buffer::list&& bl);
   };
 
+  std::atomic<uint64_t> lost{0};
+  std::chrono::seconds timeout{0};	// each watch's, set by start()
   void watch(int i);			// asynchronous:  records the cookie
   void retry(int i);			// mtx held:  watch(i) after a second
 

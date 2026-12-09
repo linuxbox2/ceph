@@ -32,9 +32,12 @@ class LockCoordinator {
 public:
   /* `live`:  whether an incarnation is alive, presence's verdict */
   using Live = std::function<bool(uint64_t incarnation)>;
+  /* `lease`:  0 while this gateway's lease holds (§4.3), checked before
+   * each write of the record;  none:  always held (a test's) */
+  using Lease = std::function<int(const DoutPrefixProvider*)>;
 
-  LockCoordinator(neorados::RADOS& rados, Live live)
-    : rados(rados), live(std::move(live)) {}
+  LockCoordinator(neorados::RADOS& rados, Live live, Lease lease = {})
+    : rados(rados), live(std::move(live)), lease(std::move(lease)) {}
 
   /* the delta on the head `oid` in `ioc`, the bucket's `marker`;  `ret`
    * the record as left.  -EBUSY:  a live coordinator holds it */
@@ -53,6 +56,7 @@ public:
 private:
   neorados::RADOS& rados;
   Live live;
+  Lease lease;
   std::mutex mtx;
   std::map<std::string, uint64_t> epochs;	// by head oid
 };

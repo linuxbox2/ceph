@@ -38,6 +38,11 @@ int LockCoordinator::apply(const DoutPrefixProvider* dpp,
    * a race with another depose or emptying costs another round */
   static constexpr int tries = 3;
   for (int t = 0; t < tries; ++t) {
+    if (lease) {
+      if (int e = lease(dpp); e < 0) {
+	return e;
+      }
+    }
     cls_rgw_fsio_lockf_ret r;
     sys::error_code ec;
     neorados::WriteOp op;

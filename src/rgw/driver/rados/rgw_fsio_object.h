@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <limits>
 #include <cstdint>
 #include <memory>
 #include <map>
@@ -227,6 +228,11 @@ public:
    * link, the versioned fsio_replace_head) return ERR_BUSY_RESHARDING
    * without being sent (W13) */
   void busy_publish_calls(int n) { busy_calls = n; }
+  /* test only:  the retargets its versioned links made, and whether a
+   * written, unlinked publish is kept for the next end_write() (W10;
+   * DECISIONS 2026-12-08, the validity fence) */
+  int retarget_count() const { return retargets; }
+  bool linking_kept() const { return linking.has_value(); }
   /* test only:  called on each try of the publish's head write, after
    * its read of the tags it evaluated, which it is given, and before the
    * write, so a test can write the tags in between (C1) */
@@ -459,6 +465,11 @@ private:
    * the uncompleted-publish hint, then the hand-off leave;  the handle
    * then holds nothing of the write */
   int handoff(const DoutPrefixProvider* dpp);
+  /* §4.3 (DECISIONS 2026-12-08):  its versioned publish taken over
+   * (CONFLICT), the expirer's now:  its session ends as after a hand-off,
+   * and its own hints go;  its records went with the takeover's expiry */
+  void publish_taken_over(const DoutPrefixProvider* dpp,
+  		    const std::string& instance);
 
   /* §4.2 (DECISIONS 2026-12-07):  a completed publish's Journal-mode
    * logging record, from what it published, else its object as read */
@@ -485,13 +496,15 @@ private:
   int publish_versioned(const DoutPrefixProvider* dpp,
 			const cls_rgw_fsio_intent& intent, uint64_t epoch);
   /* §4.2 steps 5-6:  the link at `epoch` and fsio_publish;  kept in
-   * `linking` for the next end_write() when either does not complete.
-   * With the publish's attributes (`p`, `tags`), the link expects the
-   * displaced version still current and retargets otherwise (§4.2) */
+   * `linking`, with the publish's attributes, for the next end_write()
+   * when either does not complete.  Every link expects the version the
+   * attributes were derived from still current, and retargets otherwise
+   * while its epoch would make it current;  BUSY once `until` passes
+   * (DECISIONS 2026-12-08, the validity fence) */
   int complete_versioned(const DoutPrefixProvider* dpp,
 			 const cls_rgw_fsio_intent& intent, uint64_t epoch,
-			 ceph::mono_time until, Prepared* p = nullptr,
-			 ceph::buffer::list* tags = nullptr);
+			 ceph::mono_time until, Prepared& p,
+			 ceph::buffer::list& tags);
   /* stage 3 (§4.2 step 3a):  the displacement tag on the version `inst`
    * a publish displaces -- with a new ID tag, guarded on the one read, BUSY
    * if another publish's is there (G6) -- and its removal */
@@ -576,6 +589,12 @@ private:
 		 boost::container::flat_map<std::string, ceph::buffer::list>* xattrs);
   int exec(const std::string& oid, const neorados::IOContext& ioc,
 	   neorados::WriteOp op);
+  /* §4.3, the lease, before each of its writes on either client:  EAGAIN
+   * while lapsed, ESTALE once a watch was lost since its open (its
+   * generation, taken at its first write, the open's join).  Its chunk
+   * writes are not checked:  they meet the shadow's fence, harmless late */
+  int leased();
+  std::atomic<uint64_t> lease_gen{std::numeric_limits<uint64_t>::max()};
   /* §2.2:  an op to a head, an instance head or an OLH head that is not
    * an S3 write:  an explicit zero mtime, so the head's RADOS mtime (S3's
    * Last-Modified, RADOS's change attribute) does not move */
@@ -652,9 +671,17 @@ private:
   int lose_instance = 0;	// test only:  lose_instance_reply()
   bool fail_attrs = false;	// test only:  fail_attr_read()
   int busy_calls = 0;		// test only:  busy_publish_calls()
-  /* a versioned publish written and not yet linked:  its intent and
-   * epoch, which the next end_write() completes with (W10) */
-  std::optional<std::pair<cls_rgw_fsio_intent, uint64_t>> linking;
+  int retargets = 0;		// test only:  retarget_count()
+  /* a versioned publish written and not yet linked:  its intent, epoch
+   * and attributes, which the next end_write() completes with (W10;  the
+   * link's expectation, DECISIONS 2026-12-08) */
+  struct Linking {
+    cls_rgw_fsio_intent intent;
+    uint64_t epoch = 0;
+    Prepared p;
+    ceph::buffer::list tags;
+  };
+  std::optional<Linking> linking;
   fu2::unique_function<void()> instance_written;	// test only
   fu2::unique_function<void()> linked;	// test only
   fu2::unique_function<void()> quiesce_hook;	// test only

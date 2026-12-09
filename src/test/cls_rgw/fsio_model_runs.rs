@@ -330,6 +330,10 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-v-attrs-ww-crash", V_ATTRS_WW_CRASH));
     v.push(run("quick-v-attrs-marker-create", V_ATTRS_MARKER_CREATE));
     v.push(run("quick-v-attrs-null", V_ATTRS_NULL));
+    /* the validity fence, the lease and grace (DECISIONS 2026-12-08):  one
+     * writer with crashes and zombies, an S3 operation between its step
+     * 3a and its link, and the expirer's completion and finalize */
+    v.push(run("quick-v-attrs-w-zombie", V_ATTRS_W_ZOMBIE));
     v
 }
 
@@ -363,6 +367,9 @@ const V_ATTRS_NULL: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART",
                             ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
                             ("FSIO_MODEL_RESENDS", "0")];
 
+const V_ATTRS_W_ZOMBIE: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                ("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1")];
+
 /* dev:  one cheap run per mechanism, picked by their times (2026-12-02,
  * Matt:  "I'd really like to define a more compact set of model runs for
  * incremental development on higher level features");  what runs long
@@ -378,7 +385,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-v-wr-create-none", "quick-v-ww-create", "quick-w-tags", "quick-wr-tags",
     "quick-w+r-keep-tail-dup", "quick-attrs-f-3", "quick-attrs-ww-1",
     "quick-attrs-w-create", "quick-v-attrs-ww", "quick-v-attrs-ww-crash",
-    "quick-v-attrs-marker-create", "quick-v-attrs-null",
+    "quick-v-attrs-marker-create", "quick-v-attrs-null", "quick-v-attrs-w-zombie",
 ];
 
 /* group:  quick's longer configurations' searches, capped */

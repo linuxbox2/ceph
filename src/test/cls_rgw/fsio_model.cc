@@ -4197,6 +4197,57 @@ void ocnt_send(World& w, const std::string& inst)
   }
 }
 
+/* the incarnations an expirer call may treat as dead:  `dead` less a
+ * zombie not yet graced that holds a versioned publish.  Taking that over
+ * would let the zombie's instance write (its claim not aborted by the
+ * takeover), rewrite and link, on objects the takeover does not touch,
+ * land after the expirer's;  it waits for grace, when the lease has
+ * stopped the zombie (DECISIONS 2026-12-08, the lease and grace) */
+fsio::expired_t expirable(const World& w, fsio::expired_t dead)
+{
+  if (!w.head.hdr) {
+    return dead;
+  }
+  for (const auto& g : w.gws) {
+    if (!dead.count(g.inc) || !g.alive || !g.zombie ||
+	w.graced.count(g.inc)) {
+      continue;
+    }
+    for (const auto& e : w.head.hdr->chunk_sets) {
+      if (e.state == state::PUBLISHING && e.publishing &&
+	  e.publishing->publisher.incarnation == g.inc &&
+	  !e.publishing->instance.empty()) {
+	dead.erase(g.inc);
+	break;
+      }
+    }
+  }
+  return dead;
+}
+
+/* a gateway's versioned publish still able to link:  its claim live, or
+ * written;  its gateway able to act;  and the header's publishing
+ * record, from its leave to its fsio_publish, still naming it the
+ * publisher -- the expirer took over a
+ * presumed-dead one, or completed it, and its link then fails its
+ * expectation and its retarget CONFLICT
+ * (inflight/fsio-publish-link-fence.md, F2) */
+bool publish_live(const World& w, const Gw& p)
+{
+  /* crashed, or a zombie the lease stopped once graced (§4.3) */
+  if (!p.alive || (p.zombie && w.graced.count(p.inc))) {
+    return false;
+  }
+  auto pv = w.versions.find(p.pub_instance);
+  if (pv == w.versions.end() ||
+      !(pv->second.claim == p.pub_token ||
+	(!pv->second.ih.id_tag.empty() && !pv->second.claim))) {
+    return false;
+  }
+  const auto* e = w.head.hdr ? w.head.hdr->find(p.step_cs) : nullptr;
+  return e && e->publishing && e->publishing->publisher == hd(p);
+}
+
 /* a versioned bucket's gateway (stage A):  an open reads the OLH, adds its
  * incarnation to that version's open count, then joins (§2.5, §3.1);  a
  * close leaves, and the count goes when nothing is bound to the version;
@@ -4492,14 +4543,18 @@ std::optional<std::string> attr_publish_v(World& w, const fid_t& cs,
   if (!oracle_on(w)) {
     return std::nullopt;
   }
+  const bool begun = w.osession.count(cs) > 0;
   const auto sid = osid(w, cs);
   if (!w.oattrs.sessions.count(sid)) {
     /* the same publish linked again:  the expirer's finalize, then its
      * presumed-dead publisher's link of the same instance at the same
      * epoch, which leaves the index and instance as they were (design
      * §4.2 step 4;  inflight/fsio-publish-link-fence.md, F7):  published
-     * once */
-    if (w.oversion.count(inst)) {
+     * once.  Or of an instance removed since:  link_olh returns ENOENT
+     * (F5, F6), and nothing is published again */
+    const auto v = w.versions.find(inst);
+    if (w.oversion.count(inst) ||
+	(begun && (v == w.versions.end() || v->second.ih.id_tag.empty()))) {
       return std::nullopt;
     }
     return fmt::format("{} published as {}, no writer's join began its "
@@ -4850,10 +4905,7 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	     * it is in neither version */
 	    for (const auto& p : w.gws) {
 	      /* a publish still able to link:  its claim live, or written */
-	      auto pv = w.versions.find(p.pub_instance);
-	      const bool live = pv != w.versions.end() &&
-		(pv->second.claim == p.pub_token ||
-		 (!pv->second.ih.id_tag.empty() && !pv->second.claim));
+	      const bool live = publish_live(w, p);
 	      if (cfg.vattrs && live && p.pub_displaced == inst &&
 		  (p.step == V_PUB_WRITE || p.step == V_PUB_LINK)) {
 		return fmt::format("gw{}'s change landed on {}, which gw{}'s "
@@ -5396,11 +5448,12 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    /* stage 3 (§4.2):  the link expects the OLH entry's current version
-	     * as step 3a read it;  another linked since:  the retarget, while
-	     * the publish's epoch would still make it current, else linked
-	     * non-current with what it was published with */
-	    if (cfg.vattrs && g.pub_expect && olh_expect(w) != g.pub_expect &&
-		g.pub_retargets < 2 &&
+	     * as step 3a read it -- none, with no OLH, included;  another
+	     * linked since:  the retarget, while the publish's epoch would
+	     * still make it current, else linked non-current with what it was
+	     * published with, expecting the later version.  No count:  every
+	     * link carries its expectation (DECISIONS 2026-12-08) */
+	    if (cfg.vattrs && olh_expect(w) != g.pub_expect &&
 		!FSIO_SKIP_CHECK(V_LINK_EXPECTS_CURRENT)) {
 	      if (g.pub_epoch > w.olh_epoch) {
 		g.step = V_PUB_RETARGET;
@@ -5415,12 +5468,27 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	        return std::nullopt;
 	      }
 	      g.pub_displaced.clear();
-	      g.pub_expect.reset();
+	      g.pub_expect = olh_expect(w);
 	    }
-	    if (auto vi = w.versions.find(g.pub_instance); vi != w.versions.end()) {
+	    /* the fence's invariant:  a link that makes its version current
+	     * displaces the version its attributes were derived from */
+	    const auto before = olh_expect(w);
+	    auto vi = w.versions.find(g.pub_instance);
+	    /* Z34, F6:  an instance removed before its link has no index entry:
+	     * link_olh returns ENOENT, and nothing becomes current */
+	    const bool present = vi != w.versions.end() &&
+	      !vi->second.ih.id_tag.empty();
+	    if (vi != w.versions.end()) {
 	      vi->second.unlinked = false;
 	    }
-	    const bool current = g.pub_epoch > w.olh_epoch;
+	    const bool current = present && g.pub_epoch > w.olh_epoch;
+	    if (current && cfg.vattrs && before != g.pub_expect) {
+	      return fmt::format("{} linked current over {}, its attributes "
+				 "derived with {} current", g.pub_instance,
+				 before ? (before->empty() ? "a marker" : *before) :
+				 "no OLH", g.pub_expect ? (g.pub_expect->empty() ?
+				 "a marker" : *g.pub_expect) : "no OLH");
+	    }
 	    if (current) {
 	      w.olh_cur = g.pub_instance;
 	      w.olh_epoch = g.pub_epoch;
@@ -5507,9 +5575,19 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	      g.pub_displaced = now;
 	      if (displace(w, now, g.pub_token) < 0) {
-		g.pub_displaced.clear();	// held by another:  linked as it is
-		g.pub_expect.reset();
-		g.step = V_PUB_ATTRS;
+		/* held by another publish (G6):  BUSY before the instance
+		 * write, so it releases as V_PUB_DISPLACE's does, never linked
+		 * over a version it did not derive from (DECISIONS 2026-12-08) */
+		g.pub_displaced.clear();
+		g.released = 1;
+		auto vi = w.versions.find(g.pub_instance);
+		if (vi != w.versions.end() && vi->second.claim == g.pub_token) {
+		  vi->second.claim = "aborted";
+		  g.step = V_REL_RELEASE;
+		} else {
+		  g.release_failed = 1;		// already aborted:  the expirer's
+		  g.step = V_PUB_CLEANUP;
+		}
 		return std::nullopt;
 	      }
 	    }
@@ -5528,8 +5606,14 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.pub_now = tick(w);
 	    const auto a = publish_attrs(w, g.step_cs, g.pub_displaced,
 					 g.pub_expect, g.pub_now);
-	    attr_publish_attrs_v(w, g.step_cs, g.pub_displaced, g.pub_expect,
-				 g.pub_now);
+	    /* the oracle's session records the computation of the publish
+	     * that may still link:  one the expirer took over (its claim
+	     * aborted, its shadow finalized) computes for an instance write
+	     * that fails */
+	    if (publish_live(w, g)) {
+	      attr_publish_attrs_v(w, g.step_cs, g.pub_displaced, g.pub_expect,
+				   g.pub_now);
+	    }
 	    if (g.pub_retargets) {
 	      /* the retarget's rewrite;  the instance removed since, nothing
 	       * to rewrite, and the link completes (Z34) */
@@ -5548,7 +5632,8 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
     case V_PUB_RETARGET:
       /* §4.2, G2:  its tag off the version it displaced;  the version now
        * current recorded as `displaced`, then tagged (record before tag);
-       * held by another publish, linked as it is */
+       * held by another publish, BUSY:  the step stays, its expectation
+       * the old one, and is taken again (DECISIONS 2026-12-08) */
       acts.push_back({fmt::format("gw{} retarget {}", glabel(g),
 				  g.pub_instance),
 	  [gi](World& w) -> std::optional<std::string> {
@@ -5563,10 +5648,11 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    if (displace(w, next, g.pub_token) < 0) {
-	      next.clear();
+	      g.pub_displaced.clear();
+	      return std::nullopt;
 	    }
 	    g.pub_displaced = next;
-	    g.pub_expect = next.empty() ? std::nullopt : olh_expect(w);
+	    g.pub_expect = olh_expect(w);
 	    ++g.pub_retargets;
 	    g.step = V_PUB_ATTRS;
 	    return std::nullopt;
@@ -6656,7 +6742,8 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	[dead](World& w) -> std::optional<std::string> {
 	  fsio::expire_out out;
 	  cls_rgw_fsio_effects fx;
-	  m_expire(w.head, xh(w.ex_inc), dead, std::nullopt, out, fx);
+	  m_expire(w.head, xh(w.ex_inc), expirable(w, dead), std::nullopt, out,
+		 fx);
 	  std::vector<fid_t> all = out.drained;
 	  if (w.head.hdr) {
 	    for (auto& e : w.head.hdr->chunk_sets) {
@@ -6704,7 +6791,8 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    {
 	      fsio::expire_out out;
 	      cls_rgw_fsio_effects fx;
-	      m_expire(w.head, xh(w.ex_inc), dead, std::nullopt, out, fx);
+	      m_expire(w.head, xh(w.ex_inc), expirable(w, dead), std::nullopt, out,
+		 fx);
 	      apply_remove_head(w, fx);
 	    }
 	    w.hints.erase(h);
@@ -6752,7 +6840,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    fsio::expire_out out;
 	    cls_rgw_fsio_effects fx;
 	    const auto before = w.head;
-	    m_expire(w.head, xh(w.ex_inc), dead, id, out, fx);
+	    m_expire(w.head, xh(w.ex_inc), expirable(w, dead), id, out, fx);
 	    attr_abandon(w, before, id);
 	    /* a deferred shadow's parent, nothing else holding it */
 	    for (size_t k = 0; k < out.drained.size(); ++k) {
@@ -6828,7 +6916,10 @@ void clear_olh(World& w)
   } else {
     w.head = cls_rgw_fsio_head{};
   }
+  /* bucket_index_clear_olh():  the next link starts a new OLH entry, which
+   * any epoch makes current (F6) */
   w.olh_cur.clear();
+  w.olh_epoch = 0;
 }
 
 /* a versioned bucket's S3:  a PUT makes a new version, a DELETE a delete
@@ -7069,10 +7160,7 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	      v.ih.displaced_by.reset();
 	    }
 	    for (const auto& p : w.gws) {
-	      auto pv = w.versions.find(p.pub_instance);
-	      const bool live = pv != w.versions.end() &&
-		(pv->second.claim == p.pub_token ||
-		 (!pv->second.ih.id_tag.empty() && !pv->second.claim));
+	      const bool live = publish_live(w, p);
 	      if (live && p.pub_displaced == inst &&
 		  (p.step == V_PUB_WRITE || p.step == V_PUB_LINK)) {
 		return fmt::format("an S3 tagging write landed on {}, which "
@@ -7393,7 +7481,8 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     {
       fsio::expire_out out;
       cls_rgw_fsio_effects fx;
-      m_expire(w.head, xh(w.ex_inc), dead, std::nullopt, out, fx);
+      m_expire(w.head, xh(w.ex_inc), expirable(w, dead), std::nullopt, out,
+		 fx);
       apply_remove_head(w, fx);
     }
     if (w.head.hdr) {
@@ -7475,11 +7564,27 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     return;
   }
   /* stage 3 (§4.2 step 6):  a dead publisher's displacement tag, on the
-   * version its publishing fields record as `displaced`, cleared */
+   * version its publishing fields record as `displaced`, cleared -- only
+   * once the publisher can no longer link:  crashed, or a zombie the
+   * lease stopped (graced).  Before, its link may still land with its
+   * expectation holding, over a change the tag let through
+   * (DECISIONS 2026-12-08, the validity fence) */
+  auto stopped = [&w0](uint64_t inc) {
+    if (w0.graced.count(inc)) {
+      return true;
+    }
+    for (const auto& g : w0.gws) {
+      if (g.inc == inc) {
+	return !g.alive;
+      }
+    }
+    return true;			// an expirer incarnation, crashed
+  };
   for (const auto& e : w0.head.hdr->chunk_sets) {
     if (e.state != state::PUBLISHING || !e.publishing ||
 	e.publishing->displaced.value_or("").empty() ||
-	!dead.count(e.publishing->publisher.incarnation)) {
+	!dead.count(e.publishing->publisher.incarnation) ||
+	!stopped(e.publishing->publisher.incarnation)) {
       continue;
     }
     const auto inst = e.publishing->displaced.value_or("");

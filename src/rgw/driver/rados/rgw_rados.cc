@@ -1578,6 +1578,14 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
   /* FSIO design §4.3:  the incarnation watches the liveness objects before
    * the gateway serves anything */
   if (svc.zone->get_zonegroup().supports(rgw::zone_features::fsio)) {
+    /* the lease stops a gateway before the OSDs drop its watch */
+    const auto lease = cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_lease");
+    const auto wt = std::chrono::seconds(cct->_conf->osd_client_watch_timeout);
+    if (lease >= wt) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  rgw_fsio_lease ({}s) must be below "
+		    "osd_client_watch_timeout ({}s)", lease.count(), wt.count());
+      return -EINVAL;
+    }
     fsio_decide_placements(dpp);
     fsio_watch = std::make_shared<rgw::fsio::Watch>(driver->get_neorados());
     ret = fsio_watch->start(dpp, svc.zone->get_zone_params().control_pool,
@@ -13930,7 +13938,8 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
 	  return true;
 	}
 	return live.count(incarnation) > 0;
-      });
+      },
+      [this](const DoutPrefixProvider* dpp) { return fsio_lease(dpp); });
   }
   return 0;
 }
@@ -13959,6 +13968,32 @@ void RGWRados::fsio_notify_change(
   const auto b = bucket.get_namespaced_name();
   fsio_notifier->add(key.empty() ? rgw::fh_hk_bucket(b) :
 		     rgw::fh_hk_object(b, key), token, origin_mount);
+}
+
+int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
+			 std::optional<uint64_t> gen)
+{
+  if (!fsio_watch) {
+    return 0;
+  }
+  const auto lease = cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_lease");
+  const auto t = fsio_watch->since_confirmed();
+  if (!t || *t >= lease) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the lease lapsed:  no liveness watch "
+		  "confirmed within {}s", lease.count());
+    return -EAGAIN;
+  }
+  if (gen && fsio_watch->losses() != *gen) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  a liveness watch was lost since the "
+		  "handle's open:  its state may be expired");
+    return -ESTALE;
+  }
+  return 0;
+}
+
+uint64_t RGWRados::fsio_lease_gen() const
+{
+  return fsio_watch ? fsio_watch->losses() : 0;
 }
 
 uint64_t RGWRados::fsio_incarnation()

@@ -2882,6 +2882,32 @@ options:
   default: 127
   services:
   - rgw
+- name: rgw_fsio_lease
+  type: secs
+  level: advanced
+  desc: How long an FSIO gateway acts without a confirmed liveness watch
+  long_desc: When none of the gateway's watches on the zone's FSIO liveness
+    objects has been confirmed for this long, it issues no FSIO write, and
+    its FSIO calls return EAGAIN until one is confirmed again;  a handle open
+    across a lost watch returns ESTALE and is reopened (FSIO design 4.3, the
+    lease).  Must be below osd_client_watch_timeout, so the gateway stops
+    before the OSDs drop its watch and anyone can presume it dead;  FSIO is
+    not started otherwise.
+  default: 20
+  services:
+  - rgw
+- name: rgw_fsio_op_timeout
+  type: secs
+  level: advanced
+  desc: The bound on an FSIO op in flight, and an incarnation's grace
+  long_desc: An incarnation's grace has elapsed this long after it was
+    presumed dead;  after it, the incarnation can do nothing more, and the
+    FSIO expirer waits for it where a late op of a presumed-dead gateway
+    would race it (FSIO design 4.3).  How an op in flight is bounded by it
+    is open (FSIO design 4.3, the lease's item 2).
+  default: 30
+  services:
+  - rgw
 - name: rgw_fsio_join_wait
   type: secs
   level: advanced
