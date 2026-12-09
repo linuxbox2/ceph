@@ -452,6 +452,7 @@ fsio::replace_in to_core(const cls_rgw_fsio_replace_op& op)
   in.expected_tags = op.expected_tags;
   in.owner = op.owner;
   in.now = op.now;
+  in.over_read_delegs = op.over_read_delegs;
   return in;
 }
 

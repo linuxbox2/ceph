@@ -854,6 +854,9 @@ public:
     const fsio_publish_spec *fsio_publish = nullptr;
     /* a DELETE is an NFS client's own unlink, which hides the name (§3.6) */
     bool fsio_unlink = false;
+    /* an S3 PUT's retry after its wait on a recall passes over read
+     * delegations (FSIO_LOCKING_DESIGN.md §6.3) */
+    bool fsio_over_read_delegs = false;
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
@@ -2048,6 +2051,11 @@ public:
   int fsio_recall(const DoutPrefixProvider* dpp, const rgw_bucket& bucket,
 		  const std::string& key, uint64_t incarnation,
 		  uint64_t client_id);
+  /* §6.3:  the delegations on `obj`'s head, each recalled when `recall`;
+   * whether a write delegation is among them */
+  int fsio_recall_delegs(const DoutPrefixProvider* dpp,
+			 const RGWBucketInfo& bucket_info, const rgw_obj& obj,
+			 bool recall, bool* write_held, optional_yield y);
   std::atomic<rgw::fsio::InboxSink*> fsio_lock_sink{nullptr};
   std::unique_ptr<rgw::fsio::InboxSink> fsio_lock_forward;
   std::shared_ptr<rgw::fsio::LockCoordinator> fsio_lock_coordinator;

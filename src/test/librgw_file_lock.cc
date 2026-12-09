@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -394,6 +395,143 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
 			 RGW_OPEN_FLAG_NONE));
   f.fds.push_back(fd);
+  inbox->stop();
+  drop_file(&f);
+}
+
+/* the sender's coordinator grants its client `client` a delegation of
+ * `type` on hd's file (`grant`), or takes it back with the client's row;
+ * a grant leaves the claim's epoch in `epoch` */
+int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
+		  uint64_t* epoch)
+{
+  const uint64_t other = sender->instance_id();
+  cls_rgw_fsio_lockf_op in;
+  in.incarnation = other;
+  in.marker = hd.marker;
+  if (grant) {
+    cls_rgw_fsio_lockf_client c;
+    c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+    c.incarnation = other;
+    c.client_id = client;
+    c.client_owner = fmt::format("host{}", client);
+    in.delta.add_clients[1] = c;
+    in.delta.add_delegs.push_back({1, type});
+  } else {
+    in.epoch = *epoch;
+    in.delta.remove_delegs.push_back({1, type});
+    in.delta.remove_clients.push_back(1);
+  }
+  cls_rgw_fsio_lockf_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::lockf(in, &ret));
+  if (int r = sender_exec(hd, std::move(op)); r < 0) {
+    return r;
+  }
+  if (grant) {
+    *epoch = ret.claim.epoch;
+  }
+  return 0;
+}
+
+/* an S3 PUT of `name`, as radosgw writes it */
+int s3_put(const std::string& name, const std::string& data)
+{
+  auto* store = static_cast<rgw::sal::RadosStore*>(rgw::g_rgwlib->get_driver());
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  std::unique_ptr<rgw::sal::Bucket> b;
+  if (int r = store->load_bucket(&dp, rgw_bucket("", bucket_name), &b,
+				 null_yield); r < 0) {
+    return r;
+  }
+  auto obj = b->get_object(rgw_obj_key(name));
+  ACLOwner owner;
+  owner.id = b->get_owner();
+  auto writer = store->get_atomic_writer(
+    &dp, null_yield, obj.get(), owner, nullptr, 0,
+    gen_rand_alphanumeric(g_ceph_context, 16));
+  if (int r = writer->prepare(null_yield); r < 0) {
+    return r;
+  }
+  ceph::buffer::list bl;
+  bl.append(data);
+  if (int r = writer->process(std::move(bl), 0); r < 0) {
+    return r;
+  }
+  if (int r = writer->process({}, data.size()); r < 0) {
+    return r;
+  }
+  ceph::real_time mtime;
+  rgw::sal::Attrs attrs;
+  req_context rctx{&dp, null_yield, nullptr};
+  return writer->complete(data.size(), "", &mtime, ceph::real_time(),
+			  attrs, std::nullopt, ceph::real_time(), nullptr,
+			  nullptr, nullptr, nullptr, nullptr, rctx, 0);
+}
+
+/* §6.3 (D1c):  an S3 PUT's head write finding another gateway's
+ * delegation recalls it and waits, at most the lease:  returned, the PUT
+ * completes;  a read delegation not returned is passed over;  a write
+ * delegation not returned fails the PUT 503 SlowDown */
+TEST(FsioLock, S3PutRecallsAndWaits) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_lease");
+  const std::string name = "put-over-deleg";
+  File f;
+  make_file(name, &f, 0);
+  Head hd;
+  ASSERT_EQ(0, head_of(name, &hd));
+  ForeignInbox sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
+  ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  auto timed_put = [&](std::chrono::steady_clock::duration* took) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int r = s3_put(name, "new content");
+    *took = std::chrono::steady_clock::now() - t0;
+    return r;
+  };
+  uint64_t epoch = 0;
+  std::chrono::steady_clock::duration took;
+
+  /* returned on the recall:  the PUT completes before the lease */
+  ASSERT_EQ(0, foreign_deleg(hd, 61, cls_rgw_fsio_lockf_deleg::READ, true,
+			     &epoch));
+  auto put = std::async(std::launch::async, timed_put, &took);
+  ASSERT_TRUE(sink.wait(1)) << "no RECALL reached the holder's inbox";
+  {
+    std::lock_guard l{sink.mtx};
+    EXPECT_EQ(rgw_fsio_lock_msg::RECALL, sink.got.at(0).type);
+    EXPECT_EQ(name, sink.got.at(0).key);
+    EXPECT_EQ(61u, sink.got.at(0).client_id);
+  }
+  ASSERT_EQ(0, foreign_deleg(hd, 61, cls_rgw_fsio_lockf_deleg::READ, false,
+			     &epoch));
+  EXPECT_EQ(0, put.get());
+  EXPECT_LT(took, lease) << "waited out the lease after the return";
+
+  /* a read delegation not returned:  passed over at the lease, and kept */
+  ASSERT_EQ(0, foreign_deleg(hd, 62, cls_rgw_fsio_lockf_deleg::READ, true,
+			     &epoch));
+  EXPECT_EQ(0, timed_put(&took));
+  EXPECT_GE(took, lease) << "passed over before the lease";
+  ASSERT_TRUE(sink.wait(2));
+  EXPECT_EQ(0, foreign_deleg(hd, 62, cls_rgw_fsio_lockf_deleg::READ, false,
+			     &epoch))
+    << "the passed-over delegation was not kept";
+
+  /* a write delegation not returned:  503 SlowDown at the lease */
+  ASSERT_EQ(0, foreign_deleg(hd, 63, cls_rgw_fsio_lockf_deleg::WRITE, true,
+			     &epoch));
+  EXPECT_EQ(-ERR_RATE_LIMITED, timed_put(&took));
+  EXPECT_GE(took, lease);
+  ASSERT_TRUE(sink.wait(3));
+  EXPECT_EQ(0, foreign_deleg(hd, 63, cls_rgw_fsio_lockf_deleg::WRITE, false,
+			     &epoch));
+  EXPECT_EQ(0, s3_put(name, "after the return"));
   inbox->stop();
   drop_file(&f);
 }

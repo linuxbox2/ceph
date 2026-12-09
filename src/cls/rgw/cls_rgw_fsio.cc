@@ -2114,6 +2114,16 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
   }
+  /* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write waits on a
+   * delegation, which the gateway recalls;  once its wait ends it passes
+   * over a read delegation, never a write one */
+  if (in.mode == replace_mode::SUPERSEDE && h.lockf) {
+    for (const auto& d : h.lockf->delegs) {
+      if (d.type == cls_rgw_fsio_lockf_deleg::WRITE || !in.over_read_delegs) {
+	return -CLS_RGW_ERR_FSIO_DELEGATED;
+      }
+    }
+  }
   if (in.mode == replace_mode::PUBLISH && in.versioned) {
     return publish_versioned(h, in, out, fx);
   }

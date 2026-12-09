@@ -643,6 +643,7 @@ struct replace_in {
    * ownership setting, and the time it publishes at (§3.5, §4.6) */
   std::string owner;
   ceph::real_time now;
+  bool over_read_delegs = false;    // SUPERSEDE:  an S3 PUT's last retry (§6.3)
 };
 struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain

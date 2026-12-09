@@ -5360,8 +5360,41 @@ void join_refuses_delegation()
     << "a writer against a read delegation";
 }
 
+/* FSIO_LOCKING_DESIGN.md §6.3 (D1c):  an S3 PUT's supersede finds a
+ * delegation:  DELEGATED, nothing changed;  its retry once the wait ended
+ * passes over a read delegation, never a write one, and keeps the lock
+ * record */
+void supersede_waits_on_delegation()
+{
+  auto supersede_over = [](cls_rgw_fsio_head& h, bool over) {
+    fsio::replace_in in;
+    in.mode = fsio::replace_mode::SUPERSEDE;
+    in.r = cls_rgw_fsio_id{2000, 0};
+    in.over_read_delegs = over;
+    fsio::replace_out out;
+    cls_rgw_fsio_effects fx;
+    return fsio::replace_head(h, in, out, fx);
+  };
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, 0, grant(1, I1, deleg::READ)));
+  const auto tag = h.id_tag;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, supersede_over(h, false));
+  EXPECT_EQ(tag, h.id_tag) << "the refused supersede changed nothing";
+  EXPECT_EQ(0, supersede_over(h, true)) << "passes over a read delegation";
+  ASSERT_TRUE(h.lockf) << "the lock record outlives the supersede";
+  EXPECT_EQ(1u, h.lockf->delegs.size());
+  auto g = head("C0");
+  ASSERT_EQ(0, lockf(g, I1, 0, grant(1, I1, deleg::WRITE)));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, supersede_over(g, false));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, supersede_over(g, true))
+    << "never over a write delegation";
+}
+
 } // anonymous namespace
 
+TEST(cls_rgw_fsio, supersede_waits_on_delegation) {
+  supersede_waits_on_delegation();
+}
 TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
 TEST(cls_rgw_fsio, lockf_fence) { lockf_fence(); }
 TEST(cls_rgw_fsio, lockf_recheck) { lockf_recheck(); }

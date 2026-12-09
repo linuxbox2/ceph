@@ -1317,6 +1317,9 @@ struct cls_rgw_fsio_replace_op {
    * gateway's (§3.5, §4.6, A.4) */
   std::string owner;
   ceph::real_time now;
+  /* supersede:  an S3 PUT's retry once its wait for a recall ended,
+   * passing over read delegations (FSIO_LOCKING_DESIGN.md §6.3) */
+  bool over_read_delegs = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -1335,6 +1338,7 @@ struct cls_rgw_fsio_replace_op {
     encode(expected_tags, bl);
     encode(owner, bl);
     encode(now, bl);
+    encode(over_read_delegs, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1355,6 +1359,7 @@ struct cls_rgw_fsio_replace_op {
     if (struct_v >= 2) {
       decode(owner, bl);
       decode(now, bl);
+      decode(over_read_delegs, bl);
     }
     DECODE_FINISH(bl);
   }

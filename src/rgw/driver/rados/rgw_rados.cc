@@ -4088,18 +4088,62 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
   index_op.set_zones_trace(meta.zones_trace);
   
-  bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL);
-  int r;
-  if (assume_noent) {
-    r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
-    if (r == -EEXIST) {
-      assume_noent = false;
+  /* FSIO_LOCKING_DESIGN.md §6.3:  a head write that finds a delegation
+   * recalls it and waits, at most the lease, retrying;  then it passes
+   * over a read delegation and fails 503 SlowDown on a write one */
+  auto* store = target->get_store();
+  const auto lease = store->ctx()->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_lease");
+  std::optional<ceph::mono_time> until;
+  auto backoff = std::chrono::milliseconds(50);
+  target->fsio_over_read_delegs = false;
+  for (;;) {
+    bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL);
+    int r;
+    if (assume_noent) {
+      r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
+      if (r == -EEXIST) {
+        assume_noent = false;
+      }
     }
+    if (!assume_noent) {
+      r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
+    }
+    if (r != -CLS_RGW_ERR_FSIO_DELEGATED) {
+      target->fsio_over_read_delegs = false;
+      return r;
+    }
+    const auto& obj = target->get_obj();
+    bool write_held = false;
+    const auto now = ceph::mono_clock::now();
+    if (int e = store->fsio_recall_delegs(rctx.dpp, bucket_info, obj, !until,
+					  &write_held, rctx.y); e < 0) {
+      return e;
+    }
+    if (!until) {
+      until = now + lease;
+    } else if (now >= *until) {
+      if (write_held) {
+	ldpp_dout_fmt(rctx.dpp, 1, "FSIO:  PUT of {}:  a write delegation not "
+		      "returned in {}s:  SlowDown", obj.key.name, lease.count());
+	return -ERR_RATE_LIMITED;
+      }
+      ldpp_dout_fmt(rctx.dpp, 1, "FSIO:  PUT of {}:  passing over read "
+		    "delegations not returned in {}s", obj.key.name, lease.count());
+      target->fsio_over_read_delegs = true;
+      continue;
+    }
+    const auto wait = std::min<ceph::timespan>(backoff, *until - now);
+    if (rctx.y) {
+      boost::asio::steady_timer timer(rctx.y.get_yield_context().get_executor());
+      timer.expires_after(wait);
+      boost::system::error_code ec;
+      timer.async_wait(rctx.y.get_yield_context()[ec]);
+    } else {
+      std::this_thread::sleep_for(wait);
+    }
+    backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
   }
-  if (!assume_noent) {
-    r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
-  }
-  return r;
 }
 
 class RGWRadosPutObj : public RGWHTTPStreamRWRequest::ReceiveCB
@@ -7924,6 +7968,7 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
     }
     call.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::SUPERSEDE);
     call.keep_tail = fsio_write_keeps_tail;
+    call.over_read_delegs = fsio_over_read_delegs;
     break;
   }
   call.r = r;
@@ -14003,6 +14048,43 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
     ldpp_dout_fmt(dpp, 1, "FSIO:  the incarnation ended since the "
 		  "handle's open:  its state may be expired");
     return -ESTALE;
+  }
+  return 0;
+}
+
+int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
+				 const RGWBucketInfo& bucket_info,
+				 const rgw_obj& obj, bool recall,
+				 bool* write_held, optional_yield y)
+{
+  rgw_rados_ref ref;
+  if (int r = get_obj_head_ref(dpp, bucket_info, obj, &ref); r < 0) {
+    return r;
+  }
+  ceph::buffer::list bl;
+  int xr = 0;
+  librados::ObjectReadOperation op;
+  op.getxattr("user.rgw.fsio.lockf", &bl, &xr);
+  if (int r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op),
+				nullptr, y); r < 0) {
+    return (r == -ENOENT || r == -ENODATA) ? 0 : r;	// returned meanwhile
+  }
+  cls_rgw_fsio_lockf l;
+  try {
+    auto it = bl.cbegin();
+    decode(l, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  for (const auto& d : l.delegs) {
+    if (d.type == cls_rgw_fsio_lockf_deleg::WRITE) {
+      *write_held = true;
+    }
+    const auto c = l.clients.find(d.row);
+    if (recall && c != l.clients.end()) {
+      fsio_recall(dpp, bucket_info.bucket, obj.key.name,
+		  c->second.incarnation, c->second.client_id);
+    }
   }
   return 0;
 }
