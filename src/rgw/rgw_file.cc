@@ -4088,6 +4088,69 @@ namespace rgw {
     return rc;
   } /* RGWFileHandle::finalize_open */
 
+  int RGWFileHandle::deleg(file::Open* open,
+			   const rgw::sal::Object::FSIOObject::LockClient& client,
+			   uint32_t type)
+  {
+    using FSIOObject = rgw::sal::Object::FSIOObject;
+    if (open->global) {
+      return -EINVAL;			// no delegation without an open
+    }
+    lock_guard guard(mtx);
+    if (!open->established) {
+      return -EBADF;
+    }
+    auto* f = std::get_if<file>(&variant_type);
+    if (!f || !f->fsio_hdl) {
+      return -ENOTSUP;
+    }
+    const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw deleg: ");
+    /* another client's delegation on this open returned first */
+    if (open->deleg_type && open->deleg_client->client_id != client.client_id) {
+      return_deleg(open);
+    }
+    const uint32_t t = type == RGW_DELEG_WRITE ? FSIOObject::DELEG_WRITE :
+      type == RGW_DELEG_READ ? FSIOObject::DELEG_READ : FSIOObject::DELEG_NONE;
+    const int r = f->fsio_hdl->deleg(&dp, client, t);
+    if (r < 0) {
+      return r;
+    }
+    const bool held = open->deleg_type != 0;
+    if (t && !held) {
+      fs->deleg_held(fh.fh_hk, client.client_id, true);
+    } else if (!t && held) {
+      fs->deleg_held(fh.fh_hk, client.client_id, false);
+    }
+    open->deleg_type = t;
+    if (t) {
+      open->deleg_client = client;
+    } else {
+      open->deleg_client.reset();
+    }
+    return 0;
+  }
+
+  void RGWFileHandle::return_deleg(file::Open* open)
+  {
+    if (!open->deleg_type) {
+      return;
+    }
+    auto* f = std::get_if<file>(&variant_type);
+    if (f && f->fsio_hdl) {
+      const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw deleg: ");
+      if (int r = f->fsio_hdl->deleg(&dp, *open->deleg_client,
+				     rgw::sal::Object::FSIOObject::DELEG_NONE);
+	  r < 0) {
+	ldpp_dout_fmt(&dp, 0, "ERROR: {}: returning the delegation of client {}"
+		      " on {}:  {}", __func__, open->deleg_client->client_id,
+		      object_name(), r);
+      }
+    }
+    fs->deleg_held(fh.fh_hk, open->deleg_client->client_id, false);
+    open->deleg_type = 0;
+    open->deleg_client.reset();
+  }
+
   int RGWFileHandle::close2(file::Open* open, uint32_t flags)
   {
     if (open->global) {
@@ -4110,6 +4173,7 @@ namespace rgw {
     if (! open->established) {
       return 0;			/* closed already */
     }
+    return_deleg(open);		// §7.4:  with its open_fd
     int rc = finalize_open(open, flags, false, &last_open);
     open->established = false;
     return rc;
@@ -4122,6 +4186,7 @@ namespace rgw {
     {
       lock_guard guard(mtx);
       if (open->established) {
+	return_deleg(open);		// §7.4:  with its open_fd
 	rc = finalize_open(open, flags, false, &last_open);
 	open->established = false;
       }
@@ -5480,6 +5545,44 @@ int rgw_close2(rgw_open_fd open_fd, uint32_t flags)
     fs->unref(&rgw_fh);
   }
   return rc;
+}
+
+/*
+   a delegation (FSIO_LOCKING_DESIGN.md §7.4)
+*/
+int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
+	      rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	      uint32_t type, uint32_t flags)
+{
+  if (flags != RGW_DELEG_FLAG_NONE || !owner || type > RGW_DELEG_WRITE) {
+    return -EINVAL;
+  }
+  /* §7.1:  lengths within the cap, no NULL with a length;  a delegation's
+   * owner is a v4 client */
+  auto bad = [](uint32_t len, const char* p) {
+    return len > RGW_LOCK_OWNER_MAX || (len && !p);
+  };
+  if (owner->owner_type != RGW_LOCK_OWNER_NFS4_CLIENT ||
+      bad(owner->client_len, owner->client) ||
+      bad(owner->owner_len, owner->owner) ||
+      bad(owner->reclaim_len, owner->reclaim)) {
+    return -EINVAL;
+  }
+  auto open = fd_to_open(open_fd);
+  if (! open) {
+    return -EBADF;
+  }
+  RGWFileHandle* rgw_fh = get_rgwfh(fh);
+  if (&open->fh != rgw_fh) {
+    return -EINVAL;
+  }
+  rgw::sal::Object::FSIOObject::LockClient c;
+  c.owner_type = owner->owner_type;
+  c.client_id = owner->client_id;
+  if (owner->reclaim_len) {
+    c.client_owner.assign(owner->reclaim, owner->reclaim_len);
+  }
+  return rgw_fh->deleg(open, c, type);
 }
 
 /*

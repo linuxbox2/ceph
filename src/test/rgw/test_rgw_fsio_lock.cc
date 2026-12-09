@@ -9,6 +9,7 @@
 #include <atomic>
 #include <set>
 #include <string>
+#include <thread>
 
 #include "common/dout.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
@@ -173,6 +174,48 @@ TEST_F(FsioLock, CoordinatorClaimsTakesUpAndDeposes)
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, cb2.read(&dpp, ioc, head, &rec));
   EXPECT_FALSE(rec) << "the emptied record went";
+}
+
+/* update():  each write's delta made from the record as read, under one
+ * mutex, so concurrent writes from one process choose distinct rows:  two
+ * threads each adding a client at the record's next_row both succeed */
+TEST_F(FsioLock, UpdateSerializesRowChoice)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  auto add = [&](uint64_t client) {
+    return ca.update(&dpp, ioc, head, "zone.4125.1",
+		     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
+		       -> std::optional<cls_rgw_fsio_lockf_delta> {
+		       cls_rgw_fsio_lockf_delta d;
+		       cls_rgw_fsio_lockf_client c;
+		       c.owner_type = static_cast<uint32_t>(
+			 cls_rgw_fsio_owner_type::NFS4_CLIENT);
+		       c.incarnation = A;
+		       c.client_id = client;
+		       const uint64_t row = rec ? rec->next_row : 1;
+		       d.add_clients[row] = c;
+		       d.add_delegs.push_back({row, cls_rgw_fsio_lockf_deleg::READ});
+		       /* both threads read before either applies, but for the
+			* mutex */
+		       std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		       return d;
+		     });
+  };
+  int ra = -1, rb = -1;
+  std::thread ta([&] { ra = add(1); });
+  std::thread tb([&] { rb = add(2); });
+  ta.join();
+  tb.join();
+  EXPECT_EQ(0, ra);
+  EXPECT_EQ(0, rb);
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_EQ(2u, rec->clients.size()) << "two clients, on distinct rows";
+  EXPECT_EQ(2u, rec->delegs.size());
 }
 
 /* §4.3:  presence's verdict:  an incarnation watching a liveness object */

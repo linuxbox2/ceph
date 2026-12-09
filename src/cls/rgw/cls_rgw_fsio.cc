@@ -3041,7 +3041,10 @@ bool others_open(const cls_rgw_fsio_head& h, uint64_t inc, bool writers)
 }
 
 /* FSIO_LOCKING_DESIGN.md §4, §6:  the always-on re-check of the
- * whole-file table against itself and the open counts */
+ * whole-file table against itself and the open counts;  a conflict
+ * returns ERR_FSIO_CONFLICT, apart from a coordinator's EBUSY, which the
+ * coordinator returns as §7.3's EAGAIN.  Never EAGAIN from the class:
+ * the Objecter resends an op the OSD answers with EAGAIN */
 int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 {
   using deleg = cls_rgw_fsio_lockf_deleg;
@@ -3057,14 +3060,14 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
       const auto& e = l.delegs[b];
       if (e.row != d.row &&
 	  (d.type == deleg::WRITE || e.type == deleg::WRITE)) {
-	return -EBUSY;
+	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
     }
     /* another incarnation's opens:  any against a write delegation, a
      * writer against a read one;  the holder's own gateway checks its
      * own clients */
     if (others_open(h, c->second.incarnation, d.type == deleg::READ)) {
-      return -EBUSY;
+      return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
   for (const auto& n : l.denies) {
@@ -3075,7 +3078,7 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
     const bool deny_write = n.deny & (deny::WRITE | deny::WRITE_MAND);
     /* deny read conflicts with any access, deny write with a writer */
     if (others_open(h, n.incarnation, !(n.deny & deny::READ) && deny_write)) {
-      return -EBUSY;
+      return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
   return 0;

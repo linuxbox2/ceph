@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 #define LIBRGW_FILE_VER_MAJOR 1
-#define LIBRGW_FILE_VER_MINOR 5
+#define LIBRGW_FILE_VER_MINOR 6
 #define LIBRGW_FILE_VER_EXTRA 0
 
 #define LIBRGW_FILE_VERSION(maj, min, extra) ((maj << 16) + (min << 8) + extra)
@@ -239,6 +239,7 @@ typedef int (*rgw_lock_event_cb)(void *arg, const struct rgw_lock_event *ev);
 
 int rgw_register_lock_events(struct rgw_fs *rgw_fs, rgw_lock_event_cb cb,
 			     void *arg, uint32_t flags);
+
 
 /*
  detach rgw namespace
@@ -677,6 +678,55 @@ int rgw_close(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   session, and the next i/o opens it again.
 */
 int rgw_close2(rgw_open_fd open_fd, uint32_t flags);
+
+/*
+ who holds a lock or a delegation (FSIO_LOCKING_DESIGN.md §7.1).  Integers
+ are typed, and librgw encodes them in a fixed byte order;  opaque values
+ are a pointer and a length, copied during the call, never kept by
+ address.  -EINVAL for a length over RGW_LOCK_OWNER_MAX, NULL with a
+ non-zero length, or a field the owner type requires missing.  reclaim is
+ the client's long-form identity (NFSv4 co_ownerid)
+*/
+#define RGW_LOCK_OWNER_NFS4_LOCK    1
+#define RGW_LOCK_OWNER_NFS4_OPEN    2
+#define RGW_LOCK_OWNER_NFS4_CLIENT  3
+#define RGW_LOCK_OWNER_NLM          4
+#define RGW_LOCK_OWNER_SMB          5
+
+#define RGW_LOCK_OWNER_MAX          1024
+
+struct rgw_lock_owner {
+  uint32_t owner_type;		/* RGW_LOCK_OWNER_* */
+  uint64_t client_id;		/* v4 clientid;  SMB numeric client part */
+  uint64_t owner_id;		/* NLM svid;  SMB lock key */
+  uint32_t client_len;
+  const char *client;		/* NLM caller name;  SMB opaque client part */
+  uint32_t owner_len;
+  const char *owner;		/* lock_owner4/open_owner4;  SMB opaque */
+  uint32_t reclaim_len;
+  const char *reclaim;		/* the long-form identity (co_ownerid) */
+};
+
+/*
+ a delegation on the file of a per-open open_fd (FSIO_LOCKING_DESIGN.md
+ §7.4):  RGW_DELEG_READ or _WRITE for owner, an RGW_LOCK_OWNER_NFS4_CLIENT
+ with its client_id and reclaim;  RGW_DELEG_NONE returns it.  Granted
+ against the file's delegations and other gateways' opens in one call;
+ the caller checks its own clients.  0;  -EAGAIN, no delegation;  -EBUSY,
+ no coordinator to write it;  -ENOLCK, the record's cap;  -EINVAL for the
+ global open_fd;  -EBADF for a closed one.  Released when the open_fd
+ closes.  A recall arrives as RGW_LOCK_EVENT_RECALL, to the mount that
+ holds it;  the caller returns it with RGW_DELEG_NONE
+*/
+#define RGW_DELEG_NONE   0
+#define RGW_DELEG_READ   1
+#define RGW_DELEG_WRITE  2
+
+#define RGW_DELEG_FLAG_NONE    0x0000
+
+int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
+	      rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	      uint32_t type, uint32_t flags);
 
 /*
   free a per-open open_fd, closing it first if it is not closed.  Every

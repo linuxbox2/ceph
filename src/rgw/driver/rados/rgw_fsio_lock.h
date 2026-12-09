@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 
+#include "include/function2.hpp"
 #include "include/neorados/RADOS.hpp"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 
@@ -46,6 +47,16 @@ public:
 	    const cls_rgw_fsio_lockf_delta& delta,
 	    cls_rgw_fsio_lockf_ret* ret = nullptr);
 
+  /* the delta `fn` makes from the record as read (none, absent),
+   * applied:  a read and an apply under one mutex, so two writes from
+   * this process do not choose the same row;  `fn` returning no delta,
+   * nothing written (0) */
+  int update(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
+	     const std::string& oid, const std::string& marker,
+	     fu2::function_view<std::optional<cls_rgw_fsio_lockf_delta>(
+	       const std::optional<cls_rgw_fsio_lockf>&)> fn,
+	     cls_rgw_fsio_lockf_ret* ret = nullptr);
+
   /* the head's record as stored;  none when absent */
   int read(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	   const std::string& oid, std::optional<cls_rgw_fsio_lockf>* out);
@@ -59,6 +70,7 @@ private:
   Lease lease;
   std::mutex mtx;
   std::map<std::string, uint64_t> epochs;	// by head oid
+  std::mutex update_mtx;			// update()'s
 };
 
 /* presence's verdict, from the liveness objects (FSIO_RADOS_DESIGN.md

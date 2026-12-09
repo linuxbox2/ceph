@@ -5283,14 +5283,14 @@ void lockf_recheck()
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, 0, grant(1, I1, deleg::READ)));
   EXPECT_EQ(0, lockf(h, I1, 1, grant(2, I1, deleg::READ)));
-  EXPECT_EQ(-EBUSY, lockf(h, I1, 1, grant(3, I1, deleg::WRITE)))
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(h, I1, 1, grant(3, I1, deleg::WRITE)))
     << "a write delegation against read ones";
   /* another incarnation's reader:  no write delegation, read still */
   auto g = head("C0");
   fsio::join_out jo;
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, fsio::join(g, {GW2, next_seq(), false, 1, 10}, jo, fx));
-  EXPECT_EQ(-EBUSY, lockf(g, I1, 0, grant(1, I1, deleg::WRITE)));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(g, I1, 0, grant(1, I1, deleg::WRITE)));
   EXPECT_EQ(0, lockf(g, I1, 0, grant(1, I1, deleg::READ)));
   /* a deny write passes another's reader;  a deny read does not */
   cls_rgw_fsio_lockf_delta dw;
@@ -5298,7 +5298,7 @@ void lockf_recheck()
   EXPECT_EQ(0, lockf(g, I1, 1, dw));
   cls_rgw_fsio_lockf_delta dr;
   dr.add_denies.push_back({I1, 8, deny::READ});
-  EXPECT_EQ(-EBUSY, lockf(g, I1, 1, dr));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(g, I1, 1, dr));
 }
 
 /* §3, §4.2:  an emptied record goes, its claim with it;  on a

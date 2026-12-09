@@ -1,11 +1,13 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
 
-/* FSIO_LOCKING_DESIGN.md §7.6 (the plan's D0b):  lock and delegation
- * events on a librgw mount, on a RADOS vstart whose zonegroup has the
- * fsio feature.  Another RADOS client sends RECALLs to this process's
- * inbox;  the mount's callback receives each, on librgw's own thread, in
- * order, naming the file by the handle key librgw gives it. */
+/* FSIO_LOCKING_DESIGN.md §7.4, §7.6 (the plan's D0b, D1a):  delegations
+ * and their events on a librgw mount, on a RADOS vstart whose zonegroup
+ * has the fsio feature.  Another RADOS client, another incarnation, sends
+ * RECALLs to this process's inbox and holds opens of its own;  a RECALL
+ * reaches the callback of the mount that holds the delegation, on
+ * librgw's own thread, in order, naming the file by the handle key librgw
+ * gives it. */
 
 #include <chrono>
 #include <condition_variable>
@@ -20,12 +22,15 @@
 #include "include/rados/librados.hpp"
 #include "include/rados/librgw.h"
 #include "include/rados/rgw_file.h"
+#include "common/async/blocked_completion.h"
 #include "common/ceph_argparse.h"
 #include "common/dout.h"
 #include "rgw_lib.h"
 #include "rgw_file_int.h"
 #include "driver/rados/rgw_sal_rados.h"
 #include "driver/rados/rgw_fsio_inbox.h"
+#include "cls/rgw/cls_rgw_fsio_ops.h"
+#include "neorados/cls/rgw_fsio.h"
 #include "global/global_context.h"
 #include "gtest/gtest.h"
 
@@ -97,6 +102,102 @@ int recall(const std::string& key, uint64_t client)
   return r < 0 ? r : reply.result;
 }
 
+/* an NFSv4 client, as FSAL_RGW passes it */
+struct Client {
+  uint64_t id;
+  std::string reclaim;
+  rgw_lock_owner owner() const {
+    rgw_lock_owner o{};
+    o.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+    o.client_id = id;
+    o.reclaim_len = reclaim.size();
+    o.reclaim = reclaim.data();
+    return o;
+  }
+};
+
+int deleg(struct rgw_file_handle* fh, rgw_open_fd fd, const Client& c,
+	  uint32_t type)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const auto o = c.owner();
+  ldpp_dout_fmt(&dp, 1, "rgw_deleg client {} type {}", c.id, type);
+  const int r = rgw_deleg(fs, fh, fd, &o, type, RGW_DELEG_FLAG_NONE);
+  ldpp_dout_fmt(&dp, 1, "rgw_deleg client {} type {}:  {}", c.id, type, r);
+  return r;
+}
+
+/* a file and a per-open read open of it */
+struct File {
+  struct rgw_file_handle* fh = nullptr;
+  std::vector<rgw_open_fd> fds;
+};
+
+void make_file(const std::string& name, File* f, int opens = 1)
+{
+  struct stat st{};
+  st.st_mode = 0644;
+  ASSERT_EQ(0, rgw_create(fs, bucket_fh, name.c_str(), &st, RGW_SETATTR_MODE,
+			  &f->fh, 0, RGW_CREATE_FLAG_NONE));
+  for (int i = 0; i < opens; ++i) {
+    rgw_open_fd fd = nullptr;
+    ASSERT_EQ(0, rgw_open2(fs, f->fh, &fd, nullptr, O_RDONLY,
+			   RGW_OPEN_FLAG_NONE));
+    f->fds.push_back(fd);
+  }
+}
+
+void drop_file(File* f)
+{
+  for (auto fd : f->fds) {
+    (void)rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+    (void)rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  }
+  (void)rgw_fh_rele(fs, f->fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* the sender, another incarnation, joins `name` as a reader:  an open of
+ * another gateway, through the object class as its gateway would */
+int foreign_reader(const std::string& name)
+{
+  auto* store = static_cast<rgw::sal::RadosStore*>(rgw::g_rgwlib->get_driver());
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  std::unique_ptr<rgw::sal::Bucket> b;
+  if (int r = store->load_bucket(&dp, rgw_bucket("", bucket_name), &b,
+				 null_yield); r < 0) {
+    return r;
+  }
+  rgw_raw_obj raw;
+  store->getRados()->obj_to_raw(b->get_info().placement_rule,
+				rgw_obj(b->get_key(), rgw_obj_key(name)), &raw);
+  const auto pool = cluster.pool_lookup(raw.pool.name.c_str());
+  if (pool < 0) {
+    return static_cast<int>(pool);
+  }
+  neorados::IOContext ioc(pool);
+  cls_rgw_fsio_join_op in;
+  in.caller = cls_rgw_fsio_handle{sender->instance_id(), 1};
+  in.seq = 1;
+  in.nonce = 1;
+  in.counter_seed = 10;
+  in.marker = b->get_info().bucket.marker;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::join(in, nullptr));
+  boost::system::error_code ec;
+  ldpp_dout_fmt(&dp, 1, "foreign join of {} in pool {} by {}", raw.oid,
+		raw.pool.name, sender->instance_id());
+  sender->execute(neorados::Object{raw.oid}, ioc, std::move(op),
+		  ceph::async::use_blocked[ec]);
+  ldpp_dout_fmt(&dp, 1, "foreign join of {}:  {}", raw.oid, ec.message());
+  return ceph::from_error_code(ec);
+}
+
+size_t seen_count()
+{
+  std::lock_guard l{seen.mtx};
+  return seen.events.size();
+}
+
 } // anonymous namespace
 
 TEST(FsioLock, INIT) {
@@ -116,19 +217,25 @@ TEST(FsioLock, INIT) {
   ready = true;
 }
 
-/* a RECALL reaches the registered callback, on librgw's own thread, with
- * the handle key of the file it names and the client;  several arrive in
- * the order sent */
+/* a RECALL of a delegation the mount holds reaches its callback, on
+ * librgw's own thread, with the handle key of the file it names and the
+ * client;  several arrive in the order sent;  one for a client holding
+ * none reaches no callback.  Each client's read delegation on its own
+ * open (§7.4:  one per open) */
 TEST(FsioLock, RecallReachesTheCallbackInOrder) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
   }
   const std::string name = "recalled";
-  struct stat st{};
-  st.st_mode = 0644;
-  struct rgw_file_handle* fh = nullptr;
-  ASSERT_EQ(0, rgw_create(fs, bucket_fh, name.c_str(), &st, RGW_SETATTR_MODE,
-			  &fh, 0, RGW_CREATE_FLAG_NONE));
+  File f;
+  make_file(name, &f, 6);
+  auto* fh = f.fh;
+  ASSERT_EQ(0, deleg(fh, f.fds[0], Client{7, "host7"}, RGW_DELEG_READ));
+  for (uint64_t c = 10; c < 15; ++c) {
+    ASSERT_EQ(0, deleg(fh, f.fds[c - 9], Client{c, fmt::format("host{}", c)},
+		       RGW_DELEG_READ))
+      << "read delegations of different clients";
+  }
   ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   ASSERT_EQ(0, recall(name, 7));
@@ -153,7 +260,87 @@ TEST(FsioLock, RecallReachesTheCallbackInOrder) {
       EXPECT_EQ(9 + i, seen.events.at(i).client_id) << "in the order sent";
     }
   }
-  ASSERT_EQ(0, rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE));
+  /* a client holding no delegation here */
+  ASSERT_EQ(0, recall(name, 99));
+  EXPECT_FALSE(wait_for(7, std::chrono::seconds(2)))
+    << "a RECALL of a delegation this mount does not hold delivered";
+  drop_file(&f);
+}
+
+/* §7.4, §6:  the grant check is the record's re-check against other
+ * gateways' opens:  another incarnation's reader denies a write
+ * delegation (-EAGAIN) and allows a read one */
+TEST(FsioLock, DelegationConflictsWithAnotherIncarnationsOpen) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string name = "foreign-reader";
+  File f;
+  make_file(name, &f);
+  ASSERT_EQ(0, foreign_reader(name));
+  EXPECT_EQ(-EAGAIN, deleg(f.fh, f.fds[0], Client{21, "host21"},
+			   RGW_DELEG_WRITE));
+  EXPECT_EQ(0, deleg(f.fh, f.fds[0], Client{21, "host21"}, RGW_DELEG_READ));
+  drop_file(&f);
+}
+
+/* §7.4:  returned by RGW_DELEG_NONE, and released when its open_fd
+ * closes:  after either, a RECALL of it reaches no callback */
+TEST(FsioLock, DelegationReturnedAndReleasedAtClose) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string name = "returned";
+  File f;
+  make_file(name, &f, 2);
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  const Client a{31, "host31"}, b{32, "host32"};
+  ASSERT_EQ(0, deleg(f.fh, f.fds[0], a, RGW_DELEG_WRITE));
+  ASSERT_EQ(0, deleg(f.fh, f.fds[0], a, RGW_DELEG_NONE));
+  ASSERT_EQ(0, deleg(f.fh, f.fds[0], a, RGW_DELEG_NONE)) << "returned twice";
+  const auto n = seen_count();
+  ASSERT_EQ(0, recall(name, a.id));
+  EXPECT_FALSE(wait_for(n + 1, std::chrono::seconds(2))) << "returned";
+  /* another client's, on the second open, released with that open_fd */
+  ASSERT_EQ(0, deleg(f.fh, f.fds[1], b, RGW_DELEG_WRITE));
+  ASSERT_EQ(0, rgw_close2(f.fds[1], RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, recall(name, b.id));
+  EXPECT_FALSE(wait_for(n + 1, std::chrono::seconds(2)))
+    << "kept past its open_fd's close";
+  /* closed:  the record has room for another client's write delegation */
+  EXPECT_EQ(0, deleg(f.fh, f.fds[0], a, RGW_DELEG_WRITE));
+  drop_file(&f);
+}
+
+/* §7.1, §7.4:  the owner's checks, and the global open_fd */
+TEST(FsioLock, DelegationValidation) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string name = "validated";
+  File f;
+  make_file(name, &f);
+  auto o = Client{41, "host41"}.owner();
+  o.owner_type = RGW_LOCK_OWNER_NFS4_LOCK;
+  EXPECT_EQ(-EINVAL, rgw_deleg(fs, f.fh, f.fds[0], &o, RGW_DELEG_READ,
+			       RGW_DELEG_FLAG_NONE)) << "not a client";
+  o = Client{41, "host41"}.owner();
+  o.reclaim_len = RGW_LOCK_OWNER_MAX + 1;
+  EXPECT_EQ(-EINVAL, rgw_deleg(fs, f.fh, f.fds[0], &o, RGW_DELEG_READ,
+			       RGW_DELEG_FLAG_NONE)) << "over the cap";
+  o = Client{41, "host41"}.owner();
+  o.owner_len = 4;
+  o.owner = nullptr;
+  EXPECT_EQ(-EINVAL, rgw_deleg(fs, f.fh, f.fds[0], &o, RGW_DELEG_READ,
+			       RGW_DELEG_FLAG_NONE)) << "NULL with a length";
+  EXPECT_EQ(-EINVAL, deleg(f.fh, f.fds[0], Client{41, "host41"}, 3))
+    << "no such type";
+  rgw_open_fd g = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &g, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3));
+  EXPECT_EQ(-EINVAL, deleg(f.fh, g, Client{41, "host41"}, RGW_DELEG_READ))
+    << "the global open_fd";
+  drop_file(&f);
 }
 
 /* unregistered, a RECALL is still accepted by the inbox but reaches no

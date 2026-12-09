@@ -1410,6 +1410,22 @@ class Object {
        * returns the publish's result.  Destroying a handle still open
        * closes it */
       virtual int close(const DoutPrefixProvider* dpp, uint32_t flags) = 0;
+      /* FSIO_LOCKING_DESIGN.md §7.4:  a delegation of the file, DELEG_READ
+       * or DELEG_WRITE, for `client`, or its return, DELEG_NONE:  0;
+       * -EAGAIN on a conflict (the record's re-check);  -EBUSY with no
+       * coordinator to write it;  -ENOLCK at the record's cap */
+      static constexpr uint32_t DELEG_NONE = 0;
+      static constexpr uint32_t DELEG_READ = 1;
+      static constexpr uint32_t DELEG_WRITE = 2;
+      struct LockClient {
+	uint32_t owner_type = 0;	// rgw_file.h's RGW_LOCK_OWNER_*
+	uint64_t client_id = 0;
+	std::string client_owner;	// the long-form identity
+      };
+      virtual int deleg(const DoutPrefixProvider* dpp,
+			const LockClient& client, uint32_t type) {
+	return -ENOTSUP;
+      }
       /* the object has been unlinked:  this handle's shadow leaves the
        * name's view, where the unlink did not already take it out, and
        * still publishes at the last close, last writer wins

@@ -62,6 +62,9 @@ int LockCoordinator::apply(const DoutPrefixProvider* dpp,
       }
       return 0;
     }
+    if (e == -CLS_RGW_ERR_FSIO_CONFLICT) {
+      return -EAGAIN;		// §7.3:  the record's re-check refused it
+    }
     if (e != -ESTALE) {
       return e;
     }
@@ -89,6 +92,27 @@ int LockCoordinator::apply(const DoutPrefixProvider* dpp,
     in.depose = c;
   }
   return -EBUSY;
+}
+
+int LockCoordinator::update(
+  const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
+  const std::string& oid, const std::string& marker,
+  fu2::function_view<std::optional<cls_rgw_fsio_lockf_delta>(
+    const std::optional<cls_rgw_fsio_lockf>&)> fn,
+  cls_rgw_fsio_lockf_ret* ret)
+{
+  std::lock_guard l{update_mtx};
+  std::optional<cls_rgw_fsio_lockf> rec;
+  if (int r = read(dpp, ioc, oid, &rec); r < 0) {
+    return r;
+  }
+  const auto delta = fn(rec);
+  if (!delta) {
+    return 0;
+  }
+  const int r = apply(dpp, ioc, oid, marker, *delta, ret);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  lock update of {}:  {}", oid, r);
+  return r;
 }
 
 int LockCoordinator::read(const DoutPrefixProvider* dpp,

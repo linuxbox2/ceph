@@ -265,6 +265,10 @@ namespace rgw {
          * admitted while it waits.  Both under the handle's mtx */
         uint32_t in_flight{0};
         bool finalizing{false};
+        /* FSIO_LOCKING_DESIGN.md §7.4:  the delegation granted on this
+         * open, returned at its close.  Under the handle's mtx */
+        std::optional<rgw::sal::Object::FSIOObject::LockClient> deleg_client;
+        uint32_t deleg_type{0};
 
         /* a global record takes no handle reference here:  it holds one
          * only while established, taken and returned explicitly */
@@ -974,6 +978,14 @@ namespace rgw {
 
     int close();
     int close2(file::Open* open_hdl, uint32_t flags);
+    /* §7.4:  a delegation on this file for `client`, RGW_DELEG_READ or
+     * _WRITE, held by the per-open `open_hdl`, or its return,
+     * RGW_DELEG_NONE */
+    int deleg(file::Open* open_hdl,
+	      const rgw::sal::Object::FSIOObject::LockClient& client,
+	      uint32_t type);
+    /* the open's delegation returned, at its close;  mtx held */
+    void return_deleg(file::Open* open_hdl);
     /* a per-open record's close, if it is not closed, and its free */
     int release2(file::Open* open_hdl, uint32_t flags);
     /* the drain's step 3 (FSIO_RADOS_DESIGN.md §4.3):  every open closed
@@ -1321,6 +1333,10 @@ namespace rgw {
     std::mutex lock_cb_mtx;
     rgw_lock_event_cb lock_cb{nullptr};
     void *lock_cb_arg{nullptr};
+    /* §7.4:  the delegations this mount granted, counted by file and
+     * client, so a RECALL reaches only the mount that holds it.  Under
+     * lock_cb_mtx */
+    std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint32_t> delegs;
     bool shutdown;
 
     mutable std::atomic<uint64_t> refcnt;
@@ -1685,16 +1701,32 @@ namespace rgw {
     }
 
     /* §7.6:  an event to this mount's callback, called with no librgw
-     * lock held;  -ENOENT with none registered */
+     * lock held;  -ENOENT with none registered, or for a RECALL of a
+     * delegation this mount does not hold */
     int lock_event(const rgw_lock_event& ev) {
       rgw_lock_event_cb cb;
       void* arg;
       {
 	std::lock_guard l{lock_cb_mtx};
+	if (ev.event == RGW_LOCK_EVENT_RECALL &&
+	    !delegs.count({ev.fh_hk.bucket, ev.fh_hk.object, ev.client_id})) {
+	  return -ENOENT;
+	}
 	cb = lock_cb;
 	arg = lock_cb_arg;
       }
       return cb ? cb(arg, &ev) : -ENOENT;
+    }
+
+    /* §7.4:  a delegation this mount granted, or returned */
+    void deleg_held(const rgw_fh_hk& hk, uint64_t client, bool held) {
+      std::lock_guard l{lock_cb_mtx};
+      const auto k = std::make_tuple(hk.bucket, hk.object, client);
+      if (held) {
+	++delegs[k];
+      } else if (auto i = delegs.find(k); i != delegs.end() && --i->second == 0) {
+	delegs.erase(i);
+      }
     }
 
     /* find RGWFileHandle by id  */

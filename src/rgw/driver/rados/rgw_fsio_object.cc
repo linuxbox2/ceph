@@ -34,6 +34,7 @@
 #include "rgw_bucket_logging_types.h"
 #include "rgw_bucket_sync.h"
 #include "rgw_fsio_hints.h"
+#include "rgw_fsio_lock.h"
 #include "rgw_obj_manifest.h"
 #include "rgw_object_expirer_core.h"
 #include "rgw_object_ownership.h"
@@ -3478,6 +3479,67 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
   fop.exec(neorados::cls::rgw_fsio::ocnt_forget(in));
   (void)exec_head(inst_oid, inst_ioc, std::move(fop));
   return 0;
+}
+
+int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
+			   const LockClient& client, uint32_t type)
+{
+  using deleg_t = cls_rgw_fsio_lockf_deleg;
+  auto coordinator = store->getRados()->fsio_lock_coordinator;
+  ldpp_dout_fmt(dpp, 10, "FSIO:  delegation {} for client {} on {}", type,
+		client.client_id, head_oid);
+  if (!coordinator) {
+    return -EBUSY;			// no coordinator in this gateway
+  }
+  const uint8_t want = type == DELEG_WRITE ? deleg_t::WRITE :
+    type == DELEG_READ ? deleg_t::READ : 0;
+  /* the client's row, reused, else the record's next;  what it holds
+   * replaced:  one delegation per client and file */
+  return coordinator->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
+      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      cls_rgw_fsio_lockf_client c;
+      c.owner_type = client.owner_type;
+      c.incarnation = h.incarnation;
+      c.client_id = client.client_id;
+      c.client_owner = client.client_owner;
+      std::optional<uint64_t> row;
+      std::optional<deleg_t> held;
+      if (rec) {
+	for (const auto& [r, rc] : rec->clients) {
+	  if (rc == c) {
+	    row = r;
+	  }
+	}
+	for (const auto& d : rec->delegs) {
+	  if (row && d.row == *row) {
+	    held = d;
+	  }
+	}
+      }
+      cls_rgw_fsio_lockf_delta delta;
+      if (!want) {
+	if (!held) {
+	  return std::nullopt;		// none held:  returned already
+	}
+	delta.remove_delegs.push_back(*held);
+	delta.remove_clients.push_back(*row);	// its only use, until L3
+	return delta;
+      }
+      if (held && held->type == want) {
+	return std::nullopt;		// held already
+      }
+      if (!row) {
+	row = rec ? rec->next_row : 1;
+	delta.add_clients[*row] = c;
+      }
+      if (held) {
+	delta.remove_delegs.push_back(*held);
+      }
+      delta.add_delegs.push_back(deleg_t{*row, want});
+      return delta;
+    });
 }
 
 void RadosFSIOObject::set_expiring()
