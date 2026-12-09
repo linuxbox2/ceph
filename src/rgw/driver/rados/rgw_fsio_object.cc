@@ -653,6 +653,13 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       ++t;
       continue;			// an S3 write or a relink landed:  read again
     }
+    if (r == -CLS_RGW_ERR_FSIO_CONFLICT) {
+      /* FSIO_LOCKING_DESIGN.md §6:  another gateway's client holds a
+       * delegation this open conflicts with:  recalled, the open answered
+       * EAGAIN (NFS4ERR_DELAY) */
+      recall_conflicting(dpp, writer);
+      return -EAGAIN;
+    }
     if (r == -CLS_RGW_ERR_FSIO_BUSY) {
       /* the shadow is being constructed or published:  the whole wait,
        * a last try at its end */
@@ -3479,6 +3486,38 @@ int RadosFSIOObject::drain_count(const DoutPrefixProvider* dpp)
   fop.exec(neorados::cls::rgw_fsio::ocnt_forget(in));
   (void)exec_head(inst_oid, inst_ioc, std::move(fop));
   return 0;
+}
+
+void RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
+					 bool writer)
+{
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{head_oid}, head_ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec) {
+    return;				// returned meanwhile
+  }
+  cls_rgw_fsio_lockf l;
+  try {
+    auto it = bl.cbegin();
+    decode(l, it);
+  } catch (const ceph::buffer::error&) {
+    return;
+  }
+  for (const auto& d : l.delegs) {
+    const auto c = l.clients.find(d.row);
+    if (c == l.clients.end() || c->second.incarnation == h.incarnation) {
+      continue;
+    }
+    if (d.type == cls_rgw_fsio_lockf_deleg::WRITE || writer) {
+      store->getRados()->fsio_recall(dpp, info.bucket, key.name,
+				     c->second.incarnation,
+				     c->second.client_id);
+    }
+  }
 }
 
 int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,

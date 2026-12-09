@@ -139,6 +139,9 @@ public:
   int close(const DoutPrefixProvider* dpp, uint32_t flags) override;
   int deleg(const DoutPrefixProvider* dpp, const LockClient& client,
 	    uint32_t type) override;
+  /* §6:  the delegations of other gateways' clients its open conflicts
+   * with, recalled */
+  void recall_conflicting(const DoutPrefixProvider* dpp, bool writer);
   /* §2.7:  the size and mtime this handle sees:  a reader its content's,
    * a writer its shadow's as it knows them, rebased first when a
    * sequenced call's reply was lost (§3.3) */

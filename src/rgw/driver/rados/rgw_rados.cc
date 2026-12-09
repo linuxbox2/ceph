@@ -13907,6 +13907,15 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
   svc.notify->register_fsio_cb(fsio_presence.get());
   ldpp_dout_fmt(dpp, 5, "FSIO:  the present protocol started, {}",
 		counted ? "an NFS gateway" : "S3 only");
+  try {
+    fsio_control_ioc = rgw::init_iocontext(
+      dpp, driver->get_neorados(), svc.zone->get_zone_params().control_pool,
+      rgw::create, ceph::async::use_blocked);
+  } catch (const boost::system::system_error& e) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no ioctx for the control pool:  {}",
+		  e.what());
+    return ceph::from_error_code(e.code());
+  }
   /* FSIO_LOCKING_DESIGN.md §4:  an NFS gateway's inbox, and the
    * coordinator, presence's verdict its liveness:  the watchers of the
    * liveness objects */
@@ -13996,6 +14005,28 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
     return -ESTALE;
   }
   return 0;
+}
+
+int RGWRados::fsio_recall(const DoutPrefixProvider* dpp,
+			  const rgw_bucket& bucket, const std::string& key,
+			  uint64_t incarnation, uint64_t client_id)
+{
+  if (!fsio_control_ioc) {
+    return -ENOTSUP;
+  }
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::RECALL;
+  m.origin = fsio_incarnation();
+  m.bucket = bucket.name;
+  m.key = key;
+  m.client_id = client_id;
+  rgw_fsio_lock_reply reply;
+  const int r = rgw::fsio::send(dpp, driver->get_neorados(), *fsio_control_ioc,
+				incarnation, m, std::chrono::seconds(2), &reply);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  recalled client {}'s delegation on {} from "
+		"incarnation {}:  {}", client_id, key, incarnation,
+		r < 0 ? r : reply.result);
+  return r < 0 ? r : reply.result;
 }
 
 uint64_t RGWRados::fsio_lease_gen() const

@@ -5331,8 +5331,38 @@ void lockf_keeps_head()
   EXPECT_TRUE(rfx.remove_head) << "the last of it takes the head";
 }
 
+/* FSIO_LOCKING_DESIGN.md §6 (D1b):  a join conflicting with another
+ * gateway's delegation is refused, nothing changed:  any open against a
+ * write delegation, a writer against a read one.  The holder's own
+ * gateway's opens pass (it checks its own clients), and so does a join
+ * that presumes the holder dead */
+void join_refuses_delegation()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, 0, grant(1, I1, deleg::WRITE)));
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	    fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, fx))
+    << "another gateway's reader against a write delegation";
+  EXPECT_FALSE(h.find(GW2)) << "the refused join changed nothing";
+  EXPECT_EQ(0, fsio::join(h, {GW1, next_seq(), false, 1, 10}, jo, fx))
+    << "the holder's own gateway";
+  fsio::join_in dead{GW2, next_seq(), false, 1, 10};
+  dead.expired = {I1};
+  EXPECT_EQ(0, fsio::join(h, dead, jo, fx)) << "the holder presumed dead";
+  auto g = head("C0");
+  ASSERT_EQ(0, lockf(g, I1, 0, grant(1, I1, deleg::READ)));
+  EXPECT_EQ(0, fsio::join(g, {GW2, next_seq(), false, 1, 10}, jo, fx))
+    << "a reader against a read delegation";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	    fsio::join(g, {GW3, next_seq(), true, 1, 10}, jo, fx))
+    << "a writer against a read delegation";
+}
+
 } // anonymous namespace
 
+TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
 TEST(cls_rgw_fsio, lockf_fence) { lockf_fence(); }
 TEST(cls_rgw_fsio, lockf_recheck) { lockf_recheck(); }
 TEST(cls_rgw_fsio, lockf_keeps_head) { lockf_keeps_head(); }

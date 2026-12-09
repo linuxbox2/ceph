@@ -579,6 +579,24 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     out.already_applied = true;
     return 0;
   }
+  /* FSIO_LOCKING_DESIGN.md §6:  another gateway's client holding a
+   * delegation this open conflicts with -- a write delegation against any
+   * open, a read one against a writer -- refuses it, nothing changed;  the
+   * gateway recalls it.  Its own clients' are its own to check;  a holder
+   * presumed dead is passed over */
+  if (h.lockf) {
+    for (const auto& d : h.lockf->delegs) {
+      const auto c = h.lockf->clients.find(d.row);
+      if (c == h.lockf->clients.end() ||
+	  c->second.incarnation == in.caller.incarnation ||
+	  in.expired.count(c->second.incarnation)) {
+	continue;
+      }
+      if (d.type == cls_rgw_fsio_lockf_deleg::WRITE || in.writer) {
+	return -CLS_RGW_ERR_FSIO_CONFLICT;
+      }
+    }
+  }
   int r = join_once(h, in, out, fx);
   if (r == 0) {
     applied(h, in.caller, in.seq);

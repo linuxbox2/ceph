@@ -156,9 +156,15 @@ void drop_file(File* f)
   (void)rgw_fh_rele(fs, f->fh, RGW_FH_RELE_FLAG_NONE);
 }
 
-/* the sender, another incarnation, joins `name` as a reader:  an open of
- * another gateway, through the object class as its gateway would */
-int foreign_reader(const std::string& name)
+/* `name`'s head as the sender reaches it:  its oid, pool and the bucket's
+ * marker */
+struct Head {
+  std::string oid;
+  neorados::IOContext ioc;
+  std::string marker;
+};
+
+int head_of(const std::string& name, Head* hd)
 {
   auto* store = static_cast<rgw::sal::RadosStore*>(rgw::g_rgwlib->get_driver());
   const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
@@ -174,21 +180,45 @@ int foreign_reader(const std::string& name)
   if (pool < 0) {
     return static_cast<int>(pool);
   }
-  neorados::IOContext ioc(pool);
+  hd->oid = raw.oid;
+  hd->ioc = neorados::IOContext(pool);
+  hd->marker = b->get_info().bucket.marker;
+  return 0;
+}
+
+int sender_exec(const Head& hd, neorados::WriteOp op)
+{
+  boost::system::error_code ec;
+  sender->execute(neorados::Object{hd.oid}, hd.ioc, std::move(op),
+		  ceph::async::use_blocked[ec]);
+  return ceph::from_error_code(ec);
+}
+
+/* the sender, another incarnation, joins `name` as a reader:  an open of
+ * another gateway, through the object class as its gateway would */
+int foreign_reader(const std::string& name)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  Head hd;
+  if (int r = head_of(name, &hd); r < 0) {
+    return r;
+  }
+  const auto& raw_oid = hd.oid;
+  const auto& ioc = hd.ioc;
   cls_rgw_fsio_join_op in;
   in.caller = cls_rgw_fsio_handle{sender->instance_id(), 1};
   in.seq = 1;
   in.nonce = 1;
   in.counter_seed = 10;
-  in.marker = b->get_info().bucket.marker;
+  in.marker = hd.marker;
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::join(in, nullptr));
   boost::system::error_code ec;
-  ldpp_dout_fmt(&dp, 1, "foreign join of {} in pool {} by {}", raw.oid,
-		raw.pool.name, sender->instance_id());
-  sender->execute(neorados::Object{raw.oid}, ioc, std::move(op),
+  ldpp_dout_fmt(&dp, 1, "foreign join of {} by {}", raw_oid,
+		sender->instance_id());
+  sender->execute(neorados::Object{raw_oid}, ioc, std::move(op),
 		  ceph::async::use_blocked[ec]);
-  ldpp_dout_fmt(&dp, 1, "foreign join of {}:  {}", raw.oid, ec.message());
+  ldpp_dout_fmt(&dp, 1, "foreign join of {}:  {}", raw_oid, ec.message());
   return ceph::from_error_code(ec);
 }
 
@@ -281,6 +311,90 @@ TEST(FsioLock, DelegationConflictsWithAnotherIncarnationsOpen) {
   EXPECT_EQ(-EAGAIN, deleg(f.fh, f.fds[0], Client{21, "host21"},
 			   RGW_DELEG_WRITE));
   EXPECT_EQ(0, deleg(f.fh, f.fds[0], Client{21, "host21"}, RGW_DELEG_READ));
+  drop_file(&f);
+}
+
+/* the sender's inbox, as another NFS gateway's:  the messages it
+ * receives */
+struct ForeignInbox : rgw::fsio::InboxSink {
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::vector<rgw_fsio_lock_msg> got;
+  int handle(const rgw_fsio_lock_msg& m, uint64_t) override {
+    std::lock_guard l{mtx};
+    got.push_back(m);
+    cv.notify_all();
+    return 0;
+  }
+  bool wait(size_t n) {
+    std::unique_lock l{mtx};
+    return cv.wait_for(l, std::chrono::seconds(10),
+		       [&] { return got.size() >= n; });
+  }
+};
+
+/* §6 (D1b):  an open conflicting with another gateway's client's
+ * delegation returns EAGAIN, and that gateway's inbox receives the
+ * RECALL, naming the file and the client;  once it is returned, the open
+ * succeeds */
+TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const std::string name = "held-elsewhere";
+  File f;
+  make_file(name, &f, 0);
+  Head hd;
+  ASSERT_EQ(0, head_of(name, &hd));
+  ForeignInbox sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
+  ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* the other gateway's coordinator grants its client a write delegation */
+  const uint64_t other = sender->instance_id();
+  cls_rgw_fsio_lockf_ret lret;
+  {
+    cls_rgw_fsio_lockf_op in;
+    in.incarnation = other;
+    in.marker = hd.marker;
+    cls_rgw_fsio_lockf_client c;
+    c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+    c.incarnation = other;
+    c.client_id = 51;
+    c.client_owner = "host51";
+    in.delta.add_clients[1] = c;
+    in.delta.add_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::WRITE});
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::lockf(in, &lret));
+    ASSERT_EQ(0, sender_exec(hd, std::move(op)));
+  }
+  rgw_open_fd fd = nullptr;
+  EXPECT_EQ(-EAGAIN, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
+			       RGW_OPEN_FLAG_NONE))
+    << "opened against another gateway's write delegation";
+  ASSERT_TRUE(sink.wait(1)) << "no RECALL reached the holder's inbox";
+  {
+    std::lock_guard l{sink.mtx};
+    EXPECT_EQ(rgw_fsio_lock_msg::RECALL, sink.got.at(0).type);
+    EXPECT_EQ(name, sink.got.at(0).key);
+    EXPECT_EQ(51u, sink.got.at(0).client_id);
+  }
+  /* returned:  the open goes ahead */
+  {
+    cls_rgw_fsio_lockf_op in;
+    in.incarnation = other;
+    in.epoch = lret.claim.epoch;
+    in.marker = hd.marker;
+    in.delta.remove_delegs.push_back({1, cls_rgw_fsio_lockf_deleg::WRITE});
+    in.delta.remove_clients.push_back(1);
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
+    ASSERT_EQ(0, sender_exec(hd, std::move(op)));
+  }
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
+			 RGW_OPEN_FLAG_NONE));
+  f.fds.push_back(fd);
+  inbox->stop();
   drop_file(&f);
 }
 

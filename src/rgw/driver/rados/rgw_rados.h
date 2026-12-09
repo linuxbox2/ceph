@@ -2040,6 +2040,14 @@ public:
    * through a forwarder to the sink librgw sets (none:  ESHUTDOWN), and
    * this gateway as coordinator of record (§4) */
   std::shared_ptr<rgw::fsio::Inbox> fsio_inbox;
+  /* the zone's control pool, where the inboxes are:  any gateway with the
+   * fsio feature sends to them (FSIO_LOCKING_DESIGN.md §4.3) */
+  std::optional<neorados::IOContext> fsio_control_ioc;
+  /* §6:  a RECALL of `client_id`'s delegation on `key`, to the inbox of
+   * the incarnation holding it:  its answer, -ENOENT with no inbox */
+  int fsio_recall(const DoutPrefixProvider* dpp, const rgw_bucket& bucket,
+		  const std::string& key, uint64_t incarnation,
+		  uint64_t client_id);
   std::atomic<rgw::fsio::InboxSink*> fsio_lock_sink{nullptr};
   std::unique_ptr<rgw::fsio::InboxSink> fsio_lock_forward;
   std::shared_ptr<rgw::fsio::LockCoordinator> fsio_lock_coordinator;
