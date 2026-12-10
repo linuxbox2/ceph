@@ -2065,6 +2065,10 @@ public:
   std::unique_ptr<rgw::fsio::InboxSink> fsio_lock_forward;
   std::shared_ptr<rgw::fsio::LockCoordinator> fsio_lock_coordinator;
   void fsio_set_lock_sink(rgw::fsio::InboxSink* s);
+  void fsio_arm_recheck();
+  /* §4 (L5):  a WAKE for the head `head_oid` to `incarnation` */
+  int fsio_send_wake(const DoutPrefixProvider* dpp,
+		     const std::string& head_oid, uint64_t incarnation);
   /* FSIO_LOCKING_DESIGN.md §6.2:  tells `incarnation` a head's mandatory
    * locks changed:  0 once it checks its I/O against them */
   int fsio_send_mandatory(const DoutPrefixProvider* dpp,

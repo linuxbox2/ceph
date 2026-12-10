@@ -13952,7 +13952,17 @@ struct FSIOLockForward : rgw::fsio::InboxSink {
     : to(to), co(std::move(co)) {}
   int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
     auto* s = to.load();
-    return s ? s->handle(m, notifier_id) : -ESHUTDOWN;
+    if (!s) {
+      return -ESHUTDOWN;
+    }
+    /* §4 (L5):  the driver's own, its waiters', on the sink's thread */
+    if (m.type == rgw_fsio_lock_msg::WAKE) {
+      return s->run([co = co, oid = m.key] {
+	NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
+	(void)co->wake(&dpp, oid);
+      });
+    }
+    return s->handle(m, notifier_id);
   }
   /* §6.2:  the driver's own, its handles' I/O */
   void handle_mandatory(const rgw_fsio_lock_msg& m,
@@ -14006,15 +14016,20 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
       [this, cioc, n](uint64_t incarnation) {
 	std::set<uint64_t> live;
 	NoDoutPrefix ndp(cct, dout_subsys);
-	/* unknown counts as live:  a coordinator is deposed only on
-	 * presence's verdict */
+	/* unknown counts as live:  a reader not confirming a mandatory
+	 * lock is passed over only on presence's verdict (§6.2) */
 	if (rgw::fsio::live_incarnations(&ndp, driver->get_neorados(), cioc,
 					 n, &live) < 0) {
 	  return true;
 	}
 	return live.count(incarnation) > 0;
       },
-      [this](const DoutPrefixProvider* dpp) { return fsio_lease(dpp); });
+      [this](const DoutPrefixProvider* dpp) { return fsio_lease(dpp); },
+      [this](const std::string& oid, uint64_t incarnation) {
+	NoDoutPrefix ndp(cct, dout_subsys);
+	(void)fsio_send_wake(&ndp, oid, incarnation);
+      });
+    fsio_arm_recheck();
     fsio_lock_forward = std::make_unique<FSIOLockForward>(
       fsio_lock_sink, fsio_lock_coordinator);
     fsio_inbox = std::make_shared<rgw::fsio::Inbox>(driver->get_neorados());
@@ -14031,6 +14046,23 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
 void RGWRados::fsio_set_lock_sink(rgw::fsio::InboxSink* s)
 {
   fsio_lock_sink.store(s);
+  fsio_arm_recheck();
+}
+
+/* §4 (L5):  the waiters' periodic re-check, for a wake a dead gateway owed,
+ * on the sink's thread every lease:  once both the sink and the
+ * coordinator are there, whichever comes second */
+void RGWRados::fsio_arm_recheck()
+{
+  auto* s = fsio_lock_sink.load();
+  if (!s || !fsio_lock_coordinator) {
+    return;
+  }
+  s->every(cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_lease"),
+	   [co = fsio_lock_coordinator, cct = cct] {
+	     NoDoutPrefix dpp(cct, ceph_subsys_rgw);
+	     co->recheck(&dpp);
+	   });
 }
 
 void RGWRados::fsio_set_receiver(rgw::fsio::Receiver* r)
@@ -14204,6 +14236,25 @@ int RGWRados::fsio_recall(const DoutPrefixProvider* dpp,
   ldpp_dout_fmt(dpp, 10, "FSIO:  recalled client {}'s delegation on {} from "
 		"incarnation {}:  {}", client_id, key, incarnation,
 		r < 0 ? r : reply.result);
+  return r < 0 ? r : reply.result;
+}
+
+int RGWRados::fsio_send_wake(const DoutPrefixProvider* dpp,
+			     const std::string& head_oid,
+			     uint64_t incarnation)
+{
+  if (!fsio_control_ioc) {
+    return -ENOTSUP;
+  }
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::WAKE;
+  m.origin = fsio_incarnation();
+  m.key = head_oid;
+  rgw_fsio_lock_reply reply;
+  const int r = rgw::fsio::send(dpp, driver->get_neorados(), *fsio_control_ioc,
+				incarnation, m, std::chrono::seconds(2), &reply);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  a wake for {} to incarnation {}:  {}",
+		head_oid, incarnation, r < 0 ? r : reply.result);
   return r < 0 ? r : reply.result;
 }
 

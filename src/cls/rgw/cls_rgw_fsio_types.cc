@@ -2,7 +2,11 @@
 // vim: ts=8 sw=2 smarttab
 
 /* FSIO's records, ops and replies:  dump() and generate_test_instances(),
- * for ceph-dencoder (FSIO_RADOS_DESIGN.md §2.7) */
+ * for ceph-dencoder (FSIO_RADOS_DESIGN.md §2.7);  and the lock delta's
+ * application, the object class's and the gateway's alike */
+
+#include <algorithm>
+#include <limits>
 
 #include "common/ceph_json.h"
 #include "cls/rgw/cls_rgw_types.h"
@@ -1441,24 +1445,24 @@ std::list<cls_rgw_fsio_stat_ret> cls_rgw_fsio_stat_ret::generate_test_instances(
 
 /* FSIO_LOCKING_DESIGN.md §3:  the lock record and fsio_lockf */
 
-void cls_rgw_fsio_lockf_claim::dump(ceph::Formatter *f) const
+void cls_rgw_fsio_lockf_version::dump(ceph::Formatter *f) const
 {
   encode_json("incarnation", incarnation, f);
-  encode_json("epoch", epoch, f);
+  encode_json("seq", seq, f);
 }
 
-std::list<cls_rgw_fsio_lockf_claim> cls_rgw_fsio_lockf_claim::generate_test_instances()
+std::list<cls_rgw_fsio_lockf_version> cls_rgw_fsio_lockf_version::generate_test_instances()
 {
-  std::list<cls_rgw_fsio_lockf_claim> o;
-  o.push_back(cls_rgw_fsio_lockf_claim{1, 2});
+  std::list<cls_rgw_fsio_lockf_version> o;
+  o.push_back(cls_rgw_fsio_lockf_version{1, 2});
   o.emplace_back();
   return o;
 }
 
 void cls_rgw_fsio_lockf::dump(ceph::Formatter *f) const
 {
-  encode_json("claim", claim, f);
-  encode_json("last_seq", last_seq, f);
+  encode_json("version", version, f);
+  encode_json("waiting", waiting, f);
   encode_json("table", table, f);
 }
 
@@ -1466,12 +1470,106 @@ std::list<cls_rgw_fsio_lockf> cls_rgw_fsio_lockf::generate_test_instances()
 {
   std::list<cls_rgw_fsio_lockf> o;
   cls_rgw_fsio_lockf i;
-  i.claim = {1, 2};
-  i.last_seq = 3;
+  i.version = {1, 2};
+  i.waiting = {3};
   i.table = rgw::fsio::lock_table::generate_test_instances().front();
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
+}
+
+int cls_rgw_fsio_lockf_delta::apply_to(rgw::fsio::lock_table& t) const
+{
+  const auto& d = *this;
+  /* §3, §5:  clients and owners, in the order of their rows:  one write
+   * may grant to several new clients, each client's row followed by its
+   * owner's */
+  auto owner = d.add_owners.begin();
+  auto add_owners_to = [&](uint64_t end) {
+    for (; owner != d.add_owners.end() && owner->first < end; ++owner) {
+      const auto& [row, key] = *owner;
+      if (auto i = t.owners().find(row); i != t.owners().end()) {
+	if (i->second.key != key) {
+	  return -EEXIST;
+	}
+	continue;
+      }
+      /* below next_row, no such client, or the owner at another row */
+      if (int r = t.add_owner(row, key); r < 0) {
+	return r;
+      }
+    }
+    return 0;
+  };
+  for (const auto& [row, c] : d.add_clients) {
+    if (int r = add_owners_to(row); r < 0) {
+      return r;
+    }
+    if (auto i = t.clients.find(row); i != t.clients.end()) {
+      if (i->second != c) {
+	return -EEXIST;
+      }
+      continue;
+    }
+    if (row < t.next_row) {
+      return -EINVAL;			// a row id is never reused
+    }
+    t.clients[row] = c;
+    t.next_row = row + 1;
+  }
+  if (int r = add_owners_to(std::numeric_limits<uint64_t>::max()); r < 0) {
+    return r;
+  }
+  /* then the lock ops in order, then removals;  an owner left holding
+   * nothing is dropped */
+  for (const auto& op : d.lock_ops) {
+    /* an unlock of nothing is a no-op:  so is the resend of a write that
+     * emptied the record, by a caller with no open to keep its number */
+    if (int r = t.apply(op);
+	r < 0 && !(r == -ENOENT && op.op != rgw::fsio::lock_op::LOCK)) {
+      return r;
+    }
+  }
+  for (auto row : d.remove_owners) {
+    (void)t.remove_owner(row);		// gone already:  nothing to do
+  }
+  for (auto row : d.remove_clients) {
+    t.remove_client(row);
+  }
+  for (const auto& e : d.remove_delegs) {
+    std::erase(t.delegs, e);
+  }
+  for (const auto& e : d.add_delegs) {
+    if (std::find(t.delegs.begin(), t.delegs.end(), e) == t.delegs.end()) {
+      t.delegs.push_back(e);
+    }
+  }
+  for (const auto& e : d.remove_denies) {
+    std::erase(t.denies, e);
+  }
+  for (const auto& e : d.add_denies) {
+    auto i = std::find_if(t.denies.begin(), t.denies.end(), [&](const auto& n) {
+      return n.incarnation == e.incarnation && n.open_id == e.open_id;
+    });
+    if (i == t.denies.end()) {
+      t.denies.push_back(e);
+    } else if (*i != e) {
+      return -EEXIST;
+    }
+  }
+  /* §3:  a client's row serves its owners and its delegation alike:  it
+   * goes with the last of them */
+  t.drop_unused();
+  return 0;
+}
+
+bool cls_rgw_fsio_lockf_delta::shrinks() const
+{
+  return !remove_owners.empty() || !remove_clients.empty() ||
+    std::any_of(lock_ops.begin(), lock_ops.end(), [](const auto& op) {
+      return op.op != rgw::fsio::lock_op::LOCK ||
+	op.type == rgw::fsio::lock_type::READ;
+    });
 }
 
 void cls_rgw_fsio_lockf_delta::dump(ceph::Formatter *f) const
@@ -1523,10 +1621,9 @@ std::list<cls_rgw_fsio_lockf_delta> cls_rgw_fsio_lockf_delta::generate_test_inst
 void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
 {
   encode_json("incarnation", incarnation, f);
-  encode_json("epoch", epoch, f);
-  encode_json("depose", depose, f);
-  encode_json("depose_seq", depose_seq, f);
+  encode_json("expect", expect, f);
   encode_json("delta", delta, f);
+  encode_json("waiting", static_cast<int>(waiting), f);
   encode_json("marker", marker, f);
   encode_json("seq", seq, f);
 }
@@ -1536,9 +1633,8 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
   std::list<cls_rgw_fsio_lockf_op> o;
   cls_rgw_fsio_lockf_op i;
   i.incarnation = 1;
-  i.epoch = 2;
-  i.depose = cls_rgw_fsio_lockf_claim{3, 4};
-  i.depose_seq = 5;
+  i.expect = cls_rgw_fsio_lockf_version{3, 4};
+  i.waiting = 1;
   i.delta = cls_rgw_fsio_lockf_delta::generate_test_instances().front();
   i.marker = "zone.4125.1";
   i.seq = 5;
@@ -1550,9 +1646,8 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
 void cls_rgw_fsio_lockf_ret::dump(ceph::Formatter *f) const
 {
   encode_json("present", present, f);
-  encode_json("claim", claim, f);
+  encode_json("version", version, f);
   encode_json("next_row", next_row, f);
-  encode_json("last_seq", last_seq, f);
   encode_json("already_applied", already_applied, f);
 }
 
@@ -1561,9 +1656,8 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
   std::list<cls_rgw_fsio_lockf_ret> o;
   cls_rgw_fsio_lockf_ret i;
   i.present = true;
-  i.claim = {1, 2};
+  i.version = {1, 2};
   i.next_row = 3;
-  i.last_seq = 4;
   i.already_applied = true;
   o.push_back(std::move(i));
   o.emplace_back();

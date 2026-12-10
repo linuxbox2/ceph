@@ -200,6 +200,34 @@ int sender_exec(const Head& hd, neorados::WriteOp op)
 
 int foreign_join(const std::string& name, bool writer, uint64_t handle);
 
+/* the sender's write of hd's lock record, against the version it reads
+ * first, as a gateway does after an -ESTALE */
+int foreign_lockf(const Head& hd, cls_rgw_fsio_lockf_op in)
+{
+  ceph::buffer::list bl;
+  boost::system::error_code ec, xec;
+  neorados::ReadOp rop;
+  rop.get_xattr("user.rgw.fsio.lockf", &bl, &xec);
+  sender->execute(neorados::Object{hd.oid}, hd.ioc, std::move(rop), nullptr,
+		  ceph::async::use_blocked[ec]);
+  in.expect.reset();
+  if (!ec && !xec && bl.length()) {
+    cls_rgw_fsio_lockf l;
+    auto it = bl.cbegin();
+    decode(l, it);
+    in.expect = l.version;
+  } else if (ec && ec != boost::system::errc::no_such_file_or_directory &&
+	     ec != boost::system::errc::no_message_available) {
+    return ceph::from_error_code(ec);
+  }
+  in.incarnation = sender->instance_id();
+  in.seq = ++foreign_seq;
+  in.marker = hd.marker;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
+  return sender_exec(hd, std::move(op));
+}
+
 /* the sender, another incarnation, joins `name` as a reader:  an open of
  * another gateway, through the object class as its gateway would */
 int foreign_reader(const std::string& name)
@@ -365,12 +393,8 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
   /* the other gateway's coordinator grants its client a write delegation */
   const uint64_t other = sender->instance_id();
-  cls_rgw_fsio_lockf_ret lret;
   {
     cls_rgw_fsio_lockf_op in;
-    in.incarnation = other;
-    in.seq = ++foreign_seq;
-    in.marker = hd.marker;
     rgw::fsio::lock_client c;
     c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
     c.incarnation = other;
@@ -378,9 +402,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
     c.client_owner = "host51";
     in.delta.add_clients[1] = c;
     in.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
-    neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::lockf(in, &lret));
-    ASSERT_EQ(0, sender_exec(hd, std::move(op)));
+    ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
   }
   rgw_open_fd fd = nullptr;
   EXPECT_EQ(-EAGAIN, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
@@ -396,14 +418,8 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   /* returned:  the open goes ahead */
   {
     cls_rgw_fsio_lockf_op in;
-    in.incarnation = other;
-    in.seq = ++foreign_seq;
-    in.epoch = lret.claim.epoch;
-    in.marker = hd.marker;
     in.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
-    neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
-    ASSERT_EQ(0, sender_exec(hd, std::move(op)));
+    ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
   }
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
 			 RGW_OPEN_FLAG_NONE));
@@ -412,17 +428,12 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   drop_file(&f);
 }
 
-/* the sender's coordinator grants its client `client` a delegation of
- * `type` on hd's file (`grant`), or takes it back;
- * a grant leaves the claim's epoch in `epoch` */
-int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
-		  uint64_t* epoch)
+/* the sender's gateway grants its client `client` a delegation of
+ * `type` on hd's file (`grant`), or takes it back */
+int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant)
 {
   const uint64_t other = sender->instance_id();
   cls_rgw_fsio_lockf_op in;
-  in.incarnation = other;
-  in.seq = ++foreign_seq;
-  in.marker = hd.marker;
   if (grant) {
     rgw::fsio::lock_client c;
     c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
@@ -432,19 +443,9 @@ int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
     in.delta.add_clients[1] = c;
     in.delta.add_delegs.push_back({1, type});
   } else {
-    in.epoch = *epoch;
     in.delta.remove_delegs.push_back({1, type});
   }
-  cls_rgw_fsio_lockf_ret ret;
-  neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::lockf(in, &ret));
-  if (int r = sender_exec(hd, std::move(op)); r < 0) {
-    return r;
-  }
-  if (grant) {
-    *epoch = ret.claim.epoch;
-  }
-  return 0;
+  return foreign_lockf(hd, std::move(in));
 }
 
 /* an S3 PUT of `name`, as radosgw writes it */
@@ -507,12 +508,10 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
     *took = std::chrono::steady_clock::now() - t0;
     return r;
   };
-  uint64_t epoch = 0;
   std::chrono::steady_clock::duration took;
 
   /* returned on the recall:  the PUT completes before the lease */
-  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, true,
-			     &epoch));
+  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, true));
   auto put = std::async(std::launch::async, timed_put, &took);
   ASSERT_TRUE(sink.wait(1)) << "no RECALL reached the holder's inbox";
   {
@@ -521,63 +520,45 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
     EXPECT_EQ(name, sink.got.at(0).key);
     EXPECT_EQ(61u, sink.got.at(0).client_id);
   }
-  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, false,
-			     &epoch));
+  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, false));
   EXPECT_EQ(0, put.get());
   EXPECT_LT(took, lease) << "waited out the lease after the return";
 
   /* a read delegation not returned:  passed over at the lease, and kept */
-  ASSERT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, true,
-			     &epoch));
+  ASSERT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, true));
   EXPECT_EQ(0, timed_put(&took));
   EXPECT_GE(took, lease) << "passed over before the lease";
   ASSERT_TRUE(sink.wait(2));
-  EXPECT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, false,
-			     &epoch))
+  EXPECT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, false))
     << "the passed-over delegation was not kept";
 
   /* a write delegation, a forward proposal (2026-12-09):  the PUT passes
    * it at once, recalling nothing */
-  ASSERT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, true,
-			     &epoch));
+  ASSERT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, true));
   EXPECT_EQ(0, timed_put(&took));
   EXPECT_LT(took, lease) << "waited on a write delegation";
   {
     std::lock_guard l{sink.mtx};
     EXPECT_EQ(2u, sink.got.size()) << "recalled a write delegation";
   }
-  EXPECT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, false,
-			     &epoch));
+  EXPECT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, false));
   EXPECT_EQ(0, s3_put(name, "after the return"));
   inbox->stop();
   drop_file(&f);
 }
 
-/* the sender's coordinator writes (`add`) or removes its open 9's share
- * deny `deny` on hd's file;  the claim's epoch in `epoch` */
-int foreign_deny(const Head& hd, uint8_t deny, bool add, uint64_t* epoch)
+/* the sender's gateway writes (`add`) or removes its open 9's share
+ * deny `deny` on hd's file */
+int foreign_deny(const Head& hd, uint8_t deny, bool add)
 {
   const uint64_t other = sender->instance_id();
   cls_rgw_fsio_lockf_op in;
-  in.incarnation = other;
-  in.seq = ++foreign_seq;
-  in.marker = hd.marker;
   if (add) {
     in.delta.add_denies.push_back({other, 9, deny});
   } else {
-    in.epoch = *epoch;
     in.delta.remove_denies.push_back({other, 9, deny});
   }
-  cls_rgw_fsio_lockf_ret ret;
-  neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::lockf(in, &ret));
-  if (int r = sender_exec(hd, std::move(op)); r < 0) {
-    return r;
-  }
-  if (add) {
-    *epoch = ret.claim.epoch;
-  }
-  return 0;
+  return foreign_lockf(hd, std::move(in));
 }
 
 int open_fd(struct rgw_file_handle* fh, rgw_open_fd* fd, uint32_t posix,
@@ -629,8 +610,7 @@ TEST(FsioLock, AnotherGatewaysShareDenyRefusesAnOpen) {
     make_file(name, &f, 0);
     Head hd;
     ASSERT_EQ(0, head_of(name, &hd));
-    uint64_t epoch = 0;
-    ASSERT_EQ(0, foreign_deny(hd, c.d, true, &epoch));
+    ASSERT_EQ(0, foreign_deny(hd, c.d, true));
     rgw_open_fd fd = nullptr;
     EXPECT_EQ(c.want, open_fd(f.fh, &fd, c.posix, c.flags)) << c.what;
     if (c.want == 0) {
@@ -641,7 +621,7 @@ TEST(FsioLock, AnotherGatewaysShareDenyRefusesAnOpen) {
     } else {
       EXPECT_EQ(nullptr, fd) << c.what << ":  an open handed back";
     }
-    EXPECT_EQ(0, foreign_deny(hd, c.d, false, &epoch));
+    EXPECT_EQ(0, foreign_deny(hd, c.d, false));
     drop_file(&f);
   }
 }
@@ -1005,6 +985,93 @@ TEST(FsioLock, WaitedForAndGranted) {
   EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
 			0, 1)) << "the waiter holds its write";
   drop_file(&f);
+}
+
+/* the sender's client takes (`take`) or releases a write lock on
+ * [0, 10) of hd's file, an NLM owner's */
+int foreign_lock(const Head& hd, bool take)
+{
+  cls_rgw_fsio_lockf_op in;
+  const rgw::fsio::lock_range r{0, 10};
+  if (take) {
+    rgw::fsio::lock_client c;
+    c.owner_type = RGW_LOCK_OWNER_NLM;
+    c.incarnation = sender->instance_id();
+    c.client = "host401";
+    in.delta.add_clients[1] = c;
+    in.delta.add_owners[2] = rgw::fsio::lock_owner{1, 77, 401, "", false,
+						    false};
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2,
+				 rgw::fsio::lock_type::WRITE, r});
+  } else {
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, 2,
+				 rgw::fsio::lock_type::READ, r});
+  }
+  return foreign_lockf(hd, std::move(in));
+}
+
+/* §4 (L5):  a request another gateway's lock blocks lists this gateway as
+ * waiting;  that gateway's release and WAKE grant it;  with the WAKE lost,
+ * the periodic re-check does, within a lease */
+TEST(FsioLock, AnotherGatewaysReleaseWakesAWaiter) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_lease");
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 402, "b"};
+  const Locker c{RGW_LOCK_OWNER_NFS4_LOCK, 403, "c"};
+  static int woken = 0, rechecked = 0;
+  for (const bool wake : {true, false}) {
+    SCOPED_TRACE(wake);
+    const std::string name = wake ? "woken-elsewhere" : "rechecked-elsewhere";
+    void* const cookie = wake ? &woken : &rechecked;
+    File f;
+    make_file(name, &f, 1);
+    Head hd;
+    ASSERT_EQ(0, head_of(name, &hd));
+    ASSERT_EQ(0, foreign_lock(hd, true));
+    ASSERT_EQ(-EINPROGRESS, lk(f.fds[0], f.fh, b, RGW_LOCK_OP_LOCK,
+			       RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, cookie));
+    {
+      ceph::buffer::list bl;
+      boost::system::error_code ec;
+      sender->execute(neorados::Object{hd.oid}, hd.ioc,
+		      neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl),
+		      nullptr, ceph::async::use_blocked[ec]);
+      ASSERT_FALSE(ec);
+      cls_rgw_fsio_lockf l;
+      auto it = bl.cbegin();
+      decode(l, it);
+      EXPECT_EQ(std::set<uint64_t>{incarnation()}, l.waiting)
+	<< "listed as waiting on another gateway's lock";
+    }
+    ASSERT_EQ(0, foreign_lock(hd, false));
+    const auto t0 = std::chrono::steady_clock::now();
+    if (wake) {
+      rgw_fsio_lock_msg m;
+      m.type = rgw_fsio_lock_msg::WAKE;
+      m.origin = sender->instance_id();
+      m.key = hd.oid;
+      rgw_fsio_lock_reply reply;
+      ASSERT_EQ(0, rgw::fsio::send(&dp, *sender, control, incarnation(), m,
+				   std::chrono::seconds(5), &reply));
+      EXPECT_EQ(0, reply.result);
+      ASSERT_TRUE(wait_grant(cookie)) << "the wake granted nothing";
+      EXPECT_LT(std::chrono::steady_clock::now() - t0, lease)
+	<< "granted by the re-check, not the wake";
+    } else {
+      ASSERT_TRUE(wait_grant(cookie, lease + std::chrono::seconds(10)))
+	<< "the re-check granted nothing";
+    }
+    EXPECT_EQ(1u, grants_for(cookie));
+    EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, c, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
+			  0, 1)) << "the waiter holds its write";
+    drop_file(&f);
+  }
 }
 
 /* §5, (a):  one release grants to two waiters, whose clients hold nothing
@@ -1417,12 +1484,9 @@ int write_at(rgw_open_fd fd, uint64_t off, size_t len)
 
 /* the sender's client takes an exclusive mandatory lock on [0, 10) of
  * hd's file, or releases it, in the record alone */
-int foreign_mandatory(const Head& hd, bool take, uint64_t* epoch)
+int foreign_mandatory(const Head& hd, bool take)
 {
   cls_rgw_fsio_lockf_op in;
-  in.incarnation = sender->instance_id();
-  in.seq = ++foreign_seq;
-  in.marker = hd.marker;
   const rgw::fsio::lock_range r{0, 10};
   if (take) {
     rgw::fsio::lock_client c;
@@ -1434,18 +1498,10 @@ int foreign_mandatory(const Head& hd, bool take, uint64_t* epoch)
     in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2,
 				 rgw::fsio::lock_type::WRITE, r});
   } else {
-    in.epoch = *epoch;
     in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, 2,
 				 rgw::fsio::lock_type::READ, r});
   }
-  cls_rgw_fsio_lockf_ret ret;
-  neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::lockf(in, &ret));
-  const int e = sender_exec(hd, std::move(op));
-  if (e == 0 && take) {
-    *epoch = ret.claim.epoch;
-  }
-  return e;
+  return foreign_lockf(hd, std::move(in));
 }
 
 /* this gateway's answer to a MANDATORY for hd's file */
@@ -1532,22 +1588,21 @@ TEST(FsioLock, AnotherGatewaysMandatoryLockBlocksWrites) {
   rgw_open_fd n = nullptr;
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &n, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
   EXPECT_EQ(0, write_at(n, 0, 20));
-  uint64_t epoch = 0;
-  ASSERT_EQ(0, foreign_mandatory(hd, true, &epoch));
+  ASSERT_EQ(0, foreign_mandatory(hd, true));
   ASSERT_EQ(0, send_mandatory(hd));
   EXPECT_EQ(-RGW_ERR_LOCKED, write_at(n, 5, 1));
   EXPECT_EQ(0, write_at(n, 10, 10));
-  ASSERT_EQ(0, foreign_mandatory(hd, false, &epoch));
+  ASSERT_EQ(0, foreign_mandatory(hd, false));
   EXPECT_EQ(0, write_at(n, 5, 1)) << "released:  read again before it blocks";
   ASSERT_EQ(0, rgw_close2(n, RGW_CLOSE_FLAG_NONE));
   (void)rgw_release2(n, RGW_RELEASE_FLAG_NONE);
   /* nothing here has it open:  confirmed at once;  the next open finds it */
-  ASSERT_EQ(0, foreign_mandatory(hd, true, &epoch));
+  ASSERT_EQ(0, foreign_mandatory(hd, true));
   ASSERT_EQ(0, send_mandatory(hd));
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &n, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
   f.fds.push_back(n);
   EXPECT_EQ(-RGW_ERR_LOCKED, write_at(n, 5, 1)) << "opened after the lock";
-  ASSERT_EQ(0, foreign_mandatory(hd, false, &epoch));
+  ASSERT_EQ(0, foreign_mandatory(hd, false));
   EXPECT_EQ(0, write_at(n, 5, 1));
   drop_file(&f);
 }

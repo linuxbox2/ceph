@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <list>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -22,42 +23,40 @@
 
 namespace ceph { class Formatter; }
 
-/* §4.2:  the coordinator of record;  a write is fenced on both members,
- * since an epoch may restart once the record goes, and an incarnation
- * never repeats */
-struct cls_rgw_fsio_lockf_claim {
+/* §4.2 (L5):  a version of the record:  the incarnation that wrote it
+ * last, and that write's number.  Unique:  an incarnation numbers its
+ * writes from one counter, and incarnations never repeat */
+struct cls_rgw_fsio_lockf_version {
   uint64_t incarnation = 0;
-  uint64_t epoch = 0;
+  uint64_t seq = 0;
 
-  auto operator<=>(const cls_rgw_fsio_lockf_claim&) const = default;
+  auto operator<=>(const cls_rgw_fsio_lockf_version&) const = default;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(incarnation, bl);
-    encode(epoch, bl);
+    encode(seq, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(incarnation, bl);
-    decode(epoch, bl);
+    decode(seq, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
-  static std::list<cls_rgw_fsio_lockf_claim> generate_test_instances();
+  static std::list<cls_rgw_fsio_lockf_version> generate_test_instances();
 };
-WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_claim)
+WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_version)
 
-/* §3:  the record:  the coordinator's claim, and the file's lock table
- * (rgw_fsio_lockf.h, portable;  this is its RADOS stored form).  Present
- * only while the table holds something:  emptied, it goes, its claim with
- * it (§4.2) */
+/* §3:  the record:  its version, the incarnations waiting on others' locks,
+ * and the file's lock table (rgw_fsio_lockf.h, portable;  this is its RADOS
+ * stored form).  Present only while the table holds something */
 struct cls_rgw_fsio_lockf {
-  cls_rgw_fsio_lockf_claim claim;
-  /* the newest write the claim applied:  with the claim, the version of
-   * the record a depose names.  And for a claimant with no open here to
-   * keep it (cls_rgw_fsio_opens::lockf_seq), one not newer is a resend */
-  uint64_t last_seq = 0;
+  cls_rgw_fsio_lockf_version version;
+  /* §4 (L5):  incarnations with a request waiting on another's lock, told
+   * when a lock shrinks */
+  std::set<uint64_t> waiting;
   rgw::fsio::lock_table table;
 
   bool empty() const {
@@ -67,15 +66,15 @@ struct cls_rgw_fsio_lockf {
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
-    encode(claim, bl);
-    encode(last_seq, bl);
+    encode(version, bl);
+    encode(waiting, bl);
     encode(table, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
-    decode(claim, bl);
-    decode(last_seq, bl);
+    decode(version, bl);
+    decode(waiting, bl);
     decode(table, bl);
     DECODE_FINISH(bl);
   }
@@ -88,8 +87,8 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf)
  * this returns -ENOLCK;  one that shrinks it is never refused */
 inline constexpr size_t CLS_RGW_FSIO_LOCKF_MAX_BYTES = 64 * 1024;
 
-/* §4:  a coordinator's write:  its claim, and a delta, in a sequenced
- * call (a resend after a lost reply applies nothing twice).  Adds and
+/* §4:  a gateway's write:  a delta to the record as it read it, in a
+ * sequenced call (a resend after a lost reply applies nothing twice).  Adds and
  * removes of clients, delegations and denies are idempotent besides;  a
  * removed client row takes its delegations and owners with it, and a
  * client left with neither is dropped */
@@ -115,6 +114,16 @@ struct cls_rgw_fsio_lockf_delta {
     : add_clients(c.add_clients), add_delegs(c.add_delegs),
       remove_delegs(c.remove_delegs), add_owners(c.add_owners),
       lock_ops(c.lock_ops), remove_owners(c.remove_owners) {}
+
+  /* applied to `t`:  clients and owners added in the order of their rows,
+   * then the lock ops in order, then removals;  idempotent, an add over a
+   * different value -EEXIST.  The object class's, and a gateway's to its
+   * own copy of a record it wrote */
+  int apply_to(rgw::fsio::lock_table& t) const;
+  /* whether a lock may have shrunk:  an unlock, a retract, a removal, or
+   * a shared lock, which may be a downgrade (§4, L5:  other gateways'
+   * waiters are told) */
+  bool shrinks() const;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);

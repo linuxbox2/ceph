@@ -1784,14 +1784,13 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
   }
   cls_rgw_fsio_lockf_ret ret;
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
-    fsio::lockf_in lin{op.incarnation, op.epoch, op.depose, op.depose_seq,
-		       op.delta, op.seq};
+    fsio::lockf_in lin{op.incarnation, op.expect, op.delta, op.waiting,
+		       op.seq};
     fsio::lockf_out lout;
     int r = fsio::lockf_apply(h, lin, lout, fx);
     ret.present = lout.present;
-    ret.claim = lout.claim;
+    ret.version = lout.version;
     ret.next_row = lout.next_row;
-    ret.last_seq = lout.last_seq;
     ret.already_applied = lout.already_applied;
     return r;
   });

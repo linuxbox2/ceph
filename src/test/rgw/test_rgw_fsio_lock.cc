@@ -1,11 +1,10 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
 
-/* FSIO_LOCKING_DESIGN.md §4 (the plan's D0b):  the inbox and the
- * coordinator of record on a RADOS cluster, two gateways each its own
- * client:  unicast with a reply;  the claim taken, taken up by another
- * coordinator of its incarnation, deposed only when its holder is dead,
- * else EBUSY */
+/* FSIO_LOCKING_DESIGN.md §4 (the plan's D0b, L5):  the inbox and the
+ * lock writes on a RADOS cluster, two gateways each its own client:
+ * unicast with a reply;  every gateway writing its own clients' rows
+ * against the version it holds;  a waiter woken across gateways */
 
 #include <atomic>
 #include <future>
@@ -141,55 +140,60 @@ TEST_F(FsioLock, InboxUnicastWithReply)
     << "an orderly stop removes the inbox";
 }
 
-/* §4, §4.1, §4.2:  the claim taken;  a live holder's is EBUSY;
- * a dead one's deposed to the next epoch;  the deposed coordinator then
- * finds a live holder;  an uncached claim of one's own is taken up;  an
- * emptied record drops the cache */
-TEST_F(FsioLock, CoordinatorClaimsTakesUpAndDeposes)
+/* §4 (L5):  both gateways write while both live, each its own rows;
+ * another's is EPERM;  a write after its own, nobody writing between,
+ * reads nothing;  one after another's, ESTALE, reads and plans again */
+TEST_F(FsioLock, EveryGatewayWritesItsOwn)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
   const auto A = na->instance_id(), B = nb->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   cls_rgw_fsio_lockf_ret ret;
   ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), &ret));
-  EXPECT_EQ((cls_rgw_fsio_lockf_claim{A, 1}), ret.claim);
+  EXPECT_EQ(A, ret.version.incarnation);
+  const auto read_a = ca.reads();
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A), &ret));
+  EXPECT_EQ(read_a, ca.reads()) << "the fast path:  one write, no read";
 
-  rgw::fsio::LockCoordinator cb_live(*nb, [](uint64_t) { return true; });
-  EXPECT_EQ(-EBUSY, cb_live.apply(&dpp, ioc, head, "zone.4125.1",
-				  grant(2, B), &ret)) << "A is alive";
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(3, B), &ret))
+    << "A alive, B writes its own";
+  EXPECT_EQ(B, ret.version.incarnation);
+  cls_rgw_fsio_lockf_delta theirs;
+  theirs.remove_clients = {1};
+  EXPECT_EQ(-EPERM, cb.apply(&dpp, ioc, head, "zone.4125.1", theirs))
+    << "another gateway's row";
 
-  rgw::fsio::LockCoordinator cb(*nb, [A](uint64_t i) { return i != A; });
-  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(2, B), &ret));
-  EXPECT_EQ((cls_rgw_fsio_lockf_claim{B, 2}), ret.claim) << "A deposed";
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(4, A), &ret));
+  EXPECT_LT(read_a, ca.reads()) << "B wrote between:  read again";
+  EXPECT_EQ(A, ret.version.incarnation);
 
-  EXPECT_EQ(-EBUSY, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(3, A),
-			     &ret)) << "the deposed coordinator is fenced";
-
-  rgw::fsio::LockCoordinator cb2(*nb, [](uint64_t) { return true; });
-  cls_rgw_fsio_lockf_delta rm;
-  rm.remove_clients = {1, 2};
-  ASSERT_EQ(0, cb2.apply(&dpp, ioc, head, "zone.4125.1", rm, &ret))
-    << "its own claim, taken up";
+  cls_rgw_fsio_lockf_delta rma, rmb;
+  rma.remove_clients = {1, 2, 4};
+  rmb.remove_clients = {3};
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", rma));
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", rmb, &ret));
   EXPECT_FALSE(ret.present);
   std::optional<cls_rgw_fsio_lockf> rec;
-  ASSERT_EQ(0, cb2.read(&dpp, ioc, head, &rec));
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
   EXPECT_FALSE(rec) << "the emptied record went";
 }
 
-/* §4.2:  a delta is applied only to the record it was made from:  the old
- * coordinator, presumed dead but running, writes between the read and the
- * depose, taking the row the delta chose;  the delta is made again */
-TEST_F(FsioLock, DeposePlansAgainAfterALateWrite)
+/* §4.2:  a delta is applied only to the version it was planned from:
+ * another gateway writes between the plan and the write, adding a row
+ * or removing one;  the delta is planned again */
+TEST_F(FsioLock, PlansAgainAfterAnotherGatewaysWrite)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto A = na->instance_id(), B = nb->instance_id();
-  for (const bool empties : {false, true}) {
-    SCOPED_TRACE(empties);
+  for (const bool removes : {false, true}) {
+    SCOPED_TRACE(removes);
     const auto head = make_head();
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
-    rgw::fsio::LockCoordinator cb(*nb, [A](uint64_t i) { return i != A; });
+    rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
     ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(2, B)));
     cls_rgw_fsio_lockf_delta rm;
     rm.remove_clients = {1};
     int made = 0, ended = 0;
@@ -199,22 +203,97 @@ TEST_F(FsioLock, DeposePlansAgainAfterALateWrite)
       [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
 	if (made++ == 0) {
 	  EXPECT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1",
-				empties ? rm : grant(2, A)));
+				removes ? rm : grant(3, A)));
 	}
-	return std::make_optional(grant(rec ? rec->table.next_row : 1, B));
-      }, &ret, [&](int r) {
+	return rgw::fsio::LockPlanned{
+	  grant(rec ? rec->table.next_row : 1, B)};
+      }, false, &ret, [&](int r) {
 	EXPECT_EQ(0, r);
 	++ended;
       }));
     EXPECT_EQ(2, made) << "made again from the record as it then was";
     EXPECT_EQ(1, ended);
-    EXPECT_EQ((cls_rgw_fsio_lockf_claim{B, empties ? 1u : 2u}), ret.claim);
+    EXPECT_EQ(B, ret.version.incarnation);
     std::optional<cls_rgw_fsio_lockf> rec;
     ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
     ASSERT_TRUE(rec);
-    EXPECT_EQ(empties ? 1u : 3u, rec->table.clients.size());
-    EXPECT_EQ(empties ? 1u : 3u, rec->table.delegs.size());
+    EXPECT_EQ(removes ? 2u : 4u, rec->table.clients.size());
+    EXPECT_EQ(removes ? 2u : 4u, rec->table.delegs.size());
   }
+}
+
+/* §4 (L5):  a request another gateway's lock blocks:  its gateway listed as
+ * waiting;  the unlock wakes it, and the wake grants it */
+TEST_F(FsioLock, WakeTellsTheWaitingGateway)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id(), B = nb->instance_id();
+  std::vector<std::pair<std::string, uint64_t>> woke;
+  rgw::fsio::LockCoordinator ca(
+    *na, [](uint64_t) { return true; }, {},
+    [&woke](const std::string& oid, uint64_t inc) {
+      woke.emplace_back(oid, inc);
+    });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  constexpr auto W = rgw::fsio::lock_type::WRITE;
+  auto client = [](uint64_t inc) {
+    rgw::fsio::lock_client c;
+    c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::NLM);
+    c.incarnation = inc;
+    c.client = fmt::format("host{}", inc);
+    return c;
+  };
+  const rgw::fsio::lock_owner key{0, 1, 1, "", false, false};
+  /* A's lock */
+  rgw::fsio::lock_plan pa;
+  ASSERT_EQ(0, ca.update(
+    &dpp, ioc, head, "zone.4125.1",
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      pa = rgw::fsio::plan_lock(rec ? rec->table : rgw::fsio::lock_table{},
+				{}, {0, key, W, {0, 10}, {}, client(A)});
+      return rgw::fsio::planned(pa);
+    }));
+  ASSERT_EQ(0, pa.result);
+  /* B's, queued behind it */
+  bool granted = false;
+  rgw::fsio::lock_plan pb;
+  ASSERT_EQ(0, cb.update(
+    &dpp, ioc, head, "zone.4125.1",
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      pb = rgw::fsio::plan_lock(rec ? rec->table : rgw::fsio::lock_table{},
+				cb.waits_of(head),
+				{7, key, W, {0, 10}, {}, client(B)});
+      return rgw::fsio::planned(pb);
+    }, false, nullptr,
+    [&](int e) {
+      ASSERT_EQ(0, e);
+      cb.waiters()[7] = [&granted] { granted = true; };
+      (void)cb.take_granted(head, pb);
+    }));
+  ASSERT_EQ(-EINPROGRESS, pb.result);
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_EQ(std::set<uint64_t>{B}, rec->waiting) << "B listed as waiting";
+  /* A unlocks:  B is told */
+  ASSERT_EQ(0, ca.update(
+    &dpp, ioc, head, "zone.4125.1",
+    [&](const std::optional<cls_rgw_fsio_lockf>& r) {
+      pa = rgw::fsio::plan_unlock(r ? r->table : rgw::fsio::lock_table{},
+				  ca.waits_of(head), client(A), key, {0, 10});
+      return rgw::fsio::planned(pa);
+    }, true));
+  ASSERT_EQ(1u, woke.size());
+  EXPECT_EQ(head, woke[0].first);
+  EXPECT_EQ(B, woke[0].second);
+  EXPECT_FALSE(granted);
+  ASSERT_EQ(0, cb.wake(&dpp, head));
+  EXPECT_TRUE(granted) << "the wake granted it";
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_TRUE(rec->waiting.empty()) << "and B left the waiting set";
+  EXPECT_EQ(1u, rec->table.owners().size()) << "B's lock, A's gone";
 }
 
 /* update():  each write's delta made from the record as read, under one
@@ -229,7 +308,7 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
   auto add = [&](uint64_t client) {
     return ca.update(&dpp, ioc, head, "zone.4125.1",
 		     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-		       -> std::optional<cls_rgw_fsio_lockf_delta> {
+		       -> rgw::fsio::LockPlanned {
 		       cls_rgw_fsio_lockf_delta d;
 		       rgw::fsio::lock_client c;
 		       c.owner_type = static_cast<uint32_t>(
@@ -243,7 +322,7 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
 		       /* both threads read before either applies, but for the
 			* mutex */
 		       std::this_thread::sleep_for(std::chrono::milliseconds(50));
-		       return d;
+		       return {d};
 		     });
   };
   int ra = -1, rb = -1;

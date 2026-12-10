@@ -585,13 +585,17 @@ namespace rgw {
     std::mutex mtx;
     std::condition_variable cv;
     bool stopping = false;
-    /* an event, to the mount it names (0:  whichever holds it) */
+    /* an event, to the mount it names (0:  whichever holds it);  or the
+     * driver's work */
     struct Item {
       rgw_lock_event ev{};
       uint64_t mount = 0;
+      fu2::unique_function<void()> run;
     };
     std::deque<Item> work;
     std::thread worker;
+    std::chrono::seconds period{0};
+    fu2::unique_function<void()> tick;
 
     int push(Item&& i) {
       {
@@ -606,6 +610,22 @@ namespace rgw {
     }
 
   public:
+    int run(fu2::unique_function<void()> w) override {
+      Item i;
+      i.run = std::move(w);
+      return push(std::move(i));
+    }
+
+    void every(std::chrono::seconds p,
+	       fu2::unique_function<void()> t) override {
+      {
+	std::lock_guard l{mtx};
+	period = p;
+	tick = std::move(t);
+      }
+      cv.notify_one();
+    }
+
     int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
       if (m.type != rgw_fsio_lock_msg::RECALL) {
 	return -EINVAL;
@@ -643,14 +663,36 @@ namespace rgw {
     void start() {
       worker = make_named_thread("fsio_lock_events", [this] {
 	std::unique_lock l{mtx};
+	auto next = std::chrono::steady_clock::now();
 	for (;;) {
-	  cv.wait(l, [this] { return stopping || !work.empty(); });
+	  auto ready = [this] { return stopping || !work.empty(); };
+	  if (tick && period.count()) {
+	    if (!cv.wait_until(l, next, ready)) {
+	      next = std::chrono::steady_clock::now() + period;
+	      auto t = std::move(tick);
+	      l.unlock();
+	      t();
+	      l.lock();
+	      if (!tick) {
+		tick = std::move(t);	// not replaced meanwhile
+	      }
+	      continue;
+	    }
+	  } else {
+	    cv.wait(l, ready);
+	    next = std::chrono::steady_clock::now() + period;
+	  }
 	  if (stopping) {
 	    return;
 	  }
 	  auto i = std::move(work.front());
 	  work.pop_front();
 	  l.unlock();
+	  if (i.run) {
+	    i.run();
+	    l.lock();
+	    continue;
+	  }
 	  bool taken = false;
 	  if (auto* fe = g_rgwlib->get_fe()) {
 	    fe->get_process()->for_each_fs([&](RGWLibFS* fs) {

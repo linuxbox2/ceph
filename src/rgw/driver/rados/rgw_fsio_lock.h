@@ -1,14 +1,15 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
 
-/* FSIO_LOCKING_DESIGN.md §4:  this gateway as coordinator of record for
- * the heads it writes lock records on.  Each write starts from a read of
- * the record:  its own claim is written under;  a claimant presence
- * reports dead is deposed (§4.1:  only on presence's verdict);  a live
- * one's is -EBUSY, the coordinator unavailable (design §7.3, (g1)).  Told
- * the record is no longer the one it read, it starts again.  Forwarding to a live coordinator comes with multi-gateway
- * operation;  on one gateway the only other claimant is its own dead
- * earlier incarnation. */
+/* FSIO_LOCKING_DESIGN.md §4 (L5):  this gateway's writes of the lock
+ * records of the heads its clients lock.  Every gateway writes its own
+ * clients' rows.  Each file's record is kept as last read or written here,
+ * and a call is planned from it and written against its version:  one
+ * write, no read, while no other gateway writes the file.  Told the record
+ * is no longer that version, it reads and plans again;  a conflict found
+ * in a copy not read in the call is read again before it is answered.  A
+ * write that shrinks a lock wakes the gateways the record lists as waiting
+ * on another's. */
 
 #pragma once
 
@@ -90,6 +91,16 @@ private:
   void drain(std::unique_lock<std::mutex>& l);
 };
 
+/* a lock call decided:  what it writes, whether it answers a conflict,
+ * and the queue it leaves (none:  unchanged) */
+struct LockPlanned {
+  std::optional<cls_rgw_fsio_lockf_delta> delta;
+  bool conflict = false;
+  const lock_waits* waits = nullptr;
+};
+/* a plan's:  a conflict, -EAGAIN or queued */
+LockPlanned planned(const lock_plan& p);
+
 class LockCoordinator {
 public:
   /* `live`:  whether an incarnation is alive, presence's verdict */
@@ -97,9 +108,15 @@ public:
   /* `lease`:  0 while this gateway's lease holds (§4.3), checked before
    * each write of the record;  none:  always held (a test's) */
   using Lease = fu2::unique_function<int(const DoutPrefixProvider*)>;
+  /* a WAKE to `incarnation` for the head `oid`;  none:  not sent (a
+   * test's) */
+  using Wake = fu2::unique_function<void(const std::string& oid,
+					 uint64_t incarnation)>;
 
-  LockCoordinator(neorados::RADOS& rados, Live live, Lease lease = {})
-    : rados(rados), live(std::move(live)), lease(std::move(lease)) {}
+  LockCoordinator(neorados::RADOS& rados, Live live, Lease lease = {},
+		  Wake send_wake = {})
+    : rados(rados), live(std::move(live)), lease(std::move(lease)),
+      send_wake(std::move(send_wake)) {}
 
   /* update() with the one delta, whatever the record (a test's) */
   int apply(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
@@ -107,22 +124,31 @@ public:
 	    const cls_rgw_fsio_lockf_delta& delta,
 	    cls_rgw_fsio_lockf_ret* ret = nullptr);
 
-  /* the delta `fn` makes from the record as read (none, absent) on the
+  /* what `fn` plans from the record as kept here (none, absent) on the
    * head `oid` in `ioc`, the bucket's `marker`, applied to that record and
-   * no other:  if another coordinator wrote since, it is read again and
-   * `fn` called again, so `fn` keeps only its last answer.  Serialized
-   * with every other write of this coordinator.  A sequenced call, its
-   * number newer than any before, so a resend after a lost reply applies
-   * nothing twice.  `fn` returning no delta, nothing written (0).  -EBUSY:
-   * a live coordinator holds the record.  `ret`:  the record as left.
-   * `done`, with the result, once, under the same mutex:  where what the
-   * write decided is kept (the waiters, §5) */
+   * no other:  if another gateway wrote since, it is read again and `fn`
+   * called again, so `fn` keeps only its last answer.  Serialized with
+   * every other write of this gateway.  A sequenced call, its number newer
+   * than any before, so a resend after a lost reply applies nothing twice.
+   * Nothing to write, nothing written (0).  -EBUSY:  contended, an
+   * acquisition given up;  `releases` retries until it applies (each
+   * -ESTALE another gateway's write applied).  `ret`:  the record as
+   * left.  `done`, with the result, once, under the same mutex:  where
+   * what the write decided is kept (the waiters, §5) */
   int update(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	     const std::string& oid, const std::string& marker,
-	     fu2::function_view<std::optional<cls_rgw_fsio_lockf_delta>(
+	     fu2::function_view<LockPlanned(
 	       const std::optional<cls_rgw_fsio_lockf>&)> fn,
-	     cls_rgw_fsio_lockf_ret* ret = nullptr,
+	     bool releases = false, cls_rgw_fsio_lockf_ret* ret = nullptr,
 	     fu2::function_view<void(int)> done = [](int) {});
+
+  /* §4 (L5):  a WAKE for `oid`, or the re-check standing for a lost one:
+   * its waiting requests checked again against the record read afresh,
+   * granted or told */
+  int wake(const DoutPrefixProvider* dpp, const std::string& oid);
+  /* wake() for every file with a request waiting here:  the periodic
+   * re-check */
+  void recheck(const DoutPrefixProvider* dpp);
 
   /* §5, §7.2:  a queued lock request's callback:  at its grant, or,
    * `notify`, when it could be granted (nothing taken) */
@@ -131,17 +157,17 @@ public:
    * on), kept again by set_waits();  every waiter by request id.  Only
    * within update()'s `fn` and `done`, under its mutex */
   rgw::fsio::lock_waits waits_of(const std::string& oid) const {
-    auto i = waits.find(oid);
-    return i == waits.end() ? rgw::fsio::lock_waits{} : i->second;
+    auto i = files.find(oid);
+    return i == files.end() ? rgw::fsio::lock_waits{} : i->second.waits;
   }
   void set_waits(const std::string& oid, rgw::fsio::lock_waits w) {
-    if (w.empty()) {
-      waits.erase(oid);
-    } else {
-      waits[oid] = std::move(w);
-    }
+    files[oid].waits = std::move(w);
   }
   std::map<uint64_t, Waiter>& waiters() { return waiters_; }
+  /* a plan whose write applied, or had nothing to write:  its queue kept;
+   * the callbacks of those it woke, to call with no lock held.  Within
+   * `done` */
+  std::vector<Waiter> take_granted(const std::string& oid, lock_plan& p);
 
   /* the head `oid`'s mandatory locks, one object while a handle holds it */
   std::shared_ptr<MandatoryLocks> mandatory_of(const neorados::IOContext& ioc,
@@ -153,11 +179,25 @@ public:
   /* the head's record as stored;  none when absent */
   int read(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	   const std::string& oid, std::optional<cls_rgw_fsio_lockf>* out);
+  /* for a test:  the records read so far */
+  uint64_t reads() const { return reads_; }
 
 private:
+  /* one file's, under update_mtx */
+  struct File {
+    bool known = true;			// `rec` is the record as last written,
+					// or read;  an entry made new:  absent
+    std::optional<cls_rgw_fsio_lockf> rec;
+    rgw::fsio::lock_waits waits;
+    neorados::IOContext ioc;		// for a wake's write
+    std::string marker;
+  };
+
   neorados::RADOS& rados;
   Live live;
   Lease lease;
+  Wake send_wake;
+  std::atomic<uint64_t> reads_{0};
   std::mutex update_mtx;			// every write's
   /* the writes' numbers:  one counter for every coordinator in the
    * process, so the numbers under any claim -- one incarnation's, and an
@@ -165,9 +205,21 @@ private:
    * object writes.  One coordinator per incarnation orders its writes
    * (update_mtx);  two writing one file at once would not be ordered */
   static inline std::atomic<uint64_t> last_seq{0};
-  /* under update_mtx */
-  std::map<std::string, rgw::fsio::lock_waits> waits;	// by head oid
+  /* under update_mtx:  the files with a record holding this gateway's
+   * rows, or its waiting requests, or not known;  any other is believed
+   * absent, which a write against it corrects */
+  std::map<std::string, File> files;			// by head oid
   std::map<uint64_t, Waiter> waiters_;			// by request id
+
+  int write(const DoutPrefixProvider* dpp, const std::string& oid, File& f,
+	    fu2::function_view<LockPlanned(
+	      const std::optional<cls_rgw_fsio_lockf>&)> fn,
+	    bool releases, cls_rgw_fsio_lockf_ret* ret,
+	    std::set<uint64_t>* tell);
+  /* the incarnations with `oid` open, from its head */
+  int open_incarnations(const DoutPrefixProvider* dpp,
+			const neorados::IOContext& ioc, const std::string& oid,
+			std::set<uint64_t>* out);
   std::mutex mandatory_mtx;
   std::map<std::string, std::weak_ptr<MandatoryLocks>> mandatory;	// by head oid
 };

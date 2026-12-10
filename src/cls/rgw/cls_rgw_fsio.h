@@ -132,12 +132,12 @@ enum class cls_rgw_fsio_check : uint8_t {
   NULL_REMOVAL_BUILDS_FROM_CLONE,      // construct:  the removed null version's writer builds from its clone
   OLH_CLEAR_STRIPS,                    // olh_clear_strips:  FSIO state keeps the head, stripped to tracking-only
   LOCKF_KEEPS_HEAD,                    // settle:  a lock record keeps a tracking-only head
-  LOCKF_FENCE,                         // lockf_apply:  the claim's (incarnation, epoch)
+  LOCKF_VERSION,                       // lockf_apply:  the delta's record the record still
   LOCKF_RECHECK,                       // lockf_apply:  the whole-file re-check
   LOCKF_SEQ,                           // lockf_apply:  a resend of a sequenced write applied once
   LOCKF_RANGE_RECHECK,                 // lockf_apply:  owners' locks against each other and write delegations
   LOCKF_CAP,                           // lockf_apply:  the record's encoded size cap
-  LOCKF_DEPOSE_SEQ,                    // lockf_apply:  a depose's delta planned from the record as it is
+  LOCKF_OWN_ROWS,                      // lockf_apply:  a gateway changes only its own clients' rows
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
   MANDATORY_OPEN_READS_LOCKS,          // the gateway:  an open that finds a lock record reads it before I/O
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
@@ -768,29 +768,26 @@ int s3_setattrs(cls_rgw_fsio_head& h,
 		const std::map<std::string, ceph::buffer::list>& xattrs,
 		const s3_setattrs_in& in, s3_setattrs_out& out);
 
-/* FSIO_LOCKING_DESIGN.md §4:  a coordinator's write of the lock record.
- * The claim is taken when the record is absent;  otherwise the caller's
- * (incarnation, epoch) must be the claim's, or, with `depose`, the claim
- * must be the one presence reported dead, its last write still the one the
- * caller read (`depose_seq`), and the caller takes it at the next epoch.  A
- * mismatch is ESTALE (I2).  A resend is answered first, already applied, so
- * while the caller has the file open ESTALE is a write that did not apply.  The delta is applied, then
- * re-checked (always on):  no two conflicting delegations, no delegation
- * against another incarnation's opens, no deny against another
- * incarnation's access.  An emptied record goes, its claim with it */
+/* FSIO_LOCKING_DESIGN.md §4 (L5):  a gateway's write of the lock record.
+ * A resend is answered first, already applied.  Then the record must be at
+ * `expect` (none:  absent), the version the delta was planned from, else
+ * ESTALE:  so while the caller has the file open ESTALE is a write that did
+ * not apply.  The delta may touch only the caller's own clients' rows,
+ * denies and delegations, else EPERM.  It is applied, then re-checked
+ * (always on):  no two conflicting delegations, no delegation against
+ * another incarnation's opens, no deny against another incarnation's
+ * access, no two owners' conflicting locks.  An emptied record goes */
 struct lockf_in {
   uint64_t incarnation = 0;
-  uint64_t epoch = 0;
-  std::optional<cls_rgw_fsio_lockf_claim> depose;
-  uint64_t depose_seq = 0;
+  std::optional<cls_rgw_fsio_lockf_version> expect;
   cls_rgw_fsio_lockf_delta delta;
-  uint64_t seq = 0;                 // the claim's sequenced call
+  int8_t waiting = 0;               // cls_rgw_fsio_lockf_op's
+  uint64_t seq = 0;                 // the caller's sequenced call
 };
 struct lockf_out {
-  cls_rgw_fsio_lockf_claim claim;   // the claim after the call;  none if the record went
+  cls_rgw_fsio_lockf_version version;   // the record's, if present
   bool present = false;
   uint64_t next_row = 0;
-  uint64_t last_seq = 0;
   bool already_applied = false;     // a resend:  nothing changed
 };
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,

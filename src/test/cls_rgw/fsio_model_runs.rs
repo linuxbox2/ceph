@@ -621,9 +621,9 @@ const UNLINK_CREATE_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CREATE"
                                 ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
                                 ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 
-/* locks, a gateway presumed dead and still running the only failure */
-const LOCKS_ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
-                            ("FSIO_MODEL_SHORTEST", "0")];
+/* locks, no failure but lost replies */
+const LOCKS_QUIET: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+                           ("FSIO_MODEL_SHORTEST", "0")];
 
 /* mandatory locks between two gateways, no failure */
 const LOCKS_MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_ROLES", "11"),
@@ -916,13 +916,13 @@ fn skip_table() -> Vec<Check> {
         /* the locking design's §6.3 (2026-12-09):  a write-delegated
          * writer builds from the content it joined */
         ("DELEGATED_WRITER_KEEPS_GENERATION", unv, DELEG_WW, true),
-        /* the locking design's §4:  the fence, the sequenced call, a
-         * depose's delta planned from the record as it is */
-        ("LOCKF_FENCE", locks, LOCKS_ZOMBIE, true),
+        /* the locking design's §4:  a delta applied only to the version it
+         * was planned from, and the sequenced call (LOCKF_OWN_ROWS guards
+         * against a gateway no model plan makes:  the unit tests') */
+        ("LOCKF_VERSION", locks, LOCKS_QUIET, true),
         ("LOCKF_SEQ", locks,
          &[("FSIO_MODEL_ROLES", "2"), ("FSIO_MODEL_LOCK_WINDOWS", "1"),
            ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")], true),
-        ("LOCKF_DEPOSE_SEQ", locks, LOCKS_ZOMBIE, true),
         /* the locking design's §6.2:  a mandatory lock told once earlier I/O
          * is done, and read by an open that finds a lock record */
         ("MANDATORY_CONFIRM_AFTER_IO", locks, LOCKS_MANDATORY, true),
@@ -930,7 +930,7 @@ fn skip_table() -> Vec<Check> {
         /* every plan is made from the record it is applied to, so the
          * ranges' re-check shows only with that check skipped too (kept as
          * a vector:  a search may stop at the other's EEXIST) */
-        ("LOCKF_DEPOSE_SEQ,LOCKF_RANGE_RECHECK", locks, LOCKS_ZOMBIE, true),
+        ("LOCKF_VERSION,LOCKF_RANGE_RECHECK", locks, LOCKS_QUIET, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

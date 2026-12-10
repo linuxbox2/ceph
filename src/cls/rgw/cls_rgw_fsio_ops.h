@@ -1577,26 +1577,25 @@ struct cls_rgw_fsio_stat_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_ret)
 
-/* fsio_lockf (FSIO_LOCKING_DESIGN.md §4):  a coordinator's write of the
- * lock record:  its claim, or the dead claim it deposes, and a delta
- * planned from the record as read */
+/* fsio_lockf (FSIO_LOCKING_DESIGN.md §4):  a gateway's write of the lock
+ * record:  a delta to its own clients' rows, planned from the record at
+ * `expect` (none:  absent) */
 struct cls_rgw_fsio_lockf_op {
   uint64_t incarnation = 0;      // the caller, origin-checked
-  uint64_t epoch = 0;            // the claim it holds;  ignored when absent
-  std::optional<cls_rgw_fsio_lockf_claim> depose;
-  uint64_t depose_seq = 0;       // with depose:  the record's last_seq, as read
+  std::optional<cls_rgw_fsio_lockf_version> expect;
   cls_rgw_fsio_lockf_delta delta;
+  int8_t waiting = 0;            // the caller enters the record's waiting
+                                 // set (1), leaves it (-1), or neither
   std::string marker;            // the bucket's, for the head's effects
-  uint64_t seq = 0;              // a sequenced call, the claim's:  one not
-                                 // newer than the record's last_seq is a resend
+  uint64_t seq = 0;              // a sequenced call, the caller's:  one not
+                                 // newer than its last applied is a resend
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(incarnation, bl);
-    encode(epoch, bl);
-    encode(depose, bl);
-    encode(depose_seq, bl);
+    encode(expect, bl);
     encode(delta, bl);
+    encode(waiting, bl);
     encode(marker, bl);
     encode(seq, bl);
     ENCODE_FINISH(bl);
@@ -1604,10 +1603,9 @@ struct cls_rgw_fsio_lockf_op {
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(incarnation, bl);
-    decode(epoch, bl);
-    decode(depose, bl);
-    decode(depose_seq, bl);
+    decode(expect, bl);
     decode(delta, bl);
+    decode(waiting, bl);
     decode(marker, bl);
     decode(seq, bl);
     DECODE_FINISH(bl);
@@ -1619,26 +1617,23 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_op)
 
 struct cls_rgw_fsio_lockf_ret {
   bool present = false;          // the record remains
-  cls_rgw_fsio_lockf_claim claim;
+  cls_rgw_fsio_lockf_version version;  // its version, if present
   uint64_t next_row = 0;
-  uint64_t last_seq = 0;
   bool already_applied = false;  // a resend:  nothing changed
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(present, bl);
-    encode(claim, bl);
+    encode(version, bl);
     encode(next_row, bl);
-    encode(last_seq, bl);
     encode(already_applied, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(present, bl);
-    decode(claim, bl);
+    decode(version, bl);
     decode(next_row, bl);
-    decode(last_seq, bl);
     decode(already_applied, bl);
     DECODE_FINISH(bl);
   }

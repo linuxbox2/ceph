@@ -589,6 +589,9 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                             "PYNFS={} ../src/script/rgw/ganesha-gateways.sh locks {}/ganesha-locks",
                             o.pynfs.as_ref().expect("checked by parse_args").display(),
                             run_dir.display())),
+                        /* §4 (L5):  both gateways' clients lock one file;  a
+                         * release on one wakes a waiter on the other */
+                        pass("locks-gateways", "byte-range locks from both gateways"),
                     ]
                 }
                 /* FSIO design 3.9:  S3's attribute writers through radosgw.

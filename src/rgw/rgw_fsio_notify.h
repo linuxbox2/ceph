@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <list>
 #include <optional>
@@ -113,6 +114,9 @@ struct rgw_fsio_lock_msg {
   /* §6.2:  the mandatory locks of the head `key` (its oid) changed;
    * answered once the receiver checks its I/O against them */
   static constexpr uint8_t MANDATORY = 2;
+  /* §4 (L5):  a lock on the head `key` (its oid) shrank:  the receiver
+   * checks its waiting requests again */
+  static constexpr uint8_t WAKE = 3;
   uint8_t type = 0;
   uint64_t origin = 0;			// the sender's incarnation
   std::string bucket;			// the bucket's full name, as fh_key hashes it
@@ -207,6 +211,15 @@ public:
 				fu2::unique_function<void(int)> reply) {
     reply(-EINVAL);
   }
+  /* §4 (L5):  the driver's work, run on the sink's thread in order with
+   * its events:  a WAKE's;  -ESHUTDOWN when it no longer runs any */
+  virtual int run(fu2::unique_function<void()> work) {
+    return -ENOTSUP;
+  }
+  /* `tick` run on the sink's thread every `period`, replacing any before:
+   * the waiters' periodic re-check */
+  virtual void every(std::chrono::seconds period,
+		     fu2::unique_function<void()> tick) {}
 };
 
 /* FSIO's message, encoded in the envelope */

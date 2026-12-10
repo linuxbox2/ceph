@@ -50,6 +50,13 @@
 #              The tests they depend on run too and are not checked:  a
 #              lock test whose dependency fails is OMIT, so it fails its
 #              check.  pynfs's output goes to LOGDIR/pynfs.out
+#   locks-gateways  byte-range locks from both gateways on one file
+#              (FSIO_LOCKING_DESIGN.md §4, L5), both reliable:  A's client
+#              holds [0, 10);  B's client locks [20, 30) beside it, and
+#              [0, 10) is a conflict;  B's blocking lock on [0, 10) waits,
+#              and A's unlock wakes it -- A's librgw logs the WAKE to B,
+#              and B's client holds the lock within 10 s;  then A's client
+#              finds B's lock in its way
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -84,8 +91,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -372,6 +379,119 @@ if [[ "$MODE" == locks ]]; then
 		fi
 	done < <(grep -aE '^[A-Za-z0-9]+ +st_lock[tu]?\.[A-Za-z0-9_]+ +: ' "$OUT/pynfs.out")
 	stop_checked "$BUILD_DIR/out/ganesha"
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
+# locks-gateways:  both gateways' clients lock one file;  a release on A
+# wakes a waiter on B.  Each lock is a python3 helper's fcntl.lockf,
+# holding its fd while the test runs, released through a FIFO
+if [[ "$MODE" == locks-gateways ]]; then
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --daemon > /dev/null ||
+		{ echo "error: gateway A did not start" >&2; exit 1; }
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --instance 1 \
+		--daemon > /dev/null ||
+		{ echo "error: gateway B did not start" >&2; exit 1; }
+	ALOG="$BUILD_DIR/out/ganesha-librgw.log"
+	mkdir -p "$A" "$B"
+	mount -t nfs -o vers=4.2 localhost:/ "$A" ||
+		{ echo "error: client A's mount failed" >&2; exit 1; }
+	BKT="ganesha-locks2-$$"
+	mkdir "$A/$BKT" || { echo "error: mkdir of the bucket failed" >&2; exit 1; }
+	mount -t nfs -o vers=4.2,port=2050,noac localhost:/ "$B" ||
+		{ echo "error: client B's mount failed" >&2; exit 1; }
+	printf '%064d' 0 > "$A/$BKT/f"
+	SYNC="$BUILD_DIR/out/ganesha-locks2-$$"
+	mkdir -p "$SYNC"
+
+	check() {
+		local what="$1"
+		shift
+		checks=$((checks + 1))
+		if "$@"; then
+			echo "ok    $what"
+			passed=$((passed + 1))
+		else
+			echo "FAIL  $what"
+		fi
+	}
+	# hold FILE START LEN TAG:  in the background, an exclusive lock of
+	# [START, START+LEN), blocking;  "locked SECONDS" to SYNC/TAG.out once
+	# held, the seconds it waited;  unlocked when SYNC/TAG is released,
+	# then "unlocked";  its fd closed when SYNC/TAG.close is
+	hold() {
+		mkfifo "$SYNC/$4" "$SYNC/$4.close"
+		python3 -c '
+import fcntl, os, sys, time
+f, start, n, sync = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+fd = os.open(f, os.O_RDWR)
+t0 = time.monotonic()
+fcntl.lockf(fd, fcntl.LOCK_EX, n, start)
+open(sync + ".out", "w").write("locked %.1f\n" % (time.monotonic() - t0))
+open(sync).read()
+fcntl.lockf(fd, fcntl.LOCK_UN, n, start)
+open(sync + ".out", "a").write("unlocked\n")
+open(sync + ".close").read()
+os.close(fd)
+' "$1" "$2" "$3" "$SYNC/$4" 2>"$SYNC/$4.err" &
+	}
+	# held TAG S:  TAG's helper holds its lock within S seconds
+	held() {
+		for _ in $(seq $((10 * $2))); do
+			grep -q '^locked' "$SYNC/$1.out" 2>/dev/null && return 0
+			sleep 0.1
+		done
+		return 1
+	}
+	release() { timeout 10 sh -c "echo > '$1'" || echo "FAIL  no helper read $1"; }
+	# try FILE START LEN:  a non-blocking exclusive lock, released at once:
+	# "ok", or the errno's name
+	try() {
+		python3 -c '
+import errno, fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, int(sys.argv[3]), int(sys.argv[2]))
+    print("ok")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+os.close(fd)
+' "$@" 2>&1
+	}
+
+	hold "$A/$BKT/f" 0 10 a
+	check "A's client locks [0, 10)" held a 10
+	check "B's client locks [20, 30) beside it" \
+		test "$(try "$B/$BKT/f" 20 10)" = ok
+	got="$(try "$B/$BKT/f" 0 10)"
+	check "B's client's lock of [0, 10):  a conflict (got $got)" test "$got" = EAGAIN
+	hold "$B/$BKT/f" 0 10 b
+	sleep 2
+	check "B's client's blocking lock of [0, 10) waits" \
+		test ! -s "$SYNC/b.out"
+	woke=$(grep -ac "shrank:  waking incarnation" "$ALOG")
+	release "$SYNC/a"
+	check "A's unlock:  B's client holds [0, 10) within 10 s" held b 10
+	check "A's librgw sent the WAKE" \
+		test "$(grep -ac "shrank:  waking incarnation" "$ALOG")" -gt "$woke"
+	[[ -s "$SYNC/b.out" ]] && echo "      B's client $(head -1 "$SYNC/b.out")"
+	got="$(try "$A/$BKT/f" 0 10)"
+	check "A's client's lock of [0, 10):  B's in its way (got $got)" test "$got" = EAGAIN
+	release "$SYNC/b"
+	release "$SYNC/b.close"
+	release "$SYNC/a.close"
+	wait
+	for t in a b; do
+		[[ -s "$SYNC/$t.err" ]] && sed "s/^/      $t:  /" "$SYNC/$t.err"
+	done
+	rm -rf "$SYNC"
+	rm -f "$A/$BKT/f"
+	rmdir "$A/$BKT" 2>/dev/null
+	umount "$A" 2>/dev/null
+	umount "$B" 2>/dev/null
+	stop_checked "$BUILD_DIR/out/ganesha"
+	stop_checked "$BUILD_DIR/out/ganesha-1" --instance 1
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit

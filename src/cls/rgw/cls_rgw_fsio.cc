@@ -3141,137 +3141,117 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 
 } // anonymous namespace
 
+namespace {
+
+/* §4 (L5):  every row the delta adds, changes or removes is `inc`'s:  its
+ * clients, their owners and delegations, its denies;  a row already gone
+ * is nobody's */
+bool own_rows(const rgw::fsio::lock_table& t, const cls_rgw_fsio_lockf_delta& d,
+	      uint64_t inc)
+{
+  auto client_is = [&](uint64_t row) {
+    if (auto c = d.add_clients.find(row); c != d.add_clients.end()) {
+      return c->second.incarnation == inc;
+    }
+    auto c = t.clients.find(row);
+    return c == t.clients.end() || c->second.incarnation == inc;
+  };
+  auto owner_is = [&](uint64_t row) {
+    if (auto o = d.add_owners.find(row); o != d.add_owners.end()) {
+      return client_is(o->second.row);
+    }
+    auto o = t.owners().find(row);
+    return o == t.owners().end() || client_is(o->second.key.row);
+  };
+  for (const auto& [row, c] : d.add_clients) {
+    if (c.incarnation != inc) {
+      return false;
+    }
+  }
+  for (const auto& [row, key] : d.add_owners) {
+    if (!client_is(key.row)) {
+      return false;
+    }
+  }
+  for (const auto& op : d.lock_ops) {
+    if (!owner_is(op.owner)) {
+      return false;
+    }
+  }
+  for (auto row : d.remove_owners) {
+    if (!owner_is(row)) {
+      return false;
+    }
+  }
+  for (auto row : d.remove_clients) {
+    if (!client_is(row)) {
+      return false;
+    }
+  }
+  for (const auto* v : {&d.add_delegs, &d.remove_delegs}) {
+    for (const auto& e : *v) {
+      if (!client_is(e.row)) {
+	return false;
+      }
+    }
+  }
+  for (const auto* v : {&d.add_denies, &d.remove_denies}) {
+    for (const auto& e : *v) {
+      if (e.incarnation != inc) {
+	return false;
+      }
+    }
+  }
+  return true;
+}
+
+} // anonymous namespace
+
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx)
 {
   out = lockf_out{};
-  auto already = [&] {
-    out.already_applied = true;
+  auto report = [&] {
     if (h.lockf) {
       out.present = true;
-      out.claim = h.lockf->claim;
+      out.version = h.lockf->version;
       out.next_row = h.lockf->table.next_row;
-      out.last_seq = h.lockf->last_seq;
     }
-    return 0;
   };
   /* §4:  a sequenced call:  one not newer than the last its incarnation
-   * applied is a resend, whatever became of the record since */
+   * applied is a resend, whatever became of the record since;  a caller
+   * with no open here, the record's own last write */
   const auto o = h.opens.find(in.incarnation);
-  if (o != h.opens.end() && in.seq <= o->second.lockf_seq &&
-      !FSIO_SKIP_CHECK(LOCKF_SEQ)) {
-    return already();
-  }
-  /* §4.2:  the claim, taken when the record is absent;  else matched, or
-   * deposed when presence reported it dead (I2).  A depose's delta was
-   * planned from the record at depose_seq:  written since, or emptied, it
-   * is ESTALE, and the caller plans again */
-  cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
-  bool held = false;			// the caller's claim, already
-  if (!h.lockf) {
-    if (in.depose && !FSIO_SKIP_CHECK(LOCKF_DEPOSE_SEQ)) {
-      return -ESTALE;
-    }
-    l.claim = {in.incarnation, 1};
-  } else if (in.depose) {
-    if (*in.depose != l.claim ||
-	(in.depose_seq != l.last_seq && !FSIO_SKIP_CHECK(LOCKF_DEPOSE_SEQ))) {
-      return -ESTALE;
-    }
-    l.claim = {in.incarnation, l.claim.epoch + 1};
-  } else if (l.claim != cls_rgw_fsio_lockf_claim{in.incarnation, in.epoch} &&
-	     !FSIO_SKIP_CHECK(LOCKF_FENCE)) {
-    return -ESTALE;
-  } else {
-    held = true;
-  }
-  /* a caller with no open here:  under its claim, by the record's own */
-  if (held && in.seq <= l.last_seq && !FSIO_SKIP_CHECK(LOCKF_SEQ)) {
-    return already();
-  }
-  l.last_seq = in.seq;
-  /* the delta:  idempotent;  an add over a different value is EEXIST */
-  const auto& d = in.delta;
-  auto& t = l.table;
-  /* §3, §5:  clients and owners, in the order of their rows:  one write
-   * may grant to several new clients, each client's row followed by its
-   * owner's */
-  auto owner = d.add_owners.begin();
-  auto add_owners_to = [&](uint64_t end) {
-    for (; owner != d.add_owners.end() && owner->first < end; ++owner) {
-      const auto& [row, key] = *owner;
-      if (auto i = t.owners().find(row); i != t.owners().end()) {
-	if (i->second.key != key) {
-	  return -EEXIST;
-	}
-	continue;
-      }
-      /* below next_row, no such client, or the owner at another row */
-      if (int r = t.add_owner(row, key); r < 0) {
-	return r;
-      }
-    }
+  if (!FSIO_SKIP_CHECK(LOCKF_SEQ) &&
+      ((o != h.opens.end() && in.seq <= o->second.lockf_seq) ||
+       (h.lockf && h.lockf->version.incarnation == in.incarnation &&
+	in.seq <= h.lockf->version.seq))) {
+    out.already_applied = true;
+    report();
     return 0;
-  };
-  for (const auto& [row, c] : d.add_clients) {
-    if (int r = add_owners_to(row); r < 0) {
-      return r;
-    }
-    if (auto i = t.clients.find(row); i != t.clients.end()) {
-      if (i->second != c) {
-	return -EEXIST;
-      }
-      continue;
-    }
-    if (row < t.next_row) {
-      return -EINVAL;			// a row id is never reused
-    }
-    t.clients[row] = c;
-    t.next_row = row + 1;
   }
-  if (int r = add_owners_to(std::numeric_limits<uint64_t>::max()); r < 0) {
+  /* §4.2 (L5):  the delta was planned from the record at `expect`:  written
+   * since, emptied, or made, it is ESTALE, and the caller plans again */
+  const auto now = h.lockf ? std::optional{h.lockf->version} : std::nullopt;
+  if (now != in.expect && !FSIO_SKIP_CHECK(LOCKF_VERSION)) {
+    return -ESTALE;
+  }
+  cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
+  if (!own_rows(l.table, in.delta, in.incarnation) &&
+      !FSIO_SKIP_CHECK(LOCKF_OWN_ROWS)) {
+    return -EPERM;
+  }
+  l.version = {in.incarnation, in.seq};
+  if (in.waiting > 0) {
+    l.waiting.insert(in.incarnation);
+  } else if (in.waiting < 0) {
+    l.waiting.erase(in.incarnation);
+  }
+  /* the delta:  idempotent;  an add over a different value is EEXIST */
+  auto& t = l.table;
+  if (int r = in.delta.apply_to(t); r < 0) {
     return r;
   }
-  /* then the lock ops in order, then removals;  an owner left holding
-   * nothing is dropped */
-  for (const auto& op : d.lock_ops) {
-    /* an unlock of nothing is a no-op:  so is the resend of a write that
-     * emptied the record, which took its last_seq with it */
-    if (int r = t.apply(op);
-	r < 0 && !(r == -ENOENT && op.op != rgw::fsio::lock_op::LOCK)) {
-      return r;
-    }
-  }
-  for (auto row : d.remove_owners) {
-    (void)t.remove_owner(row);		// gone already:  nothing to do
-  }
-  for (auto row : d.remove_clients) {
-    t.remove_client(row);
-  }
-  for (const auto& e : d.remove_delegs) {
-    std::erase(t.delegs, e);
-  }
-  for (const auto& e : d.add_delegs) {
-    if (std::find(t.delegs.begin(), t.delegs.end(), e) == t.delegs.end()) {
-      t.delegs.push_back(e);
-    }
-  }
-  for (const auto& e : d.remove_denies) {
-    std::erase(t.denies, e);
-  }
-  for (const auto& e : d.add_denies) {
-    auto i = std::find_if(t.denies.begin(), t.denies.end(), [&](const auto& n) {
-      return n.incarnation == e.incarnation && n.open_id == e.open_id;
-    });
-    if (i == t.denies.end()) {
-      t.denies.push_back(e);
-    } else if (*i != e) {
-      return -EEXIST;
-    }
-  }
-  /* §3:  a client's row serves its owners and its delegation alike:  it
-   * goes with the last of them */
-  t.drop_unused();
   if (!FSIO_SKIP_CHECK(LOCKF_RECHECK)) {
     if (int r = lockf_recheck(h, l); r < 0) {
       return r;
@@ -3313,7 +3293,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   if (o != h.opens.end()) {
     o->second.lockf_seq = in.seq;
   }
-  /* §4.2:  emptied, the record goes, and the claim with it */
+  /* §4.2:  emptied, the record goes:  no lock is left to wait on */
   if (l.empty()) {
     h.lockf.reset();
     out.present = false;
@@ -3324,10 +3304,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     return 0;
   }
   h.lockf = std::move(l);
-  out.present = true;
-  out.claim = h.lockf->claim;
-  out.next_row = h.lockf->table.next_row;
-  out.last_seq = h.lockf->last_seq;
+  report();
   return 0;
 }
 

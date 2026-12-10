@@ -3572,38 +3572,6 @@ rgw::fsio::lock_owner key_of(
   return {0, o.open_id, o.owner_id, o.owner, o.windows, o.mandatory};
 }
 
-/* a plan's delta, if it has anything to write */
-std::optional<cls_rgw_fsio_lockf_delta> delta_of(const rgw::fsio::lock_plan& p)
-{
-  if (!p.changes) {
-    return std::nullopt;
-  }
-  return cls_rgw_fsio_lockf_delta{*p.changes};
-}
-
-/* a plan whose write applied, or had nothing to write:  its queue kept;
- * the callbacks of those it woke, to call with no lock held */
-std::vector<fu2::unique_function<void()>> take_granted(
-  rgw::fsio::LockCoordinator& co, const std::string& oid,
-  rgw::fsio::lock_plan& p)
-{
-  std::vector<fu2::unique_function<void()>> v;
-  if (!p.waits) {
-    return v;
-  }
-  for (auto id : p.cancelled) {
-    co.waiters().erase(id);
-  }
-  co.set_waits(oid, std::move(*p.waits));
-  for (auto id : p.woken) {
-    if (auto wi = co.waiters().find(id); wi != co.waiters().end()) {
-      v.push_back(std::move(wi->second));
-      co.waiters().erase(wi);
-    }
-  }
-  return v;
-}
-
 } // anonymous namespace
 
 int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
@@ -3621,10 +3589,10 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
   return coordinator->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      return delta_of(rgw::fsio::plan_deleg(
+      return rgw::fsio::planned(rgw::fsio::plan_deleg(
 	rec ? rec->table : lock_table{},
 	lock_client_of(client, h.incarnation), want));
-    });
+    }, want == 0);
 }
 
 int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
@@ -3642,13 +3610,13 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
   const int r = coordinator->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-      -> std::optional<cls_rgw_fsio_lockf_delta> {
+      -> rgw::fsio::LockPlanned {
       cls_rgw_fsio_lockf_delta delta;
       if (rec) {
 	for (const auto& n : rec->table.denies) {
 	  if (n.incarnation == inc && n.open_id == open_id) {
 	    if (n.deny == deny) {
-	      return std::nullopt;	// held already
+	      return {};		// held already
 	    }
 	    delta.remove_denies.push_back(n);
 	  }
@@ -3658,10 +3626,10 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
 	delta.add_denies.push_back(rgw::fsio::lock_deny{inc, open_id, deny});
       }
       if (delta.add_denies.empty() && delta.remove_denies.empty()) {
-	return std::nullopt;
+	return {};
       }
-      return delta;
-    });
+      return {std::move(delta)};
+    }, deny == 0);
   return r == -EAGAIN ? -ETXTBSY : r;
 }
 
@@ -3689,8 +3657,8 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * the state, whatever the order */
       p = rgw::fsio::plan_lock(rec ? rec->table : lock_table{},
 			       co->waits_of(head_oid), q);
-      return delta_of(p);
-    }, nullptr,
+      return rgw::fsio::planned(p);
+    }, false, nullptr,
     [&](int e) {
       if (e < 0) {
 	return;
@@ -3698,7 +3666,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
       if (p.result == -EINPROGRESS) {
 	co->waiters()[wait_id] = std::move(granted);
       }
-      grants = take_granted(*co, head_oid, p);
+      grants = co->take_granted(head_oid, p);
     });
   if (conflict && p.conflict) {
     *conflict = *p.conflict;
@@ -3827,11 +3795,11 @@ int RadosFSIOObject::remove_lock(const DoutPrefixProvider* dpp,
 				static_cast<rgw::fsio::lock_type>(type), r) :
 	rgw::fsio::plan_unlock(std::move(t), co->waits_of(head_oid), c,
 			       key_of(o), r);
-      return delta_of(p);
-    }, nullptr,
+      return rgw::fsio::planned(p);
+    }, true, nullptr,
     [&](int e) {
       if (e == 0) {
-	grants = take_granted(*co, head_oid, p);
+	grants = co->take_granted(head_oid, p);
       }
     });
   for (auto& g : grants) {
@@ -3886,10 +3854,9 @@ int RadosFSIOObject::lock_cancel(const DoutPrefixProvider* dpp,
   int result = -ENOENT;
   (void)co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
-    [&](const std::optional<cls_rgw_fsio_lockf>&)
-      -> std::optional<cls_rgw_fsio_lockf_delta> {
-      return std::nullopt;
-    }, nullptr,
+    [&](const std::optional<cls_rgw_fsio_lockf>&) {
+      return rgw::fsio::LockPlanned{};
+    }, false, nullptr,
     [&](int) {
       auto w = co->waits_of(head_oid);
       if (w.cancel(wait_id)) {
@@ -3916,11 +3883,11 @@ int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
       p = rgw::fsio::plan_release(rec ? rec->table : lock_table{},
 				  co->waits_of(head_oid), h.incarnation,
 				  open_id);
-      return delta_of(p);
-    }, nullptr,
+      return rgw::fsio::planned(p);
+    }, true, nullptr,
     [&](int e) {
       if (e == 0) {
-	grants = take_granted(*co, head_oid, p);
+	grants = co->take_granted(head_oid, p);
       }
     });
   for (auto& g : grants) {

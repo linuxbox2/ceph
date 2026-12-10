@@ -1,8 +1,11 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
 
+#include <algorithm>
 #include <iterator>
 #include <utility>
+
+#include <boost/container/flat_map.hpp>
 
 #include "rgw_fsio_lock.h"
 
@@ -211,6 +214,17 @@ void LockCoordinator::confirm_mandatory(const std::string& oid,
   }
 }
 
+LockPlanned planned(const lock_plan& p)
+{
+  LockPlanned d;
+  if (p.changes) {
+    d.delta = cls_rgw_fsio_lockf_delta{*p.changes};
+  }
+  d.conflict = p.result == -EAGAIN || p.result == -EINPROGRESS;
+  d.waits = p.waits ? &*p.waits : nullptr;
+  return d;
+}
+
 int LockCoordinator::apply(const DoutPrefixProvider* dpp,
 			   const neorados::IOContext& ioc,
 			   const std::string& oid, const std::string& marker,
@@ -219,86 +233,257 @@ int LockCoordinator::apply(const DoutPrefixProvider* dpp,
 {
   return update(dpp, ioc, oid, marker,
 		[&delta](const std::optional<cls_rgw_fsio_lockf>&) {
-		  return std::make_optional(delta);
-		}, ret);
+		  return LockPlanned{delta};
+		}, false, ret);
 }
+
+std::vector<LockCoordinator::Waiter> LockCoordinator::take_granted(
+  const std::string& oid, lock_plan& p)
+{
+  std::vector<Waiter> v;
+  if (!p.waits) {
+    return v;
+  }
+  for (auto id : p.cancelled) {
+    waiters_.erase(id);
+  }
+  set_waits(oid, std::move(*p.waits));
+  for (auto id : p.woken) {
+    if (auto wi = waiters_.find(id); wi != waiters_.end()) {
+      v.push_back(std::move(wi->second));
+      waiters_.erase(wi);
+    }
+  }
+  return v;
+}
+
+namespace {
+/* whether the record holds a row of `inc`'s:  a client, or a deny */
+bool holds_own(const std::optional<cls_rgw_fsio_lockf>& rec, uint64_t inc)
+{
+  return rec &&
+    (std::any_of(rec->table.clients.begin(), rec->table.clients.end(),
+		 [inc](const auto& c) { return c.second.incarnation == inc; }) ||
+     std::any_of(rec->table.denies.begin(), rec->table.denies.end(),
+		 [inc](const auto& n) { return n.incarnation == inc; }));
+}
+} // anonymous namespace
 
 int LockCoordinator::update(
   const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
   const std::string& oid, const std::string& marker,
-  fu2::function_view<std::optional<cls_rgw_fsio_lockf_delta>(
-    const std::optional<cls_rgw_fsio_lockf>&)> fn,
-  cls_rgw_fsio_lockf_ret* ret, fu2::function_view<void(int)> done)
+  fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
+  bool releases, cls_rgw_fsio_lockf_ret* ret, fu2::function_view<void(int)> done)
 {
-  std::lock_guard l{update_mtx};
-  auto end = [&](int r) {
-    ldpp_dout_fmt(dpp, 10, "FSIO:  lock update of {}:  {}", oid, r);
+  std::set<uint64_t> tell;
+  int r;
+  {
+    std::lock_guard l{update_mtx};
+    auto& f = files[oid];
+    f.ioc = ioc;
+    f.marker = marker;
+    r = write(dpp, oid, f, fn, releases, ret, &tell);
     done(r);
+    /* §4 (L5):  kept while it holds something of this gateway's to know;
+     * any other file is believed absent, which costs a write against a
+     * record another gateway made an -ESTALE and a read */
+    if (f.known && f.waits.empty() && !holds_own(f.rec, rados.instance_id())) {
+      files.erase(oid);
+    }
+  }
+  ldpp_dout_fmt(dpp, 10, "FSIO:  lock update of {}:  {}", oid, r);
+  for (auto inc : tell) {
+    ldpp_dout_fmt(dpp, 10, "FSIO:  a lock on {} shrank:  waking incarnation "
+		  "{}", oid, inc);
+    if (send_wake) {
+      send_wake(oid, inc);
+    }
+  }
+  return r;
+}
+
+int LockCoordinator::write(
+  const DoutPrefixProvider* dpp, const std::string& oid, File& f,
+  fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
+  bool releases, cls_rgw_fsio_lockf_ret* ret, std::set<uint64_t>* tell)
+{
+  const uint64_t inc = rados.instance_id();
+  bool fresh = false;		// read in this call
+  auto reread = [&] {
+    fresh = true;
+    const int r = read(dpp, f.ioc, oid, &f.rec);
+    f.known = r == 0;
     return r;
   };
-  cls_rgw_fsio_lockf_op in;
-  in.incarnation = rados.instance_id();
-  in.marker = marker;
+  if (!f.known) {
+    if (int r = reread(); r < 0) {
+      return r;
+    }
+  }
   /* ESTALE:  not applied (a resend of one that was is answered so), the
-   * record not the one the delta was made from:  it is read, and the delta
-   * made, again;  a race with another depose or emptying costs another
-   * round */
+   * record not the version the plan was made from:  read, and planned
+   * again.  An acquisition gives up after a few;  a release never does */
   static constexpr int tries = 3;
-  for (int t = 0; t < tries; ++t) {
-    std::optional<cls_rgw_fsio_lockf> rec;
-    if (int r = read(dpp, ioc, oid, &rec); r < 0) {
-      return end(r);
-    }
-    auto delta = fn(rec);
-    if (!delta) {
-      return end(0);
-    }
-    in.delta = std::move(*delta);
-    in.epoch = 0;
-    in.depose.reset();
-    in.depose_seq = 0;
-    if (rec) {
-      const auto& c = rec->claim;
-      if (c.incarnation == in.incarnation) {
-	in.epoch = c.epoch;
-      } else if (live(c.incarnation)) {
-	ldpp_dout_fmt(dpp, 10, "FSIO:  the lock record on {} is claimed by "
-		      "live incarnation {}:  EBUSY", oid, c.incarnation);
-	return end(-EBUSY);
-      } else {
-	ldpp_dout_fmt(dpp, 5, "FSIO:  deposing dead coordinator {} (epoch {}) "
-		      "of {}", c.incarnation, c.epoch, oid);
-	in.depose = c;
-	in.depose_seq = rec->last_seq;
+  for (int t = 0;;) {
+    auto p = fn(f.rec);
+    if (p.conflict && !fresh) {
+      if (int r = reread(); r < 0) {
+	return r;
       }
+      continue;
     }
+    /* the record's waiting set:  entered while a request here waits on
+     * another gateway's lock, left with a write made anyway */
+    const bool others = waits_on_others(
+      f.rec ? f.rec->table : lock_table{}, p.waits ? *p.waits : f.waits, inc);
+    const bool listed = f.rec && f.rec->waiting.contains(inc);
+    cls_rgw_fsio_lockf_op in;
+    in.incarnation = inc;
+    in.marker = f.marker;
+    in.waiting = others && !listed ? 1 : !others && listed ? -1 : 0;
+    if (!p.delta && in.waiting <= 0) {
+      return 0;
+    }
+    if (p.delta) {
+      in.delta = std::move(*p.delta);
+    }
+    in.expect = f.rec ? std::optional{f.rec->version} : std::nullopt;
     in.seq = ++last_seq;
     if (lease) {
       if (int e = lease(dpp); e < 0) {
-	return end(e);
+	return e;
       }
     }
     cls_rgw_fsio_lockf_ret r;
     sys::error_code ec;
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, &r));
-    rados.execute(neorados::Object{oid}, ioc, std::move(op),
+    rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
 		  ceph::async::use_blocked[ec]);
     const int e = ceph::from_error_code(ec);
     if (e == 0) {
+      const bool shrank = in.delta.shrinks();
+      if (r.already_applied) {
+	/* a resend:  whom the record listed when it applied is not known */
+	if (shrank) {
+	  (void)open_incarnations(dpp, f.ioc, oid, tell);
+	}
+	(void)reread();
+      } else {
+	if (shrank && f.rec) {
+	  *tell = f.rec->waiting;
+	}
+	/* the record now:  the one written over, this delta applied, as
+	 * the object class applied it */
+	auto l = f.rec.value_or(cls_rgw_fsio_lockf{});
+	if (in.delta.apply_to(l.table) < 0) {
+	  (void)reread();
+	} else {
+	  l.version = {inc, in.seq};
+	  if (in.waiting > 0) {
+	    l.waiting.insert(inc);
+	  } else if (in.waiting < 0) {
+	    l.waiting.erase(inc);
+	  }
+	  f.rec = l.empty() ? std::nullopt : std::make_optional(std::move(l));
+	}
+      }
+      tell->erase(inc);
       if (ret) {
 	*ret = r;
       }
-      return end(0);
+      return 0;
     }
     if (e == -CLS_RGW_ERR_FSIO_CONFLICT) {
-      return end(-EAGAIN);	// §7.3:  the record's re-check refused it
+      return -EAGAIN;		// §7.3:  the record's re-check refused it
     }
     if (e != -ESTALE) {
-      return end(e);
+      f.known = false;		// applied or not, not known
+      return e;
+    }
+    if (!releases && ++t == tries) {
+      ldpp_dout_fmt(dpp, 10, "FSIO:  the lock record on {} contended:  "
+		    "EBUSY", oid);
+      return -EBUSY;
+    }
+    if (int r = reread(); r < 0) {
+      return r;
     }
   }
-  return end(-EBUSY);
+}
+
+int LockCoordinator::wake(const DoutPrefixProvider* dpp,
+			  const std::string& oid)
+{
+  neorados::IOContext ioc;
+  std::string marker;
+  {
+    std::lock_guard l{update_mtx};
+    auto i = files.find(oid);
+    if (i == files.end() || i->second.waits.empty()) {
+      return 0;
+    }
+    ioc = i->second.ioc;
+    marker = i->second.marker;
+    i->second.known = false;		// read afresh
+  }
+  lock_plan p;
+  std::vector<Waiter> grants;
+  const int r = update(
+    dpp, ioc, oid, marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      p = plan_wake(rec ? rec->table : lock_table{}, waits_of(oid));
+      return planned(p);
+    }, false, nullptr,
+    [&](int e) {
+      if (e == 0) {
+	grants = take_granted(oid, p);
+      }
+    });
+  for (auto& g : grants) {
+    g();
+  }
+  return r;
+}
+
+void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
+{
+  /* every file with a waiting request:  the copy kept here may be what is
+   * stale */
+  std::vector<std::string> oids;
+  {
+    std::lock_guard l{update_mtx};
+    for (const auto& [oid, f] : files) {
+      if (!f.waits.empty()) {
+	oids.push_back(oid);
+      }
+    }
+  }
+  for (const auto& oid : oids) {
+    (void)wake(dpp, oid);
+  }
+}
+
+int LockCoordinator::open_incarnations(const DoutPrefixProvider* dpp,
+				       const neorados::IOContext& ioc,
+				       const std::string& oid,
+				       std::set<uint64_t>* out)
+{
+  boost::container::flat_map<std::string, ceph::buffer::list> attrs;
+  sys::error_code ec;
+  rados.execute(neorados::Object{oid}, ioc,
+		neorados::ReadOp{}.get_xattrs(&attrs), nullptr,
+		ceph::async::use_blocked[ec]);
+  if (ec) {
+    return ceph::from_error_code(ec);
+  }
+  static const std::string opens = "user.rgw.fsio.m.";
+  for (const auto& [k, v] : attrs) {
+    if (k.starts_with(opens)) {
+      out->insert(std::stoull(k.substr(opens.size()), nullptr, 16));
+    }
+  }
+  return 0;
 }
 
 int LockCoordinator::read(const DoutPrefixProvider* dpp,
@@ -306,6 +491,7 @@ int LockCoordinator::read(const DoutPrefixProvider* dpp,
 			  const std::string& oid,
 			  std::optional<cls_rgw_fsio_lockf>* out)
 {
+  ++reads_;
   ceph::buffer::list bl;
   sys::error_code ec, xec;
   neorados::ReadOp op;

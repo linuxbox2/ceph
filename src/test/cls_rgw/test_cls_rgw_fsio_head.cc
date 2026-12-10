@@ -1882,11 +1882,12 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
 			 &ioctx2)) << "origin-checked";
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
   EXPECT_TRUE(ret.present);
-  EXPECT_EQ((cls_rgw_fsio_lockf_claim{GW1.incarnation, 1}), ret.claim);
+  EXPECT_EQ((cls_rgw_fsio_lockf_version{GW1.incarnation, 1}), ret.version);
   EXPECT_LE(0, getxattr(head, "user.rgw.fsio.lockf"));
-  /* a stale claim fails on the OSD too */
+  const auto version = ret.version;
+  /* a write planned from a stale version fails on the OSD too */
   auto stale = op;
-  stale.epoch = 7;
+  stale.seq = 5;
   EXPECT_EQ(-ESTALE, call(head, cls::rgw::method::fsio_lockf, stale, &ret));
   /* a join reports the record */
   const auto j = join(head, 1, false);
@@ -1913,7 +1914,7 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   /* the last lock goes, and the head with it */
   cls_rgw_fsio_lockf_op rm;
   rm.incarnation = GW1.incarnation;
-  rm.epoch = 1;
+  rm.expect = version;
   rm.marker = MARKER;
   rm.seq = 2;
   rm.delta.remove_clients.push_back(1);
@@ -1948,7 +1949,7 @@ TEST_F(FsioHead, LockWriteResentAfterTheRecordWent)
   EXPECT_FALSE(ret.already_applied);
   cls_rgw_fsio_lockf_op rm;
   rm.incarnation = GW1.incarnation;
-  rm.epoch = ret.claim.epoch;
+  rm.expect = ret.version;
   rm.marker = MARKER;
   rm.seq = 2;
   rm.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::READ});

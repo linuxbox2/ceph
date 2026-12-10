@@ -704,6 +704,13 @@ lock_plan plan_retract(lock_table t, const lock_waits& w,
 /* every lock and waiting request of `incarnation`'s open `open_id` */
 lock_plan plan_release(lock_table t, const lock_waits& w,
 		       uint64_t incarnation, uint64_t open_id);
+/* §4 (L5):  another gateway's locks shrank:  every waiting request
+ * checked again against `t`, granted or told as a release here would */
+lock_plan plan_wake(lock_table t, const lock_waits& w);
+/* whether a request in `w` waits on a lock of another incarnation than
+ * `incarnation`'s, by `t` */
+bool waits_on_others(const lock_table& t, const lock_waits& w,
+		     uint64_t incarnation);
 /* `client`'s delegation becomes `type`, replacing what it holds:  one per
  * client and file;  0 returns it */
 lock_plan plan_deleg(const lock_table& t, const lock_client& client,

@@ -738,6 +738,42 @@ lock_plan plan_release(lock_table t, const lock_waits& w,
   return p;
 }
 
+lock_plan plan_wake(lock_table t, const lock_waits& w)
+{
+  lock_plan p;
+  std::set<uint64_t> blockers;
+  for (const auto& q : w.requests()) {
+    blockers.insert(q.blockers.begin(), q.blockers.end());
+  }
+  p.waits = w;
+  lock_changes d;
+  for (auto row : blockers) {
+    wake_into(t, d, *p.waits, row, p.woken);
+  }
+  if (!d.lock_ops.empty()) {
+    p.changes = std::move(d);
+  }
+  return p;
+}
+
+bool waits_on_others(const lock_table& t, const lock_waits& w,
+		     uint64_t incarnation)
+{
+  for (const auto& q : w.requests()) {
+    for (auto row : q.blockers) {
+      auto o = t.owners().find(row);
+      if (o == t.owners().end()) {
+	continue;
+      }
+      auto c = t.clients.find(o->second.key.row);
+      if (c != t.clients.end() && c->second.incarnation != incarnation) {
+	return true;
+      }
+    }
+  }
+  return false;
+}
+
 lock_plan plan_deleg(const lock_table& t, const lock_client& client,
 		     uint8_t type)
 {
