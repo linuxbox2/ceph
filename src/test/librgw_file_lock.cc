@@ -1049,6 +1049,39 @@ TEST(FsioLock, OneReleaseGrantsTwoNewClients) {
   }
 }
 
+/* the same of NLM's owners:  NFSv3 has no opens, so every lock is on the
+ * global open_fd, and the owners, one svid, differ only by their hosts */
+TEST(FsioLock, OneUnlockGrantsTwoNlmHosts) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  static int cookies[2];
+  File f;
+  make_file("two-nlm-hosts", &f, 0);
+  rgw_open_fd g = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &g, nullptr, O_RDWR, RGW_OPEN_FLAG_V3));
+  const Locker a{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlm-a"};
+  const Locker b{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlm-b"};
+  const Locker c{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlm-c"};
+  ASSERT_EQ(0, lk(g, f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(g, f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
+			     0, 10, RGW_LOCK_WAIT, &cookies[0]));
+  ASSERT_EQ(-EINPROGRESS, lk(g, f.fh, c, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
+			     0, 10, RGW_LOCK_WAIT, &cookies[1]));
+  EXPECT_EQ(0, lk(g, f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  EXPECT_TRUE(wait_grant(&cookies[0]));
+  EXPECT_TRUE(wait_grant(&cookies[1]));
+  /* each holds its own:  b's unlock leaves c's */
+  EXPECT_EQ(0, lk(g, f.fh, b, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  EXPECT_EQ(-EAGAIN, lk(g, f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 0, 10))
+    << "c still holds its read";
+  EXPECT_EQ(0, lk(g, f.fh, c, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  EXPECT_EQ(0, lk(g, f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 0, 10));
+  drop_file(&f);
+}
+
 /* §7.2:  CANCEL of a queued request removes it, and no GRANT follows;
  * CANCEL after the grant releases the range */
 TEST(FsioLock, CancelBeforeAndAfterTheGrant) {
