@@ -623,6 +623,8 @@ struct Version {
    * mtime and value (-1 absent) of the latest change whose rgw_file
    * setattr returned, the value before the first change at mtime 0 */
   std::map<std::string, std::pair<ceph::real_time, int64_t>> vdone;
+  /* and those that returned BUSY:  per attribute, {time, value} */
+  std::map<std::string, std::set<std::pair<ceph::real_time, int64_t>>> vbusy;
   /* written by a publish (§4.2 step 4) and not yet linked:  no versioned
    * bucket index entry, so no unlink of another version makes it current
    * (cls_rgw's next instance is a linked one) */
@@ -632,7 +634,7 @@ struct Version {
     using ceph::encode;
     encode(ih, bl); encode(tail, bl); encode(epoch, bl); encode(claim, bl);
     encode(lineage, bl); encode(vlast, bl); encode(vlanded, bl);
-    encode(unlinked, bl); encode(vdone, bl);
+    encode(unlinked, bl); encode(vdone, bl); encode(vbusy, bl);
   }
 };
 
@@ -2498,6 +2500,7 @@ std::optional<uint64_t> overwrite_offset(size_t gi)
 }
 
 void name_olh(World& w);
+std::string current_content(const World& w);
 
 /* the size a construct building from the head passes:  its content's;
  * versioned, the joined version's */
@@ -2567,11 +2570,13 @@ void overwrite_note(World& w, const fid_t& s, uint64_t offset,
   if (inst.empty() || inst != w.olh_cur || v == w.versions.end()) {
     return;
   }
-  if (is_null_inst(inst)) {
-    return;			// not yet (on_current_content();  PUNCHLIST)
-  }
   std::map<std::string, std::set<int64_t>> ok;
   for (const std::string a : identity_attrs) {
+    if (is_null_inst(inst)) {
+      /* §2.5a:  the head's, changed in one call, as unversioned */
+      ok[a].insert(identity_value(w.head.attrs.identity, a));
+      continue;
+    }
     ceph::real_time since;
     if (auto d = v->second.vdone.find(a); d != v->second.vdone.end()) {
       ok[a].insert(d->second.second);
@@ -2587,9 +2592,16 @@ void overwrite_note(World& w, const fid_t& s, uint64_t offset,
 	}
       }
     }
+    if (auto b = v->second.vbusy.find(a); b != v->second.vbusy.end()) {
+      for (const auto& [t, c] : b->second) {
+	if (t > since) {
+	  ok[a].insert(c);
+	}
+      }
+    }
   }
   w.overwrite_okay[s] = std::move(ok);
-  w.overwrite_inst[s] = inst;
+  w.overwrite_inst[s] = current_content(w);
 }
 
 /* ghost:  before a change's instance call on `v`, the value it replaces,
@@ -2626,6 +2638,32 @@ void vdone_returned(World& w, const cls_rgw_fsio_setattrs_op& op)
       d = {op.instance_mtime, *c};
     }
   }
+}
+
+/* ghost:  the change returned BUSY, written to the version and not to its
+ * sessions:  until one done later, either value */
+void vbusy_returned(World& w, const cls_rgw_fsio_setattrs_op& op)
+{
+  if (!cfg.overwrite || op.instance.empty()) {
+    return;
+  }
+  auto v = w.versions.find(op.instance);
+  if (v == w.versions.end()) {
+    return;
+  }
+  for (const std::string a : identity_attrs) {
+    if (auto c = change_value(op.change, a)) {
+      v->second.vbusy[a].emplace(op.instance_mtime, *c);
+    }
+  }
+}
+
+/* ghost:  the content the OLH names:  a version, or the null version's, on
+ * the head, by its lineage */
+std::string current_content(const World& w)
+{
+  return is_null_inst(w.olh_cur) ?
+    "null " + w.head.lineage_tag.value_or("") : w.olh_cur;
 }
 
 size_t gw_index(const World& w, const Gw& g)
@@ -4879,8 +4917,8 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  auto& g = w.gws[gi];
 	  const auto op = *g.polh;
 	  g.polh.reset();
-	  vdone_returned(w, op);
 	  if (!w.head.exists || !w.head.olh) {
+	    vdone_returned(w, op);
 	    return std::nullopt;	// no OLH:  nothing to write to
 	  }
 	  name_olh(w);
@@ -4911,12 +4949,14 @@ void vattr_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  /* step 5a rule 2:  a publish between its step 3a and 6:  BUSY to the
 	   * client, which resends the change (once here) */
 	  if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	    vbusy_returned(w, op);
 	    if (!g.setattr_resent) {
 	      g.setattr_resent = 1;
 	      g.did_setattr = 0;
 	    }
 	    return std::nullopt;
 	  }
+	  vdone_returned(w, op);
 	  /* §3.9 step 5:  the OLH moved (ECANCELED), names the null version
 	   * (EINVAL), or no session took the change:  the gateway resolves
 	   * again and, the version current not the one it wrote, writes the
@@ -8360,7 +8400,7 @@ std::optional<std::string> overwrite_check_v(const World& w)
     auto i = w.overwrite_inst.find(s);
     auto k = w.overwrite_okay.find(s);
     if (i != w.overwrite_inst.end() && k != w.overwrite_okay.end() &&
-	i->second == w.olh_cur) {
+	!h.olh_removed && i->second == current_content(w)) {
       want = &k->second;
     }
   }

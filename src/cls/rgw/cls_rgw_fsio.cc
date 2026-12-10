@@ -1580,14 +1580,16 @@ namespace {
 
 /* the session overwrites the content the head shows:  unversioned, its
  * parent lineage tag is the head's;  versioned (increment 6), the version
- * it was built from is the one the OLH names.  A null version's (§2.5a):
- * not yet */
+ * it was built from is the one the OLH names;  a null version, whose
+ * content is this head's (§2.5a), as unversioned */
 bool on_current_content(const cls_rgw_fsio_head& h,
 			const cls_rgw_fsio_shadow& sh)
 {
-  if (h.olh) {
-    return !h.olh_names_null() && !h.olh_removed && !sh.base.empty() &&
-      sh.base == h.olh_instance;
+  if (h.olh && !h.olh_names_null()) {
+    return !h.olh_removed && !sh.base.empty() && sh.base == h.olh_instance;
+  }
+  if (!is_null(sh.base)) {
+    return false;			// built from a version, the null now current
   }
   return sh.parent_lineage_tag && sh.parent_lineage_tag == h.lineage_tag;
 }
@@ -1606,7 +1608,7 @@ void overwrote(const cls_rgw_fsio_head& h, cls_rgw_fsio_shadow& sh,
   if (offset >= sh.parent_size) {
     return;				// an append, or a new file's write
   }
-  if (h.olh) {
+  if (h.olh && !h.olh_names_null()) {
     /* versioned:  the joined version's identity, its changes applied */
     if (sh.tracked_identity) {
       sh.overwrite_identity = *sh.tracked_identity;

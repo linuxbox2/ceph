@@ -6199,6 +6199,40 @@ TEST_F(FSIORadosVersionedAttrs, VersionedOverwriteIdentity)
   }
 }
 
+/* §2.5a:  the same of a null version, with versioning suspended, and
+ * enabled again over it:  its identity is the head's */
+TEST_F(FSIORadosVersionedAttrs, NullVersionOverwriteIdentity)
+{
+  auto overwrite_mode = [&](const std::string& key) -> std::optional<uint32_t> {
+    const auto v = view_of(key);
+    if (!v.overwrite) {
+      return std::nullopt;
+    }
+    return v.overwrite->mode & 07777;
+  };
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    const std::string key = enabled ? "null-enabled" : "null-suspended";
+    set_versioning(BUCKET_VERSIONED | BUCKET_VERSIONS_SUSPENDED);
+    ASSERT_EQ(0, put(key, pattern(MiB, 1)));
+    ASSERT_EQ(0, chmod(key, 0600));
+    if (enabled) {
+      set_versioning(BUCKET_VERSIONED);
+    }
+    auto w = open(key, true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, MiB, {"B"}));
+    EXPECT_FALSE(overwrite_mode(key)) << "an append";
+    ASSERT_EQ(0, write(w, 0, {"A"}));
+    EXPECT_EQ(std::optional<uint32_t>(0600), overwrite_mode(key));
+    ASSERT_EQ(0, chmod(key, 0644));	// the widening
+    EXPECT_EQ(std::optional<uint32_t>(0600), overwrite_mode(key))
+      << "set when the overwrite began";
+    ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
+    EXPECT_FALSE(overwrite_mode(key)) << "ended at the publish";
+  }
+}
+
 TEST_F(FSIORadosVersionedAttrs, UnreplacedSessionPublishesTheChmod)
 {
   std::string i1;

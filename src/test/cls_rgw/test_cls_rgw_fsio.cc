@@ -5170,6 +5170,44 @@ TEST(cls_rgw_fsio, versioned_overwrite_takes_the_read_identity)
   EXPECT_FALSE(fsio::current_overwrite(h));
 }
 
+/* §2.5a:  a null version current, its content and identity the head's:
+ * overwritten as an unversioned object is, set once;  not once another
+ * version, a delete marker or another null version is current, nor for a
+ * session built from a version */
+TEST(cls_rgw_fsio, null_version_overwrite_identity)
+{
+  for (const std::string null : {"", "null"}) {
+    SCOPED_TRACE(null);
+    auto h = overwrite_head();
+    h.olh = true;
+    h.olh_instance = null;
+    fsio::construct_out co;
+    const auto s = overwrite_session(h, 0, 10, &co);
+    EXPECT_TRUE(co.overwriting);
+    h.attrs.identity.set_mode(0644);	// the widening
+    ASSERT_EQ(0, fsio::overwrite(h, GW1, s, 0));
+    auto o = fsio::current_overwrite(h);
+    ASSERT_TRUE(o);
+    EXPECT_EQ(s, o->session);
+    EXPECT_EQ(0600u, o->identity.mode) << "set when the overwrite began";
+    auto g = h;
+    g.olh_instance = "i2";
+    EXPECT_FALSE(fsio::current_overwrite(g)) << "a version current";
+    g = h;
+    g.olh_removed = true;
+    EXPECT_FALSE(fsio::current_overwrite(g)) << "a delete marker current";
+    g = h;
+    g.lineage_tag = "another";
+    EXPECT_FALSE(fsio::current_overwrite(g)) << "another null version";
+  }
+  int rc = -1;
+  auto v = versioned_session(0100600, 0, &rc);
+  ASSERT_EQ(0, rc);
+  v.olh_instance = "null";
+  v.lineage_tag = "L1";			// even of the same lineage
+  EXPECT_FALSE(fsio::current_overwrite(v)) << "built from a version";
+}
+
 /* a read the sequence has moved past is stale:  ECANCELED, nothing built */
 TEST(cls_rgw_fsio, versioned_construct_refuses_a_stale_read)
 {
