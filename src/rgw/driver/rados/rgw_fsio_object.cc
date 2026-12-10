@@ -3558,85 +3558,39 @@ rgw::fsio::lock_client lock_client_of(
   return l;
 }
 
-std::optional<uint64_t> client_row(const lock_table& t,
-				   const rgw::fsio::lock_client& c)
-{
-  for (const auto& [row, rc] : t.clients) {
-    if (rc == c) {
-      return row;
-    }
-  }
-  return std::nullopt;
-}
-
-/* the owner's key;  row 0 while its client is not in the record */
+/* the owner's key;  its row is the plan's to find */
 rgw::fsio::lock_owner key_of(
-  const lock_table& t, const rgw::fsio::lock_client& c,
   const rgw::sal::Object::FSIOObject::LockOwner& o)
 {
-  return {client_row(t, c).value_or(0), o.open_id, o.owner_id, o.owner,
-	  o.windows};
+  return {0, o.open_id, o.owner_id, o.owner, o.windows};
 }
 
-/* the owner's row, its client and it added to `t` and `d` when new */
-uint64_t stage_owner(lock_table& t, cls_rgw_fsio_lockf_delta& d,
-		     const rgw::fsio::lock_client& c,
-		     rgw::fsio::lock_owner key)
+/* a plan's delta, if it has anything to write */
+std::optional<cls_rgw_fsio_lockf_delta> delta_of(const rgw::fsio::lock_plan& p)
 {
-  auto row = client_row(t, c);
-  if (!row) {
-    row = t.next_row;
-    t.clients[*row] = c;
-    t.next_row = *row + 1;
-    d.add_clients[*row] = c;
+  if (!p.changes) {
+    return std::nullopt;
   }
-  key.row = *row;
-  if (auto o = t.find_owner(key)) {
-    return *o;
-  }
-  const uint64_t orow = t.next_row;
-  (void)t.add_owner(orow, key);		// a fresh row, a known client
-  d.add_owners[orow] = key;
-  return orow;
+  return cls_rgw_fsio_lockf_delta{*p.changes};
 }
 
-/* §5, (a):  the waiters `owner`'s shrinking unblocks, granted into `t`
- * and `d` -- a notify waiter only told, nothing granted;  their ids
- * appended to `granted` */
-void wake_into(rgw::fsio::LockCoordinator& co, lock_table& t,
-	       cls_rgw_fsio_lockf_delta& d, rgw::fsio::lock_waits& w,
-	       uint64_t owner, std::vector<uint64_t>& granted)
-{
-  auto ids = w.wake(t, owner, [&](lock_table& tt,
-				  const rgw::fsio::lock_request& q) {
-    auto wi = co.waiters().find(q.id);
-    if (wi == co.waiters().end()) {
-      return -ENOENT;
-    }
-    if (wi->second.notify) {
-      return 0;			// told, not granted:  it asks again
-    }
-    const uint64_t orow = stage_owner(tt, d, wi->second.client, q.key);
-    const rgw::fsio::lock_op op{rgw::fsio::lock_op::LOCK, orow, q.type,
-				q.range};
-    if (int e = tt.apply(op); e < 0) {
-      return e;
-    }
-    d.lock_ops.push_back(op);
-    return 0;
-  });
-  granted.insert(granted.end(), ids.begin(), ids.end());
-}
-
-/* the grants a write made, out of the waiters once it applied:  their
- * callbacks, to call with no lock held */
+/* a plan whose write applied, or had nothing to write:  its queue kept;
+ * the callbacks of those it woke, to call with no lock held */
 std::vector<fu2::unique_function<void()>> take_granted(
-  rgw::fsio::LockCoordinator& co, const std::vector<uint64_t>& ids)
+  rgw::fsio::LockCoordinator& co, const std::string& oid,
+  rgw::fsio::lock_plan& p)
 {
   std::vector<fu2::unique_function<void()>> v;
-  for (auto id : ids) {
+  if (!p.waits) {
+    return v;
+  }
+  for (auto id : p.cancelled) {
+    co.waiters().erase(id);
+  }
+  co.set_waits(oid, std::move(*p.waits));
+  for (auto id : p.woken) {
     if (auto wi = co.waiters().find(id); wi != co.waiters().end()) {
-      v.push_back(std::move(wi->second.granted));
+      v.push_back(std::move(wi->second));
       co.waiters().erase(wi);
     }
   }
@@ -3657,48 +3611,12 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
   }
   const uint8_t want = type == DELEG_WRITE ? deleg_t::WRITE :
     type == DELEG_READ ? deleg_t::READ : 0;
-  /* the client's row, reused, else the record's next;  what it holds
-   * replaced:  one delegation per client and file */
   return coordinator->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
-    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-      -> std::optional<cls_rgw_fsio_lockf_delta> {
-      const auto c = lock_client_of(client, h.incarnation);
-      std::optional<uint64_t> row;
-      std::optional<deleg_t> held;
-      if (rec) {
-	for (const auto& [r, rc] : rec->table.clients) {
-	  if (rc == c) {
-	    row = r;
-	  }
-	}
-	for (const auto& d : rec->table.delegs) {
-	  if (row && d.row == *row) {
-	    held = d;
-	  }
-	}
-      }
-      cls_rgw_fsio_lockf_delta delta;
-      if (!want) {
-	if (!held) {
-	  return std::nullopt;		// none held:  returned already
-	}
-	delta.remove_delegs.push_back(*held);
-	delta.remove_clients.push_back(*row);	// its only use, until L3
-	return delta;
-      }
-      if (held && held->type == want) {
-	return std::nullopt;		// held already
-      }
-      if (!row) {
-	row = rec ? rec->table.next_row : 1;
-	delta.add_clients[*row] = c;
-      }
-      if (held) {
-	delta.remove_delegs.push_back(*held);
-      }
-      delta.add_delegs.push_back(deleg_t{*row, want});
-      return delta;
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      return delta_of(rgw::fsio::plan_deleg(
+	rec ? rec->table : lock_table{},
+	lock_client_of(client, h.incarnation), want));
     });
 }
 
@@ -3749,75 +3667,43 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   if (!co) {
     return -EBUSY;
   }
-  const auto c = lock_client_of(o.client, h.incarnation);
-  const auto t = static_cast<rgw::fsio::lock_type>(type);
-  int result = 0;
-  std::optional<rgw::fsio::lock_waits> staged;
-  std::vector<uint64_t> ids;
+  const rgw::fsio::lock_request q{wait_id, key_of(o),
+				  static_cast<rgw::fsio::lock_type>(type), r, {},
+				  lock_client_of(o.client, h.incarnation),
+				  notify};
+  rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
-    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-      -> std::optional<cls_rgw_fsio_lockf_delta> {
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       /* §6:  no other gateway's write delegation is here:  the open this
        * lock comes under broke it (fsio_join recalls one, D1b), and while
        * the open stands none is granted.  The record's re-check keeps
        * the state, whatever the order */
-      lock_table tab = rec ? rec->table : lock_table{};
-      const auto key = key_of(tab, c, o);
-      rgw::fsio::lock_check chk;
-      if (int e = tab.check(key, t, r, &chk); e < 0) {
-	result = e;
-	return std::nullopt;
-      }
-      if (!chk.clear()) {
-	if (conflict && chk.first) {
-	  *conflict = *chk.first;
-	}
-	if (!wait_id) {
-	  result = -EAGAIN;
-	  return std::nullopt;
-	}
-	staged = co->waits_of(head_oid);
-	if (int e = staged->enqueue({wait_id, key, t, r, chk.blockers});
-	    e < 0) {
-	  staged.reset();
-	  result = e;
-	  return std::nullopt;
-	}
-	result = -EINPROGRESS;
-	return std::nullopt;
-      }
-      cls_rgw_fsio_lockf_delta d;
-      const uint64_t orow = stage_owner(tab, d, c, key);
-      d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, orow, t, r});
-      if (int e = tab.apply(d.lock_ops.back()); e < 0) {
-	result = e;
-	return std::nullopt;
-      }
-      /* the owner's own lock may have shrunk what it held (a downgrade) */
-      staged = co->waits_of(head_oid);
-      wake_into(*co, tab, d, *staged, orow, ids);
-      return d;
+      p = rgw::fsio::plan_lock(rec ? rec->table : lock_table{},
+			       co->waits_of(head_oid), q);
+      return delta_of(p);
     }, nullptr,
     [&](int e) {
-      if (e < 0 || !staged) {
+      if (e < 0) {
 	return;
       }
-      if (result == -EINPROGRESS) {
-	co->waiters()[wait_id] = {c, std::move(granted), notify};
+      if (p.result == -EINPROGRESS) {
+	co->waiters()[wait_id] = std::move(granted);
       }
-      co->set_waits(head_oid, std::move(*staged));
-      grants = take_granted(*co, ids);
+      grants = take_granted(*co, head_oid, p);
     });
+  if (conflict && p.conflict) {
+    *conflict = *p.conflict;
+  }
   for (auto& g : grants) {
     g();
   }
   ldpp_dout_fmt(dpp, 10, "FSIO:  lock {} [{}, {}) for open {} on {}:  {}",
 		type, r.offset,
 		r.to_eof ? std::string("eof") : fmt::format("+{}", r.length),
-		o.open_id, head_oid, rr < 0 ? rr : result);
-  return rr < 0 ? rr : result;
+		o.open_id, head_oid, rr < 0 ? rr : p.result);
+  return rr < 0 ? rr : p.result;
 }
 
 int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
@@ -3828,42 +3714,24 @@ int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
     return -EBUSY;
   }
   const auto c = lock_client_of(o.client, h.incarnation);
-  int result = 0;
-  std::optional<rgw::fsio::lock_waits> staged;
-  std::vector<uint64_t> ids;
+  rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
-    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-      -> std::optional<cls_rgw_fsio_lockf_delta> {
-      lock_table tab = rec ? rec->table : lock_table{};
-      const auto orow = tab.find_owner(key_of(tab, c, o));
-      if (!orow) {
-	result = o.windows ? -ENOENT : 0;	// POSIX:  nothing held there
-	return std::nullopt;
-      }
-      cls_rgw_fsio_lockf_delta d;
-      d.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, *orow,
-			    rgw::fsio::lock_type::READ, r});
-      if (int e = tab.apply(d.lock_ops.back()); e < 0) {
-	result = e;
-	return std::nullopt;
-      }
-      staged = co->waits_of(head_oid);
-      wake_into(*co, tab, d, *staged, *orow, ids);
-      return d;
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      p = rgw::fsio::plan_unlock(rec ? rec->table : lock_table{},
+				 co->waits_of(head_oid), c, key_of(o), r);
+      return delta_of(p);
     }, nullptr,
     [&](int e) {
-      if (e < 0 || !staged) {
-	return;
+      if (e == 0) {
+	grants = take_granted(*co, head_oid, p);
       }
-      co->set_waits(head_oid, std::move(*staged));
-      grants = take_granted(*co, ids);
     });
   for (auto& g : grants) {
     g();
   }
-  return rr < 0 ? rr : result;
+  return rr < 0 ? rr : p.result;
 }
 
 int RadosFSIOObject::lock_test(const DoutPrefixProvider* dpp,
@@ -3892,20 +3760,14 @@ int RadosFSIOObject::lock_test(const DoutPrefixProvider* dpp,
 	     ec != sys::errc::no_message_available) {
     return ceph::from_error_code(ec);
   }
-  const auto c = lock_client_of(o.client, h.incarnation);
-  rgw::fsio::lock_check chk;
-  if (int e = tab.check(key_of(tab, c, o),
-			static_cast<rgw::fsio::lock_type>(type), r, &chk);
-      e < 0) {
-    return e;
+  /* plan_lock()'s answer, with no id to queue and nothing written */
+  const auto p = rgw::fsio::plan_lock(
+    std::move(tab), {}, {0, key_of(o), static_cast<rgw::fsio::lock_type>(type),
+			 r, {}, lock_client_of(o.client, h.incarnation)});
+  if (conflict && p.conflict) {
+    *conflict = *p.conflict;
   }
-  if (chk.clear()) {
-    return 0;
-  }
-  if (conflict && chk.first) {
-    *conflict = *chk.first;
-  }
-  return -EAGAIN;
+  return p.result;
 }
 
 int RadosFSIOObject::lock_cancel(const DoutPrefixProvider* dpp,
@@ -3940,57 +3802,20 @@ int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
   if (!co) {
     return 0;
   }
-  std::optional<rgw::fsio::lock_waits> staged;
-  std::vector<uint64_t> ids, cancelled;
+  rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
-    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-      -> std::optional<cls_rgw_fsio_lockf_delta> {
-      staged = co->waits_of(head_oid);
-      /* its queued requests, gone:  no GRANT after the close */
-      for (const auto& q : staged->requests()) {
-	if (q.key.open_id == open_id) {
-	  cancelled.push_back(q.id);
-	}
-      }
-      for (auto id : cancelled) {
-	staged->cancel(id);
-      }
-      if (!rec) {
-	return std::nullopt;
-      }
-      lock_table tab = rec->table;
-      cls_rgw_fsio_lockf_delta d;
-      std::vector<uint64_t> released;
-      for (const auto& [row, ol] : tab.owners()) {
-	auto ci = tab.clients.find(ol.key.row);
-	if (ol.key.open_id == open_id && ci != tab.clients.end() &&
-	    ci->second.incarnation == h.incarnation) {
-	  released.push_back(row);
-	}
-      }
-      if (released.empty()) {
-	return std::nullopt;
-      }
-      for (auto row : released) {
-	d.remove_owners.push_back(row);
-	(void)tab.remove_owner(row);
-      }
-      for (auto row : released) {
-	wake_into(*co, tab, d, *staged, row, ids);
-      }
-      return d;
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      p = rgw::fsio::plan_release(rec ? rec->table : lock_table{},
+				  co->waits_of(head_oid), h.incarnation,
+				  open_id);
+      return delta_of(p);
     }, nullptr,
     [&](int e) {
-      if (e < 0 || !staged) {
-	return;
+      if (e == 0) {
+	grants = take_granted(*co, head_oid, p);
       }
-      for (auto id : cancelled) {
-	co->waiters().erase(id);
-      }
-      co->set_waits(head_oid, std::move(*staged));
-      grants = take_granted(*co, ids);
     });
   for (auto& g : grants) {
     g();

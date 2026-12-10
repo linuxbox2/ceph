@@ -714,6 +714,13 @@ TEST(FsioLockCheck, every_blocking_owner) {
   EXPECT_EQ((lock_conflict{4, W, rng(40, 10)}), *c.first);
 }
 
+/* `q` with its client, the one at its key's row */
+lock_request waiter(const lock_table& t, lock_request q)
+{
+  q.client = t.clients.at(q.key.row);
+  return q;
+}
+
 /* (a):  a request is granted as soon as no held lock conflicts, whatever
  * earlier waiters wait for */
 TEST(FsioLockWaits, granted_past_an_earlier_waiter) {
@@ -724,7 +731,7 @@ TEST(FsioLockWaits, granted_past_an_earlier_waiter) {
   lock_check c;
   ASSERT_EQ(0, t.check(POSIX_B, W, rng(0, 10), &c));
   ASSERT_EQ(std::set<uint64_t>{3}, c.blockers);
-  ASSERT_EQ(0, q.enqueue({1, POSIX_B, W, rng(0, 10), c.blockers}));
+  ASSERT_EQ(0, q.enqueue(waiter(t, {1, POSIX_B, W, rng(0, 10), c.blockers})));
   /* a reader past the waiting writer */
   const lock_owner reader{1, 10, 0, "c", false};
   ASSERT_EQ(0, t.check(reader, R, rng(0, 10), &c));
@@ -750,9 +757,9 @@ TEST(FsioLockWaits, arrival_order_and_regrant_checks) {
   ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
   lock_waits q;
   const lock_owner c1{1, 10, 0, "c1", false}, c2{1, 10, 0, "c2", false};
-  ASSERT_EQ(0, q.enqueue({7, c1, W, rng(0, 5), {3}}));
-  ASSERT_EQ(0, q.enqueue({8, c2, W, rng(2, 5), {3}}));
-  EXPECT_EQ(-EEXIST, q.enqueue({7, c2, R, rng(0, 1), {3}}));
+  ASSERT_EQ(0, q.enqueue(waiter(t, {7, c1, W, rng(0, 5), {3}})));
+  ASSERT_EQ(0, q.enqueue(waiter(t, {8, c2, W, rng(2, 5), {3}})));
+  EXPECT_EQ(-EEXIST, q.enqueue(waiter(t, {7, c2, R, rng(0, 1), {3}})));
   ASSERT_EQ(0, t.posix_unlock(3, rng(0, 10)));
   /* the first is granted;  the second, checked after it, now waits on it */
   EXPECT_EQ(std::vector<uint64_t>{7}, q.wake(t, 3, grant_into));
@@ -765,7 +772,7 @@ TEST(FsioLockWaits, downgrade_wakes_readers) {
   ASSERT_EQ(0, t.add_owner(3, POSIX_A));
   ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
   lock_waits q;
-  ASSERT_EQ(0, q.enqueue({1, POSIX_B, R, rng(0, 10), {3}}));
+  ASSERT_EQ(0, q.enqueue(waiter(t, {1, POSIX_B, R, rng(0, 10), {3}})));
   ASSERT_EQ(0, t.posix_lock(3, R, rng(0, 10)));
   EXPECT_EQ(std::vector<uint64_t>{1}, q.wake(t, 3, grant_into));
 }
@@ -775,8 +782,8 @@ TEST(FsioLockWaits, cancel_and_failed_grant) {
   ASSERT_EQ(0, t.add_owner(3, POSIX_A));
   ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 10)));
   lock_waits q;
-  ASSERT_EQ(0, q.enqueue({1, POSIX_B, R, rng(0, 10), {3}}));
-  ASSERT_EQ(0, q.enqueue({2, SMB_B, R, rng(0, 10), {3}}));
+  ASSERT_EQ(0, q.enqueue(waiter(t, {1, POSIX_B, R, rng(0, 10), {3}})));
+  ASSERT_EQ(0, q.enqueue(waiter(t, {2, SMB_B, R, rng(0, 10), {3}})));
   ASSERT_EQ(0, t.posix_unlock(3, rng(0, 10)));
   /* a grant that fails leaves its request waiting, unchanged */
   auto refuse = [](lock_table&, const lock_request& r) {
@@ -788,6 +795,110 @@ TEST(FsioLockWaits, cancel_and_failed_grant) {
   EXPECT_TRUE(q.cancel(1));
   EXPECT_FALSE(q.cancel(1));
   EXPECT_TRUE(q.empty());
+}
+
+namespace {
+
+/* `p`'s changes written to `t` as the object class writes them */
+void write_plan(lock_table& t, const lock_plan& p)
+{
+  if (!p.changes) {
+    return;
+  }
+  for (const auto& [row, c] : p.changes->add_clients) {
+    t.clients[row] = c;
+    t.next_row = row + 1;
+  }
+  for (const auto& [row, key] : p.changes->add_owners) {
+    ASSERT_EQ(0, t.add_owner(row, key));
+  }
+  for (const auto& op : p.changes->lock_ops) {
+    ASSERT_EQ(0, t.apply(op));
+  }
+  for (auto row : p.changes->remove_owners) {
+    ASSERT_EQ(0, t.remove_owner(row));
+  }
+  t.drop_unused();
+}
+
+} // anonymous namespace
+
+/* a waiter is checked by its client's row as it is at the wakeup, so its
+ * own locks don't block it:  its client had no row when it was queued, or
+ * had one, dropped with its last lock, and then gained another */
+TEST(FsioLockPlan, a_waiters_own_lock_never_blocks_it) {
+  for (const bool had_row : {false, true}) {
+    SCOPED_TRACE(had_row);
+    lock_client ca, cb;
+    ca.owner_type = cb.owner_type =
+      static_cast<uint32_t>(lock_owner_type::NFS4_CLIENT);
+    ca.incarnation = cb.incarnation = 1;
+    ca.client_id = 1;
+    cb.client_id = 2;
+    const lock_owner a{0, 1, 0, "o", false}, b{0, 2, 0, "o", false};
+    lock_table t;
+    lock_waits w;
+    auto run = [&](lock_plan p) {
+      write_plan(t, p);
+      if (p.waits) {
+	w = std::move(*p.waits);
+      }
+      return p;
+    };
+    ASSERT_EQ(0, run(plan_lock(t, w, {0, a, R, rng(0, 10), {}, ca})).result);
+    if (had_row) {
+      ASSERT_EQ(0, run(plan_lock(t, w, {0, b, R, rng(50, 1), {}, cb})).result);
+    }
+    ASSERT_EQ(-EINPROGRESS,
+	      run(plan_lock(t, w, {9, b, W, rng(0, 10), {}, cb})).result);
+    const auto queued_row = w.find(9)->key.row;
+    EXPECT_EQ(had_row, queued_row != 0);
+    if (had_row) {
+      ASSERT_EQ(0, run(plan_unlock(t, w, cb, b, rng(50, 1))).result);
+      ASSERT_FALSE(t.clients.contains(queued_row)) << "dropped";
+    }
+    ASSERT_EQ(0, run(plan_lock(t, w, {0, b, R, rng(0, 10), {}, cb})).result);
+    ASSERT_FALSE(t.clients.contains(queued_row)) << "at another row";
+    const auto p = run(plan_unlock(t, w, ca, a, rng(0, 10)));
+    EXPECT_EQ(std::vector<uint64_t>{9}, p.woken);
+    EXPECT_TRUE(w.empty());
+    ASSERT_EQ(1u, t.owners().size()) << "one owner, its read lock upgraded";
+    EXPECT_TRUE(t.owners().begin()->second.read.empty());
+    EXPECT_FALSE(t.owners().begin()->second.write.empty());
+  }
+}
+
+/* a waiter's grant that downgrades what its owner held wakes whom that
+ * unblocks, in the same plan */
+TEST(FsioLockPlan, a_granted_downgrade_wakes_in_turn) {
+  lock_client ca, cb;
+  ca.owner_type = cb.owner_type =
+    static_cast<uint32_t>(lock_owner_type::NFS4_CLIENT);
+  ca.incarnation = cb.incarnation = 1;
+  ca.client_id = 1;
+  cb.client_id = 2;
+  const lock_owner a{0, 1, 0, "o", false}, b{0, 2, 0, "o", false};
+  lock_table t;
+  lock_waits w;
+  auto run = [&](lock_plan p) {
+    write_plan(t, p);
+    if (p.waits) {
+      w = std::move(*p.waits);
+    }
+    return p;
+  };
+  ASSERT_EQ(0, run(plan_lock(t, w, {0, a, W, rng(0, 1), {}, ca})).result);
+  ASSERT_EQ(-EINPROGRESS,
+	    run(plan_lock(t, w, {1, b, R, rng(0, 2), {}, cb})).result);
+  ASSERT_EQ(0, run(plan_lock(t, w, {0, b, W, rng(1, 2), {}, cb})).result);
+  ASSERT_EQ(-EINPROGRESS,
+	    run(plan_lock(t, w, {2, a, R, rng(0, 2), {}, ca})).result);
+  const auto p = run(plan_unlock(t, w, cb, b, rng(0, 2)));
+  EXPECT_EQ((std::vector<uint64_t>{2, 1}), p.woken)
+    << "a's read, and then b's, which a's write had blocked";
+  EXPECT_TRUE(w.empty());
+  EXPECT_TRUE(t.consistent());
+  EXPECT_EQ(2u, holders_at(t, lock_pos::byte(0)).size()) << "both read it";
 }
 
 /* L3a:  the invariant the object class re-checks, and lock_op */
@@ -830,7 +941,39 @@ TEST(FsioLockTable, lock_op_by_the_owners_semantics) {
   EXPECT_EQ(-ENOENT, t.apply({lock_op::LOCK, 9, R, rng(0, 1)}));
   EXPECT_EQ(-EINVAL, t.apply({7, 3, R, rng(0, 1)})) << "no such op";
   ASSERT_EQ(0, t.apply({lock_op::UNLOCK, 3, R, rng(0, 10)}));
-  t.drop_empty_owners();
+  t.drop_unused();
   EXPECT_FALSE(t.owners().contains(3));
   EXPECT_TRUE(t.owners().contains(4));
+}
+
+/* a delegation's return is its own:  the client's row is the table's to
+ * drop, once neither a lock nor a delegation uses it */
+TEST(FsioLockPlan, deleg_takes_replaces_and_returns) {
+  lock_table t;
+  const auto c = lock_client::generate_test_instances().front();
+  auto p = plan_deleg(t, c, lock_deleg::READ);
+  ASSERT_TRUE(p.changes);
+  EXPECT_EQ((std::map<uint64_t, lock_client>{{1, c}}), p.changes->add_clients);
+  EXPECT_EQ((std::vector<lock_deleg>{{1, lock_deleg::READ}}),
+	    p.changes->add_delegs);
+  t.clients[1] = c;
+  t.next_row = 2;
+  t.delegs.push_back({1, lock_deleg::READ});
+  EXPECT_FALSE(plan_deleg(t, c, lock_deleg::READ).changes) << "held already";
+  p = plan_deleg(t, c, lock_deleg::WRITE);
+  ASSERT_TRUE(p.changes);
+  EXPECT_TRUE(p.changes->add_clients.empty()) << "its row reused";
+  EXPECT_EQ((std::vector<lock_deleg>{{1, lock_deleg::READ}}),
+	    p.changes->remove_delegs);
+  EXPECT_EQ((std::vector<lock_deleg>{{1, lock_deleg::WRITE}}),
+	    p.changes->add_delegs);
+  p = plan_deleg(t, c, 0);
+  ASSERT_TRUE(p.changes);
+  EXPECT_EQ((std::vector<lock_deleg>{{1, lock_deleg::READ}}),
+	    p.changes->remove_delegs);
+  EXPECT_TRUE(p.changes->add_delegs.empty());
+  t.delegs.clear();
+  EXPECT_FALSE(plan_deleg(t, c, 0).changes) << "returned already";
+  t.drop_unused();
+  EXPECT_TRUE(t.empty());
 }

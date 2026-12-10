@@ -68,6 +68,26 @@
  * fsio_overwrite, which it resends once;  a truncate below the size
  * overwrites too.  The current overwrite's identity must be the head's when the
  * session's first such call applied, set once;  unversioned.
+ * FSIO_MODEL_LOCKS=1 explores byte-range locks instead (the locking
+ * design's §4, §5, §7.2):  each gateway's clients open, lock, wait, unlock,
+ * cancel and close, over a file of LOCK_BYTES bytes, through the engine's
+ * plans (rgw_fsio_lockf.h) and fsio_lockf;  no data is written.  A lock
+ * write is the coordinator's (LockCoordinator::update()), a step for
+ * the read and plan, for each call, and for each read and plan after an
+ * ESTALE, so
+ * another gateway acts between any two;  a call's reply may be lost
+ * (FSIO_MODEL_RESENDS per gateway) and the call resent.  Ghost state is
+ * what each client was told.  FSIO_MODEL_ROLES gives the gateways, a digit
+ * each, its clients ("21":  two on the first, one on the second);
+ * FSIO_MODEL_LOCK_OPS (2) is each client's lock calls.
+ * FSIO_MODEL_LOCK_WINDOWS=1 makes their owners [MS-FSA]'s, whose locks
+ * stack, so that a write applied twice shows.  FSIO_MODEL_LOCK_DELEGS=1
+ * lets a client also take a delegation, one of its lock calls, and return
+ * it before it closes;  a write delegation only while no other client of
+ * its gateway has the file open, the NFS server's check.  A waiter another
+ * gateway's lock blocked is not held to its wakeup:  nothing sends that
+ * gateway's release yet (§4.3);  a dead gateway's locks stay (§9).  Not
+ * with FSIO_MODEL_CLUSTER.
  * FSIO_MODEL_SKIP_CHECK names one check of the core to skip
  * (cls_rgw_fsio_check), to show the model finds its absence.
  * FSIO_MODEL_MAX_DEPTH (200) bounds a path:  one that reaches it is a
@@ -110,6 +130,7 @@
  * FSIO_MODEL_SKIP_CHECK, which changes only the core in this process. */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -132,6 +153,7 @@
 #include <gtest/gtest.h>
 
 #include "cls/rgw/cls_rgw_fsio.h"
+#include "common/errno.h"
 #include "common/split.h"
 #include "fsio_model_cluster.h"
 #include "fsio_attr_convert.h"
@@ -331,6 +353,73 @@ struct Resend {
   }
 };
 
+/* FSIO_MODEL_LOCKS:  the bytes looked at:  the bounded ranges end at 3, so
+ * the last stands for all of a lock to end of file past them */
+constexpr size_t LOCK_BYTES = 4;
+/* one client of a gateway, one open and one lock owner */
+using lock_bytes = std::array<uint8_t, LOCK_BYTES>;   // per byte:  0, or a lock_type
+struct LkClient {
+  uint8_t open = 0;              // 0 not yet, 1 open, 2 closed
+  uint8_t ops = 0;               // lock calls made
+  fid_t cs;                      // its read open's binding
+  /* ghost:  what it was told it holds;  the bytes whose outcome it was
+   * not told (a call that failed after one of its sends applied) */
+  lock_bytes told{};
+  std::array<uint8_t, LOCK_BYTES> unknown{};
+  /* ghost, [MS-FSA]:  the locks it was told it holds, one each */
+  std::multiset<std::pair<uint8_t, rgw::fsio::lock_range>> stack;
+  /* its queued requests:  id -> whether another gateway's lock blocked it */
+  std::map<uint64_t, uint8_t> waiting;
+  /* ghost:  the delegation it was told it holds, and whether it was not
+   * told the outcome of its last change */
+  uint8_t deleg = 0;
+  uint8_t deleg_unknown = 0;
+  void encode(ceph::buffer::list& bl) const {
+    using ceph::encode;
+    encode(open, bl); encode(ops, bl); encode(cs, bl);
+    for (auto b : told) encode(b, bl);
+    for (auto b : unknown) encode(b, bl);
+    encode(waiting, bl); encode(deleg, bl); encode(deleg_unknown, bl);
+    for (const auto& [t, r] : stack) {
+      encode(t, bl); encode(r, bl);
+    }
+  }
+};
+
+/* a gateway's lock write in progress:  LockCoordinator::update()'s, under
+ * its mutex, so one at a time */
+enum class LkPhase : uint8_t { SEND = 1, REREAD = 2 };
+struct LkWrite {
+  LkPhase phase = LkPhase::SEND;
+  size_t client = 0;
+  std::string what;              // the call, for traces
+  bool closes = false;           // the client's close
+  /* the call's plan, from the record as read:  made again after an ESTALE */
+  fu2::function<rgw::fsio::lock_plan(const rgw::fsio::lock_table&,
+				     const rgw::fsio::lock_waits&) const> make;
+  rgw::fsio::lock_plan plan;
+  /* the call's own change to what its client holds:  a type over the
+   * range, 0 an unlock */
+  uint8_t type = 0;
+  rgw::fsio::lock_range range;
+  std::optional<uint8_t> deleg;  // a delegation call:  its type, 0 a return
+  uint64_t epoch = 0;
+  std::optional<cls_rgw_fsio_lockf_claim> depose;
+  uint64_t depose_seq = 0;       // the record's last_seq, as read
+  uint8_t tries = 0;             // plans sent
+  uint8_t applied = 0;           // ghost:  a send applied, its reply lost
+};
+
+struct Lk {
+  std::vector<LkClient> clients;
+  rgw::fsio::lock_waits waits;
+  std::optional<LkWrite> write;
+  uint64_t seq = 0;              // LockCoordinator::last_seq
+  uint64_t next_id = 1;
+  uint8_t lost = 0;              // replies lost
+  void encode(ceph::buffer::list& bl) const;
+};
+
 struct Gw {
   uint64_t inc = 0;
   uint64_t handle = 1;           // its FSIOObject on the head:  a second shares inc (Z4)
@@ -416,6 +505,7 @@ struct Gw {
   cls_rgw_fsio_identity vread_ident;
   std::optional<uint64_t> vread_seq;
   ceph::real_time vread_mtime;
+  std::optional<Lk> lk;          // FSIO_MODEL_LOCKS
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(inc, bl); encode(handle, bl); encode(alive, bl);
@@ -454,6 +544,9 @@ struct Gw {
     encode(resend.has_value(), bl);
     if (resend) {
       resend->encode(bl);
+    }
+    if (lk) {
+      lk->encode(bl);
     }
   }
 };
@@ -502,6 +595,10 @@ struct Config {
    * 1's unversioned write open holds a write delegation, a forward
    * proposal against the content it joined, which an S3 PUT passes */
   bool deleg = false;
+  bool locks = false;            // FSIO_MODEL_LOCKS:  byte-range locks, alone
+  bool lock_windows = false;     // FSIO_MODEL_LOCK_WINDOWS:  [MS-FSA] owners
+  int lock_ops = 2;              // FSIO_MODEL_LOCK_OPS:  per client
+  bool lock_delegs = false;      // FSIO_MODEL_LOCK_DELEGS:  and delegations
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
 
@@ -1695,13 +1792,25 @@ struct World {
     ceph::buffer::list bl;
     /* a handle record's last_seq equals its handle's counter (Z22,
      * counted_join), so neither is part of the state */
-    if (head.opens.empty() && head.olh_instance.empty() && !head.olh_removed) {
+    if (head.opens.empty() && head.olh_instance.empty() && !head.olh_removed &&
+	!head.lockf) {
       encode(head, bl);
     } else {
       /* what the OLH names is olh_cur's, set before a call that reads it */
       auto h = head;
       h.olh_instance.clear();
       h.olh_removed = false;
+      /* under its gateway's claim a write is either the newest applied, or
+       * newer:  the Lk's `applied` says which;  a depose's record is the
+       * one it read, or written since */
+      if (h.lockf) {
+	for (const auto& g : gws) {
+	  if (g.lk && g.lk->write && g.lk->write->depose) {
+	    encode(g.lk->write->depose_seq == h.lockf->last_seq, bl);
+	  }
+	}
+	h.lockf->last_seq = 0;
+      }
       for (auto& [i, o] : h.opens) {
 	for (auto& [k, ho] : o.handles) {
 	  ho.last_seq = 0;
@@ -1956,8 +2065,13 @@ std::string design_tags(const World& w, const std::string& s)
 }
 
 /* after each action:  the head's content's tags, as they now are */
+void note_lock_waits(World& w);
 void note_tags(World& w)
 {
+  if (cfg.locks) {
+    note_lock_waits(w);
+    return;
+  }
   if (cfg.tags && w.head_real()) {
     w.content_tags[w.head_tok()] = tok(w.head.tags);
   }
@@ -8261,8 +8375,725 @@ std::optional<std::string> overwrite_check_v(const World& w)
   return std::nullopt;
 }
 
+/* --- FSIO_MODEL_LOCKS --- */
+
+void Lk::encode(ceph::buffer::list& bl) const
+{
+  using ceph::encode;
+  auto enc_waits = [&bl](const rgw::fsio::lock_waits& w) {
+    encode(static_cast<uint32_t>(w.requests().size()), bl);
+    for (const auto& q : w.requests()) {
+      encode(q.id, bl); encode(q.key, bl);
+      encode(static_cast<uint8_t>(q.type), bl); encode(q.range, bl);
+      encode(q.blockers, bl); encode(q.client, bl); encode(q.notify, bl);
+    }
+  };
+  encode(static_cast<uint32_t>(clients.size()), bl);
+  for (const auto& c : clients) c.encode(bl);
+  enc_waits(waits);
+  encode(next_id, bl); encode(lost, bl);
+  encode(write.has_value(), bl);
+  if (write) {
+    const auto& p = write->plan;
+    encode(static_cast<uint8_t>(write->phase), bl);
+    encode(static_cast<uint32_t>(write->client), bl);
+    encode(write->what, bl); encode(write->closes, bl);
+    encode(write->type, bl); encode(write->range, bl);
+    encode(write->deleg, bl);
+    encode(write->epoch, bl); encode(write->depose, bl);
+    encode(write->tries, bl); encode(write->applied, bl);
+    encode(static_cast<int32_t>(p.result), bl);
+    if (p.changes) {
+      encode(cls_rgw_fsio_lockf_delta{*p.changes}, bl);
+    }
+    if (p.waits) {
+      enc_waits(*p.waits);
+    }
+    encode(p.woken, bl); encode(p.cancelled, bl);
+  }
+}
+
+rgw::fsio::lock_client lk_client(const Gw& g, size_t ci)
+{
+  rgw::fsio::lock_client c;
+  c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+  c.incarnation = g.inc;
+  c.client_id = ci + 1;
+  return c;
+}
+
+/* its one open's id, its one owner;  the row is the plan's to find */
+rgw::fsio::lock_owner lk_owner(size_t ci)
+{
+  return {0, ci + 1, 0, "o", cfg.lock_windows};
+}
+
+std::string lk_name(const Gw& g, size_t ci)
+{
+  return fmt::format("gw{} client{}", g.inc, ci + 1);
+}
+
+std::string lk_show(const lock_bytes& b)
+{
+  std::string s;
+  for (auto t : b) {
+    s += t == 0 ? '-' :
+      t == static_cast<uint8_t>(rgw::fsio::lock_type::WRITE) ? 'W' : 'R';
+  }
+  return s;
+}
+
+bool lk_covers(const rgw::fsio::lock_range& r, size_t b)
+{
+  return b >= r.offset && (r.to_eof || b < r.offset + r.length);
+}
+
+/* the owner's row in the record, by its client's identity */
+std::optional<uint64_t> lk_row(const rgw::fsio::lock_table& t, const Gw& g,
+			       size_t ci)
+{
+  const auto c = lk_client(g, ci);
+  for (const auto& [row, rc] : t.clients) {
+    if (rc == c) {
+      auto k = lk_owner(ci);
+      k.row = row;
+      return t.find_owner(k);
+    }
+  }
+  return std::nullopt;
+}
+
+/* what the record says the client holds, byte by byte, from the coverage
+ * map:  the model's own reading, not the engine's conflict test */
+lock_bytes lk_held(const World& w, const Gw& g, size_t ci)
+{
+  lock_bytes b{};
+  if (!w.head.lockf) {
+    return b;
+  }
+  const auto& t = w.head.lockf->table;
+  const auto row = lk_row(t, g, ci);
+  if (!row) {
+    return b;
+  }
+  for (size_t i = 0; i < LOCK_BYTES; ++i) {
+    const auto [s, e] = t.coverage().get_containing_range(
+      rgw::fsio::lock_pos::byte(i), rgw::fsio::lock_pos::span(1));
+    for (auto j = s; j != e; ++j) {
+      for (const auto& [h, n] : j.get_val()) {
+	if (h.owner == *row) {
+	  b[i] = std::max(b[i], static_cast<uint8_t>(h.type));
+	}
+      }
+    }
+  }
+  return b;
+}
+
+/* the delegation the record says the client holds */
+uint8_t lk_deleg(const World& w, const Gw& g, size_t ci)
+{
+  if (w.head.lockf) {
+    const auto& t = w.head.lockf->table;
+    const auto c = lk_client(g, ci);
+    for (const auto& d : t.delegs) {
+      if (auto i = t.clients.find(d.row);
+	  i != t.clients.end() && i->second == c) {
+	return d.type;
+      }
+    }
+  }
+  return 0;
+}
+
+/* the clients a delta's lock ops and removals name:  those whose outcome a
+ * lost reply leaves unknown, with the bytes */
+void lk_unknown(World& w, Gw& g, const LkWrite& wr)
+{
+  auto& cl = g.lk->clients;
+  if (wr.deleg) {
+    cl[wr.client].deleg_unknown = 1;
+    return;
+  }
+  for (size_t b = 0; b < LOCK_BYTES; ++b) {
+    if (lk_covers(wr.range, b)) {
+      cl[wr.client].unknown[b] = 1;
+    }
+  }
+  for (const auto& q : g.lk->waits.requests()) {
+    if (std::find(wr.plan.woken.begin(), wr.plan.woken.end(), q.id) ==
+	wr.plan.woken.end() || q.notify) {
+      continue;
+    }
+    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+      if (lk_covers(q.range, b)) {
+	cl[q.client.client_id - 1].unknown[b] = 1;
+      }
+    }
+  }
+}
+
+void lk_tell(LkClient& c, uint8_t type, const rgw::fsio::lock_range& r,
+	     bool closes = false)
+{
+  if (cfg.lock_windows) {
+    constexpr auto W = static_cast<uint8_t>(rgw::fsio::lock_type::WRITE);
+    constexpr auto R = static_cast<uint8_t>(rgw::fsio::lock_type::READ);
+    if (closes) {
+      c.stack.clear();
+      c.unknown.fill(0);
+    } else if (type) {
+      c.stack.emplace(type, r);
+    } else if (auto i = c.stack.find({W, r}); i != c.stack.end()) {
+      c.stack.erase(i);			// the exclusive one first
+    } else if (i = c.stack.find({R, r}); i != c.stack.end()) {
+      c.stack.erase(i);
+    }
+    c.told.fill(0);
+    for (const auto& [t, sr] : c.stack) {
+      for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	if (lk_covers(sr, b)) {
+	  c.told[b] = std::max(c.told[b], t);
+	}
+      }
+    }
+    return;
+  }
+  for (size_t b = 0; b < LOCK_BYTES; ++b) {
+    if (lk_covers(r, b)) {
+      c.told[b] = type;
+      c.unknown[b] = 0;
+    }
+  }
+}
+
+/* the call's end:  update()'s `done`, then the reply to the client and the
+ * events to those it woke */
+std::optional<std::string> lk_done(World& w, Gw& g, int r)
+{
+  auto& lk = *g.lk;
+  const auto wr = std::move(*lk.write);
+  lk.write.reset();
+  auto& c = lk.clients[wr.client];
+  const auto who = fmt::format("{} {}", lk_name(g, wr.client), wr.what);
+  if (r < 0) {
+    /* §7.3:  no coordinator, or the record's re-check refused it */
+    if (r != -EBUSY && r != -EAGAIN) {
+      return fmt::format("a valid lock call returned {}:  {}", cpp_strerror(r),
+			 who);
+    }
+    if (wr.closes) {
+      c.open = 2;		// the close goes on without it
+      c.waiting.clear();
+      lk.waits = rgw::fsio::plan_release({}, lk.waits, g.inc,
+					 wr.client + 1).waits.value();
+      c.unknown.fill(1);
+    }
+    if (wr.deleg == 0) {
+      c.deleg = 0;		// the client is done with it all the same
+      c.deleg_unknown = 1;
+    }
+    return std::nullopt;
+  }
+  std::map<uint64_t, rgw::fsio::lock_request> was;
+  for (const auto& q : lk.waits.requests()) {
+    was.emplace(q.id, q);
+  }
+  const int res = wr.plan.result;
+  if (res < 0 && res != -EAGAIN && res != -EINPROGRESS) {
+    return fmt::format("a valid lock call returned {}:  {}", cpp_strerror(res),
+		       who);
+  }
+  if (wr.deleg) {
+    c.deleg = *wr.deleg;
+    c.deleg_unknown = 0;
+  } else if (res == 0) {
+    lk_tell(c, wr.type, wr.range, wr.closes);
+  }
+  if (wr.plan.waits) {
+    lk.waits = *wr.plan.waits;
+  }
+  if (res == -EINPROGRESS) {
+    c.waiting[lk.waits.requests().back().id] = 0;
+    ++lk.next_id;
+  }
+  for (auto id : wr.plan.cancelled) {
+    if (!c.waiting.erase(id)) {
+      return fmt::format("cancelled another client's request:  {}, {}", who, id);
+    }
+  }
+  for (auto id : wr.plan.woken) {
+    auto i = was.find(id);
+    if (i == was.end()) {
+      return fmt::format("woke a request not queued:  {}, {}", who, id);
+    }
+    const auto& q = i->second;
+    auto& wc = lk.clients[q.client.client_id - 1];
+    if (!wc.waiting.erase(id)) {
+      return fmt::format("woke a request cancelled or told already:  {}, {}",
+			 who, id);
+    }
+    if (!q.notify) {
+      lk_tell(wc, static_cast<uint8_t>(q.type), q.range);
+    }
+  }
+  if (wr.closes) {
+    c.open = 2;
+  }
+  return std::nullopt;
+}
+
+/* LockCoordinator::update()'s read and plan, the call's first or after an
+ * ESTALE:  its write found applied;  nothing to write;  a live coordinator;
+ * or a write to send, deposing a dead one */
+std::optional<std::string> lk_plan(World& w, Gw& g)
+{
+  auto& lk = *g.lk;
+  auto& wr = *lk.write;
+  const auto& rec = w.head.lockf;
+  if (wr.tries > 0 && rec && rec->claim.incarnation == g.inc &&
+      rec->last_seq == lk.seq) {
+    return lk_done(w, g, 0);
+  }
+  if (wr.tries == 3) {
+    return lk_done(w, g, -EBUSY);
+  }
+  wr.plan = wr.make(rec ? rec->table : rgw::fsio::lock_table{}, lk.waits);
+  if (!wr.plan.changes) {
+    return lk_done(w, g, 0);
+  }
+  wr.epoch = 0;
+  wr.depose.reset();
+  wr.depose_seq = 0;
+  if (rec) {
+    if (rec->claim.incarnation == g.inc) {
+      wr.epoch = rec->claim.epoch;
+    } else if (!w.dead_for(g).count(rec->claim.incarnation)) {
+      return lk_done(w, g, -EBUSY);
+    } else {
+      wr.depose = rec->claim;
+      wr.depose_seq = rec->last_seq;
+    }
+  }
+  ++lk.seq;
+  ++wr.tries;
+  wr.applied = 0;
+  wr.phase = LkPhase::SEND;
+  return std::nullopt;
+}
+
+std::optional<std::string> lk_begin(World& w, Gw& g, LkWrite wr)
+{
+  g.lk->write = std::move(wr);
+  return lk_plan(w, g);
+}
+
+/* one send of the call:  LockCoordinator::update()'s */
+std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
+{
+  auto& lk = *g.lk;
+  auto& wr = *lk.write;
+  fsio::lockf_in in;
+  in.incarnation = g.inc;
+  in.epoch = wr.epoch;
+  in.depose = wr.depose;
+  in.depose_seq = wr.depose_seq;
+  in.delta = cls_rgw_fsio_lockf_delta{*wr.plan.changes};
+  in.seq = lk.seq;
+  fsio::lockf_out out;
+  cls_rgw_fsio_effects fx;
+  const auto before = w.head;
+  const int r = fsio::lockf_apply(w.head, in, out, fx);
+  if (r < 0) {
+    w.head = before;
+  }
+  /* §4.2:  a resend of an applied write changes nothing */
+  if (r == 0 && wr.applied &&
+      (w.head.lockf.has_value() != before.lockf.has_value() ||
+       (w.head.lockf && !(w.head.lockf->table == before.lockf->table)))) {
+    return fmt::format("a resend changed the record:  {} {}",
+		       lk_name(g, wr.client), wr.what);
+  }
+  if (lose) {
+    ++lk.lost;
+    if (r == 0) {
+      wr.applied = 1;
+      lk_unknown(w, g, wr);
+    }
+    return std::nullopt;		// the Objecter sends the same op again
+  }
+  if (r == 0) {
+    return lk_done(w, g, 0);
+  }
+  if (r == -CLS_RGW_ERR_FSIO_CONFLICT) {
+    return lk_done(w, g, -EAGAIN);
+  }
+  if (r != -ESTALE) {
+    return lk_done(w, g, r);
+  }
+  wr.phase = LkPhase::REREAD;
+  return std::nullopt;
+}
+
+void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
+{
+  const auto& g0 = w0.gws[gi];
+  if (!g0.alive) {
+    return;
+  }
+  const auto& lk0 = *g0.lk;
+  auto add = [&](std::string name,
+		 std::function<std::optional<std::string>(World&, Gw&)> f,
+		 bool failure = false) {
+    acts.push_back({std::move(name), [gi, f = std::move(f)](World& w) {
+      return f(w, w.gws[gi]);
+    }, failure});
+  };
+  if (cfg.crashes && !g0.did_crash) {
+    add(fmt::format("gw{} crash", g0.inc), [](World&, Gw& g) {
+      g.did_crash = 1;
+      g.alive = false;
+      return std::nullopt;
+    }, true);
+  }
+  if (cfg.zombies && !g0.zombie) {
+    add(fmt::format("gw{} presumed dead, still running", g0.inc),
+	[](World&, Gw& g) {
+	  g.zombie = 1;
+	  return std::nullopt;
+	}, true);
+  }
+  if (g0.zombie) {
+    add(fmt::format("gw{} stops, its grace elapsed", g0.inc),
+	[](World&, Gw& g) {
+	  g.alive = false;
+	  return std::nullopt;
+	});
+  }
+  if (lk0.write) {
+    const auto who = fmt::format("{} {}", lk_name(g0, lk0.write->client),
+				 lk0.write->what);
+    if (lk0.write->phase == LkPhase::REREAD) {
+      add(who + ":  read after ESTALE", lk_plan);
+      return;
+    }
+    add(who + ":  fsio_lockf", [](World& w, Gw& g) {
+      return lk_send(w, g, false);
+    });
+    if (lk0.lost < cfg.resends) {
+      add(who + ":  fsio_lockf, reply lost", [](World& w, Gw& g) {
+	return lk_send(w, g, true);
+      });
+    }
+    return;
+  }
+  for (size_t ci = 0; ci < lk0.clients.size(); ++ci) {
+    const auto& c0 = lk0.clients[ci];
+    const auto who = lk_name(g0, ci);
+    /* another client of this gateway:  open, or with a write delegation */
+    bool other_open = false, other_write_deleg = false;
+    for (size_t oi = 0; oi < lk0.clients.size(); ++oi) {
+      if (oi != ci) {
+	other_open |= lk0.clients[oi].open == 1;
+	other_write_deleg |=
+	  lk0.clients[oi].deleg == rgw::fsio::lock_deleg::WRITE ||
+	  lk0.clients[oi].deleg_unknown;
+      }
+    }
+    if (c0.open == 0) {
+      if (other_write_deleg) {
+	continue;		// recalled first:  after its return
+      }
+      add(who + " open", [ci](World& w, Gw& g) -> std::optional<std::string> {
+	fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
+			 w.dead_for(g)};
+	fsio::join_out out;
+	cls_rgw_fsio_effects fx;
+	const int r = counted_join(w.head, g, in, out, fx);
+	if (r == -CLS_RGW_ERR_FSIO_CONFLICT && cfg.lock_delegs) {
+	  return std::nullopt;	// another gateway's write delegation
+	}
+	if (r < 0) {
+	  return fmt::format("an open returned {}:  {}", r, lk_name(g, ci));
+	}
+	w.took_nonce();
+	g.lk->clients[ci].open = 1;
+	g.lk->clients[ci].cs = out.bound;
+	return std::nullopt;
+      });
+      continue;
+    }
+    if (c0.open == 2) {
+      continue;
+    }
+    auto deleg = [&](uint8_t type, const std::string& what) {
+      add(fmt::format("{} {}", who, what), [ci, type, what](World& w, Gw& g) {
+	auto& lk = *g.lk;
+	if (type) {
+	  ++lk.clients[ci].ops;
+	}
+	LkWrite wr;
+	wr.client = ci;
+	wr.what = what;
+	wr.deleg = type;
+	wr.make = [c = lk_client(g, ci), type](const auto& t, const auto&) {
+	  return rgw::fsio::plan_deleg(t, c, type);
+	};
+	return lk_begin(w, g, std::move(wr));
+      });
+    };
+    using rgw::fsio::lock_deleg;
+    if (cfg.lock_delegs && c0.ops < cfg.lock_ops) {
+      if (c0.deleg != lock_deleg::READ) {
+	deleg(lock_deleg::READ, "read delegation");
+      }
+      if (c0.deleg != lock_deleg::WRITE && !other_open) {
+	deleg(lock_deleg::WRITE, "write delegation");
+      }
+    }
+    auto close = [ci](World& w, Gw& g) -> std::optional<std::string> {
+      auto& lk = *g.lk;
+      fsio::leave_out out;
+      cls_rgw_fsio_effects fx;
+      LkWrite wr;
+      wr.client = ci;
+      wr.what = "close";
+      wr.closes = true;
+      wr.range = {0, 0, true};
+      wr.make = [inc = g.inc, ci](const auto& t, const auto& waits) {
+	return rgw::fsio::plan_release(t, waits, inc, ci + 1);
+      };
+      /* the open's leave with it:  the locks' release is what is explored */
+      if (int r = counted_leave(w.head, g, lk.clients[ci].cs, false,
+				w.dead_for(g), out, fx); r < 0 && !g.zombie) {
+	return fmt::format("a leave returned {}:  {}", r, lk_name(g, ci));
+      }
+      apply_remove_head(w, fx);
+      return lk_begin(w, g, std::move(wr));
+    };
+    if (c0.deleg) {
+      deleg(0, "delegation return");
+    } else {
+      add(who + " close", close);
+    }
+    for (const auto& q : lk0.waits.requests()) {
+      if (q.client.client_id == ci + 1) {
+	add(fmt::format("{} cancel {}", who, q.id), [ci, id = q.id](World&, Gw& g) {
+	  g.lk->waits.cancel(id);
+	  g.lk->clients[ci].waiting.erase(id);
+	  return std::nullopt;
+	});
+      }
+    }
+    if (c0.ops >= cfg.lock_ops) {
+      continue;
+    }
+    using rgw::fsio::lock_type;
+    static const std::vector<rgw::fsio::lock_range> ranges =
+      cfg.lock_windows ?
+      std::vector<rgw::fsio::lock_range>{{0, 2, false}, {1, 2, false}} :
+      std::vector<rgw::fsio::lock_range>{{0, 2, false}, {1, 2, false},
+					 {0, 0, true}};
+    for (const auto& r : ranges) {
+      const auto rs = r.to_eof ? fmt::format("[{},eof)", r.offset) :
+	fmt::format("[{},{})", r.offset, r.offset + r.length);
+      for (auto t : {lock_type::READ, lock_type::WRITE}) {
+	for (int wait = 0; wait < 3; ++wait) {
+	  const auto what = fmt::format("lock {}{}{}",
+					t == lock_type::WRITE ? "W" : "R", rs,
+					wait == 2 ? " notify" : wait ? " wait" : "");
+	  /* a wait with nothing in the way is the plain lock, unless the plan
+	   * may be made again */
+	  if (wait && !(w0.head.lockf &&
+			w0.head.lockf->claim.incarnation != g0.inc) &&
+	      rgw::fsio::plan_lock(
+		w0.head.lockf ? w0.head.lockf->table : rgw::fsio::lock_table{},
+		lk0.waits, {lk0.next_id, lk_owner(ci), t, r, {},
+			    lk_client(g0, ci), wait == 2}).result != -EINPROGRESS) {
+	    continue;
+	  }
+	  add(fmt::format("{} {}", who, what),
+	      [ci, r, t, wait, what](World& w, Gw& g) {
+		auto& lk = *g.lk;
+		++lk.clients[ci].ops;
+		LkWrite wr;
+		wr.client = ci;
+		wr.what = what;
+		wr.type = static_cast<uint8_t>(t);
+		wr.range = r;
+		rgw::fsio::lock_request q{wait ? lk.next_id : 0, lk_owner(ci), t, r,
+					  {}, lk_client(g, ci), wait == 2};
+		wr.make = [q = std::move(q)](const auto& t, const auto& waits) {
+		  return rgw::fsio::plan_lock(t, waits, q);
+		};
+		return lk_begin(w, g, std::move(wr));
+	      });
+	}
+      }
+      /* [MS-FSA]:  a lock it holds, exactly */
+      if (cfg.lock_windows ?
+	  std::any_of(c0.stack.begin(), c0.stack.end(),
+		      [&r](const auto& l) { return l.second == r; }) :
+	  std::any_of(c0.told.begin(), c0.told.end(),
+		      [](auto b) { return b; })) {
+	const auto what = "unlock " + rs;
+	add(fmt::format("{} {}", who, what), [ci, r, what](World& w, Gw& g) {
+	  auto& lk = *g.lk;
+	  ++lk.clients[ci].ops;
+	  LkWrite wr;
+	  wr.client = ci;
+	  wr.what = what;
+	  wr.range = r;
+	  wr.make = [c = lk_client(g, ci), ci, r](const auto& t,
+						  const auto& waits) {
+	    return rgw::fsio::plan_unlock(t, waits, c, lk_owner(ci), r);
+	  };
+	  return lk_begin(w, g, std::move(wr));
+	});
+      }
+    }
+  }
+}
+
+/* whether clients' locks conflict on a byte */
+bool lk_conflict(uint8_t a, uint8_t b)
+{
+  constexpr auto W = static_cast<uint8_t>(rgw::fsio::lock_type::WRITE);
+  return a && b && (a == W || b == W);
+}
+
+/* after each action:  a queued request another gateway's lock blocks is
+ * no longer held to its wakeup (§4.3 not built) */
+void note_lock_waits(World& w)
+{
+  for (auto& g : w.gws) {
+    for (const auto& q : g.lk->waits.requests()) {
+      auto& c = g.lk->clients[q.client.client_id - 1];
+      for (const auto& o : w.gws) {
+	if (o.inc == g.inc) {
+	  continue;
+	}
+	for (size_t oi = 0; oi < o.lk->clients.size(); ++oi) {
+	  const auto held = lk_held(w, o, oi);
+	  for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	    if (lk_covers(q.range, b) &&
+		lk_conflict(held[b], static_cast<uint8_t>(q.type))) {
+	      c.waiting[q.id] = 1;
+	    }
+	  }
+	}
+      }
+    }
+  }
+}
+
+std::optional<std::string> lock_check_state(const World& w)
+{
+  struct One { const Gw* g; size_t ci; lock_bytes held; };
+  std::vector<One> all;
+  for (const auto& g : w.gws) {
+    for (size_t ci = 0; ci < g.lk->clients.size(); ++ci) {
+      all.push_back({&g, ci, lk_held(w, g, ci)});
+    }
+  }
+  for (const auto& o : all) {
+    const auto& c = o.g->lk->clients[o.ci];
+    if (const auto d = lk_deleg(w, *o.g, o.ci);
+	!c.deleg_unknown && c.deleg != d) {
+      return fmt::format("told and recorded delegations differ:  {} was told {}, "
+			 "the record has {}", lk_name(*o.g, o.ci), c.deleg, d);
+    }
+    if (cfg.lock_windows &&
+	std::none_of(c.unknown.begin(), c.unknown.end(), [](auto u) { return u; })) {
+      decltype(c.stack) held;
+      if (w.head.lockf) {
+	const auto& t = w.head.lockf->table;
+	if (auto row = lk_row(t, *o.g, o.ci)) {
+	  for (const auto& l : t.owners().at(*row).records) {
+	    held.emplace(static_cast<uint8_t>(l.type), l.range);
+	  }
+	}
+      }
+      if (held != c.stack) {
+	return fmt::format("told and recorded [MS-FSA] locks differ:  {} was told "
+			   "of {}, the record has {}", lk_name(*o.g, o.ci),
+			   c.stack.size(), held.size());
+      }
+    }
+    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+      /* I1:  what it was told it holds is in the record, and no more */
+      if (!c.unknown[b] && c.told[b] != o.held[b]) {
+	return fmt::format("told and recorded locks differ:  {} was told {}, the "
+			   "record has {}",
+			   lk_name(*o.g, o.ci), lk_show(c.told),
+			   lk_show(o.held));
+      }
+      for (const auto& p : all) {
+	if (p.g == o.g && p.ci == o.ci) {
+	  continue;
+	}
+	const auto& d = p.g->lk->clients[p.ci];
+	if (!c.unknown[b] && !d.unknown[b] && lk_conflict(c.told[b], d.told[b])) {
+	  return fmt::format("told conflicting locks:  {} and {}, byte {}:  {} "
+			     "and {}", lk_name(*o.g, o.ci), lk_name(*p.g, p.ci),
+			     b, lk_show(c.told), lk_show(d.told));
+	}
+      }
+    }
+  }
+  /* a request stays queued only while another client's lock conflicts */
+  for (const auto& g : w.gws) {
+    if (!g.alive || g.zombie || g.lk->write) {
+      continue;
+    }
+    for (const auto& q : g.lk->waits.requests()) {
+      const size_t qi = q.client.client_id - 1;
+      const auto& c = g.lk->clients[qi];
+      if (auto i = c.waiting.find(q.id); i == c.waiting.end() || i->second) {
+	continue;
+      }
+      bool blocked = false;
+      for (const auto& o : all) {
+	/* its own:  only an [MS-FSA] owner's, against an exclusive request */
+	if (o.g == &g && o.ci == qi &&
+	    !(cfg.lock_windows && q.type == rgw::fsio::lock_type::WRITE)) {
+	  continue;
+	}
+	for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	  blocked |= lk_covers(q.range, b) &&
+	    lk_conflict(o.held[b], static_cast<uint8_t>(q.type));
+	}
+      }
+      if (!blocked) {
+	return fmt::format("a request is queued with no lock in its way:  {}'s",
+			   lk_name(g, qi));
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> lock_check_end(const World& w)
+{
+  for (const auto& g : w.gws) {
+    if (!g.alive || g.zombie) {
+      return std::nullopt;		// its locks stay until recovery (§9)
+    }
+  }
+  if (w.head.lockf) {
+    const auto& t = w.head.lockf->table;
+    return fmt::format("the lock record left at the end, every open closed:  "
+		       "{} clients, {} owners", t.clients.size(),
+		       t.owners().size());
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> check_state(const World& w)
 {
+  if (cfg.locks) {
+    return lock_check_state(w);
+  }
   if (cfg.overwrite) {
     if (auto v = overwrite_check(w)) {
       return v;
@@ -8555,6 +9386,9 @@ std::optional<std::string> check_state(const World& w)
 
 std::optional<std::string> check_end(const World& w)
 {
+  if (cfg.locks) {
+    return lock_check_end(w);
+  }
   /* stage 3:  a tag a publish left (a zombie's, placed after its
    * finalize) is harmless:  a change finding it dead removes it (DECISIONS
    * 2026-12-06), so no end check holds them to their publish */
@@ -8698,6 +9532,12 @@ struct Explorer {
 
   static std::vector<Action> actions_of(const World& w) {
     std::vector<Action> acts;
+    if (cfg.locks) {
+      for (size_t gi = 0; gi < w.gws.size(); ++gi) {
+	lock_actions(w, gi, acts);
+      }
+      return acts;
+    }
     for (size_t gi = 0; gi < w.gws.size(); ++gi) {
       auto first = acts.size();
       if (cfg.versioned) {
@@ -9226,6 +10066,10 @@ World initial(const std::string& roles, int s3_ops)
     g.inc = inc;
     g.handle = handle;
     g.role = roles[i];
+    if (cfg.locks) {
+      g.lk.emplace();
+      g.lk->clients.resize(roles[i] - '0');
+    }
     w.gws.push_back(g);
   }
   w.s3_budget = s3_ops;
@@ -9406,6 +10250,10 @@ TEST(FSIOModel, Explore)
       {"OLH_CLEAR_STRIPS", cls_rgw_fsio_check::OLH_CLEAR_STRIPS},
       {"DELEGATED_WRITER_KEEPS_GENERATION",
        cls_rgw_fsio_check::DELEGATED_WRITER_KEEPS_GENERATION},
+      {"LOCKF_SEQ", cls_rgw_fsio_check::LOCKF_SEQ},
+      {"LOCKF_FENCE", cls_rgw_fsio_check::LOCKF_FENCE},
+      {"LOCKF_DEPOSE_SEQ", cls_rgw_fsio_check::LOCKF_DEPOSE_SEQ},
+      {"LOCKF_RANGE_RECHECK", cls_rgw_fsio_check::LOCKF_RANGE_RECHECK},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;
@@ -9438,6 +10286,10 @@ TEST(FSIOModel, Explore)
   cfg.unlink = env_int("FSIO_MODEL_UNLINK", 0) != 0;
   cfg.overwrite = env_int("FSIO_MODEL_OVERWRITE", 0) != 0;
   cfg.deleg = env_int("FSIO_MODEL_DELEG", 0) != 0;
+  cfg.locks = env_int("FSIO_MODEL_LOCKS", 0) != 0;
+  cfg.lock_ops = env_int("FSIO_MODEL_LOCK_OPS", 2);
+  cfg.lock_windows = env_int("FSIO_MODEL_LOCK_WINDOWS", 0) != 0;
+  cfg.lock_delegs = env_int("FSIO_MODEL_LOCK_DELEGS", 0) != 0;
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
     for (auto m : ceph::split(d, ",")) {
       cfg.dup.emplace(m);
@@ -9462,6 +10314,12 @@ TEST(FSIOModel, Explore)
   std::string roles(env_int("FSIO_MODEL_OVERWRITEWAYS", 2), 'f');
   if (auto r = std::getenv("FSIO_MODEL_ROLES")) {
     roles = r;
+  }
+  if (cfg.locks) {
+    ASSERT_FALSE(cl.on) << "FSIO_MODEL_LOCKS is not for the cluster tier";
+    ASSERT_TRUE(!roles.empty() && std::all_of(roles.begin(), roles.end(), [](char c) {
+      return c >= '1' && c <= '9';
+    })) << "FSIO_MODEL_LOCKS takes a digit per gateway, its clients";
   }
   std::cout << fmt::format("roles {}, s3 ops {}, crashes {}, zombies {}, "
 			   "expirer crashes {}{}\n", roles,

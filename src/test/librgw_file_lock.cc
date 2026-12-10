@@ -401,7 +401,6 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
     in.epoch = lret.claim.epoch;
     in.marker = hd.marker;
     in.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
-    in.delta.remove_clients.push_back(1);
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
     ASSERT_EQ(0, sender_exec(hd, std::move(op)));
@@ -414,7 +413,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
 }
 
 /* the sender's coordinator grants its client `client` a delegation of
- * `type` on hd's file (`grant`), or takes it back with the client's row;
+ * `type` on hd's file (`grant`), or takes it back;
  * a grant leaves the claim's epoch in `epoch` */
 int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
 		  uint64_t* epoch)
@@ -435,7 +434,6 @@ int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant,
   } else {
     in.epoch = *epoch;
     in.delta.remove_delegs.push_back({1, type});
-    in.delta.remove_clients.push_back(1);
   }
   cls_rgw_fsio_lockf_ret ret;
   neorados::WriteOp op;
@@ -845,6 +843,7 @@ struct Locker {
   std::string owner;
   uint64_t owner_id = 0;
   std::string client;
+  std::string reclaim;
   rgw_lock_owner get() const {
     rgw_lock_owner o{};
     o.owner_type = type;
@@ -854,6 +853,8 @@ struct Locker {
     o.owner = owner.data();
     o.client_len = client.size();
     o.client = client.data();
+    o.reclaim_len = reclaim.size();
+    o.reclaim = reclaim.data();
     return o;
   }
 };
@@ -944,6 +945,37 @@ TEST(FsioLock, LocksConflictAndReport) {
   drop_file(&f);
 }
 
+/* §3, §7.4:  a client's locks outlive its delegation's return, as after a
+ * recall, when it sends the server its locks and then returns it;  the
+ * record goes with the last of them */
+TEST(FsioLock, LocksOutliveTheDelegationsReturn) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string name = "lock-and-return";
+  File f;
+  make_file(name, &f, 2);
+  const Client c{181, "host181"};
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, c.id, "a", 0, "", c.reclaim};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 182, "b", 0, "", "host182"};
+  ASSERT_EQ(0, deleg(f.fh, f.fds[0], c, RGW_DELEG_READ));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(0, deleg(f.fh, f.fds[0], c, RGW_DELEG_NONE));
+  EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
+			0, 10)) << "the return dropped the client's lock";
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  Head hd;
+  ASSERT_EQ(0, head_of(name, &hd));
+  ceph::buffer::list bl;
+  boost::system::error_code ec;
+  sender->execute(neorados::Object{hd.oid}, hd.ioc,
+		  neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl),
+		  nullptr, ceph::async::use_blocked[ec]);
+  EXPECT_EQ(-ENODATA, ceph::from_error_code(ec))
+    << "the record outlived its last lock";
+  drop_file(&f);
+}
+
 /* §7.2:  WAIT queues a conflicting request, and its GRANT, with its
  * cookie, follows the release that unblocks it;  a later request is
  * granted past a waiting one ((a));  the grant holds */
@@ -973,6 +1005,48 @@ TEST(FsioLock, WaitedForAndGranted) {
   EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
 			0, 1)) << "the waiter holds its write";
   drop_file(&f);
+}
+
+/* §5, (a):  one release grants to two waiters, whose clients hold nothing
+ * else on the file:  an unlock, then a close */
+TEST(FsioLock, OneReleaseGrantsTwoNewClients) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  static int cookies[2][2];
+  for (const bool closes : {false, true}) {
+    SCOPED_TRACE(closes);
+    File f;
+    make_file(closes ? "two-by-close" : "two-by-unlock", &f, 4);
+    const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 191, "a"};
+    const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 192, "b"};
+    const Locker c{RGW_LOCK_OWNER_NFS4_LOCK, 193, "c"};
+    const Locker d{RGW_LOCK_OWNER_NFS4_LOCK, 194, "d"};
+    auto& ck = cookies[closes];
+    ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+		    0, 10));
+    ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			       RGW_LOCK_READ, 0, 10, RGW_LOCK_WAIT, &ck[0]));
+    ASSERT_EQ(-EINPROGRESS, lk(f.fds[2], f.fh, c, RGW_LOCK_OP_LOCK,
+			       RGW_LOCK_READ, 0, 10, RGW_LOCK_WAIT, &ck[1]));
+    if (closes) {
+      EXPECT_EQ(0, rgw_close2(f.fds[0], RGW_CLOSE_FLAG_NONE));
+      (void)rgw_release2(f.fds[0], RGW_RELEASE_FLAG_NONE);
+      f.fds.erase(f.fds.begin());
+    } else {
+      EXPECT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+    }
+    EXPECT_TRUE(wait_grant(&ck[0]));
+    EXPECT_TRUE(wait_grant(&ck[1]));
+    const auto last = f.fds.back();
+    EXPECT_EQ(0, lk(last, f.fh, d, RGW_LOCK_OP_TEST, RGW_LOCK_READ, 0, 10))
+      << "a's write lock is gone";
+    EXPECT_EQ(-EAGAIN, lk(last, f.fh, d, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE,
+			  0, 10)) << "b and c hold their reads";
+    drop_file(&f);
+  }
 }
 
 /* §7.2:  CANCEL of a queued request removes it, and no GRANT follows;

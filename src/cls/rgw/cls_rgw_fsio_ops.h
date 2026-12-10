@@ -1578,11 +1578,13 @@ struct cls_rgw_fsio_stat_ret {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_ret)
 
 /* fsio_lockf (FSIO_LOCKING_DESIGN.md §4):  a coordinator's write of the
- * lock record:  its claim, or the dead claim it deposes, and a delta */
+ * lock record:  its claim, or the dead claim it deposes, and a delta
+ * planned from the record as read */
 struct cls_rgw_fsio_lockf_op {
   uint64_t incarnation = 0;      // the caller, origin-checked
   uint64_t epoch = 0;            // the claim it holds;  ignored when absent
   std::optional<cls_rgw_fsio_lockf_claim> depose;
+  uint64_t depose_seq = 0;       // with depose:  the record's last_seq, as read
   cls_rgw_fsio_lockf_delta delta;
   std::string marker;            // the bucket's, for the head's effects
   uint64_t seq = 0;              // a sequenced call, the claim's:  one not
@@ -1593,6 +1595,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(incarnation, bl);
     encode(epoch, bl);
     encode(depose, bl);
+    encode(depose_seq, bl);
     encode(delta, bl);
     encode(marker, bl);
     encode(seq, bl);
@@ -1603,6 +1606,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(incarnation, bl);
     decode(epoch, bl);
     decode(depose, bl);
+    decode(depose_seq, bl);
     decode(delta, bl);
     decode(marker, bl);
     decode(seq, bl);

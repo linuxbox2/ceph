@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <cstdint>
 #include <list>
@@ -90,9 +91,11 @@ inline constexpr size_t CLS_RGW_FSIO_LOCKF_MAX_BYTES = 64 * 1024;
 /* §4:  a coordinator's write:  its claim, and a delta, in a sequenced
  * call (a resend after a lost reply applies nothing twice).  Adds and
  * removes of clients, delegations and denies are idempotent besides;  a
- * removed client row takes its delegations and owners with it */
+ * removed client row takes its delegations and owners with it, and a
+ * client left with neither is dropped */
 struct cls_rgw_fsio_lockf_delta {
-  /* rows the coordinator chose, each at least the record's next_row */
+  /* rows the coordinator chose, each at least the record's next_row;
+   * clients and owners are added together, in the order of their rows */
   std::map<uint64_t, rgw::fsio::lock_client> add_clients;
   std::vector<uint64_t> remove_clients;
   std::vector<rgw::fsio::lock_deleg> add_delegs;
@@ -105,6 +108,22 @@ struct cls_rgw_fsio_lockf_delta {
   std::map<uint64_t, rgw::fsio::lock_owner> add_owners;
   std::vector<rgw::fsio::lock_op> lock_ops;
   std::vector<uint64_t> remove_owners;
+
+  cls_rgw_fsio_lockf_delta() = default;
+  /* a lock or delegation call's changes, as planned (rgw_fsio_lockf.h) */
+  explicit cls_rgw_fsio_lockf_delta(const rgw::fsio::lock_changes& c)
+    : add_clients(c.add_clients), add_delegs(c.add_delegs),
+      remove_delegs(c.remove_delegs), add_owners(c.add_owners),
+      lock_ops(c.lock_ops), remove_owners(c.remove_owners) {}
+
+  /* nothing added:  done already where there is no record */
+  bool only_removes() const {
+    return add_clients.empty() && add_delegs.empty() && add_denies.empty() &&
+      add_owners.empty() &&
+      std::all_of(lock_ops.begin(), lock_ops.end(), [](const auto& o) {
+	return o.op == rgw::fsio::lock_op::UNLOCK;
+      });
+  }
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);

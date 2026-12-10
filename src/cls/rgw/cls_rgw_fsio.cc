@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <limits>
 #include <sys/stat.h>
 #include <utility>
 
@@ -3142,14 +3143,22 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx)
 {
   /* §4.2:  the claim, taken when the record is absent;  else matched, or
-   * deposed when presence reported it dead (I2) */
+   * deposed when presence reported it dead (I2).  A depose's delta was
+   * planned from the record at depose_seq:  written since, or emptied, it
+   * is ESTALE, and the caller plans again;  but one that only removes may
+   * be the resend of the write that emptied it, and has nothing to do */
   out = lockf_out{};
   cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
   bool held = false;			// the caller's claim, already
   if (!h.lockf) {
+    if (in.depose && !in.delta.only_removes() &&
+	!FSIO_SKIP_CHECK(LOCKF_DEPOSE_SEQ)) {
+      return -ESTALE;
+    }
     l.claim = {in.incarnation, 1};
   } else if (in.depose) {
-    if (*in.depose != l.claim) {
+    if (*in.depose != l.claim ||
+	(in.depose_seq != l.last_seq && !FSIO_SKIP_CHECK(LOCKF_DEPOSE_SEQ))) {
       return -ESTALE;
     }
     l.claim = {in.incarnation, l.claim.epoch + 1};
@@ -3174,7 +3183,30 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   /* the delta:  idempotent;  an add over a different value is EEXIST */
   const auto& d = in.delta;
   auto& t = l.table;
+  /* §3, §5:  clients and owners, in the order of their rows:  one write
+   * may grant to several new clients, each client's row followed by its
+   * owner's */
+  auto owner = d.add_owners.begin();
+  auto add_owners_to = [&](uint64_t end) {
+    for (; owner != d.add_owners.end() && owner->first < end; ++owner) {
+      const auto& [row, key] = *owner;
+      if (auto i = t.owners().find(row); i != t.owners().end()) {
+	if (i->second.key != key) {
+	  return -EEXIST;
+	}
+	continue;
+      }
+      /* below next_row, no such client, or the owner at another row */
+      if (int r = t.add_owner(row, key); r < 0) {
+	return r;
+      }
+    }
+    return 0;
+  };
   for (const auto& [row, c] : d.add_clients) {
+    if (int r = add_owners_to(row); r < 0) {
+      return r;
+    }
     if (auto i = t.clients.find(row); i != t.clients.end()) {
       if (i->second != c) {
 	return -EEXIST;
@@ -3187,20 +3219,11 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     t.clients[row] = c;
     t.next_row = row + 1;
   }
-  /* §3, §5:  owners, then the lock ops in order, then removals;  an
-   * owner left holding nothing is dropped */
-  for (const auto& [row, key] : d.add_owners) {
-    if (auto i = t.owners().find(row); i != t.owners().end()) {
-      if (i->second.key != key) {
-	return -EEXIST;
-      }
-      continue;
-    }
-    /* below next_row, no such client, or the owner at another row */
-    if (int r = t.add_owner(row, key); r < 0) {
-      return r;
-    }
+  if (int r = add_owners_to(std::numeric_limits<uint64_t>::max()); r < 0) {
+    return r;
   }
+  /* then the lock ops in order, then removals;  an owner left holding
+   * nothing is dropped */
   for (const auto& op : d.lock_ops) {
     /* an unlock of nothing is a no-op:  so is the resend of a write that
      * emptied the record, which took its last_seq with it */
@@ -3236,7 +3259,9 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       return -EEXIST;
     }
   }
-  t.drop_empty_owners();
+  /* §3:  a client's row serves its owners and its delegation alike:  it
+   * goes with the last of them */
+  t.drop_unused();
   if (!FSIO_SKIP_CHECK(LOCKF_RECHECK)) {
     if (int r = lockf_recheck(h, l); r < 0) {
       return r;

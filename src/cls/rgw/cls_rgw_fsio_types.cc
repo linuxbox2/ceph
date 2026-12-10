@@ -1523,6 +1523,7 @@ void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
   encode_json("incarnation", incarnation, f);
   encode_json("epoch", epoch, f);
   encode_json("depose", depose, f);
+  encode_json("depose_seq", depose_seq, f);
   encode_json("delta", delta, f);
   encode_json("marker", marker, f);
   encode_json("seq", seq, f);
@@ -1535,6 +1536,7 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
   i.incarnation = 1;
   i.epoch = 2;
   i.depose = cls_rgw_fsio_lockf_claim{3, 4};
+  i.depose_seq = 5;
   i.delta = cls_rgw_fsio_lockf_delta::generate_test_instances().front();
   i.marker = "zone.4125.1";
   i.seq = 5;

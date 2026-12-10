@@ -3,8 +3,9 @@
 
 /* FSIO_LOCKING_DESIGN.md §4 (the plan's D0b):  the inbox and the
  * coordinator of record on a RADOS cluster, two gateways each its own
- * client:  unicast with a reply;  the claim taken, cached, taken up at an
- * epoch not cached, deposed only when its holder is dead, else EBUSY */
+ * client:  unicast with a reply;  the claim taken, taken up by another
+ * coordinator of its incarnation, deposed only when its holder is dead,
+ * else EBUSY */
 
 #include <atomic>
 #include <set>
@@ -139,7 +140,7 @@ TEST_F(FsioLock, InboxUnicastWithReply)
     << "an orderly stop removes the inbox";
 }
 
-/* §4, §4.1, §4.2:  the claim taken and cached;  a live holder's is EBUSY;
+/* §4, §4.1, §4.2:  the claim taken;  a live holder's is EBUSY;
  * a dead one's deposed to the next epoch;  the deposed coordinator then
  * finds a live holder;  an uncached claim of one's own is taken up;  an
  * emptied record drops the cache */
@@ -152,7 +153,6 @@ TEST_F(FsioLock, CoordinatorClaimsTakesUpAndDeposes)
   cls_rgw_fsio_lockf_ret ret;
   ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), &ret));
   EXPECT_EQ((cls_rgw_fsio_lockf_claim{A, 1}), ret.claim);
-  EXPECT_EQ(1u, ca.cached(head).value_or(0));
 
   rgw::fsio::LockCoordinator cb_live(*nb, [](uint64_t) { return true; });
   EXPECT_EQ(-EBUSY, cb_live.apply(&dpp, ioc, head, "zone.4125.1",
@@ -169,12 +169,51 @@ TEST_F(FsioLock, CoordinatorClaimsTakesUpAndDeposes)
   cls_rgw_fsio_lockf_delta rm;
   rm.remove_clients = {1, 2};
   ASSERT_EQ(0, cb2.apply(&dpp, ioc, head, "zone.4125.1", rm, &ret))
-    << "its own claim, not cached, taken up";
+    << "its own claim, taken up";
   EXPECT_FALSE(ret.present);
-  EXPECT_FALSE(cb2.cached(head));
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, cb2.read(&dpp, ioc, head, &rec));
   EXPECT_FALSE(rec) << "the emptied record went";
+}
+
+/* §4.2:  a delta is applied only to the record it was made from:  the old
+ * coordinator, presumed dead but running, writes between the read and the
+ * depose, taking the row the delta chose;  the delta is made again */
+TEST_F(FsioLock, DeposePlansAgainAfterALateWrite)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id(), B = nb->instance_id();
+  for (const bool empties : {false, true}) {
+    SCOPED_TRACE(empties);
+    const auto head = make_head();
+    rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+    rgw::fsio::LockCoordinator cb(*nb, [A](uint64_t i) { return i != A; });
+    ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+    cls_rgw_fsio_lockf_delta rm;
+    rm.remove_clients = {1};
+    int made = 0, ended = 0;
+    cls_rgw_fsio_lockf_ret ret;
+    EXPECT_EQ(0, cb.update(
+      &dpp, ioc, head, "zone.4125.1",
+      [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+	if (made++ == 0) {
+	  EXPECT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1",
+				empties ? rm : grant(2, A)));
+	}
+	return std::make_optional(grant(rec ? rec->table.next_row : 1, B));
+      }, &ret, [&](int r) {
+	EXPECT_EQ(0, r);
+	++ended;
+      }));
+    EXPECT_EQ(2, made) << "made again from the record as it then was";
+    EXPECT_EQ(1, ended);
+    EXPECT_EQ((cls_rgw_fsio_lockf_claim{B, empties ? 1u : 2u}), ret.claim);
+    std::optional<cls_rgw_fsio_lockf> rec;
+    ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+    ASSERT_TRUE(rec);
+    EXPECT_EQ(empties ? 1u : 3u, rec->table.clients.size());
+    EXPECT_EQ(empties ? 1u : 3u, rec->table.delegs.size());
+  }
 }
 
 /* update():  each write's delta made from the record as read, under one

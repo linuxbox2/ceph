@@ -283,9 +283,19 @@ int lock_table::apply(const lock_op& op)
   return -EINVAL;
 }
 
-void lock_table::drop_empty_owners()
+void lock_table::drop_unused()
 {
   std::erase_if(owners_, [](const auto& o) { return o.second.empty(); });
+  std::set<uint64_t> used;
+  for (const auto& [row, o] : owners_) {
+    used.insert(o.key.row);
+  }
+  for (const auto& d : delegs) {
+    used.insert(d.row);
+  }
+  std::erase_if(clients, [&used](const auto& c) {
+    return !used.contains(c.first);
+  });
 }
 
 bool lock_table::consistent() const
@@ -425,6 +435,20 @@ void lock_table::decode(ceph::buffer::list::const_iterator& bl)
   }
 }
 
+namespace {
+
+std::optional<uint64_t> client_row(const lock_table& t, const lock_client& c)
+{
+  for (const auto& [row, rc] : t.clients) {
+    if (rc == c) {
+      return row;
+    }
+  }
+  return std::nullopt;
+}
+
+} // anonymous namespace
+
 int lock_waits::enqueue(lock_request r)
 {
   if (find(r.id)) {
@@ -456,6 +480,9 @@ std::vector<uint64_t> lock_waits::wake(
       ++i;
       continue;
     }
+    /* its client may have gained a row since, or lost it and gained
+     * another:  by a stale one its own locks would be another owner's */
+    i->key.row = client_row(t, i->client).value_or(0);
     lock_check c;
     if (t.check(i->key, i->type, i->range, &c) < 0) {
       ++i;				// enqueued valid;  never here
@@ -474,6 +501,185 @@ std::vector<uint64_t> lock_waits::wake(
     i = queue.erase(i);
   }
   return granted;
+}
+
+namespace {
+
+/* the owner's row, its client and it added to `t` and `d` when new */
+uint64_t stage_owner(lock_table& t, lock_changes& d, const lock_client& c,
+		     lock_owner key)
+{
+  auto row = client_row(t, c);
+  if (!row) {
+    row = t.next_row;
+    t.clients[*row] = c;
+    t.next_row = *row + 1;
+    d.add_clients[*row] = c;
+  }
+  key.row = *row;
+  if (auto o = t.find_owner(key)) {
+    return *o;
+  }
+  const uint64_t orow = t.next_row;
+  (void)t.add_owner(orow, key);		// a fresh row, a known client
+  d.add_owners[orow] = key;
+  return orow;
+}
+
+/* §5, (a):  the waiters `owner`'s shrinking unblocks, granted into `t`
+ * and `d` -- a notify waiter only told, nothing granted;  their ids
+ * appended to `woken`.  A grant may itself shrink what its owner held (a
+ * downgrade), so each owner granted to is taken in turn */
+void wake_into(lock_table& t, lock_changes& d, lock_waits& w, uint64_t owner,
+	       std::vector<uint64_t>& woken)
+{
+  std::vector<uint64_t> shrank{owner};
+  for (size_t i = 0; i < shrank.size(); ++i) {
+    auto ids = w.wake(t, shrank[i], [&](lock_table& tt, const lock_request& q) {
+      if (q.notify) {
+	return 0;			// told, not granted:  it asks again
+      }
+      const uint64_t orow = stage_owner(tt, d, q.client, q.key);
+      const lock_op op{lock_op::LOCK, orow, q.type, q.range};
+      if (int e = tt.apply(op); e < 0) {
+	return e;
+      }
+      d.lock_ops.push_back(op);
+      shrank.push_back(orow);
+      return 0;
+    });
+    woken.insert(woken.end(), ids.begin(), ids.end());
+  }
+}
+
+} // anonymous namespace
+
+lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
+{
+  lock_plan p;
+  q.key.row = client_row(t, q.client).value_or(0);
+  lock_check chk;
+  if (int e = t.check(q.key, q.type, q.range, &chk); e < 0) {
+    p.result = e;
+    return p;
+  }
+  if (!chk.clear()) {
+    p.conflict = chk.first;
+    if (!q.id) {
+      p.result = -EAGAIN;
+      return p;
+    }
+    auto staged = w;
+    q.blockers = std::move(chk.blockers);
+    if (int e = staged.enqueue(std::move(q)); e < 0) {
+      p.result = e;
+      return p;
+    }
+    p.waits = std::move(staged);
+    p.result = -EINPROGRESS;
+    return p;
+  }
+  lock_changes d;
+  const uint64_t orow = stage_owner(t, d, q.client, q.key);
+  d.lock_ops.push_back({lock_op::LOCK, orow, q.type, q.range});
+  if (int e = t.apply(d.lock_ops.back()); e < 0) {
+    p.result = e;
+    return p;
+  }
+  /* the owner's own lock may have shrunk what it held (a downgrade) */
+  p.waits = w;
+  wake_into(t, d, *p.waits, orow, p.woken);
+  p.changes = std::move(d);
+  return p;
+}
+
+lock_plan plan_unlock(lock_table t, const lock_waits& w,
+		      const lock_client& client, lock_owner key,
+		      const lock_range& r)
+{
+  lock_plan p;
+  key.row = client_row(t, client).value_or(0);
+  const auto orow = t.find_owner(key);
+  if (!orow) {
+    p.result = key.windows ? -ENOENT : 0;	// POSIX:  nothing held there
+    return p;
+  }
+  lock_changes d;
+  d.lock_ops.push_back({lock_op::UNLOCK, *orow, lock_type::READ, r});
+  if (int e = t.apply(d.lock_ops.back()); e < 0) {
+    p.result = e;
+    return p;
+  }
+  p.waits = w;
+  wake_into(t, d, *p.waits, *orow, p.woken);
+  p.changes = std::move(d);
+  return p;
+}
+
+lock_plan plan_release(lock_table t, const lock_waits& w,
+		       uint64_t incarnation, uint64_t open_id)
+{
+  lock_plan p;
+  p.waits = w;
+  /* its queued requests, gone:  no GRANT after the close */
+  for (const auto& q : w.requests()) {
+    if (q.key.open_id == open_id) {
+      p.cancelled.push_back(q.id);
+    }
+  }
+  for (auto id : p.cancelled) {
+    p.waits->cancel(id);
+  }
+  std::vector<uint64_t> released;
+  for (const auto& [row, ol] : t.owners()) {
+    auto ci = t.clients.find(ol.key.row);
+    if (ol.key.open_id == open_id && ci != t.clients.end() &&
+	ci->second.incarnation == incarnation) {
+      released.push_back(row);
+    }
+  }
+  if (released.empty()) {
+    return p;
+  }
+  lock_changes d;
+  for (auto row : released) {
+    d.remove_owners.push_back(row);
+    (void)t.remove_owner(row);
+  }
+  for (auto row : released) {
+    wake_into(t, d, *p.waits, row, p.woken);
+  }
+  p.changes = std::move(d);
+  return p;
+}
+
+lock_plan plan_deleg(const lock_table& t, const lock_client& client,
+		     uint8_t type)
+{
+  lock_plan p;
+  auto row = client_row(t, client);
+  std::optional<lock_deleg> held;
+  for (const auto& d : t.delegs) {
+    if (row && d.row == *row) {
+      held = d;
+    }
+  }
+  if (type == (held ? held->type : 0)) {
+    return p;				// held, or returned, already
+  }
+  lock_changes d;
+  if (held) {
+    d.remove_delegs.push_back(*held);
+  }
+  if (type) {
+    if (!row) {
+      row = t.next_row;
+      d.add_clients[*row] = client;
+    }
+    d.add_delegs.push_back({*row, type});
+  }
+  p.changes = std::move(d);
+  return p;
 }
 
 void lock_client::dump(ceph::Formatter *f) const

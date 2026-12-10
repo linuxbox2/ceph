@@ -137,6 +137,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_SEQ,                           // lockf_apply:  a resend of a sequenced write applied once
   LOCKF_RANGE_RECHECK,                 // lockf_apply:  owners' locks against each other and write delegations
   LOCKF_CAP,                           // lockf_apply:  the record's encoded size cap
+  LOCKF_DEPOSE_SEQ,                    // lockf_apply:  a depose's delta planned from the record as it is
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
 };
 
@@ -768,8 +769,9 @@ int s3_setattrs(cls_rgw_fsio_head& h,
 /* FSIO_LOCKING_DESIGN.md §4:  a coordinator's write of the lock record.
  * The claim is taken when the record is absent;  otherwise the caller's
  * (incarnation, epoch) must be the claim's, or, with `depose`, the claim
- * must be the one presence reported dead, and the caller takes it at the
- * next epoch.  A mismatch is ESTALE (I2).  The delta is applied, then
+ * must be the one presence reported dead, its last write still the one the
+ * caller read (`depose_seq`), and the caller takes it at the next epoch.  A
+ * mismatch is ESTALE (I2).  The delta is applied, then
  * re-checked (always on):  no two conflicting delegations, no delegation
  * against another incarnation's opens, no deny against another
  * incarnation's access.  An emptied record goes, its claim with it */
@@ -777,6 +779,7 @@ struct lockf_in {
   uint64_t incarnation = 0;
   uint64_t epoch = 0;
   std::optional<cls_rgw_fsio_lockf_claim> depose;
+  uint64_t depose_seq = 0;
   cls_rgw_fsio_lockf_delta delta;
   uint64_t seq = 0;                 // the claim's sequenced call
 };

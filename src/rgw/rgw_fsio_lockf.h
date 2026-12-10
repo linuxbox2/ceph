@@ -556,8 +556,9 @@ public:
   int apply(const lock_op& op);
   /* the owner and all its locks */
   int remove_owner(uint64_t owner);
-  /* owners left holding no lock, gone */
-  void drop_empty_owners();
+  /* owners left holding no lock, gone;  then clients left with no owner
+   * and no delegation */
+  void drop_unused();
   /* no two owners' held locks conflict:  the invariant every grant keeps,
    * and the object class's re-check (§4) */
   bool consistent() const;
@@ -594,6 +595,8 @@ struct lock_request {
   lock_type type = lock_type::READ;
   lock_range range;
   std::set<uint64_t> blockers;     // owner rows, from lock_table::check()
+  lock_client client;              // key.row is its row when last checked, or 0
+  bool notify = false;             // told when it could be granted, not granted
 
   bool operator==(const lock_request&) const = default;
 };
@@ -618,10 +621,11 @@ public:
   bool empty() const { return queue.empty(); }
 
   /* after `owner`'s locks shrank (unlock, downgrade, removal):  the
-   * requests it blocked, re-checked against `t` in arrival order.  A
+   * requests it blocked, re-checked against `t` in arrival order, each
+   * by its client's row in `t` now.  A
    * clear one is handed to `grant`, which applies it to `t` (so later
    * ones are checked against it) and returns 0, and leaves the queue;
-   * `grant` failing leaves it waiting, unchanged.  One still blocked
+   * `grant` failing leaves it waiting, its blockers unchanged.  One still blocked
    * keeps its place, with its new blockers.  Returns the granted ids, in
    * order */
   std::vector<uint64_t> wake(
@@ -631,6 +635,53 @@ public:
 private:
   std::vector<lock_request> queue;
 };
+
+/* what a lock or delegation call changes in the file's table:  clients and
+ * owners at rows from its next_row, then the lock ops in order, then
+ * removals */
+struct lock_changes {
+  std::map<uint64_t, lock_client> add_clients;
+  std::map<uint64_t, lock_owner> add_owners;
+  std::vector<lock_op> lock_ops;
+  std::vector<uint64_t> remove_owners;
+  std::vector<lock_deleg> add_delegs;
+  std::vector<lock_deleg> remove_delegs;
+};
+
+/*
+ * lock_plan
+ *
+ * A lock call decided against the table and the waiting requests as they
+ * were read (§5):  plain data, so that the caller may write `changes`
+ * first, and keep `waits` and call back `woken` only once they are
+ * written.  Nothing to write:  no `changes`;  the queue unchanged:  no
+ * `waits`.
+ */
+struct lock_plan {
+  int result = 0;                  // the call's, if the write succeeds
+  std::optional<lock_changes> changes;
+  std::optional<lock_waits> waits;
+  std::vector<uint64_t> woken;     // granted in `changes`, or (notify) told
+  std::vector<uint64_t> cancelled; // removed from the queue, not called back
+  std::optional<lock_conflict> conflict;
+};
+
+/* `q`'s lock, its key.row ignored:  granted;  or a conflict, -EAGAIN, or
+ * with an id, queued, -EINPROGRESS.  A grant may shrink what its owner
+ * held (a downgrade), and wakes whom that unblocks */
+lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q);
+/* `client`'s owner `key` (its row ignored) unlocks `r`;  [MS-FSA]:
+ * -ENOENT for an owner holding nothing */
+lock_plan plan_unlock(lock_table t, const lock_waits& w,
+		      const lock_client& client, lock_owner key,
+		      const lock_range& r);
+/* every lock and waiting request of `incarnation`'s open `open_id` */
+lock_plan plan_release(lock_table t, const lock_waits& w,
+		       uint64_t incarnation, uint64_t open_id);
+/* `client`'s delegation becomes `type`, replacing what it holds:  one per
+ * client and file;  0 returns it */
+lock_plan plan_deleg(const lock_table& t, const lock_client& client,
+		     uint8_t type);
 
 } // namespace rgw::fsio
 
