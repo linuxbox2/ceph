@@ -2931,6 +2931,9 @@ namespace rgw {
       /* this handle's first write open, on a handle an earlier open made:
        * the driver joins as a writer (one this open made with
        * OPEN_FLAG_WRITE already is) */
+      if (write_open && (posix_flags & O_TRUNC) && size_locked(f, nullptr, 0)) {
+        return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
+      }
       if (write_open && f->fsio_hdl && ! created && (f->write_opens == 0)) {
         const rgw_owner writer = fs->fsio_writer();
         /* §7.5:  the global open's writer passes DENY_WRITE */
@@ -3285,6 +3288,9 @@ namespace rgw {
 
     bool want_write = ((posix_flags & O_WRONLY) || (posix_flags & O_RDWR));
 
+    if (want_write && (posix_flags & O_TRUNC) && size_locked(f, open, 0)) {
+      return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
+    }
     if (want_write == open->is_write_open()) {
       /* same access class;  O_TRUNC is still honoured for a writer */
       if (want_write && (posix_flags & O_TRUNC) && f->fsio_hdl) {
@@ -3429,6 +3435,11 @@ namespace rgw {
         /* established:  an open has acted on the name, so it exists */
         if (args && (args->createmode >= RGW_CREATEMODE_GUARDED)) {
           return -EEXIST;
+        }
+        if ((want_write && (posix_flags & O_TRUNC) && size_locked(f, g, 0)) ||
+            (args && (args->attr_mask & RGW_SETATTR_SIZE) &&
+             size_locked(f, g, args->attrs->st_size))) {
+          return -RGW_ERR_LOCKED;	// §6.2
         }
         /* shared by every v3 client of the file:  upgraded, never
          * downgraded, since a downgrade that returned the last write open
@@ -3596,6 +3607,17 @@ namespace rgw {
    * upgraded first, outside mtx. */
   static constexpr int global_io_attempts = 3;
 
+  namespace {
+    uint64_t iov_bytes(const struct iovec* iov, int cnt)
+    {
+      uint64_t n{0};
+      for (int i = 0; i < cnt; ++i) {
+	n += iov[i].iov_len;
+      }
+      return n;
+    }
+  } // anonymous namespace
+
   int RGWFileHandle::readv(file::Open* open,
                            const struct iovec* iov, int iov_cnt,
                            uint64_t offset,
@@ -3609,6 +3631,7 @@ namespace rgw {
       std::shared_ptr<sal::Object::FSIOObject> hdl;
       uint64_t gen{0};
       bool legacy{false};
+      uint64_t open_id{0};
       /* D3:  an open of the held slot reads its held binding */
       std::optional<sal::Object::FSIOObject::BindingId> held;
       {
@@ -3681,6 +3704,7 @@ namespace rgw {
         }
         hdl = f->fsio_hdl;
         gen = open->gen;
+        open_id = open->open_id;
         legacy = ! f->fsio_path;
         ++open->in_flight;
       }
@@ -3711,6 +3735,10 @@ namespace rgw {
         return -EBADF;
       }
 
+      if (open->smb &&
+	  hdl->io_locked(open_id, RGW_LOCK_READ, offset, iov_bytes(iov, iov_cnt))) {
+        return -RGW_ERR_LOCKED;	// §6.2
+      }
       int rc = held ?
         hdl->preadv_held(*held, iov, iov_cnt, offset, bytes_read, flags) :
         hdl->preadv(iov, iov_cnt, offset, bytes_read, flags);
@@ -3737,6 +3765,7 @@ namespace rgw {
       std::shared_ptr<sal::Object::FSIOObject> hdl;
       uint64_t gen{0};
       bool legacy{false};
+      uint64_t open_id{0};
       {
         unique_lock guard(mtx);
         auto f = get_if<file>(&variant_type);
@@ -3781,6 +3810,7 @@ namespace rgw {
          * begin_write() and its end_write() */
         hdl = f->fsio_hdl;
         gen = open->gen;
+        open_id = open->open_id;
         legacy = ! f->fsio_path;
         ++open->in_flight;
       }
@@ -3808,6 +3838,10 @@ namespace rgw {
         return -EBADF;
       }
 
+      if (hdl->io_locked(open_id, RGW_LOCK_WRITE, offset,
+			 iov_bytes(iov, iov_cnt))) {
+        return -RGW_ERR_LOCKED;	// §6.2
+      }
       const uint32_t wflags = flags | ((ctx && ! ctx->privileged) ?
         sal::Object::FSIOObject::PWRITE_FLAG_UNPRIVILEGED : 0);
       int rc = hdl->pwritev(iov, iov_cnt, offset, bytes_written, wflags);
@@ -3863,6 +3897,18 @@ namespace rgw {
 		       rgw::sal::Object::FSIOObject::COMMIT_FLAG_NONE);
   } /* RGWFileHandle::commit */
 
+  bool RGWFileHandle::size_locked(file* f, file::Open* open, uint64_t size)
+  {
+    struct stat st;
+    if (! f->fsio_hdl || f->fsio_hdl->fstat(&st, 0) != 0) {
+      return false;
+    }
+    const uint64_t cur = st.st_size;
+    const uint64_t lo = std::min(cur, size);
+    return f->fsio_hdl->io_locked(open ? open->open_id : 0, RGW_LOCK_WRITE, lo,
+				  std::max(cur, size) - lo);
+  }
+
   int RGWFileHandle::truncate(uint64_t size)
   {
     first_open fo;
@@ -3899,6 +3945,9 @@ namespace rgw {
         if (!! rc) {
           return rc;
         }
+      }
+      if (! open && size_locked(f, nullptr, size)) {
+        return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
       }
       const uint32_t writers = f->write_opens;
       if (open) {
@@ -5617,10 +5666,11 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
 
   /* §7.5:  share denies, on a per-open open_fd only */
   const uint32_t deny = flags & RGW_OPEN_FLAG_DENY_MASK;
-  if (deny && (flags & RGW_OPEN_FLAG_V3)) {
+  const bool smb = flags & RGW_OPEN_FLAG_SMB;	// §6.2, likewise
+  if ((deny || smb) && (flags & RGW_OPEN_FLAG_V3)) {
     return -EINVAL;
   }
-  flags &= ~RGW_OPEN_FLAG_DENY_MASK;
+  flags &= ~(RGW_OPEN_FLAG_DENY_MASK | RGW_OPEN_FLAG_SMB);
   RGWFileHandle::file::Open* open{nullptr};
   int rc;
   if (flags & RGW_OPEN_FLAG_V3) {
@@ -5628,6 +5678,9 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     rc = rgw_fh->open_global(posix_flags, flags, nullptr, args, &open);
   } else {
     rc = rgw_fh->open2(&open, posix_flags, flags, args);
+  }
+  if (rc == 0) {
+    open->smb = smb;
   }
   if (rc == 0 && deny) {
     if (rc = rgw_fh->share(open, deny); rc < 0) {
@@ -5792,11 +5845,12 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     struct rgw_lock_conflict *conflict, void *cookie,
 	     uint32_t flags)
 {
-  constexpr uint32_t known = RGW_LOCK_WINDOWS | RGW_LOCK_WAIT |
+  constexpr uint32_t known = RGW_LOCK_MANDATORY | RGW_LOCK_WINDOWS |
+    RGW_LOCK_WAIT |
     RGW_LOCK_TO_EOF | RGW_LOCK_NOTIFY;
   if ((flags & ~known) || !owner || op < RGW_LOCK_OP_LOCK ||
       op > RGW_LOCK_OP_CANCEL) {
-    return -EINVAL;			// MANDATORY, RECLAIM:  not yet
+    return -EINVAL;			// RECLAIM:  not yet
   }
   const bool wait = flags & RGW_LOCK_WAIT;
   const bool notify = flags & RGW_LOCK_NOTIFY;
@@ -5849,6 +5903,7 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
     o.owner.assign(owner->owner, owner->owner_len);
   }
   o.windows = windows;
+  o.mandatory = flags & RGW_LOCK_MANDATORY;
   if (op == RGW_LOCK_OP_CANCEL) {
     /* §7.2:  queued, removed;  granted (or never queued), released;  no
      * GRANT for cookie after this returns */

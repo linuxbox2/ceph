@@ -274,6 +274,8 @@ namespace rgw {
          * the handle's mtx */
         uint8_t deny{0};
         uint64_t open_id{0};
+        /* §6.2:  RGW_OPEN_FLAG_SMB, set before the open_fd is returned */
+        bool smb{false};
 
         /* a global record takes no handle reference here:  it holds one
          * only while established, taken and returned explicitly */
@@ -1016,6 +1018,9 @@ namespace rgw {
     /* NFS SETATTR with a size:  a complete write operation, not a
      * cached attribute */
     int truncate(uint64_t size);
+    /* §6.2:  a mandatory lock covers a byte that resizing to `size` under
+     * `open` (none:  by name) would add or remove.  mtx must be held */
+    bool size_locked(file* f, file::Open* open, uint64_t size);
 
     void open_for_create() {
       lock_guard guard(mtx);

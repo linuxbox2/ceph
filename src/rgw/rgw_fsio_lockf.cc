@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <limits>
 
 #include "common/ceph_json.h"
 
@@ -87,6 +88,47 @@ int lock_table::check(const lock_owner& key, lock_type type,
     }
   }
   return 0;
+}
+
+std::optional<lock_conflict> lock_table::io_conflict(
+  uint64_t incarnation, uint64_t open_id, lock_type access, uint64_t offset,
+  uint64_t length) const
+{
+  if (length == 0) {
+    return std::nullopt;
+  }
+  /* no byte past 2^64 - 1 */
+  length = std::min(length - 1,
+		    std::numeric_limits<uint64_t>::max() - offset);
+  const auto off = lock_pos::byte(offset);
+  const auto len =
+    lock_pos::span(2 * static_cast<unsigned __int128>(length) + 1);
+  const auto [b, e] = coverage_.get_containing_range(off, len);
+  for (auto i = b; i != e; ++i) {
+    for (const auto& [h, n] : i.get_val()) {
+      const auto& key = owners_.at(h.owner).key;
+      if (!key.mandatory) {
+	continue;
+      }
+      const auto c = clients.find(key.row);
+      const bool own = key.open_id == open_id && c != clients.end() &&
+	c->second.incarnation == incarnation;
+      const bool conflict = h.type == lock_type::WRITE ? !own :
+	access == lock_type::WRITE && (!own || key.windows);
+      if (conflict) {
+	return lock_conflict{h.owner, h.type,
+			     lock_over(h, i.get_off(), i.get_len())};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool lock_table::has_mandatory() const
+{
+  return std::any_of(owners_.begin(), owners_.end(), [](const auto& o) {
+    return o.second.key.mandatory;
+  });
 }
 
 lock_range lock_table::lock_over(const lock_holder& h, lock_pos off,
@@ -554,9 +596,11 @@ void wake_into(lock_table& t, lock_changes& d, lock_waits& w, uint64_t owner,
 
 } // anonymous namespace
 
-lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
+lock_plan plan_lock(lock_table table, const lock_waits& w, lock_request q)
 {
   lock_plan p;
+  p.table = std::move(table);
+  auto& t = p.table;
   q.key.row = client_row(t, q.client).value_or(0);
   lock_check chk;
   if (int e = t.check(q.key, q.type, q.range, &chk); e < 0) {
@@ -593,11 +637,13 @@ lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
   return p;
 }
 
-lock_plan plan_unlock(lock_table t, const lock_waits& w,
+lock_plan plan_unlock(lock_table table, const lock_waits& w,
 		      const lock_client& client, lock_owner key,
 		      const lock_range& r)
 {
   lock_plan p;
+  p.table = std::move(table);
+  auto& t = p.table;
   key.row = client_row(t, client).value_or(0);
   const auto orow = t.find_owner(key);
   if (!orow) {
@@ -616,10 +662,12 @@ lock_plan plan_unlock(lock_table t, const lock_waits& w,
   return p;
 }
 
-lock_plan plan_release(lock_table t, const lock_waits& w,
+lock_plan plan_release(lock_table table, const lock_waits& w,
 		       uint64_t incarnation, uint64_t open_id)
 {
   lock_plan p;
+  p.table = std::move(table);
+  auto& t = p.table;
   p.waits = w;
   /* its queued requests, gone:  no GRANT after the close */
   for (const auto& q : w.requests()) {
@@ -778,13 +826,14 @@ void lock_owner::dump(ceph::Formatter *f) const
   encode_json("owner_id", owner_id, f);
   encode_json("owner", owner, f);
   encode_json("windows", windows, f);
+  encode_json("mandatory", mandatory, f);
 }
 
 std::list<lock_owner> lock_owner::generate_test_instances()
 {
   std::list<lock_owner> o;
   o.push_back(lock_owner{1, 2, 0, "lockowner", false});
-  o.push_back(lock_owner{1, 3, 7, "", true});
+  o.push_back(lock_owner{1, 3, 7, "", true, true});
   o.emplace_back();
   return o;
 }

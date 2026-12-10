@@ -348,6 +348,7 @@ struct lock_owner {
   uint64_t owner_id = 0;           // NLM svid;  SMB lock key
   std::string owner;               // lock_owner4/open_owner4;  SMB opaque
   bool windows = false;            // RGW_LOCK_WINDOWS
+  bool mandatory = false;          // RGW_LOCK_MANDATORY:  they block I/O too
 
   auto operator<=>(const lock_owner&) const = default;
 
@@ -358,6 +359,7 @@ struct lock_owner {
     encode(owner_id, bl);
     encode(owner, bl);
     encode(windows, bl);
+    encode(mandatory, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -367,6 +369,7 @@ struct lock_owner {
     decode(owner_id, bl);
     decode(owner, bl);
     decode(windows, bl);
+    decode(mandatory, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -540,6 +543,19 @@ public:
   int check(const lock_owner& key, lock_type type, const lock_range& r,
 	    lock_check* out) const;
 
+  /* §6.2:  I/O on `length` bytes at `offset`, under `incarnation`'s open
+   * `open_id`:  the mandatory lock it conflicts with, if any ([MS-FSA]
+   * 2.1.4.10).  An exclusive lock blocks every other open's reads and
+   * writes;  a shared lock every open's writes, but its own only if its
+   * owner is [MS-FSA]'s.  Advisory locks block nothing.  Whether a read is
+   * checked at all is the caller's */
+  std::optional<lock_conflict> io_conflict(uint64_t incarnation,
+					   uint64_t open_id, lock_type access,
+					   uint64_t offset,
+					   uint64_t length) const;
+  /* an owner's locks are mandatory:  without, io_conflict() finds none */
+  bool has_mandatory() const;
+
   /* a new owner at `row`, at least next_row, of a client in the table */
   int add_owner(uint64_t row, const lock_owner& key);
   /* POSIX same-owner semantics:  `type` over the range replaces what the
@@ -664,19 +680,20 @@ struct lock_plan {
   std::vector<uint64_t> woken;     // granted in `changes`, or (notify) told
   std::vector<uint64_t> cancelled; // removed from the queue, not called back
   std::optional<lock_conflict> conflict;
+  lock_table table;                // once `changes` is written;  else as read
 };
 
 /* `q`'s lock, its key.row ignored:  granted;  or a conflict, -EAGAIN, or
  * with an id, queued, -EINPROGRESS.  A grant may shrink what its owner
  * held (a downgrade), and wakes whom that unblocks */
-lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q);
+lock_plan plan_lock(lock_table table, const lock_waits& w, lock_request q);
 /* `client`'s owner `key` (its row ignored) unlocks `r`;  [MS-FSA]:
  * -ENOENT for an owner holding nothing */
-lock_plan plan_unlock(lock_table t, const lock_waits& w,
+lock_plan plan_unlock(lock_table table, const lock_waits& w,
 		      const lock_client& client, lock_owner key,
 		      const lock_range& r);
 /* every lock and waiting request of `incarnation`'s open `open_id` */
-lock_plan plan_release(lock_table t, const lock_waits& w,
+lock_plan plan_release(lock_table table, const lock_waits& w,
 		       uint64_t incarnation, uint64_t open_id);
 /* `client`'s delegation becomes `type`, replacing what it holds:  one per
  * client and file;  0 returns it */

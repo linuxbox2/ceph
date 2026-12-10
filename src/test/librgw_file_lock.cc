@@ -1279,7 +1279,7 @@ TEST(FsioLock, LockValidation) {
   Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 161, "a"};
   int cookie = 0;
   EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
-			0, 1, RGW_LOCK_MANDATORY)) << "not yet";
+			0, 1, RGW_LOCK_RECLAIM)) << "not yet";
   EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
 			0, 1, RGW_LOCK_RECLAIM)) << "not yet";
   EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
@@ -1307,6 +1307,89 @@ TEST(FsioLock, LockValidation) {
   const Locker n{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlmhost"};
   EXPECT_EQ(0, lk(g, f.fh, n, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   EXPECT_EQ(0, lk(g, f.fh, n, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  drop_file(&f);
+}
+
+/* §6.2 (L4a):  mandatory locks block I/O, and size changes:  an exclusive
+ * one other opens' writes, and an SMB open's reads;  a shared one every
+ * open's writes, its [MS-FSA] owner's too;  an advisory one none */
+TEST(FsioLock, MandatoryLocksBlockIo) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  File f;
+  make_file("mandatory", &f, 0);
+  auto open = [&](int oflags, uint32_t flags) {
+    rgw_open_fd fd = nullptr;
+    EXPECT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, oflags, flags));
+    f.fds.push_back(fd);
+    return fd;
+  };
+  auto wr = [](rgw_open_fd fd, uint64_t off, size_t len) {
+    std::string d(len, 'x');
+    struct iovec iov{d.data(), d.size()};
+    uint64_t n = 0;
+    const int r = rgw_writev2(fd, &iov, 1, off, &n, nullptr,
+			      RGW_WRITE_FLAG_NONE);
+    EXPECT_EQ(r < 0 ? 0u : len, n);
+    return r;
+  };
+  auto rd = [](rgw_open_fd fd, uint64_t off, size_t len) {
+    std::string d(len, 0);
+    struct iovec iov{d.data(), d.size()};
+    uint64_t n = 0;
+    return rgw_readv(fd, &iov, 1, off, &n, RGW_READ_FLAG_NONE);
+  };
+  const auto nfs = open(O_RDWR, RGW_OPEN_FLAG_NONE);
+  const auto s1 = open(O_RDWR, RGW_OPEN_FLAG_SMB);
+  const auto s2 = open(O_RDWR, RGW_OPEN_FLAG_SMB);
+  ASSERT_EQ(0, wr(nfs, 0, 100));
+  const Locker smb{RGW_LOCK_OWNER_SMB, 201, "", 7, "smbclient"};
+  constexpr uint32_t flags = RGW_LOCK_WINDOWS | RGW_LOCK_MANDATORY;
+  /* advisory:  blocks nothing */
+  ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 100,
+		  RGW_LOCK_WINDOWS));
+  EXPECT_EQ(0, wr(nfs, 0, 10));
+  EXPECT_EQ(0, rd(s2, 0, 10));
+  ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_UNLOCK, 0, 0, 100,
+		  RGW_LOCK_WINDOWS));
+  /* exclusive */
+  ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 10, 10,
+		  flags));
+  EXPECT_EQ(-RGW_ERR_LOCKED, wr(nfs, 5, 6));
+  EXPECT_EQ(-RGW_ERR_LOCKED, wr(s2, 19, 1));
+  EXPECT_EQ(-RGW_ERR_LOCKED, rd(s2, 10, 1));
+  EXPECT_EQ(0, rd(nfs, 10, 10)) << "not an SMB open";
+  EXPECT_EQ(0, wr(s1, 10, 10)) << "its own open";
+  EXPECT_EQ(0, rd(s1, 10, 10));
+  EXPECT_EQ(0, wr(nfs, 0, 10)) << "up to it";
+  EXPECT_EQ(0, wr(nfs, 20, 10)) << "past it";
+  /* size changes, by name and by an open */
+  EXPECT_EQ(0, rgw_truncate(fs, f.fh, 50, RGW_TRUNCATE_FLAG_NONE));
+  EXPECT_EQ(-RGW_ERR_LOCKED,
+	    rgw_truncate(fs, f.fh, 15, RGW_TRUNCATE_FLAG_NONE));
+  rgw_open_fd t = nullptr;
+  EXPECT_EQ(-RGW_ERR_LOCKED, rgw_open2(fs, f.fh, &t, nullptr,
+				       O_RDWR | O_TRUNC, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(nullptr, t);
+  EXPECT_EQ(0, rd(nfs, 40, 10)) << "nothing truncated";
+  ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_UNLOCK, 0, 10, 10, flags));
+  EXPECT_EQ(0, wr(nfs, 10, 10));
+  EXPECT_EQ(0, rd(s2, 10, 10));
+  /* shared */
+  ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 10, 10,
+		  flags));
+  EXPECT_EQ(0, rd(s2, 10, 10));
+  EXPECT_EQ(-RGW_ERR_LOCKED, wr(nfs, 10, 1));
+  EXPECT_EQ(-RGW_ERR_LOCKED, wr(s1, 10, 1)) << "its own open's write";
+  /* released with its open */
+  f.fds.erase(std::find(f.fds.begin(), f.fds.end(), s1));
+  ASSERT_EQ(0, rgw_close2(s1, RGW_CLOSE_FLAG_NONE));
+  (void)rgw_release2(s1, RGW_RELEASE_FLAG_NONE);
+  EXPECT_EQ(0, wr(nfs, 10, 1));
+  rgw_open_fd g = nullptr;
+  EXPECT_EQ(-EINVAL, rgw_open2(fs, f.fh, &g, nullptr, O_RDONLY,
+			       RGW_OPEN_FLAG_V3 | RGW_OPEN_FLAG_SMB));
   drop_file(&f);
 }
 

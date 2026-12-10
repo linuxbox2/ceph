@@ -901,6 +901,74 @@ TEST(FsioLockPlan, a_granted_downgrade_wakes_in_turn) {
   EXPECT_EQ(2u, holders_at(t, lock_pos::byte(0)).size()) << "both read it";
 }
 
+/* §6.2, [MS-FSA] 2.1.4.10:  which I/O a mandatory lock blocks */
+TEST(FsioLockIo, mandatory_rules) {
+  auto t = with_clients();			// both of incarnation 1
+  const lock_owner smb{2, 11, 5, "", true, true};
+  const lock_owner posix{1, 12, 0, "p", false, true};
+  ASSERT_EQ(0, t.add_owner(3, smb));
+  ASSERT_EQ(0, t.windows_lock(3, W, rng(10, 10)));
+  EXPECT_TRUE(t.has_mandatory());
+  /* exclusive:  another open's reads and writes, not its own */
+  EXPECT_FALSE(t.io_conflict(1, 11, R, 10, 10));
+  EXPECT_FALSE(t.io_conflict(1, 11, W, 10, 10));
+  EXPECT_TRUE(t.io_conflict(1, 99, R, 19, 1));
+  const auto c = t.io_conflict(1, 99, W, 0, 11);
+  ASSERT_TRUE(c);
+  EXPECT_EQ((lock_conflict{3, W, rng(10, 10)}), *c);
+  EXPECT_TRUE(t.io_conflict(2, 11, W, 10, 1))
+    << "another gateway's open of the same number";
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 0, 10)) << "up to it";
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 20, 10)) << "past it";
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 12, 0)) << "no bytes";
+  /* shared:  no reads;  every open's writes, an [MS-FSA] owner's own too */
+  ASSERT_EQ(0, t.windows_lock(3, R, rng(40, 10)));
+  EXPECT_FALSE(t.io_conflict(1, 99, R, 40, 10));
+  EXPECT_TRUE(t.io_conflict(1, 99, W, 40, 1));
+  EXPECT_TRUE(t.io_conflict(1, 11, W, 49, 1)) << "its own";
+  /* a POSIX owner's own shared lock does not block it */
+  ASSERT_EQ(0, t.add_owner(4, posix));
+  ASSERT_EQ(0, t.posix_lock(4, R, rng(60, 10)));
+  EXPECT_FALSE(t.io_conflict(1, 12, W, 60, 10));
+  EXPECT_TRUE(t.io_conflict(1, 11, W, 60, 10));
+  /* a zero-length lock blocks I/O across its point, not up to it */
+  ASSERT_EQ(0, t.windows_lock(3, W, rng(80, 0)));
+  EXPECT_TRUE(t.io_conflict(1, 99, W, 79, 2));
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 70, 10));
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 80, 10));
+  /* the last byte, and I/O reaching past it */
+  ASSERT_EQ(0, t.windows_lock(3, W, rng(MAX, 1)));
+  EXPECT_TRUE(t.io_conflict(1, 99, W, MAX, 1));
+  EXPECT_TRUE(t.io_conflict(1, 99, W, MAX - 1, 100));
+  EXPECT_FALSE(t.io_conflict(1, 99, W, MAX - 1, 1));
+}
+
+/* advisory locks block no I/O, beside a mandatory one or alone */
+TEST(FsioLockIo, advisory_blocks_nothing) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, {1, 10, 0, "lo", false}));
+  ASSERT_EQ(0, t.posix_lock(3, W, rng(0, 100)));
+  EXPECT_FALSE(t.has_mandatory());
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 0, 100));
+  ASSERT_EQ(0, t.add_owner(4, {2, 11, 5, "", true, true}));
+  ASSERT_EQ(0, t.windows_lock(4, W, rng(200, 10)));
+  EXPECT_TRUE(t.has_mandatory());
+  EXPECT_FALSE(t.io_conflict(1, 99, W, 0, 200));
+  EXPECT_TRUE(t.io_conflict(1, 99, W, 0, 201));
+  ASSERT_EQ(0, t.remove_owner(4));
+  EXPECT_FALSE(t.has_mandatory());
+  /* the flag is the owner's, and stored */
+  ASSERT_EQ(0, t.add_owner(5, {2, 11, 5, "", true, true}));
+  ASSERT_EQ(0, t.windows_lock(5, W, rng(0, 1)));
+  ceph::buffer::list bl;
+  encode(t, bl);
+  lock_table d;
+  auto it = bl.cbegin();
+  decode(d, it);
+  EXPECT_EQ(t, d);
+  EXPECT_TRUE(d.has_mandatory());
+}
+
 /* L3a:  the invariant the object class re-checks, and lock_op */
 TEST(FsioLockTable, consistent) {
   auto t = with_clients();

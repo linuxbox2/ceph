@@ -521,8 +521,16 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
                                  RGW_OPEN_FLAG_DENY_WRITE|\
                                  RGW_OPEN_FLAG_DENY_WRITE_MAND)
 
+/*
+ an SMB handle's open (FSIO_LOCKING_DESIGN.md §6.2):  its reads too are
+ blocked by mandatory locks (RGW_LOCK_MANDATORY);  other opens' only write
+ and change the size under them.  On a per-open open_fd only:  -EINVAL with
+ RGW_OPEN_FLAG_V3
+*/
+#define RGW_OPEN_FLAG_SMB             0x0020
+
 #define RGW_OPEN_FLAG_MASK (RGW_OPEN_FLAG_CREATE|RGW_OPEN_FLAG_V3|\
-                            RGW_OPEN_FLAG_DENY_MASK)
+                            RGW_OPEN_FLAG_DENY_MASK|RGW_OPEN_FLAG_SMB)
 
 /*
  librgw's own error codes, for conditions no errno names, returned
@@ -533,6 +541,7 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 */
 #define RGW_ERR_BASE          0x10000
 #define RGW_ERR_SHARE_DENIED  (RGW_ERR_BASE + 1)  /* a share deny refused it */
+#define RGW_ERR_LOCKED        (RGW_ERR_BASE + 2)  /* a mandatory lock conflicts with the i/o */
 
 int rgw_open(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     uint32_t posix_flags, uint32_t flags);
@@ -781,6 +790,10 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
                        event for cookie follows its return
  type RGW_LOCK_READ (shared) or RGW_LOCK_WRITE (exclusive).  Flags:
  RGW_LOCK_WINDOWS, [MS-FSA] semantics (the owner's, for all its locks);
+ RGW_LOCK_MANDATORY, the owner's too:  its locks block i/o, which returns
+ -RGW_ERR_LOCKED -- an exclusive lock other opens' writes and size changes,
+ and reads on RGW_OPEN_FLAG_SMB opens;  a shared lock every open's writes,
+ with WINDOWS its own.  An unlock passes the flags its lock had;
  RGW_LOCK_TO_EOF, length ignored, POSIX only;  RGW_LOCK_WAIT.  Length 0
  is a zero-length lock (WINDOWS only).  -EBUSY:  no coordinator to write
  it:  retry;
@@ -798,7 +811,7 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 #define RGW_LOCK_WRITE        2
 
 #define RGW_LOCK_FLAG_NONE    0x0000
-#define RGW_LOCK_MANDATORY    0x0001 /* reserved (L4):  -EINVAL */
+#define RGW_LOCK_MANDATORY    0x0001
 #define RGW_LOCK_WINDOWS      0x0002
 #define RGW_LOCK_WAIT         0x0004
 #define RGW_LOCK_RECLAIM      0x0008 /* reserved (recovery):  -EINVAL */

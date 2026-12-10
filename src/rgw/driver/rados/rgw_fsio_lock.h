@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -27,6 +28,34 @@
 class DoutPrefixProvider;
 
 namespace rgw::fsio {
+
+/* §6.2:  one file's mandatory locks, as this process last wrote or read
+ * them:  what its I/O is checked against.  Shared by the file's handles in
+ * the process */
+class MandatoryLocks {
+  std::atomic<bool> any{false};
+  mutable std::mutex mtx;
+  std::shared_ptr<const lock_table> table;
+public:
+  void set(const lock_table& t) {
+    auto n = t.has_mandatory() ? std::make_shared<const lock_table>(t) : nullptr;
+    std::lock_guard l{mtx};
+    table = std::move(n);
+    any.store(table != nullptr, std::memory_order_release);
+  }
+  bool conflicts(uint64_t incarnation, uint64_t open_id, lock_type access,
+		 uint64_t ofs, uint64_t length) const {
+    if (!any.load(std::memory_order_acquire)) {
+      return false;
+    }
+    std::shared_ptr<const lock_table> t;
+    {
+      std::lock_guard l{mtx};
+      t = table;
+    }
+    return t && t->io_conflict(incarnation, open_id, access, ofs, length);
+  }
+};
 
 class LockCoordinator {
 public:
@@ -81,6 +110,32 @@ public:
   }
   std::map<uint64_t, Waiter>& waiters() { return waiters_; }
 
+  /* the head `oid`'s mandatory locks, one object while a handle holds it */
+  std::shared_ptr<MandatoryLocks> mandatory_of(const std::string& oid) {
+    std::lock_guard l{mandatory_mtx};
+    std::erase_if(mandatory, [](const auto& m) { return m.second.expired(); });
+    auto& w = mandatory[oid];
+    auto m = w.lock();
+    if (!m) {
+      m = std::make_shared<MandatoryLocks>();
+      w = m;
+    }
+    return m;
+  }
+  /* the table a lock call left, or read */
+  void set_mandatory(const std::string& oid, const lock_table& t) {
+    std::shared_ptr<MandatoryLocks> m;
+    {
+      std::lock_guard l{mandatory_mtx};
+      if (auto i = mandatory.find(oid); i != mandatory.end()) {
+	m = i->second.lock();
+      }
+    }
+    if (m) {
+      m->set(t);
+    }
+  }
+
   /* the head's record as stored;  none when absent */
   int read(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	   const std::string& oid, std::optional<cls_rgw_fsio_lockf>* out);
@@ -99,6 +154,8 @@ private:
   /* under update_mtx */
   std::map<std::string, rgw::fsio::lock_waits> waits;	// by head oid
   std::map<uint64_t, Waiter> waiters_;			// by request id
+  std::mutex mandatory_mtx;
+  std::map<std::string, std::weak_ptr<MandatoryLocks>> mandatory;	// by head oid
 };
 
 /* presence's verdict, from the liveness objects (FSIO_RADOS_DESIGN.md

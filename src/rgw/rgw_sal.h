@@ -1439,6 +1439,7 @@ class Object {
 	uint64_t owner_id = 0;		// NLM svid;  SMB lock key
 	std::string owner;		// lock_owner4/open_owner4;  SMB opaque
 	bool windows = false;
+	bool mandatory = false;		// its locks block I/O (§6.2)
       };
       /* a queued lock granted:  called once, with no lock held */
       using LockGranted = fu2::unique_function<void()>;
@@ -1476,6 +1477,15 @@ class Object {
       virtual int lock_release(const DoutPrefixProvider* dpp,
 			       uint64_t open_id) {
 	return -ENOTSUP;
+      }
+      /* §6.2:  a mandatory lock conflicts with `access`
+       * (rgw::fsio::lock_type) to `length` bytes at `ofs` by this gateway's
+       * open `open_id` (0:  one that has locked nothing).  On every write,
+       * so in memory, and without a mutex while the file has no mandatory
+       * lock */
+      virtual bool io_locked(uint64_t open_id, uint8_t access, uint64_t ofs,
+			     uint64_t length) const {
+	return false;
       }
       virtual int deleg(const DoutPrefixProvider* dpp,
 			const LockClient& client, uint32_t type) {

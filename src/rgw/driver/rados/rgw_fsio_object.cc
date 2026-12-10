@@ -2019,6 +2019,9 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   if (!ndp) {
     ndp.emplace(dpp->get_cct(), dout_subsys);
   }
+  if (auto co = store->getRados()->fsio_lock_coordinator; co && !mandatory) {
+    mandatory = co->mandatory_of(head_oid);	// before any I/O
+  }
   Source src;
   FSIOGeometry g;
   cls_rgw_fsio_join_ret ret;
@@ -3562,7 +3565,7 @@ rgw::fsio::lock_client lock_client_of(
 rgw::fsio::lock_owner key_of(
   const rgw::sal::Object::FSIOObject::LockOwner& o)
 {
-  return {0, o.open_id, o.owner_id, o.owner, o.windows};
+  return {0, o.open_id, o.owner_id, o.owner, o.windows, o.mandatory};
 }
 
 /* a plan's delta, if it has anything to write */
@@ -3581,6 +3584,7 @@ std::vector<fu2::unique_function<void()>> take_granted(
   rgw::fsio::lock_plan& p)
 {
   std::vector<fu2::unique_function<void()>> v;
+  co.set_mandatory(oid, p.table);
   if (!p.waits) {
     return v;
   }
@@ -3704,6 +3708,15 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 		r.to_eof ? std::string("eof") : fmt::format("+{}", r.length),
 		o.open_id, head_oid, rr < 0 ? rr : p.result);
   return rr < 0 ? rr : p.result;
+}
+
+bool RadosFSIOObject::io_locked(uint64_t open_id, uint8_t access,
+				uint64_t ofs, uint64_t length) const
+{
+  return mandatory &&
+    mandatory->conflicts(h.incarnation, open_id,
+			 static_cast<rgw::fsio::lock_type>(access), ofs,
+			 length);
 }
 
 int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,

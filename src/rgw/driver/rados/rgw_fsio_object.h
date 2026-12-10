@@ -24,6 +24,8 @@
 #include "rgw_fsio_geometry.h"
 #include "rgw_sal.h"
 
+namespace rgw::fsio { class MandatoryLocks; }
+
 namespace rgw::sal {
 
 class RadosBucket;
@@ -154,6 +156,8 @@ public:
 		rgw::fsio::lock_conflict* conflict) override;
   int lock_cancel(const DoutPrefixProvider* dpp, uint64_t wait_id) override;
   int lock_release(const DoutPrefixProvider* dpp, uint64_t open_id) override;
+  bool io_locked(uint64_t open_id, uint8_t access, uint64_t ofs,
+		 uint64_t length) const override;
   int share(const DoutPrefixProvider* dpp, uint64_t open_id,
 	    uint8_t deny) override;
   /* §7.5:  the writer joins for the global open, past DENY_WRITE */
@@ -738,6 +742,8 @@ private:
   std::string head_oid;
   neorados::IOContext head_ioc;
   cls_rgw_fsio_handle h;
+  /* §6.2:  the file's mandatory locks in this process, from the first open */
+  std::shared_ptr<rgw::fsio::MandatoryLocks> mandatory;
   uint64_t seq = 0;		// its last sequenced call's
   cls_rgw_fsio_id cs;		// the chunk set its reader is bound to
   cls_rgw_fsio_id wcs;		// the chunk set its writer is bound to:  its
