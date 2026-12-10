@@ -3142,17 +3142,32 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx)
 {
+  out = lockf_out{};
+  auto already = [&] {
+    out.already_applied = true;
+    if (h.lockf) {
+      out.present = true;
+      out.claim = h.lockf->claim;
+      out.next_row = h.lockf->table.next_row;
+      out.last_seq = h.lockf->last_seq;
+    }
+    return 0;
+  };
+  /* §4:  a sequenced call:  one not newer than the last its incarnation
+   * applied is a resend, whatever became of the record since */
+  const auto o = h.opens.find(in.incarnation);
+  if (o != h.opens.end() && in.seq <= o->second.lockf_seq &&
+      !FSIO_SKIP_CHECK(LOCKF_SEQ)) {
+    return already();
+  }
   /* §4.2:  the claim, taken when the record is absent;  else matched, or
    * deposed when presence reported it dead (I2).  A depose's delta was
    * planned from the record at depose_seq:  written since, or emptied, it
-   * is ESTALE, and the caller plans again;  but one that only removes may
-   * be the resend of the write that emptied it, and has nothing to do */
-  out = lockf_out{};
+   * is ESTALE, and the caller plans again */
   cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
   bool held = false;			// the caller's claim, already
   if (!h.lockf) {
-    if (in.depose && !in.delta.only_removes() &&
-	!FSIO_SKIP_CHECK(LOCKF_DEPOSE_SEQ)) {
+    if (in.depose && !FSIO_SKIP_CHECK(LOCKF_DEPOSE_SEQ)) {
       return -ESTALE;
     }
     l.claim = {in.incarnation, 1};
@@ -3168,16 +3183,9 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   } else {
     held = true;
   }
-  /* a sequenced call:  under the caller's claim, one not newer than the
-   * last applied is a resend, applied already;  a claim taken or moved to
-   * a new epoch starts again from this call */
+  /* a caller with no open here:  under its claim, by the record's own */
   if (held && in.seq <= l.last_seq && !FSIO_SKIP_CHECK(LOCKF_SEQ)) {
-    out.already_applied = true;
-    out.present = true;
-    out.claim = l.claim;
-    out.next_row = l.table.next_row;
-    out.last_seq = l.last_seq;
-    return 0;
+    return already();
   }
   l.last_seq = in.seq;
   /* the delta:  idempotent;  an add over a different value is EEXIST */
@@ -3299,6 +3307,9 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 	return -ENOLCK;
       }
     }
+  }
+  if (o != h.opens.end()) {
+    o->second.lockf_seq = in.seq;
   }
   /* §4.2:  emptied, the record goes, and the claim with it */
   if (l.empty()) {

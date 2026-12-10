@@ -1,0 +1,21 @@
+# LOCKF_RANGE_RECHECK:  the locking design's §4, the re-check of owners'
+# locks against each other.  gw2 plans a read lock from a record gw1 then
+# empties, and makes again with client 2's write lock.  LOCKF_DEPOSE_SEQ
+# fails gw2's depose, so both are skipped;  the re-check alone would still
+# refuse the delta.  Replayed with neither, both are told they hold byte 0.
+# skip: LOCKF_DEPOSE_SEQ,LOCKF_RANGE_RECHECK
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw1 presumed dead, still running
+gw1 client1 open
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  fsio_lockf
+gw1 client1 close
+gw2 presumed dead, still running
+gw2 client1 open
+gw2 client1 lock R[0,2)
+gw1 client1 close:  fsio_lockf
+gw1 client2 open
+gw1 client2 lock W[0,2)
+gw1 client2 lock W[0,2):  fsio_lockf
+gw1 stops, its grace elapsed
+gw2 client1 lock R[0,2):  fsio_lockf

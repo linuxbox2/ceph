@@ -46,31 +46,15 @@ int LockCoordinator::update(
   cls_rgw_fsio_lockf_op in;
   in.incarnation = rados.instance_id();
   in.marker = marker;
-  /* ESTALE:  the record is not the one the delta was made from, so it is
-   * read, and the delta made, again;  a race with another depose or
-   * emptying costs another round */
+  /* ESTALE:  not applied (a resend of one that was is answered so), the
+   * record not the one the delta was made from:  it is read, and the delta
+   * made, again;  a race with another depose or emptying costs another
+   * round */
   static constexpr int tries = 3;
-  for (int t = 0; ; ++t) {
+  for (int t = 0; t < tries; ++t) {
     std::optional<cls_rgw_fsio_lockf> rec;
     if (int r = read(dpp, ioc, oid, &rec); r < 0) {
       return end(r);
-    }
-    if (t > 0 && rec && rec->claim.incarnation == in.incarnation &&
-	rec->last_seq == in.seq) {
-      /* the write that took the claim applied, its reply lost;  its resend
-       * met the claim it had taken */
-      if (ret) {
-	*ret = {};
-	ret->present = true;
-	ret->claim = rec->claim;
-	ret->next_row = rec->table.next_row;
-	ret->last_seq = rec->last_seq;
-	ret->already_applied = true;
-      }
-      return end(0);
-    }
-    if (t == tries) {
-      return end(-EBUSY);
     }
     auto delta = fn(rec);
     if (!delta) {
@@ -121,6 +105,7 @@ int LockCoordinator::update(
       return end(e);
     }
   }
+  return end(-EBUSY);
 }
 
 int LockCoordinator::read(const DoutPrefixProvider* dpp,

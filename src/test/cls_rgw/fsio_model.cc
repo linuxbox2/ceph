@@ -74,9 +74,8 @@
  * plans (rgw_fsio_lockf.h) and fsio_lockf;  no data is written.  A lock
  * write is the coordinator's (LockCoordinator::update()), a step for
  * the read and plan, for each call, and for each read and plan after an
- * ESTALE, so
- * another gateway acts between any two;  a call's reply may be lost
- * (FSIO_MODEL_RESENDS per gateway) and the call resent.  Ghost state is
+ * ESTALE, so another gateway acts between any two;  a call's reply may be
+ * lost (FSIO_MODEL_RESENDS per gateway) and the call resent.  Ghost state is
  * what each client was told.  FSIO_MODEL_ROLES gives the gateways, a digit
  * each, its clients ("21":  two on the first, one on the second);
  * FSIO_MODEL_LOCK_OPS (2) is each client's lock calls.
@@ -1812,6 +1811,7 @@ struct World {
 	h.lockf->last_seq = 0;
       }
       for (auto& [i, o] : h.opens) {
+	o.lockf_seq = 0;		// as the lock record's:  `applied`
 	for (auto& [k, ho] : o.handles) {
 	  ho.last_seq = 0;
 	}
@@ -2566,6 +2566,9 @@ void overwrite_note(World& w, const fid_t& s, uint64_t offset,
   auto v = w.versions.find(inst);
   if (inst.empty() || inst != w.olh_cur || v == w.versions.end()) {
     return;
+  }
+  if (is_null_inst(inst)) {
+    return;			// not yet (on_current_content();  PUNCHLIST)
   }
   std::map<std::string, std::set<int64_t>> ok;
   for (const std::string a : identity_attrs) {
@@ -3477,6 +3480,12 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		    bound = id;
 		  }
 		}
+		/* moved into a session since abandoned:  as with the reply, a
+		 * write open of what it joined, whose close releases the count
+		 * the move kept */
+		if (!bound && g.lost_writer) {
+		  bound = h->second.moved_from;
+		}
 	      }
 	    }
 	    if (!bound || !w.head.hdr) {
@@ -3500,7 +3509,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    if (e->state == state::CONSTRUCTING &&
 		!(w.head.hdr->created && e->shadow &&
 		  e->shadow->constructor == hd(g))) {
-	      const auto* p = e->shadow && e->shadow->parent ?
+	      /* moved there:  what it joined, where its move kept a count */
+	      const auto& mf = w.head.find(hd(g))->moved_from;
+	      const auto* p = mf ? w.head.hdr->find(*mf) :
+		e->shadow && e->shadow->parent ?
 		w.head.hdr->find(*e->shadow->parent) : nullptr;
 	      reads = p ? entry_tail(w, *p) : w.head_tok();
 	    }
@@ -5468,6 +5480,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    apply_remove_head(w, fx);
+	    g.did_vread = 0;		// the identity read was the version it left
 	    const auto& h = *w.head.hdr;
 	    const auto* e = h.find(out.bound);
 	    const bool view = h.cur_shadow ? out.bound == *h.cur_shadow :
@@ -8567,9 +8580,31 @@ void lk_tell(LkClient& c, uint8_t type, const rgw::fsio::lock_range& r,
   }
 }
 
-/* the call's end:  update()'s `done`, then the reply to the client and the
- * events to those it woke */
+std::optional<std::string> lk_told(World& w, Gw& g, int r);
+
+/* the call's end;  a close's open then leaves, its locks released or not */
 std::optional<std::string> lk_done(World& w, Gw& g, int r)
+{
+  const bool closes = g.lk->write->closes;
+  const size_t ci = g.lk->write->client;
+  if (auto v = lk_told(w, g, r)) {
+    return v;
+  }
+  if (closes) {
+    fsio::leave_out out;
+    cls_rgw_fsio_effects fx;
+    if (int e = counted_leave(w.head, g, g.lk->clients[ci].cs, false,
+			      w.dead_for(g), out, fx); e < 0 && !g.zombie) {
+      return fmt::format("a leave returned {}:  {}", e, lk_name(g, ci));
+    }
+    apply_remove_head(w, fx);
+  }
+  return std::nullopt;
+}
+
+/* update()'s `done`, then the reply to the client and the events to those
+ * it woke */
+std::optional<std::string> lk_told(World& w, Gw& g, int r)
 {
   auto& lk = *g.lk;
   const auto wr = std::move(*lk.write);
@@ -8644,17 +8679,13 @@ std::optional<std::string> lk_done(World& w, Gw& g, int r)
 }
 
 /* LockCoordinator::update()'s read and plan, the call's first or after an
- * ESTALE:  its write found applied;  nothing to write;  a live coordinator;
- * or a write to send, deposing a dead one */
+ * ESTALE:  nothing to write;  a live coordinator;  or a write to send,
+ * deposing a dead one */
 std::optional<std::string> lk_plan(World& w, Gw& g)
 {
   auto& lk = *g.lk;
   auto& wr = *lk.write;
   const auto& rec = w.head.lockf;
-  if (wr.tries > 0 && rec && rec->claim.incarnation == g.inc &&
-      rec->last_seq == lk.seq) {
-    return lk_done(w, g, 0);
-  }
   if (wr.tries == 3) {
     return lk_done(w, g, -EBUSY);
   }
@@ -8852,9 +8883,6 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       }
     }
     auto close = [ci](World& w, Gw& g) -> std::optional<std::string> {
-      auto& lk = *g.lk;
-      fsio::leave_out out;
-      cls_rgw_fsio_effects fx;
       LkWrite wr;
       wr.client = ci;
       wr.what = "close";
@@ -8863,12 +8891,6 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       wr.make = [inc = g.inc, ci](const auto& t, const auto& waits) {
 	return rgw::fsio::plan_release(t, waits, inc, ci + 1);
       };
-      /* the open's leave with it:  the locks' release is what is explored */
-      if (int r = counted_leave(w.head, g, lk.clients[ci].cs, false,
-				w.dead_for(g), out, fx); r < 0 && !g.zombie) {
-	return fmt::format("a leave returned {}:  {}", r, lk_name(g, ci));
-      }
-      apply_remove_head(w, fx);
       return lk_begin(w, g, std::move(wr));
     };
     if (c0.deleg) {

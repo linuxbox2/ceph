@@ -771,7 +771,8 @@ int s3_setattrs(cls_rgw_fsio_head& h,
  * (incarnation, epoch) must be the claim's, or, with `depose`, the claim
  * must be the one presence reported dead, its last write still the one the
  * caller read (`depose_seq`), and the caller takes it at the next epoch.  A
- * mismatch is ESTALE (I2).  The delta is applied, then
+ * mismatch is ESTALE (I2).  A resend is answered first, already applied, so
+ * while the caller has the file open ESTALE is a write that did not apply.  The delta is applied, then
  * re-checked (always on):  no two conflicting delegations, no delegation
  * against another incarnation's opens, no deny against another
  * incarnation's access.  An emptied record goes, its claim with it */

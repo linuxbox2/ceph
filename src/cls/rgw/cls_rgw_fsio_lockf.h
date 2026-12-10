@@ -9,7 +9,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <compare>
 #include <cstdint>
 #include <list>
@@ -55,8 +54,9 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_claim)
  * it (§4.2) */
 struct cls_rgw_fsio_lockf {
   cls_rgw_fsio_lockf_claim claim;
-  /* the newest sequenced write the claim applied:  one not newer is a
-   * resend, applied already;  a new claim or epoch starts again */
+  /* the newest write the claim applied:  with the claim, the version of
+   * the record a depose names.  And for a claimant with no open here to
+   * keep it (cls_rgw_fsio_opens::lockf_seq), one not newer is a resend */
   uint64_t last_seq = 0;
   rgw::fsio::lock_table table;
 
@@ -115,15 +115,6 @@ struct cls_rgw_fsio_lockf_delta {
     : add_clients(c.add_clients), add_delegs(c.add_delegs),
       remove_delegs(c.remove_delegs), add_owners(c.add_owners),
       lock_ops(c.lock_ops), remove_owners(c.remove_owners) {}
-
-  /* nothing added:  done already where there is no record */
-  bool only_removes() const {
-    return add_clients.empty() && add_delegs.empty() && add_denies.empty() &&
-      add_owners.empty() &&
-      std::all_of(lock_ops.begin(), lock_ops.end(), [](const auto& o) {
-	return o.op == rgw::fsio::lock_op::UNLOCK;
-      });
-  }
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);

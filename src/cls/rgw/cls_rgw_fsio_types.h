@@ -550,11 +550,16 @@ struct cls_rgw_fsio_opens {
    * each one's last_seq, kept until its grace has elapsed, so a resend
    * still in flight is answered already applied (§3, Z22) */
   std::map<uint64_t, uint64_t> seqs;
+  /* FSIO_LOCKING_DESIGN.md §4:  the newest fsio_lockf the incarnation
+   * applied.  Here, not in the lock record, so that a resend is answered
+   * already applied whoever claims the record now, or if it has gone */
+  uint64_t lockf_seq = 0;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
     encode(handles, bl);
     encode(seqs, bl);
+    encode(lockf_seq, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -562,6 +567,7 @@ struct cls_rgw_fsio_opens {
     decode(handles, bl);
     if (struct_v >= 2) {
       decode(seqs, bl);
+      decode(lockf_seq, bl);
     }
     DECODE_FINISH(bl);
   }

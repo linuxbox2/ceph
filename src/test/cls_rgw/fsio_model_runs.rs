@@ -27,7 +27,8 @@ edition = "2021"
 //! --seconds caps each run's time (FSIO_MODEL_SECONDS);  a run that
 //! reaches it is a partial sample, as at the state limit.  The attribute
 //! runs (FSIO_MODEL_ATTRS) are in smoke, quick and sample, named
-//! *-attrs-*.
+//! *-attrs-*;  the lock runs (FSIO_MODEL_LOCKS) in quick and sample, named
+//! *-locks-*.
 //!
 //! When to run what (provisional, 2026-12-04;  Matt:  "I think it needs
 //! more work, but let's document it this way for now"):
@@ -53,9 +54,10 @@ edition = "2021"
 //!   dev      a minute's check while building on the core:  one cheap run
 //!            per mechanism (two gateways, two handles, sizes, S3 under a
 //!            writer, creation, discard, hand-off, versioned, a gateway
-//!            reading while writing under a PUT), the attribute run and
-//!            every vector capped at 60 seconds;  quick stays the
-//!            checkpoint
+//!            reading while writing under a PUT, locks), the attribute
+//!            run and every vector capped at 60 seconds;  a configuration
+//!            whose search is longer is sampled, as in commit;  quick
+//!            stays the checkpoint
 //!   vectors  the vectors in fsio_vectors/ that are not a skipped
 //!            check's:  a search from each, in its "# env:" configuration
 //!   skips    every skip check, each expected to be caught:  replayed
@@ -65,20 +67,20 @@ edition = "2021"
 //!   skips-search  every skip check by search, vector or not
 //!   commit   the check before a commit:  quick's searches that finish
 //!            within a minute;  its longer configurations sampled
-//!            instead, by random walks capped at a minute each, from a
-//!            new seed every invocation (--seed S repeats one;  a
-//!            violation's vector names its seed);  every vector capped
-//!            at a minute;  and the skip checks kept as vectors
+//!            instead, by random walks capped at a minute each;  every
+//!            vector capped at a minute;  and the skip checks kept as
+//!            vectors
 //!   group    commit, sample, and quick's longer configurations searched
 //!            depth-first for two minutes each:  the walks' breadth and
 //!            the searches' first depths
 //!   daily    quick, vectors, skips and sample:  every search in full
 //!   daily-1, daily-2  daily's two slices, together exactly daily
 //!
-//! A vector whose steps no longer apply fails as STALE VECTOR.  A sample
-//! run's violation is also written as <out>/<name>.vector.txt.
 //!   sample   random walks (FSIO_MODEL_WALKS) over configurations beyond
-//!            the exhaustive search, a seed per run
+//!            the exhaustive search, crashes, zombies and resends all on.
+//!            Every feature quick searches has one here:  its search turns
+//!            some failures off to finish, or does not finish, and then
+//!            covers one corner of its space, whatever its states
 //!   sample-skips  each skip check under random walks:  walks to catch;
 //!            a miss is reported as "missed (sampling)" and does not fail
 //!            the run, the exhaustive skips tier being the authority
@@ -104,10 +106,17 @@ edition = "2021"
 //!            too, each as one walk in its "# env:" configuration,
 //!            expected clean
 //!
+//! Walks (dev, commit, group, sample) start from a new seed every
+//! invocation, printed at the start;  --seed S repeats them, and a
+//! violation's vector names its seed.  The cluster tier's are fixed.
+//!
+//! A vector whose steps no longer apply fails as STALE VECTOR.  A walk's
+//! violation is also written as <out>/<name>.vector.txt.
+//!
 //! A run passes when it is clean, or, for a skip check, when it finds a
-//! violation;  a run that reaches FSIO_MODEL_LIMIT is reported as a
-//! partial sample, not a pass.  The exit status is non-zero if any run
-//! fails.
+//! violation;  a run that reaches FSIO_MODEL_LIMIT or its time is reported
+//! as a partial sample, not a pass, and the partial runs are listed at the
+//! end.  The exit status is non-zero if any run fails.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -341,7 +350,42 @@ fn quick() -> Vec<Run> {
      * writer with crashes and zombies, an S3 operation between its step
      * 3a and its link, and the expirer's completion and finalize */
     v.push(run("quick-v-attrs-w-zombie", V_ATTRS_W_ZOMBIE));
+    v.extend(quick_locks());
     v
+}
+
+/* byte-range locks (FSIO_MODEL_LOCKS;  the locking design's §4, §5), each
+ * a search that finishes.  One gateway:  three clients, so that one
+ * release grants to two, and two clients with two calls each.  Two
+ * gateways:  lost replies alone, zombies alone, then every failure with
+ * one call each;  what one turns off another has on, and sample-locks-*
+ * has everything on */
+fn quick_locks() -> Vec<Run> {
+    const QUIET: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")];
+    const ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
+    const DELEGS: Env = &[("FSIO_MODEL_LOCK_DELEGS", "1")];
+    const WINDOWS: Env = &[("FSIO_MODEL_LOCK_WINDOWS", "1")];
+    let configs: &[(&str, &str, &str, &[Env])] = &[
+        ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
+        ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
+        ("quick-locks-2-deleg", "2", "2", &[QUIET, DELEGS]),
+        ("quick-locks-2-windows", "2", "2", &[QUIET, WINDOWS]),
+        ("quick-locks-21-resend", "21", "1", &[QUIET]),
+        ("quick-locks-11-windows-resend", "11", "2", &[QUIET, WINDOWS]),
+        ("quick-locks-21-zombie", "21", "1", &[ZOMBIE]),
+        ("quick-locks-11-zombie", "11", "2", &[ZOMBIE]),
+        ("quick-locks-11-deleg", "11", "1", &[DELEGS]),
+        ("quick-locks-11-windows", "11", "1", &[WINDOWS]),
+    ];
+    configs
+        .iter()
+        .map(|(name, clients, ops, more)| {
+            let mut env = vec![("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", *clients),
+                               ("FSIO_MODEL_LOCK_OPS", *ops)];
+            env.extend(more.iter().flat_map(|e| e.iter().copied()));
+            run(name, &env)
+        })
+        .collect()
 }
 
 /* stage 3:  versioned rgw_file changes over a session a version replaced */
@@ -383,8 +427,8 @@ const V_ATTRS_W_ZOMBIE: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTR
  * is capped, a partial sample rather than a pass */
 const DEV_SECONDS: &str = "60";
 
-/* commit:  quick's configurations whose search runs past a minute (the
- * quick tier of 2026-12-03, at --jobs 2), sampled instead */
+/* commit, dev:  quick's configurations whose search runs past a minute,
+ * sampled instead */
 const COMMIT_SECONDS: &str = "60";
 const QUICK_LONG: &[&str] = &[
     "quick-wr-resend", "quick-v-w-resend", "quick-f2", "quick-w+w-sizes-lost",
@@ -393,6 +437,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-w+r-keep-tail-dup", "quick-attrs-f-3", "quick-attrs-ww-1",
     "quick-attrs-w-create", "quick-v-attrs-ww", "quick-v-attrs-ww-crash",
     "quick-v-attrs-marker-create", "quick-v-attrs-null", "quick-v-attrs-w-zombie",
+    "quick-attrs-w-tags", "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
+    "quick-locks-21-zombie", "quick-locks-11-zombie", "quick-locks-11-deleg",
 ];
 
 /* group:  quick's longer configurations' searches, capped */
@@ -400,7 +446,7 @@ const GROUP_SECONDS: &str = "120";
 
 fn group(src: &Path, seed: u64) -> Vec<Run> {
     let mut v = commit(src, seed);
-    v.extend(sample());
+    v.extend(sample(seed));
     for mut r in quick().into_iter().filter(|r| QUICK_LONG.contains(&r.name.as_str())) {
         r.name = r.name.replacen("quick-", "group-search-", 1);
         r.env.push(("FSIO_MODEL_SECONDS".into(), GROUP_SECONDS.into()));
@@ -413,9 +459,7 @@ fn commit(src: &Path, seed: u64) -> Vec<Run> {
     let mut v = Vec::new();
     for (i, mut r) in quick().into_iter().enumerate() {
         if QUICK_LONG.contains(&r.name.as_str()) {
-            r.name = r.name.replacen("quick-", "commit-walks-", 1);
-            r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
-            r.env.push(("FSIO_MODEL_SEED".into(), (seed + i as u64).to_string()));
+            r = walked(r, "commit-walks-", seed + i as u64);
             r.env.push(("FSIO_MODEL_SECONDS".into(), COMMIT_SECONDS.into()));
         }
         v.push(r);
@@ -428,22 +472,36 @@ fn commit(src: &Path, seed: u64) -> Vec<Run> {
     v
 }
 
-fn dev(src: &Path) -> Vec<Run> {
+/* a quick search's configuration, sampled */
+fn walked(mut r: Run, prefix: &str, seed: u64) -> Run {
+    r.name = r.name.replacen("quick-", prefix, 1);
+    r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
+    r.env.push(("FSIO_MODEL_SEED".into(), seed.to_string()));
+    r
+}
+
+fn dev(src: &Path, seed: u64) -> Vec<Run> {
     const PICK: &[&str] = &["smoke-wr", "quick-w+r", "quick-w+w-sizes", "smoke-w-s3",
                             "quick-w-create", "quick-w-discard", "quick-w-handoff",
                             "quick-ww-discard", "smoke-v-w", "smoke-attrs-w-s3",
                             "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
-                            "quick-ww-deleg"];
+                            "quick-ww-deleg", "quick-v-attrs-ww", "quick-locks-3-deleg",
+                            "quick-locks-2-deleg", "quick-locks-21-resend",
+                            "quick-locks-11-windows-resend"];
     let mut v: Vec<Run> = smoke().into_iter().chain(quick())
         .filter(|r| PICK.contains(&r.name.as_str()))
+        .enumerate()
+        .map(|(i, r)| if QUICK_LONG.contains(&r.name.as_str()) {
+            walked(r, "dev-walks-", seed + i as u64)
+        } else {
+            r
+        })
         .collect();
     /* round 26:  a gateway reading while it writes, under an S3 PUT */
     v.push(run("dev-f-s3", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"),
                              ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                              ("FSIO_MODEL_CRASHES", "0"),
                              ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
-    /* stage 3:  versioned rgw_file changes */
-    v.push(run("dev-v-attrs-ww", V_ATTRS_WW));
     v.extend(vectors(src));
     for r in &mut v {
         r.env.push(("FSIO_MODEL_SECONDS".into(), DEV_SECONDS.into()));
@@ -558,10 +616,16 @@ const UNLINK_CREATE_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CREATE"
                                 ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_CRASHES", "0"),
                                 ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 
+/* locks, a gateway presumed dead and still running the only failure */
+const LOCKS_ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
+                            ("FSIO_MODEL_SHORTEST", "0")];
+
 type Check = (&'static str, Env, Env, bool);
 
 fn skip_table() -> Vec<Check> {
     let unv: Env = &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1")];
+    let locks: Env = &[("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_LOCK_OPS", "1"),
+                       ("FSIO_MODEL_ROLES", "21")];
     let ver: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "wr"),
                      ("FSIO_MODEL_S3_OPS", "1")];
     let null: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "null"),
@@ -842,6 +906,17 @@ fn skip_table() -> Vec<Check> {
         /* the locking design's §6.3 (2026-12-09):  a write-delegated
          * writer builds from the content it joined */
         ("DELEGATED_WRITER_KEEPS_GENERATION", unv, DELEG_WW, true),
+        /* the locking design's §4:  the fence, the sequenced call, a
+         * depose's delta planned from the record as it is */
+        ("LOCKF_FENCE", locks, LOCKS_ZOMBIE, true),
+        ("LOCKF_SEQ", locks,
+         &[("FSIO_MODEL_ROLES", "2"), ("FSIO_MODEL_LOCK_WINDOWS", "1"),
+           ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")], true),
+        ("LOCKF_DEPOSE_SEQ", locks, LOCKS_ZOMBIE, true),
+        /* every plan is made from the record it is applied to, so the
+         * ranges' re-check shows only with that check skipped too (kept as
+         * a vector:  a search may stop at the other's EEXIST) */
+        ("LOCKF_DEPOSE_SEQ,LOCKF_RANGE_RECHECK", locks, LOCKS_ZOMBIE, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
@@ -923,7 +998,58 @@ fn walks(name: &str, env: &[(&str, &str)], seed: u64) -> Run {
 
 /* random walks over configurations beyond the exhaustive search;  a
  * distinct seed per run */
-fn sample() -> Vec<Run> {
+fn sample(seed: u64) -> Vec<Run> {
+    let mut v = sample_calls(seed);
+    let n = v.len() as u64;
+    v.extend(sample_model(seed + n));
+    v
+}
+
+/* what the cluster tier does not send:  fsio_overwrite, fsio_lockf, and
+ * the model's own replies lost and calls applied twice */
+fn sample_model(seed: u64) -> Vec<Run> {
+    let configs: &[(&str, Env)] = &[
+        ("sample-ww-deleg", &[("FSIO_MODEL_DELEG", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                              ("FSIO_MODEL_S3_OPS", "2")]),
+        ("sample-wr-lost", &[("FSIO_MODEL_LOST_REPLY", "1"), ("FSIO_MODEL_ROLES", "wr"),
+                             ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-w+w-sizes-lost", &[("FSIO_MODEL_LOST_REPLY", "1"), ("FSIO_MODEL_SIZES", "1"),
+                                    ("FSIO_MODEL_ROLES", "w+w"), ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-w+r-reopen", &[("FSIO_MODEL_REOPEN", "1"), ("FSIO_MODEL_ROLES", "w+r"),
+                                ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-w+r-keep-tail-dup", &[("FSIO_MODEL_DUP", "all"), ("FSIO_MODEL_KEEP_TAIL", "1"),
+                                       ("FSIO_MODEL_ROLES", "w+r"), ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-ww-unlink-create", &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CREATE", "1"),
+                                      ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "2")]),
+        ("sample-v-ww-create-none", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "none"),
+                                      ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                                      ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-v-attrs-null", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "null"),
+                                  ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                                  ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-overwrite-ww-sizes", &[("FSIO_MODEL_OVERWRITE", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                        ("FSIO_MODEL_SIZES", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                                        ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-overwrite-v-ww", &[("FSIO_MODEL_OVERWRITE", "1"), ("FSIO_MODEL_ATTRS", "1"),
+                                    ("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "ww"),
+                                    ("FSIO_MODEL_S3_OPS", "1")]),
+        ("sample-locks-3", &[("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", "3"),
+                             ("FSIO_MODEL_LOCK_OPS", "4"), ("FSIO_MODEL_LOCK_DELEGS", "1")]),
+        ("sample-locks-22", &[("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", "22"),
+                              ("FSIO_MODEL_LOCK_OPS", "3"), ("FSIO_MODEL_LOCK_DELEGS", "1")]),
+        ("sample-locks-22-windows", &[("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", "22"),
+                                      ("FSIO_MODEL_LOCK_OPS", "3"),
+                                      ("FSIO_MODEL_LOCK_DELEGS", "1"),
+                                      ("FSIO_MODEL_LOCK_WINDOWS", "1")]),
+    ];
+    configs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, env))| walks(name, env, seed + i as u64))
+        .collect()
+}
+
+fn sample_calls(seed: u64) -> Vec<Run> {
     let v: &[(&str, &str)] = &[("FSIO_MODEL_VERSIONED", "1")];
     let n: &[(&str, &str)] = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "null")];
     let configs: Vec<(&str, Vec<(&str, &str)>)> = vec![
@@ -979,16 +1105,16 @@ fn sample() -> Vec<Run> {
     configs
         .iter()
         .enumerate()
-        .map(|(i, (name, env))| walks(name, env, i as u64 + 1))
+        .map(|(i, (name, env))| walks(name, env, seed + i as u64))
         .collect()
 }
 
-/* the sample tier's configurations against the cluster:  each walk's
- * calls go to the OSD, so fewer walks */
+/* sample_calls()'s configurations against the cluster:  each walk's
+ * calls go to the OSD, so fewer walks, from fixed seeds */
 const CLUSTER_WALKS: &str = "2000";
 
 fn cluster() -> Vec<Run> {
-    sample()
+    sample_calls(1)
         .into_iter()
         .map(|mut r| {
             r.name = r.name.replacen("sample-", "cluster-", 1);
@@ -1178,7 +1304,7 @@ fn main() {
                    [--seed S] [--only NAME,...] smoke|quick|dev|commit|group|daily|vectors|skips|skips-search|sample|sample-skips|cluster|live ...");
         std::process::exit(2);
     }
-    /* commit's walks:  a new seed each invocation, unless --seed */
+    /* the walks:  a new seed each invocation, unless --seed */
     let seed = seed.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_secs())
@@ -1188,25 +1314,25 @@ fn main() {
         match t.as_str() {
             "smoke" => runs.extend(smoke()),
             "quick" => runs.extend(quick()),
-            "dev" => runs.extend(dev(&here)),
+            "dev" => runs.extend(dev(&here, seed)),
             "commit" => runs.extend(commit(&here, seed)),
             "group" => runs.extend(group(&here, seed)),
             "daily" => {
                 runs.extend(quick());
                 runs.extend(vectors(&here));
                 runs.extend(skips(&here));
-                runs.extend(sample());
+                runs.extend(sample(seed));
             }
             "daily-1" => runs.extend(quick()),
             "daily-2" => {
                 runs.extend(skips(&here));
                 runs.extend(vectors(&here));
-                runs.extend(sample());
+                runs.extend(sample(seed));
             }
             "vectors" => runs.extend(vectors(&here)),
             "skips" => runs.extend(skips(&here)),
             "skips-search" => runs.extend(skips_search()),
-            "sample" => runs.extend(sample()),
+            "sample" => runs.extend(sample(seed)),
             "sample-skips" => runs.extend(sample_skips()),
             "cluster" => runs.extend(cluster()),
             "live" => {
@@ -1247,16 +1373,19 @@ fn main() {
     }
     let n = runs.len();
     say(&summary_log, &format!("{n} runs, {jobs} at a time;  logs in {}", out.display()));
-    if tiers.iter().any(|t| t == "commit" || t == "group") {
-        say(&summary_log, &format!("commit's walks from seed {seed} (--seed {seed} repeats them)"));
+    if tiers.iter().any(|t| matches!(t.as_str(),
+                                     "dev" | "commit" | "group" | "daily" | "daily-2" | "sample")) {
+        say(&summary_log, &format!("walks from seed {seed} (--seed {seed} repeats them)"));
     }
     let queue = Arc::new(Mutex::new(runs.into_iter().collect::<VecDeque<_>>()));
     let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let partial = Arc::new(Mutex::new(Vec::<String>::new()));
     let start = Instant::now();
     let mut workers = Vec::new();
     for _ in 0..jobs.min(n) {
         let queue = Arc::clone(&queue);
         let failed = Arc::clone(&failed);
+        let partial = Arc::clone(&partial);
         let bin = bin.clone();
         let live_bin = live_bin.clone();
         let out = out.clone();
@@ -1328,6 +1457,8 @@ fn main() {
             }
             if matches!(verdict, "MISSED" | "VIOLATION" | "STALE VECTOR") || states.is_none() {
                 failed.lock().unwrap().push(r.name.clone());
+            } else if verdict == "partial (cap)" {
+                partial.lock().unwrap().push(r.name.clone());
             }
             let walked = text.lines().rev()
                 .find_map(|l| l.split("sampled by ").nth(1))
@@ -1345,6 +1476,11 @@ fn main() {
         let _ = w.join();
     }
     let failed = failed.lock().unwrap();
+    let partial = partial.lock().unwrap();
+    if !partial.is_empty() {
+        say(&summary_log, &format!("{} partial, not finished:  {}", partial.len(),
+                                   partial.join(", ")));
+    }
     say(&summary_log, &format!("{} of {n} as expected, {:.1}s", n - failed.len(),
              start.elapsed().as_secs_f64()));
     if !failed.is_empty() {

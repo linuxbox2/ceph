@@ -1924,6 +1924,42 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
 }
 
+/* FSIO_LOCKING_DESIGN.md §4:  a lock write's number is stored with its
+ * gateway's opens, so the resend of the write that emptied the record is
+ * answered already applied */
+TEST_F(FsioHead, LockWriteResentAfterTheRecordWent)
+{
+  std::string key;
+  const auto head = make_head(key);
+  join(head, 1, false);
+  cls_rgw_fsio_lockf_op op;
+  op.incarnation = GW1.incarnation;
+  op.marker = MARKER;
+  op.seq = 1;
+  rgw::fsio::lock_client c;
+  c.owner_type =
+    static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+  c.incarnation = GW1.incarnation;
+  c.client_id = 1;
+  op.delta.add_clients[1] = c;
+  op.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
+  cls_rgw_fsio_lockf_ret ret;
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
+  EXPECT_FALSE(ret.already_applied);
+  cls_rgw_fsio_lockf_op rm;
+  rm.incarnation = GW1.incarnation;
+  rm.epoch = ret.claim.epoch;
+  rm.marker = MARKER;
+  rm.seq = 2;
+  rm.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
+  EXPECT_FALSE(ret.present);
+  EXPECT_FALSE(ret.already_applied);
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
+  EXPECT_TRUE(ret.already_applied);
+  EXPECT_FALSE(ret.present);
+}
+
 /* design §2.2 (DECISIONS 2026-12-08):  fsio_olh_clear, clear_olh()'s and
  * olh_cancel_modification()'s remove of an OLH head in a bucket FSIO
  * serves:  their guards, then the head removed, or stripped to

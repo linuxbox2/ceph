@@ -309,6 +309,7 @@ void cls_rgw_fsio_opens::dump(ceph::Formatter *f) const
 {
   encode_json("handles", handles, f);
   encode_json("seqs", seqs, f);
+  encode_json("lockf_seq", lockf_seq, f);
 }
 
 std::list<cls_rgw_fsio_opens> cls_rgw_fsio_opens::generate_test_instances()
@@ -317,6 +318,7 @@ std::list<cls_rgw_fsio_opens> cls_rgw_fsio_opens::generate_test_instances()
   cls_rgw_fsio_opens i;
   i.handles[1] = cls_rgw_fsio_handle_opens::generate_test_instances().front();
   i.seqs[2] = 3;
+  i.lockf_seq = 4;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

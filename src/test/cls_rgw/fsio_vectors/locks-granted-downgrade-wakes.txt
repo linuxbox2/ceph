@@ -1,0 +1,19 @@
+# the locking design's §5:  a waiter's grant that downgrades what its
+# owner held wakes whom that unblocks.  Client 1's waiting read, granted
+# by client 2's unlock, turns its write lock on byte 0 into a read:  client
+# 2's waiting read must be granted with it.  Three calls each, past quick's
+# bounds;  searched on from there.  Expected clean.
+# replay: search
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=2 FSIO_MODEL_LOCK_OPS=3 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client1 unlock [1,3)
+gw1 client1 unlock [1,3):  fsio_lockf
+gw1 client2 open
+gw1 client2 lock R[0,2) wait
+gw1 client2 lock W[1,3)
+gw1 client2 lock W[1,3):  fsio_lockf
+gw1 client1 lock R[0,2) wait
+gw1 client2 unlock [0,2)
+gw1 client2 unlock [0,2):  fsio_lockf

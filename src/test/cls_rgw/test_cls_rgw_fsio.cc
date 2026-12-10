@@ -5547,7 +5547,11 @@ void lockf_depose_seq()
   EXPECT_EQ(-ESTALE, depose(before.last_seq, grant(3, I2, deleg::READ)))
     << "emptied since it was read";
   EXPECT_FALSE(h.lockf);
-  /* a depose that empties the record, and its resend */
+  /* from a gateway with the file open, a depose that empties the record,
+   * and its resend */
+  fsio::join_out jo;
+  cls_rgw_fsio_effects jfx;
+  ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, jfx));
   ASSERT_EQ(0, lockf(h, I1, 0, owner_ops(1, 2, true,
 					  {{lock_op::LOCK, 2, LR, {0, 10}}})));
   const auto last = h.lockf->last_seq;
@@ -5555,8 +5559,57 @@ void lockf_depose_seq()
   un.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 10}}};
   ASSERT_EQ(0, depose(last, un));
   ASSERT_FALSE(h.lockf);
-  EXPECT_EQ(0, depose(last, un)) << "nothing left to remove";
+  --lockf_seq;
+  EXPECT_EQ(0, depose(last, un)) << "its resend, the same number";
   EXPECT_FALSE(h.lockf);
+  EXPECT_EQ(-ESTALE, depose(last, un)) << "a new call:  planned again";
+}
+
+/* §4:  a resend is answered already applied whatever became of the record
+ * since:  emptied, taken by another gateway, or deposed and written */
+void lockf_resend_after_the_claim_moved()
+{
+  const auto lock = [](uint64_t row) {
+    return owner_ops(row, row + 1, true,
+		     {{lock_op::LOCK, row + 1, LR, {0, 10}}});
+  };
+  cls_rgw_fsio_lockf_delta un;
+  un.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 10}}};
+  auto opened = [] {
+    auto h = head("C0");
+    fsio::join_out jo;
+    cls_rgw_fsio_effects fx;
+    EXPECT_EQ(0, fsio::join(h, {GW1, next_seq(), false, 1, 10}, jo, fx));
+    EXPECT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 2, 10}, jo, fx));
+    return h;
+  };
+  fsio::lockf_out out;
+  /* the unlock empties the record;  its resend alone, then with another
+   * gateway's record there */
+  auto h = opened();
+  ASSERT_EQ(0, lockf(h, I1, 0, lock(1)));
+  const auto seq = ++lockf_seq;
+  ASSERT_EQ(0, lockf(h, I1, 1, un, &out, nullptr, std::nullopt, seq));
+  ASSERT_FALSE(h.lockf);
+  ASSERT_EQ(0, lockf(h, I1, 1, un, &out, nullptr, std::nullopt, seq));
+  EXPECT_TRUE(out.already_applied);
+  EXPECT_FALSE(out.present);
+  ASSERT_EQ(0, lockf(h, I2, 0, lock(1)));
+  const auto taken = *h.lockf;
+  ASSERT_EQ(0, lockf(h, I1, 1, un, &out, nullptr, std::nullopt, seq));
+  EXPECT_TRUE(out.already_applied);
+  EXPECT_EQ(taken, *h.lockf) << "the other's record untouched";
+  EXPECT_EQ(-ESTALE, lockf(h, I1, 1, un)) << "a new call is fenced";
+  /* a lock, then this gateway deposed:  not stacked twice */
+  auto g = opened();
+  const auto first = ++lockf_seq;
+  ASSERT_EQ(0, lockf(g, I1, 0, lock(1), &out, nullptr, std::nullopt, first));
+  ASSERT_EQ(0, lockf(g, I2, 0, lock(3), &out, nullptr,
+		     cls_rgw_fsio_lockf_claim{I1, 1}));
+  const auto deposed = *g.lockf;
+  ASSERT_EQ(0, lockf(g, I1, 0, lock(1), &out, nullptr, std::nullopt, first));
+  EXPECT_TRUE(out.already_applied);
+  EXPECT_EQ(deposed, *g.lockf);
 }
 
 /* §3, §5:  owners at fresh rows of known clients;  an unlock of nothing
@@ -5736,6 +5789,9 @@ TEST(cls_rgw_fsio, supersede_waits_on_delegation) {
 TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
 TEST(cls_rgw_fsio, lockf_fence) { lockf_fence(); }
 TEST(cls_rgw_fsio, lockf_depose_seq) { lockf_depose_seq(); }
+TEST(cls_rgw_fsio, lockf_resend_after_the_claim_moved) {
+  lockf_resend_after_the_claim_moved();
+}
 TEST(cls_rgw_fsio, lockf_recheck) { lockf_recheck(); }
 TEST(cls_rgw_fsio, lockf_keeps_head) { lockf_keeps_head(); }
 
@@ -5773,6 +5829,7 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_sequenced},
+    {cls_rgw_fsio_check::LOCKF_SEQ, lockf_resend_after_the_claim_moved},
     {cls_rgw_fsio_check::LOCKF_RANGE_RECHECK, lockf_range_recheck},
     {cls_rgw_fsio_check::LOCKF_CAP, lockf_cap},
     {cls_rgw_fsio_check::LOCKF_DEPOSE_SEQ, lockf_depose_seq},
