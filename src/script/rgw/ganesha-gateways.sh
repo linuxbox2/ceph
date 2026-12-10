@@ -10,6 +10,7 @@
 #   sudo ../src/script/rgw/ganesha-gateways.sh MODE [LOGDIR]
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh xattr-access [LOGDIR]
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh access-restriction [LOGDIR]
+#   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh locks [LOGDIR]
 #
 #   reliable   both exports FSIO_Delivery = reliable:  each change shows on
 #              the other gateway once the call that made it returns
@@ -40,6 +41,15 @@
 #              and completes once it is returned, well before the lease.
 #              vstart's radosgw is restarted first, so it reads the fsio
 #              feature;  it logs to LOGDIR/deleg-radosgw.log
+#   locks      byte-range locks through one gateway (FSIO_LOCKING_DESIGN.md
+#              §7.2, §8):  pynfs's NFSv4.0 lock, lockt and locku tests,
+#              from PYNFS, a pynfs checkout, built (its .venv/bin/python
+#              if it has one, else python3), run as the user who ran sudo.
+#              One check each:  PASS, but OMIT for the five that need a
+#              symlink or a special file, which FSAL_RGW does not make.
+#              The tests they depend on run too and are not checked:  a
+#              lock test whose dependency fails is OMIT, so it fails its
+#              check.  pynfs's output goes to LOGDIR/pynfs.out
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -74,8 +84,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access|access-restriction|deleg) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -304,6 +314,64 @@ if [[ "$MODE" == xattr-access ]]; then
 	stop_checked "$BUILD_DIR/out/ganesha"
 	copy_logs
 	run_gtest test_xattr_access "FSAL_RGW's xattr checks in process"
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
+# locks:  pynfs's lock tests.  Its exit status says nothing of its tests,
+# so each result line is read, and the summary it ends with is a check:
+# without it, it did not finish
+if [[ "$MODE" == locks ]]; then
+	if [[ -z "${PYNFS:-}" || ! -f "$PYNFS/nfs4.0/testserver.py" ]]; then
+		echo "error: PYNFS must name a pynfs checkout (no nfs4.0/testserver.py in '${PYNFS:-}')" >&2
+		exit 2
+	fi
+	PYNFS="$(realpath "$PYNFS")"
+	PY="$PYNFS/.venv/bin/python"
+	[[ -x "$PY" ]] || PY=python3
+	OUT="${LOGDIR:-$BUILD_DIR/out}"
+	mkdir -p "$OUT"
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --daemon > /dev/null ||
+		{ echo "error: the gateway did not start" >&2; exit 1; }
+	(cd "$PYNFS/nfs4.0" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" \
+		./testserver.py "localhost:/ganesha-locks-$$" --maketree --rundeps \
+		--showomit lock lockt locku ganesha) > "$OUT/pynfs.out" 2>&1
+	rc=$?
+	checks=$((checks + 1))
+	if [[ $rc -eq 0 ]] && grep -aq "^Of those:" "$OUT/pynfs.out"; then
+		echo "ok    pynfs ran to its end"
+		passed=$((passed + 1))
+	else
+		echo "FAIL  pynfs did not finish (status $rc):  see $OUT/pynfs.out"
+		tail -5 "$OUT/pynfs.out" | sed 's/^/      /'
+	fi
+	# a symlink, block and character devices, a fifo, a socket
+	NEEDS_SPECIAL=" LKT2a LKT2b LKT2c LKT2f LKT2s "
+	for m in st_lock st_lockt st_locku; do
+		checks=$((checks + 1))
+		if grep -aq " $m\\." "$OUT/pynfs.out"; then
+			echo "ok    $m's tests ran"
+			passed=$((passed + 1))
+		else
+			echo "FAIL  no $m test in $OUT/pynfs.out"
+		fi
+	done
+	while read -r code name _ got; do
+		want=PASS
+		[[ "$NEEDS_SPECIAL" == *" $code "* ]] && want=OMIT
+		checks=$((checks + 1))
+		if [[ "$got" == "$want" ]]; then
+			echo "ok    $code $name:  $got"
+			passed=$((passed + 1))
+		else
+			echo "FAIL  $code $name:  $got, expected $want"
+			# its message, the indented lines under it
+			awk -v c="$code" '$1 == c && / : / { p = 1; next }
+				/^[^ ]/ { p = 0 } p' "$OUT/pynfs.out"
+		fi
+	done < <(grep -aE '^[A-Za-z0-9]+ +st_lock[tu]?\.[A-Za-z0-9_]+ +: ' "$OUT/pynfs.out")
+	stop_checked "$BUILD_DIR/out/ganesha"
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit

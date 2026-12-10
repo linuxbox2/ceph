@@ -12,7 +12,7 @@ edition = "2021"
 //!                    [--tests] [--progress] [--debug-rgw LEVEL]
 //!                    [--clone-latency] [--ramdisk] [--no-vstart-debug]
 //!                    [--pool KIND[,KIND...]] [--ganesha-build DIR]
-//!                    STEP|PRESET...
+//!                    [--pynfs DIR] STEP|PRESET...
 //!
 //! `--ramdisk` puts the RADOS cluster's mon and OSD data in
 //! `/dev/shm/fsio-validate-dev`, a 32G BlueStore block file, removed when
@@ -94,7 +94,9 @@ edition = "2021"
 //!                  nfs-ganesha build configured USE_GTEST=ON, apart from
 //!                  the one installed:  USE_GTEST links LTTng into
 //!                  libganesha_nfsd, and the daemon, which forks, then
-//!                  crashes at exit);  needs the
+//!                  crashes at exit);  and byte-range locks, pynfs's
+//!                  NFSv4.0 lock tests (locks), from --pynfs DIR (a
+//!                  pynfs checkout, built);  needs the
 //!                  ganesha ganesha-vstart.sh --rebuild installed (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but
@@ -136,7 +138,8 @@ edition = "2021"
 //! teardown.  `timeout` signals the command's whole process group, TERM
 //! and KILL ten seconds after.  The limits, about two to three times what
 //! each has taken:  20 minutes for the build and the cluster tier, 30 for
-//! the model, 5 for each nsfs command, 2 for stopping the cluster and
+//! the model, 15 for each ganesha pass (pynfs's lock tests wait out
+//! leases, about 5), 5 for each nsfs command, 2 for stopping the cluster and
 //! handing its files back, 3 for every other command;  `--timeout SECS`
 //! sets them all.
 //!
@@ -254,6 +257,8 @@ struct Opts {
     s3tests: Option<(PathBuf, String)>,
     /// ganesha:  the nfs-ganesha build directory, for its gtest
     ganesha_build: Option<PathBuf>,
+    /// ganesha:  the pynfs checkout, for its lock tests
+    pynfs: Option<PathBuf>,
 }
 
 /// --ramdisk:  the RADOS cluster's dev directory
@@ -271,7 +276,8 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         "cluster-tier" | "live" => 1200,
         "live-gateways" => 900,
         "bench" => 900,
-        "nsfs-librgw" | "write2-rados" | "gateways" | "ganesha" => 300,
+        "nsfs-librgw" | "write2-rados" | "gateways" => 300,
+        "ganesha" => 900,
         "s3-rados" => 900,
         "rados-stop" | "rados-chown" => 120,
         _ => 180,
@@ -577,6 +583,11 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                             "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh access-restriction \
                              {}/ganesha-access-restriction",
                             o.ganesha_build.as_ref().expect("checked by parse_args").display(),
+                            run_dir.display())),
+                        /* FSIO_LOCKING_DESIGN.md §7.2, §8:  byte-range locks */
+                        sh("ganesha", "byte-range locks, pynfs's lock tests", format!(
+                            "PYNFS={} ../src/script/rgw/ganesha-gateways.sh locks {}/ganesha-locks",
+                            o.pynfs.as_ref().expect("checked by parse_args").display(),
                             run_dir.display())),
                     ]
                 }
@@ -1229,6 +1240,7 @@ fn parse_args() -> Opts {
     let mut vstart_debug = true;
     let mut pools: Vec<Pool> = Vec::new();
     let mut ganesha_build: Option<PathBuf> = None;
+    let mut pynfs: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1243,6 +1255,8 @@ fn parse_args() -> Opts {
             "--no-vstart-debug" => vstart_debug = false,
             "--ganesha-build" => ganesha_build = Some(PathBuf::from(
                 args.next().unwrap_or_else(|| die("--ganesha-build needs a directory")))),
+            "--pynfs" => pynfs = Some(PathBuf::from(
+                args.next().unwrap_or_else(|| die("--pynfs needs a directory")))),
             "--pool" => {
                 let v = args.next().unwrap_or_else(|| die("--pool needs a kind:  replicated, ec, fastec or all"));
                 for k in v.split(',') {
@@ -1267,7 +1281,7 @@ fn parse_args() -> Opts {
              * named, never implied */
             "full" => steps.extend(STEPS.iter().filter(|s| !["ganesha", "s3-rados"].contains(*s))),
             "-h" | "--help" => {
-                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] STEP|PRESET...\n\
+                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] [--pynfs DIR] STEP|PRESET...\n\
                           steps:  {}\npresets:  driver core full", STEPS.join(" "));
                 std::process::exit(0);
             }
@@ -1318,8 +1332,8 @@ fn parse_args() -> Opts {
     } else {
         None
     };
-    /* ganesha's xattr pass runs the build's gtest:  named, or the step
-     * cannot run */
+    /* ganesha's xattr pass runs the build's gtest, its locks pass pynfs:
+     * named, or the step cannot run */
     if ordered.contains(&"ganesha") {
         match &ganesha_build {
             None => die("ganesha needs --ganesha-build DIR, the nfs-ganesha build directory \
@@ -1329,10 +1343,17 @@ fn parse_args() -> Opts {
                              d.display())),
             _ => {}
         }
+        match &pynfs {
+            None => die("ganesha needs --pynfs DIR, a pynfs checkout, for its lock tests"),
+            Some(d) if !d.join("nfs4.0/testserver.py").exists() =>
+                die(&format!("--pynfs:  no nfs4.0/testserver.py in {}", d.display())),
+            _ => {}
+        }
     }
     let ganesha_build = ganesha_build.map(|d| d.canonicalize().unwrap_or(d));
+    let pynfs = pynfs.map(|d| d.canonicalize().unwrap_or(d));
     Opts { dry_run, build, build_dir, src, steps: ordered, filter, timeout, reuse, tests, progress,
-           debug_rgw, clone_latency, ramdisk, vstart_debug, pools, s3tests, ganesha_build }
+           debug_rgw, clone_latency, ramdisk, vstart_debug, pools, s3tests, ganesha_build, pynfs }
 }
 
 fn capture(cwd: &Path, argv: &[&str]) -> String {
