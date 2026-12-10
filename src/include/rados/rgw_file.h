@@ -793,7 +793,9 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
  RGW_LOCK_MANDATORY, the owner's too:  its locks block i/o, which returns
  -RGW_ERR_LOCKED -- an exclusive lock other opens' writes and size changes,
  and reads on RGW_OPEN_FLAG_SMB opens;  a shared lock every open's writes,
- with WINDOWS its own.  An unlock passes the flags its lock had;
+ with WINDOWS its own.  Granted once every gateway with the file open
+ checks its i/o against it, else -EBUSY:  so with WAIT it needs NOTIFY.  An
+ unlock passes the flags its lock had;
  RGW_LOCK_TO_EOF, length ignored, POSIX only;  RGW_LOCK_WAIT.  Length 0
  is a zero-length lock (WINDOWS only).  -EBUSY:  no coordinator to write
  it:  retry;

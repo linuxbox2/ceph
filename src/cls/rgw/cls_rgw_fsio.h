@@ -138,6 +138,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_RANGE_RECHECK,                 // lockf_apply:  owners' locks against each other and write delegations
   LOCKF_CAP,                           // lockf_apply:  the record's encoded size cap
   LOCKF_DEPOSE_SEQ,                    // lockf_apply:  a depose's delta planned from the record as it is
+  MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
+  MANDATORY_OPEN_READS_LOCKS,          // the gateway:  an open that finds a lock record reads it before I/O
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
 };
 

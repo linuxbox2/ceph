@@ -293,6 +293,27 @@ int lock_table::windows_unlock(uint64_t owner, const lock_range& r)
   return 0;
 }
 
+int lock_table::windows_retract(uint64_t owner, lock_type type,
+				const lock_range& r)
+{
+  auto o = owners_.find(owner);
+  if (o == owners_.end()) {
+    return -ENOENT;
+  }
+  if (!o->second.key.windows || !r.valid(true)) {
+    return -EINVAL;
+  }
+  auto& recs = o->second.records;
+  const auto i = std::find(recs.rbegin(), recs.rend(), windows_record{r, type});
+  if (i == recs.rend()) {
+    return -ENOENT;
+  }
+  recs.erase(std::next(i).base());
+  const auto [off, len] = r.windows_interval();
+  cover({owner, type, r.length == 0}, off, len, false);
+  return 0;
+}
+
 void lock_table::cover_owner(uint64_t row, const owner_locks& o, bool add)
 {
   for (const auto t : {lock_type::READ, lock_type::WRITE}) {
@@ -320,6 +341,9 @@ int lock_table::apply(const lock_op& op)
       posix_lock(op.owner, op.type, op.range);
   case lock_op::UNLOCK:
     return windows ? windows_unlock(op.owner, op.range) :
+      posix_unlock(op.owner, op.range);
+  case lock_op::RETRACT:
+    return windows ? windows_retract(op.owner, op.type, op.range) :
       posix_unlock(op.owner, op.range);
   }
   return -EINVAL;
@@ -596,11 +620,9 @@ void wake_into(lock_table& t, lock_changes& d, lock_waits& w, uint64_t owner,
 
 } // anonymous namespace
 
-lock_plan plan_lock(lock_table table, const lock_waits& w, lock_request q)
+lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
 {
   lock_plan p;
-  p.table = std::move(table);
-  auto& t = p.table;
   q.key.row = client_row(t, q.client).value_or(0);
   lock_check chk;
   if (int e = t.check(q.key, q.type, q.range, &chk); e < 0) {
@@ -637,13 +659,12 @@ lock_plan plan_lock(lock_table table, const lock_waits& w, lock_request q)
   return p;
 }
 
-lock_plan plan_unlock(lock_table table, const lock_waits& w,
-		      const lock_client& client, lock_owner key,
-		      const lock_range& r)
+namespace {
+lock_plan plan_removal(lock_table t, const lock_waits& w,
+		       const lock_client& client, lock_owner key, uint8_t op,
+		       lock_type type, const lock_range& r)
 {
   lock_plan p;
-  p.table = std::move(table);
-  auto& t = p.table;
   key.row = client_row(t, client).value_or(0);
   const auto orow = t.find_owner(key);
   if (!orow) {
@@ -651,7 +672,7 @@ lock_plan plan_unlock(lock_table table, const lock_waits& w,
     return p;
   }
   lock_changes d;
-  d.lock_ops.push_back({lock_op::UNLOCK, *orow, lock_type::READ, r});
+  d.lock_ops.push_back({op, *orow, type, r});
   if (int e = t.apply(d.lock_ops.back()); e < 0) {
     p.result = e;
     return p;
@@ -662,12 +683,28 @@ lock_plan plan_unlock(lock_table table, const lock_waits& w,
   return p;
 }
 
-lock_plan plan_release(lock_table table, const lock_waits& w,
+} // anonymous namespace
+
+lock_plan plan_unlock(lock_table t, const lock_waits& w,
+		      const lock_client& client, lock_owner key,
+		      const lock_range& r)
+{
+  return plan_removal(std::move(t), w, client, std::move(key),
+		      lock_op::UNLOCK, lock_type::READ, r);
+}
+
+lock_plan plan_retract(lock_table t, const lock_waits& w,
+		       const lock_client& client, lock_owner key,
+		       lock_type type, const lock_range& r)
+{
+  return plan_removal(std::move(t), w, client, std::move(key),
+		      lock_op::RETRACT, type, r);
+}
+
+lock_plan plan_release(lock_table t, const lock_waits& w,
 		       uint64_t incarnation, uint64_t open_id)
 {
   lock_plan p;
-  p.table = std::move(table);
-  auto& t = p.table;
   p.waits = w;
   /* its queued requests, gone:  no GRANT after the close */
   for (const auto& q : w.requests()) {

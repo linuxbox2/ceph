@@ -943,6 +943,28 @@ TEST(FsioLockIo, mandatory_rules) {
   EXPECT_FALSE(t.io_conflict(1, 99, W, MAX - 1, 1));
 }
 
+/* a lock taken back is the one just granted:  a shared lock over the
+ * owner's own exclusive one, which an unlock would take instead */
+TEST(FsioLockIo, retract_takes_the_lock_just_granted) {
+  auto t = with_clients();
+  ASSERT_EQ(0, t.add_owner(3, {2, 11, 5, "", true, true}));
+  ASSERT_EQ(0, t.windows_lock(3, W, rng(0, 10)));
+  ASSERT_EQ(0, t.windows_lock(3, R, rng(0, 10)));
+  auto u = t;
+  ASSERT_EQ(0, t.apply({lock_op::RETRACT, 3, R, rng(0, 10)}));
+  EXPECT_EQ((std::vector<windows_record>{{rng(0, 10), W}}),
+	    t.owners().at(3).records);
+  EXPECT_TRUE(t.io_conflict(1, 99, R, 0, 1)) << "still exclusive";
+  ASSERT_EQ(0, u.apply({lock_op::UNLOCK, 3, R, rng(0, 10)}));
+  EXPECT_EQ((std::vector<windows_record>{{rng(0, 10), R}}),
+	    u.owners().at(3).records) << "[MS-FSA]'s unlock";
+  EXPECT_EQ(-ENOENT, t.apply({lock_op::RETRACT, 3, R, rng(0, 10)}));
+  ASSERT_EQ(0, t.add_owner(4, {1, 12, 0, "p", false, true}));
+  ASSERT_EQ(0, t.posix_lock(4, R, rng(20, 10)));
+  ASSERT_EQ(0, t.apply({lock_op::RETRACT, 4, R, rng(20, 10)}));
+  EXPECT_TRUE(t.owners().at(4).empty());
+}
+
 /* advisory locks block no I/O, beside a mandatory one or alone */
 TEST(FsioLockIo, advisory_blocks_nothing) {
   auto t = with_clients();

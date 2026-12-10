@@ -1447,7 +1447,9 @@ class Object {
        * granted;  -EAGAIN a conflict, `conflict` filled;  with `wait_id`
        * (non-zero, unique while queued) -EINPROGRESS:  queued, and
        * `granted` is called once it is granted -- or, `notify`, once no
-       * held lock conflicts, nothing granted.  -EBUSY:  no coordinator */
+       * held lock conflicts, nothing granted.  -EBUSY:  no coordinator;  or
+       * a mandatory lock another gateway did not confirm (§6.2), released
+       * again.  A mandatory owner's `wait_id` needs `notify` */
       virtual int lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 		       uint8_t type, const rgw::fsio::lock_range& r,
 		       uint64_t wait_id, bool notify, LockGranted granted,
@@ -1478,15 +1480,17 @@ class Object {
 			       uint64_t open_id) {
 	return -ENOTSUP;
       }
-      /* §6.2:  a mandatory lock conflicts with `access`
-       * (rgw::fsio::lock_type) to `length` bytes at `ofs` by this gateway's
-       * open `open_id` (0:  one that has locked nothing).  On every write,
-       * so in memory, and without a mutex while the file has no mandatory
-       * lock */
-      virtual bool io_locked(uint64_t open_id, uint8_t access, uint64_t ofs,
-			     uint64_t length) const {
-	return false;
+      /* §6.2:  admits `access` (rgw::fsio::lock_type) to `length` bytes at
+       * `ofs` by this gateway's open `open_id` (0:  one that has locked
+       * nothing):  a value to release it with once the I/O is done;  none, a
+       * mandatory lock conflicts.  On every write, so from memory, and
+       * without a mutex while the file has no mandatory lock */
+      virtual std::optional<uint32_t> io_admit(uint64_t open_id,
+					       uint8_t access, uint64_t ofs,
+					       uint64_t length) {
+	return 0;
       }
+      virtual void io_release(uint32_t admitted) {}
       virtual int deleg(const DoutPrefixProvider* dpp,
 			const LockClient& client, uint32_t type) {
 	return -ENOTSUP;

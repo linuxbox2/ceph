@@ -13946,10 +13946,18 @@ struct FSIONotifyTransport : rgw::fsio::Presence::Transport {
  * librgw sets, which may come and go while the inbox is watched */
 struct FSIOLockForward : rgw::fsio::InboxSink {
   std::atomic<rgw::fsio::InboxSink*>& to;
-  explicit FSIOLockForward(std::atomic<rgw::fsio::InboxSink*>& to) : to(to) {}
+  std::shared_ptr<rgw::fsio::LockCoordinator> co;
+  FSIOLockForward(std::atomic<rgw::fsio::InboxSink*>& to,
+		  std::shared_ptr<rgw::fsio::LockCoordinator> co)
+    : to(to), co(std::move(co)) {}
   int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) override {
     auto* s = to.load();
     return s ? s->handle(m, notifier_id) : -ESHUTDOWN;
+  }
+  /* §6.2:  the driver's own, its handles' I/O */
+  void handle_mandatory(const rgw_fsio_lock_msg& m,
+			fu2::unique_function<void(int)> reply) override {
+    co->confirm_mandatory(m.key, std::move(reply));
   }
 };
 } // anonymous namespace
@@ -13985,14 +13993,6 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
    * liveness objects */
   if (counted) {
     const auto& cp = svc.zone->get_zone_params().control_pool;
-    fsio_lock_forward = std::make_unique<FSIOLockForward>(fsio_lock_sink);
-    fsio_inbox = std::make_shared<rgw::fsio::Inbox>(driver->get_neorados());
-    if (int r = fsio_inbox->start(dpp, cp, fsio_lock_forward.get()); r < 0) {
-      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  cannot start the inbox:  {}",
-		    cpp_strerror(-r));
-      fsio_inbox.reset();
-      return r;
-    }
     neorados::IOContext cioc;
     try {
       cioc = rgw::init_iocontext(dpp, driver->get_neorados(), cp,
@@ -14015,6 +14015,15 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
 	return live.count(incarnation) > 0;
       },
       [this](const DoutPrefixProvider* dpp) { return fsio_lease(dpp); });
+    fsio_lock_forward = std::make_unique<FSIOLockForward>(
+      fsio_lock_sink, fsio_lock_coordinator);
+    fsio_inbox = std::make_shared<rgw::fsio::Inbox>(driver->get_neorados());
+    if (int r = fsio_inbox->start(dpp, cp, fsio_lock_forward.get()); r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  cannot start the inbox:  {}",
+		    cpp_strerror(-r));
+      fsio_inbox.reset();
+      return r;
+    }
   }
   return 0;
 }
@@ -14195,6 +14204,25 @@ int RGWRados::fsio_recall(const DoutPrefixProvider* dpp,
   ldpp_dout_fmt(dpp, 10, "FSIO:  recalled client {}'s delegation on {} from "
 		"incarnation {}:  {}", client_id, key, incarnation,
 		r < 0 ? r : reply.result);
+  return r < 0 ? r : reply.result;
+}
+
+int RGWRados::fsio_send_mandatory(const DoutPrefixProvider* dpp,
+				  const std::string& head_oid,
+				  uint64_t incarnation)
+{
+  if (!fsio_control_ioc) {
+    return -ENOTSUP;
+  }
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::MANDATORY;
+  m.origin = fsio_incarnation();
+  m.key = head_oid;
+  rgw_fsio_lock_reply reply;
+  const int r = rgw::fsio::send(dpp, driver->get_neorados(), *fsio_control_ioc,
+				incarnation, m, std::chrono::seconds(5), &reply);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  the mandatory locks of {} to incarnation {}:  "
+		"{}", head_oid, incarnation, r < 0 ? r : reply.result);
   return r < 0 ? r : reply.result;
 }
 

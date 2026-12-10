@@ -1393,6 +1393,165 @@ TEST(FsioLock, MandatoryLocksBlockIo) {
   drop_file(&f);
 }
 
+namespace {
+
+/* the sender's inbox:  how it answers a MANDATORY, and how many came */
+struct MandatorySink : rgw::fsio::InboxSink {
+  std::atomic<int> result{0};
+  std::atomic<int> got{0};
+  int handle(const rgw_fsio_lock_msg&, uint64_t) override { return -EINVAL; }
+  void handle_mandatory(const rgw_fsio_lock_msg&,
+			fu2::unique_function<void(int)> reply) override {
+    ++got;
+    reply(result);
+  }
+};
+
+int write_at(rgw_open_fd fd, uint64_t off, size_t len)
+{
+  std::string d(len, 'x');
+  struct iovec iov{d.data(), d.size()};
+  uint64_t n = 0;
+  return rgw_writev2(fd, &iov, 1, off, &n, nullptr, RGW_WRITE_FLAG_NONE);
+}
+
+/* the sender's client takes an exclusive mandatory lock on [0, 10) of
+ * hd's file, or releases it, in the record alone */
+int foreign_mandatory(const Head& hd, bool take, uint64_t* epoch)
+{
+  cls_rgw_fsio_lockf_op in;
+  in.incarnation = sender->instance_id();
+  in.seq = ++foreign_seq;
+  in.marker = hd.marker;
+  const rgw::fsio::lock_range r{0, 10};
+  if (take) {
+    rgw::fsio::lock_client c;
+    c.owner_type = RGW_LOCK_OWNER_SMB;
+    c.incarnation = sender->instance_id();
+    c.client_id = 301;
+    in.delta.add_clients[1] = c;
+    in.delta.add_owners[2] = rgw::fsio::lock_owner{1, 77, 7, "", true, true};
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2,
+				 rgw::fsio::lock_type::WRITE, r});
+  } else {
+    in.epoch = *epoch;
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, 2,
+				 rgw::fsio::lock_type::READ, r});
+  }
+  cls_rgw_fsio_lockf_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::lockf(in, &ret));
+  const int e = sender_exec(hd, std::move(op));
+  if (e == 0 && take) {
+    *epoch = ret.claim.epoch;
+  }
+  return e;
+}
+
+/* this gateway's answer to a MANDATORY for hd's file */
+int send_mandatory(const Head& hd)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::MANDATORY;
+  m.origin = sender->instance_id();
+  m.key = hd.oid;
+  rgw_fsio_lock_reply reply;
+  const int r = rgw::fsio::send(&dp, *sender, control, incarnation(), m,
+				std::chrono::seconds(10), &reply);
+  return r < 0 ? r : reply.result;
+}
+
+} // anonymous namespace
+
+/* §6.2 (L4b):  a mandatory lock is granted once the other gateway with the
+ * file open confirms it;  one that answers with an error, or has no inbox,
+ * leaves no lock and -EBUSY */
+TEST(FsioLock, MandatoryLockNeedsTheOthersToConfirm) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const std::string name = "confirmed";
+  File f;
+  make_file(name, &f, 0);
+  rgw_open_fd s1 = nullptr, n = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &s1, nullptr, O_RDWR, RGW_OPEN_FLAG_SMB));
+  f.fds.push_back(s1);
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &n, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  f.fds.push_back(n);
+  const Locker smb{RGW_LOCK_OWNER_SMB, 302, "", 7, "smbclient"};
+  constexpr uint32_t flags = RGW_LOCK_WINDOWS | RGW_LOCK_MANDATORY;
+  auto lock = [&] {
+    return lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10, flags);
+  };
+  ASSERT_EQ(0, foreign_join(name, true, 1));	// a writer elsewhere
+  EXPECT_EQ(-EBUSY, lock()) << "no inbox to answer";
+  EXPECT_EQ(0, write_at(n, 0, 10)) << "the lock was taken back out";
+  MandatorySink sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
+  ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  sink.result = -EIO;
+  EXPECT_EQ(-EBUSY, lock());
+  EXPECT_EQ(1, sink.got);
+  EXPECT_EQ(0, write_at(n, 0, 10));
+  sink.result = 0;
+  EXPECT_EQ(0, lock());
+  EXPECT_EQ(2, sink.got);
+  EXPECT_EQ(-RGW_ERR_LOCKED, write_at(n, 0, 10));
+  /* a shared lock over it, not confirmed:  taken back, the exclusive one
+   * kept, which an [MS-FSA] unlock would have taken first */
+  sink.result = -EIO;
+  EXPECT_EQ(-EBUSY, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10,
+		       flags));
+  EXPECT_EQ(3, sink.got);
+  EXPECT_EQ(0, write_at(s1, 0, 10)) << "no shared lock of its own left";
+  EXPECT_EQ(-RGW_ERR_LOCKED, write_at(n, 0, 10)) << "the exclusive lock lost";
+  EXPECT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_UNLOCK, 0, 0, 10, flags));
+  EXPECT_EQ(0, write_at(n, 0, 10));
+  EXPECT_EQ(3, sink.got) << "a release sends nothing";
+  static int cookie;
+  EXPECT_EQ(-EINVAL, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10,
+			flags | RGW_LOCK_WAIT, &cookie)) << "without NOTIFY";
+  inbox->stop();
+  drop_file(&f);
+}
+
+/* §6.2 (L4b):  another gateway's mandatory lock blocks this one's writes
+ * once it has confirmed;  a file opened after the lock, without being told;
+ * and a release it is not told of, found before it blocks */
+TEST(FsioLock, AnotherGatewaysMandatoryLockBlocksWrites) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string name = "foreign-mandatory";
+  File f;
+  make_file(name, &f, 0);
+  Head hd;
+  ASSERT_EQ(0, head_of(name, &hd));
+  rgw_open_fd n = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &n, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(0, write_at(n, 0, 20));
+  uint64_t epoch = 0;
+  ASSERT_EQ(0, foreign_mandatory(hd, true, &epoch));
+  ASSERT_EQ(0, send_mandatory(hd));
+  EXPECT_EQ(-RGW_ERR_LOCKED, write_at(n, 5, 1));
+  EXPECT_EQ(0, write_at(n, 10, 10));
+  ASSERT_EQ(0, foreign_mandatory(hd, false, &epoch));
+  EXPECT_EQ(0, write_at(n, 5, 1)) << "released:  read again before it blocks";
+  ASSERT_EQ(0, rgw_close2(n, RGW_CLOSE_FLAG_NONE));
+  (void)rgw_release2(n, RGW_RELEASE_FLAG_NONE);
+  /* nothing here has it open:  confirmed at once;  the next open finds it */
+  ASSERT_EQ(0, foreign_mandatory(hd, true, &epoch));
+  ASSERT_EQ(0, send_mandatory(hd));
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &n, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  f.fds.push_back(n);
+  EXPECT_EQ(-RGW_ERR_LOCKED, write_at(n, 5, 1)) << "opened after the lock";
+  ASSERT_EQ(0, foreign_mandatory(hd, false, &epoch));
+  EXPECT_EQ(0, write_at(n, 5, 1));
+  drop_file(&f);
+}
+
 /* unregistered, a RECALL is still accepted by the inbox but reaches no
  * callback */
 TEST(FsioLock, UnregisteredReachesNoCallback) {

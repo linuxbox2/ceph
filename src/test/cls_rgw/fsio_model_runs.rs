@@ -359,12 +359,14 @@ fn quick() -> Vec<Run> {
  * release grants to two, and two clients with two calls each.  Two
  * gateways:  lost replies alone, zombies alone, then every failure with
  * one call each;  what one turns off another has on, and sample-locks-*
- * has everything on */
+ * has everything on.  Mandatory locks (§6.2), with a write by each client:
+ * between gateways, and on one, where a lock not confirmed is taken back */
 fn quick_locks() -> Vec<Run> {
     const QUIET: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")];
     const ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const DELEGS: Env = &[("FSIO_MODEL_LOCK_DELEGS", "1")];
     const WINDOWS: Env = &[("FSIO_MODEL_LOCK_WINDOWS", "1")];
+    const MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_RESENDS", "0")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -376,6 +378,8 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-zombie", "11", "2", &[ZOMBIE]),
         ("quick-locks-11-deleg", "11", "1", &[DELEGS]),
         ("quick-locks-11-windows", "11", "1", &[WINDOWS]),
+        ("quick-locks-11-mandatory", "11", "1", &[QUIET, MANDATORY]),
+        ("quick-locks-2-mandatory-windows", "2", "2", &[QUIET, MANDATORY, WINDOWS]),
     ];
     configs
         .iter()
@@ -487,7 +491,8 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
                             "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
                             "quick-ww-deleg", "quick-v-attrs-ww", "quick-locks-3-deleg",
                             "quick-locks-2-deleg", "quick-locks-21-resend",
-                            "quick-locks-11-windows-resend"];
+                            "quick-locks-11-windows-resend", "quick-locks-11-mandatory",
+                            "quick-locks-2-mandatory-windows"];
     let mut v: Vec<Run> = smoke().into_iter().chain(quick())
         .filter(|r| PICK.contains(&r.name.as_str()))
         .enumerate()
@@ -619,6 +624,11 @@ const UNLINK_CREATE_WW: Env = &[("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CREATE"
 /* locks, a gateway presumed dead and still running the only failure */
 const LOCKS_ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
                             ("FSIO_MODEL_SHORTEST", "0")];
+
+/* mandatory locks between two gateways, no failure */
+const LOCKS_MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_ROLES", "11"),
+                               ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
+                               ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_SHORTEST", "0")];
 
 type Check = (&'static str, Env, Env, bool);
 
@@ -913,6 +923,10 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_ROLES", "2"), ("FSIO_MODEL_LOCK_WINDOWS", "1"),
            ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")], true),
         ("LOCKF_DEPOSE_SEQ", locks, LOCKS_ZOMBIE, true),
+        /* the locking design's §6.2:  a mandatory lock told once earlier I/O
+         * is done, and read by an open that finds a lock record */
+        ("MANDATORY_CONFIRM_AFTER_IO", locks, LOCKS_MANDATORY, true),
+        ("MANDATORY_OPEN_READS_LOCKS", locks, LOCKS_MANDATORY, true),
         /* every plan is made from the record it is applied to, so the
          * ranges' re-check shows only with that check skipped too (kept as
          * a vector:  a search may stop at the other's EEXIST) */
@@ -1044,6 +1058,15 @@ fn sample_model(seed: u64) -> Vec<Run> {
                                       ("FSIO_MODEL_LOCK_OPS", "3"),
                                       ("FSIO_MODEL_LOCK_DELEGS", "1"),
                                       ("FSIO_MODEL_LOCK_WINDOWS", "1")]),
+        ("sample-locks-22-mandatory", &[("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", "22"),
+                                        ("FSIO_MODEL_LOCK_OPS", "3"),
+                                        ("FSIO_MODEL_LOCK_DELEGS", "1"),
+                                        ("FSIO_MODEL_LOCK_MANDATORY", "1")]),
+        ("sample-locks-211-mandatory-windows", &[("FSIO_MODEL_LOCKS", "1"),
+                                                 ("FSIO_MODEL_ROLES", "211"),
+                                                 ("FSIO_MODEL_LOCK_OPS", "2"),
+                                                 ("FSIO_MODEL_LOCK_MANDATORY", "1"),
+                                                 ("FSIO_MODEL_LOCK_WINDOWS", "1")]),
     ];
     configs
         .iter()

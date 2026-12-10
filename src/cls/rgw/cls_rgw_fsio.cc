@@ -3238,7 +3238,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     /* an unlock of nothing is a no-op:  so is the resend of a write that
      * emptied the record, which took its last_seq with it */
     if (int r = t.apply(op);
-	r < 0 && !(r == -ENOENT && op.op == rgw::fsio::lock_op::UNLOCK)) {
+	r < 0 && !(r == -ENOENT && op.op != rgw::fsio::lock_op::LOCK)) {
       return r;
     }
   }

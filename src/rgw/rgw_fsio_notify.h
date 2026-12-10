@@ -110,6 +110,9 @@ WRITE_CLASS_ENCODER(rgw_fsio_present_ack)
  * delegation, the client's on the object (§7.4) */
 struct rgw_fsio_lock_msg {
   static constexpr uint8_t RECALL = 1;
+  /* §6.2:  the mandatory locks of the head `key` (its oid) changed;
+   * answered once the receiver checks its I/O against them */
+  static constexpr uint8_t MANDATORY = 2;
   uint8_t type = 0;
   uint64_t origin = 0;			// the sender's incarnation
   std::string bucket;			// the bucket's full name, as fh_key hashes it
@@ -198,6 +201,12 @@ public:
   /* a message, from the incarnation `notifier_id` names;  returns at once,
    * the reply's result:  0 taken, else a negative errno */
   virtual int handle(const rgw_fsio_lock_msg& m, uint64_t notifier_id) = 0;
+  /* a MANDATORY:  returns at once too, and calls `reply` with the result
+   * when it can be given */
+  virtual void handle_mandatory(const rgw_fsio_lock_msg& m,
+				fu2::unique_function<void(int)> reply) {
+    reply(-EINVAL);
+  }
 };
 
 /* FSIO's message, encoded in the envelope */

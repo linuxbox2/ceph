@@ -2931,7 +2931,9 @@ namespace rgw {
       /* this handle's first write open, on a handle an earlier open made:
        * the driver joins as a writer (one this open made with
        * OPEN_FLAG_WRITE already is) */
-      if (write_open && (posix_flags & O_TRUNC) && size_locked(f, nullptr, 0)) {
+      std::optional<Admitted> resize{Admitted{}};
+      if (write_open && (posix_flags & O_TRUNC) &&
+          ! (resize = admit_size(f, nullptr, 0))) {
         return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
       }
       if (write_open && f->fsio_hdl && ! created && (f->write_opens == 0)) {
@@ -3288,7 +3290,9 @@ namespace rgw {
 
     bool want_write = ((posix_flags & O_WRONLY) || (posix_flags & O_RDWR));
 
-    if (want_write && (posix_flags & O_TRUNC) && size_locked(f, open, 0)) {
+    std::optional<Admitted> resize{Admitted{}};
+    if (want_write && (posix_flags & O_TRUNC) &&
+        ! (resize = admit_size(f, open, 0))) {
       return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
     }
     if (want_write == open->is_write_open()) {
@@ -3436,9 +3440,11 @@ namespace rgw {
         if (args && (args->createmode >= RGW_CREATEMODE_GUARDED)) {
           return -EEXIST;
         }
-        if ((want_write && (posix_flags & O_TRUNC) && size_locked(f, g, 0)) ||
+        std::optional<Admitted> trunc{Admitted{}}, resize{Admitted{}};
+        if ((want_write && (posix_flags & O_TRUNC) &&
+             ! (trunc = admit_size(f, g, 0))) ||
             (args && (args->attr_mask & RGW_SETATTR_SIZE) &&
-             size_locked(f, g, args->attrs->st_size))) {
+             ! (resize = admit_size(f, g, args->attrs->st_size)))) {
           return -RGW_ERR_LOCKED;	// §6.2
         }
         /* shared by every v3 client of the file:  upgraded, never
@@ -3735,8 +3741,9 @@ namespace rgw {
         return -EBADF;
       }
 
-      if (open->smb &&
-	  hdl->io_locked(open_id, RGW_LOCK_READ, offset, iov_bytes(iov, iov_cnt))) {
+      std::optional<Admitted> io{Admitted{}};
+      if (open->smb && ! (io = admit(hdl, open_id, RGW_LOCK_READ, offset,
+				     iov_bytes(iov, iov_cnt)))) {
         return -RGW_ERR_LOCKED;	// §6.2
       }
       int rc = held ?
@@ -3838,8 +3845,9 @@ namespace rgw {
         return -EBADF;
       }
 
-      if (hdl->io_locked(open_id, RGW_LOCK_WRITE, offset,
-			 iov_bytes(iov, iov_cnt))) {
+      const auto io = admit(hdl, open_id, RGW_LOCK_WRITE, offset,
+			    iov_bytes(iov, iov_cnt));
+      if (! io) {
         return -RGW_ERR_LOCKED;	// §6.2
       }
       const uint32_t wflags = flags | ((ctx && ! ctx->privileged) ?
@@ -3897,16 +3905,27 @@ namespace rgw {
 		       rgw::sal::Object::FSIOObject::COMMIT_FLAG_NONE);
   } /* RGWFileHandle::commit */
 
-  bool RGWFileHandle::size_locked(file* f, file::Open* open, uint64_t size)
+  std::optional<RGWFileHandle::Admitted> RGWFileHandle::admit(
+    const std::shared_ptr<rgw::sal::Object::FSIOObject>& hdl,
+    uint64_t open_id, uint8_t access, uint64_t ofs, uint64_t length)
+  {
+    if (auto slot = hdl->io_admit(open_id, access, ofs, length)) {
+      return Admitted{hdl, *slot};
+    }
+    return std::nullopt;
+  }
+
+  std::optional<RGWFileHandle::Admitted> RGWFileHandle::admit_size(
+    file* f, file::Open* open, uint64_t size)
   {
     struct stat st;
     if (! f->fsio_hdl || f->fsio_hdl->fstat(&st, 0) != 0) {
-      return false;
+      return Admitted{};
     }
     const uint64_t cur = st.st_size;
     const uint64_t lo = std::min(cur, size);
-    return f->fsio_hdl->io_locked(open ? open->open_id : 0, RGW_LOCK_WRITE, lo,
-				  std::max(cur, size) - lo);
+    return admit(f->fsio_hdl, open ? open->open_id : 0, RGW_LOCK_WRITE, lo,
+		 std::max(cur, size) - lo);
   }
 
   int RGWFileHandle::truncate(uint64_t size)
@@ -3946,7 +3965,8 @@ namespace rgw {
           return rc;
         }
       }
-      if (! open && size_locked(f, nullptr, size)) {
+      std::optional<Admitted> resize{Admitted{}};
+      if (! open && ! (resize = admit_size(f, nullptr, size))) {
         return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
       }
       const uint32_t writers = f->write_opens;
@@ -5856,6 +5876,9 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   const bool notify = flags & RGW_LOCK_NOTIFY;
   if (notify && !wait && op != RGW_LOCK_OP_CANCEL) {
     return -EINVAL;
+  }
+  if ((flags & RGW_LOCK_MANDATORY) && wait && !notify) {
+    return -EINVAL;			// §6.2:  granted only once confirmed
   }
   if ((op == RGW_LOCK_OP_LOCK || op == RGW_LOCK_OP_TEST) &&
       type != RGW_LOCK_READ && type != RGW_LOCK_WRITE) {

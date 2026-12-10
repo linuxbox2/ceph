@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "include/function2.hpp"
 #include "include/neorados/RADOS.hpp"
@@ -29,32 +31,63 @@ class DoutPrefixProvider;
 
 namespace rgw::fsio {
 
-/* §6.2:  one file's mandatory locks, as this process last wrote or read
- * them:  what its I/O is checked against.  Shared by the file's handles in
- * the process */
-class MandatoryLocks {
-  std::atomic<bool> any{false};
-  mutable std::mutex mtx;
-  std::shared_ptr<const lock_table> table;
+/* §6.2:  one file's mandatory locks, as this process last read them:  what
+ * its I/O is checked against.  Shared by the file's handles in the process,
+ * and made before the first of them joins.
+ *
+ * The copy may hold a lock since released, never lack one whose holder has
+ * been told of it:  the record is read again before I/O is blocked, after
+ * each join that finds a lock record, and at each gateway's MANDATORY.  A
+ * read applies only if no read begun after it has.
+ *
+ * I/O is admitted, then checked;  confirm() answers once every I/O admitted
+ * before the new copy has been released.  Nothing waits:  the last such
+ * I/O's release answers */
+class MandatoryLocks : public std::enable_shared_from_this<MandatoryLocks> {
 public:
-  void set(const lock_table& t) {
-    auto n = t.has_mandatory() ? std::make_shared<const lock_table>(t) : nullptr;
-    std::lock_guard l{mtx};
-    table = std::move(n);
-    any.store(table != nullptr, std::memory_order_release);
-  }
+  using Reply = fu2::unique_function<void(int)>;
+
+  MandatoryLocks(neorados::RADOS& rados, neorados::IOContext ioc,
+		 std::string oid)
+    : rados(rados), ioc(std::move(ioc)), oid(std::move(oid)) {}
+
+  /* reads the record again;  a failed read leaves `unread`, and I/O reads
+   * it before it goes on */
+  int refresh();
+  /* refresh(), without waiting, then `reply` once no I/O admitted before
+   * it remains */
+  void confirm(Reply reply);
+  /* admits I/O that conflicts with no mandatory lock:  the value to
+   * release() it with;  none, a conflict, the record just read */
+  std::optional<uint32_t> admit(uint64_t incarnation, uint64_t open_id,
+				lock_type access, uint64_t ofs,
+				uint64_t length);
+  void release(uint32_t slot);
+
+private:
+  neorados::RADOS& rados;
+  const neorados::IOContext ioc;
+  const std::string oid;
+
+  std::atomic<bool> any{false};		// or unread:  the slow path
+  std::atomic<uint64_t> begun{0};	// reads of the record, numbered
+  std::mutex mtx;			// what follows, to `later`
+  uint64_t applied = 0;
+  bool unread = false;
+  std::shared_ptr<const lock_table> table;
+  /* confirm()'s:  those waiting for the I/O admitted in the slot before
+   * the last turn, and those that came since */
+  std::vector<Reply> waiting;
+  std::vector<Reply> later;
+
+  std::atomic<uint32_t> slot{0};
+  std::atomic<bool> draining{false};
+  std::array<std::atomic<uint64_t>, 2> admitted{};
+
+  void apply(uint64_t n, int r, const ceph::buffer::list& bl);
   bool conflicts(uint64_t incarnation, uint64_t open_id, lock_type access,
-		 uint64_t ofs, uint64_t length) const {
-    if (!any.load(std::memory_order_acquire)) {
-      return false;
-    }
-    std::shared_ptr<const lock_table> t;
-    {
-      std::lock_guard l{mtx};
-      t = table;
-    }
-    return t && t->io_conflict(incarnation, open_id, access, ofs, length);
-  }
+		 uint64_t ofs, uint64_t length, bool* must_read);
+  void drain(std::unique_lock<std::mutex>& l);
 };
 
 class LockCoordinator {
@@ -111,30 +144,11 @@ public:
   std::map<uint64_t, Waiter>& waiters() { return waiters_; }
 
   /* the head `oid`'s mandatory locks, one object while a handle holds it */
-  std::shared_ptr<MandatoryLocks> mandatory_of(const std::string& oid) {
-    std::lock_guard l{mandatory_mtx};
-    std::erase_if(mandatory, [](const auto& m) { return m.second.expired(); });
-    auto& w = mandatory[oid];
-    auto m = w.lock();
-    if (!m) {
-      m = std::make_shared<MandatoryLocks>();
-      w = m;
-    }
-    return m;
-  }
-  /* the table a lock call left, or read */
-  void set_mandatory(const std::string& oid, const lock_table& t) {
-    std::shared_ptr<MandatoryLocks> m;
-    {
-      std::lock_guard l{mandatory_mtx};
-      if (auto i = mandatory.find(oid); i != mandatory.end()) {
-	m = i->second.lock();
-      }
-    }
-    if (m) {
-      m->set(t);
-    }
-  }
+  std::shared_ptr<MandatoryLocks> mandatory_of(const neorados::IOContext& ioc,
+					       const std::string& oid);
+  /* a MANDATORY for `oid`:  nothing here has it open, 0 at once */
+  void confirm_mandatory(const std::string& oid, MandatoryLocks::Reply reply);
+  bool is_live(uint64_t incarnation) { return live(incarnation); }
 
   /* the head's record as stored;  none when absent */
   int read(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,

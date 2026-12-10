@@ -95,20 +95,29 @@ void Inbox::Callback::operator()(sys::error_code ec, uint64_t notify_id,
 {
   const auto name = oid(in->rados.instance_id());
   if (!ec) {
-    rgw_fsio_lock_reply reply;
+    auto reply = [in = in, name, notify_id, cookie](int result) {
+      rgw_fsio_lock_reply r;
+      r.result = result;
+      ceph::buffer::list out;
+      encode(r, out);
+      in->rados.notify_ack(neorados::Object{name}, in->ioc, notify_id, cookie,
+			   std::move(out), [](sys::error_code) {});
+    };
+    int result;
     try {
       rgw_fsio_lock_msg m;
       auto it = bl.cbegin();
       decode(m, it);
       std::lock_guard l{in->mtx};
-      reply.result = in->sink ? in->sink->handle(m, notifier_id) : -ESHUTDOWN;
+      if (in->sink && m.type == rgw_fsio_lock_msg::MANDATORY) {
+	in->sink->handle_mandatory(m, std::move(reply));
+	return;
+      }
+      result = in->sink ? in->sink->handle(m, notifier_id) : -ESHUTDOWN;
     } catch (const ceph::buffer::error&) {
-      reply.result = -EINVAL;
+      result = -EINVAL;
     }
-    ceph::buffer::list out;
-    encode(reply, out);
-    in->rados.notify_ack(neorados::Object{name}, in->ioc, notify_id, cookie,
-			 std::move(out), [](sys::error_code) {});
+    reply(result);
     return;
   }
   /* the watch failed:  unregister it, then watch again */

@@ -453,6 +453,10 @@ using lock_coverage = interval_map<lock_pos, lock_holders,
  * lock or an unlock, with the owner's semantics, POSIX or [MS-FSA] */
 struct lock_op {
   static constexpr uint8_t LOCK = 1, UNLOCK = 2;
+  /* §6.2:  a lock just granted, taken back:  [MS-FSA], the last of `type`
+   * over the range, where an unlock would take an exclusive one first;
+   * POSIX, the range unlocked, what it had replaced there not restored */
+  static constexpr uint8_t RETRACT = 3;
   uint8_t op = LOCK;
   uint64_t owner = 0;              // its row
   lock_type type = lock_type::READ;  // LOCK's
@@ -568,6 +572,7 @@ public:
    * returns -ENOENT when none matches */
   int windows_lock(uint64_t owner, lock_type type, const lock_range& r);
   int windows_unlock(uint64_t owner, const lock_range& r);
+  int windows_retract(uint64_t owner, lock_type type, const lock_range& r);
   /* `op` on its owner, by the owner's semantics;  as the mutators */
   int apply(const lock_op& op);
   /* the owner and all its locks */
@@ -680,20 +685,24 @@ struct lock_plan {
   std::vector<uint64_t> woken;     // granted in `changes`, or (notify) told
   std::vector<uint64_t> cancelled; // removed from the queue, not called back
   std::optional<lock_conflict> conflict;
-  lock_table table;                // once `changes` is written;  else as read
 };
 
 /* `q`'s lock, its key.row ignored:  granted;  or a conflict, -EAGAIN, or
  * with an id, queued, -EINPROGRESS.  A grant may shrink what its owner
  * held (a downgrade), and wakes whom that unblocks */
-lock_plan plan_lock(lock_table table, const lock_waits& w, lock_request q);
+lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q);
 /* `client`'s owner `key` (its row ignored) unlocks `r`;  [MS-FSA]:
  * -ENOENT for an owner holding nothing */
-lock_plan plan_unlock(lock_table table, const lock_waits& w,
+lock_plan plan_unlock(lock_table t, const lock_waits& w,
 		      const lock_client& client, lock_owner key,
 		      const lock_range& r);
+/* `client`'s lock of `type` over `r`, just granted, taken back
+ * (lock_op::RETRACT) */
+lock_plan plan_retract(lock_table t, const lock_waits& w,
+		       const lock_client& client, lock_owner key,
+		       lock_type type, const lock_range& r);
 /* every lock and waiting request of `incarnation`'s open `open_id` */
-lock_plan plan_release(lock_table table, const lock_waits& w,
+lock_plan plan_release(lock_table t, const lock_waits& w,
 		       uint64_t incarnation, uint64_t open_id);
 /* `client`'s delegation becomes `type`, replacing what it holds:  one per
  * client and file;  0 returns it */

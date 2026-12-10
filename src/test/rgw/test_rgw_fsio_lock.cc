@@ -8,6 +8,7 @@
  * else EBUSY */
 
 #include <atomic>
+#include <future>
 #include <set>
 #include <string>
 #include <thread>
@@ -257,6 +258,59 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
   ASSERT_TRUE(rec);
   EXPECT_EQ(2u, rec->table.clients.size()) << "two clients, on distinct rows";
   EXPECT_EQ(2u, rec->table.delegs.size());
+}
+
+/* §6.2 (L4b):  a confirm is answered once every I/O admitted before it is
+ * released, and not held up by I/O admitted since;  a second confirm waits
+ * for its own */
+TEST_F(FsioLock, ConfirmWaitsForTheIoBeforeIt)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id(), B = nb->instance_id();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  auto m = ca.mandatory_of(ioc, head);
+  EXPECT_EQ(m, ca.mandatory_of(ioc, head)) << "one for the file";
+  constexpr auto W = rgw::fsio::lock_type::WRITE;
+  auto confirm = [&m] {
+    auto p = std::make_shared<std::promise<int>>();
+    auto f = p->get_future();
+    m->confirm([p](int r) { p->set_value(r); });
+    return f;
+  };
+  auto answered = [](std::future<int>& f, int ms) {
+    return f.wait_for(std::chrono::milliseconds(ms)) ==
+      std::future_status::ready;
+  };
+  auto idle = confirm();
+  ASSERT_TRUE(answered(idle, 10000)) << "no I/O:  at once";
+  EXPECT_EQ(0, idle.get());
+
+  const auto before = m->admit(A, 1, W, 0, 10);
+  ASSERT_TRUE(before);
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  cls_rgw_fsio_lockf_delta d;
+  rgw::fsio::lock_client c;
+  c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::SMB);
+  c.incarnation = B;
+  d.add_clients[1] = c;
+  d.add_owners[2] = rgw::fsio::lock_owner{1, 5, 7, "", true, true};
+  d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2, W, {0, 10}});
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", d));
+  auto first = confirm();
+  EXPECT_FALSE(answered(first, 500)) << "a write from before it remains";
+  EXPECT_FALSE(m->admit(A, 1, W, 5, 1)) << "new conflicting I/O";
+  const auto since = m->admit(A, 1, W, 10, 10);
+  ASSERT_TRUE(since) << "I/O that does not conflict";
+  auto second = confirm();
+  EXPECT_FALSE(answered(second, 500));
+  m->release(*before);
+  ASSERT_TRUE(answered(first, 10000)) << "not held up by later I/O";
+  EXPECT_EQ(0, first.get());
+  EXPECT_FALSE(answered(second, 500)) << "its own remains";
+  m->release(*since);
+  ASSERT_TRUE(answered(second, 10000));
+  EXPECT_EQ(0, second.get());
 }
 
 /* §4.3:  presence's verdict:  an incarnation watching a liveness object */

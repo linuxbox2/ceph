@@ -3,6 +3,7 @@
 
 #include "rgw_fsio_object.h"
 
+#include <future>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -648,6 +649,9 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
 	in.now = ceph::real_clock::now();
       }
     }
+    if (auto co = store->getRados()->fsio_lock_coordinator; co && !mandatory) {
+      mandatory = co->mandatory_of(head_ioc, head_oid);
+    }
     op.exec(neorados::cls::rgw_fsio::join(in, ret));
     r = exec_head(head_oid, head_ioc, std::move(op));
     if (r == -ECANCELED) {
@@ -689,6 +693,9 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       return r;
     }
     seq = in.seq;
+    if (ret->lockf && mandatory) {
+      (void)mandatory->refresh();	// §6.2;  failed, its I/O reads it
+    }
     if (writer) {
       /* the create was this join's:  a later write session on the handle
        * joins the name it made (§3.1 step 1) */
@@ -2018,9 +2025,6 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   }
   if (!ndp) {
     ndp.emplace(dpp->get_cct(), dout_subsys);
-  }
-  if (auto co = store->getRados()->fsio_lock_coordinator; co && !mandatory) {
-    mandatory = co->mandatory_of(head_oid);	// before any I/O
   }
   Source src;
   FSIOGeometry g;
@@ -3584,7 +3588,6 @@ std::vector<fu2::unique_function<void()>> take_granted(
   rgw::fsio::lock_plan& p)
 {
   std::vector<fu2::unique_function<void()>> v;
-  co.set_mandatory(oid, p.table);
   if (!p.waits) {
     return v;
   }
@@ -3703,6 +3706,12 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   for (auto& g : grants) {
     g();
   }
+  if (rr == 0 && p.result == 0 && o.mandatory) {
+    if (int e = confirm_mandatory(dpp); e < 0) {
+      (void)remove_lock(dpp, o, rgw::fsio::lock_op::RETRACT, type, r);
+      return e;
+    }
+  }
   ldpp_dout_fmt(dpp, 10, "FSIO:  lock {} [{}, {}) for open {} on {}:  {}",
 		type, r.offset,
 		r.to_eof ? std::string("eof") : fmt::format("+{}", r.length),
@@ -3710,17 +3719,96 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   return rr < 0 ? rr : p.result;
 }
 
-bool RadosFSIOObject::io_locked(uint64_t open_id, uint8_t access,
-				uint64_t ofs, uint64_t length) const
+std::optional<uint32_t> RadosFSIOObject::io_admit(uint64_t open_id,
+						  uint8_t access,
+						  uint64_t ofs,
+						  uint64_t length)
 {
-  return mandatory &&
-    mandatory->conflicts(h.incarnation, open_id,
-			 static_cast<rgw::fsio::lock_type>(access), ofs,
-			 length);
+  if (!mandatory) {
+    return 0;
+  }
+  return mandatory->admit(h.incarnation, open_id,
+			  static_cast<rgw::fsio::lock_type>(access), ofs,
+			  length);
+}
+
+void RadosFSIOObject::io_release(uint32_t admitted)
+{
+  if (mandatory) {
+    mandatory->release(admitted);
+  }
+}
+
+int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp)
+{
+  auto* rados = store->getRados();
+  /* this process's I/O, as another gateway's */
+  auto own = std::make_shared<std::promise<int>>();
+  auto done = own->get_future();
+  mandatory->confirm([own](int r) { own->set_value(r); });
+  if (done.wait_for(std::chrono::seconds(5)) != std::future_status::ready ||
+      done.get() < 0) {
+    return -EBUSY;
+  }
+  /* who has it open, read after the lock was written:  an open since then
+   * found the lock record, and read it */
+  boost::container::flat_map<std::string, ceph::buffer::list> attrs;
+  sys::error_code ec;
+  store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				neorados::ReadOp{}.get_xattrs(&attrs), nullptr,
+				ceph::async::use_blocked[ec]);
+  if (ec) {
+    return -EBUSY;
+  }
+  static const std::string opens = "user.rgw.fsio.m.";
+  for (const auto& [k, v] : attrs) {
+    if (!k.starts_with(opens)) {
+      continue;
+    }
+    const auto inc = std::stoull(k.substr(opens.size()), nullptr, 16);
+    if (inc == h.incarnation) {
+      continue;
+    }
+    cls_rgw_fsio_opens o;
+    try {
+      auto it = v.cbegin();
+      decode(o, it);
+    } catch (const ceph::buffer::error&) {
+      return -EBUSY;
+    }
+    uint64_t readers = 0, writers = 0;
+    for (const auto& [hdl, ho] : o.handles) {
+      for (const auto& [id, c] : ho.chunk_sets) {
+	readers += c.readers;
+	writers += c.writers;
+      }
+    }
+    if (!readers && !writers) {
+      continue;
+    }
+    if (rados->fsio_send_mandatory(dpp, head_oid, inc) == 0) {
+      continue;
+    }
+    /* a writer's late writes end only when it is taken over, its chunks
+     * fenced and its open removed;  a dead reader changes nothing */
+    if (writers || rados->fsio_lock_coordinator->is_live(inc)) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {} has {} open and did not "
+		    "confirm its mandatory locks", inc, head_oid);
+      return -EBUSY;
+    }
+  }
+  return 0;
 }
 
 int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
 			    const rgw::fsio::lock_range& r)
+{
+  return remove_lock(dpp, o, rgw::fsio::lock_op::UNLOCK, 0, r);
+}
+
+int RadosFSIOObject::remove_lock(const DoutPrefixProvider* dpp,
+				 const LockOwner& o, uint8_t op, uint8_t type,
+				 const rgw::fsio::lock_range& r)
 {
   auto co = store->getRados()->fsio_lock_coordinator;
   if (!co) {
@@ -3732,8 +3820,13 @@ int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      p = rgw::fsio::plan_unlock(rec ? rec->table : lock_table{},
-				 co->waits_of(head_oid), c, key_of(o), r);
+      auto t = rec ? rec->table : lock_table{};
+      p = op == rgw::fsio::lock_op::RETRACT ?
+	rgw::fsio::plan_retract(std::move(t), co->waits_of(head_oid), c,
+				key_of(o),
+				static_cast<rgw::fsio::lock_type>(type), r) :
+	rgw::fsio::plan_unlock(std::move(t), co->waits_of(head_oid), c,
+			       key_of(o), r);
       return delta_of(p);
     }, nullptr,
     [&](int e) {

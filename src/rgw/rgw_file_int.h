@@ -1018,9 +1018,34 @@ namespace rgw {
     /* NFS SETATTR with a size:  a complete write operation, not a
      * cached attribute */
     int truncate(uint64_t size);
-    /* §6.2:  a mandatory lock covers a byte that resizing to `size` under
-     * `open` (none:  by name) would add or remove.  mtx must be held */
-    bool size_locked(file* f, file::Open* open, uint64_t size);
+    /* §6.2:  I/O or a size change admitted past the mandatory locks, until
+     * it is done */
+    class Admitted {
+      std::shared_ptr<rgw::sal::Object::FSIOObject> hdl;
+      uint32_t slot{0};
+    public:
+      Admitted() = default;
+      Admitted(std::shared_ptr<rgw::sal::Object::FSIOObject> hdl, uint32_t slot)
+	: hdl(std::move(hdl)), slot(slot) {}
+      Admitted(Admitted&& o) noexcept : hdl(std::move(o.hdl)), slot(o.slot) {}
+      Admitted& operator=(Admitted&& o) noexcept {
+	std::swap(hdl, o.hdl);
+	std::swap(slot, o.slot);
+	return *this;
+      }
+      ~Admitted() {
+	if (hdl) {
+	  hdl->io_release(slot);
+	}
+      }
+    };
+    static std::optional<Admitted> admit(
+      const std::shared_ptr<rgw::sal::Object::FSIOObject>& hdl,
+      uint64_t open_id, uint8_t access, uint64_t ofs, uint64_t length);
+    /* the bytes that resizing to `size` under `open` (none:  by name) adds
+     * or removes.  mtx must be held */
+    std::optional<Admitted> admit_size(file* f, file::Open* open,
+				       uint64_t size);
 
     void open_for_create() {
       lock_guard guard(mtx);
