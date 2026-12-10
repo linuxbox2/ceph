@@ -1441,14 +1441,15 @@ class Object {
 	bool windows = false;
       };
       /* a queued lock granted:  called once, with no lock held */
-      using LockGranted = std::function<void()>;
+      using LockGranted = fu2::unique_function<void()>;
       /* §7.2:  `type` (rgw::fsio::lock_type) over `r` for `o`.  0
        * granted;  -EAGAIN a conflict, `conflict` filled;  with `wait_id`
        * (non-zero, unique while queued) -EINPROGRESS:  queued, and
-       * `granted` is called once it is.  -EBUSY:  no coordinator */
+       * `granted` is called once it is granted -- or, `notify`, once no
+       * held lock conflicts, nothing granted.  -EBUSY:  no coordinator */
       virtual int lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 		       uint8_t type, const rgw::fsio::lock_range& r,
-		       uint64_t wait_id, LockGranted granted,
+		       uint64_t wait_id, bool notify, LockGranted granted,
 		       rgw::fsio::lock_conflict* conflict) {
 	return -ENOTSUP;
       }

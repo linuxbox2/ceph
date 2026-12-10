@@ -215,7 +215,9 @@ int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,
 /*
  register lock and delegation event callbacks (FSIO_LOCKING_DESIGN.md
  §7.6):  GRANT, a queued lock granted (its cookie the caller's, from
- rgw_lock);  RECALL, return a delegation (its client_id the holder's).
+ rgw_lock);  AVAILABLE, a queued RGW_LOCK_NOTIFY request may now be
+ granted (its cookie the caller's;  nothing is held:  ask again);
+ RECALL, return a delegation (its client_id the holder's).
  Delivered on a dedicated librgw thread holding no librgw lock, so the
  callback may call into librgw;  one at a time, in order per file.  The
  callback returns 0 when it takes the event, -ENOENT when it knows no such
@@ -225,11 +227,13 @@ int rgw_register_update(struct rgw_fs *rgw_fs, rgw_fh_update_callback_t cb,
 */
 #define RGW_LOCK_EVENT_GRANT     1
 #define RGW_LOCK_EVENT_RECALL    2
+#define RGW_LOCK_EVENT_AVAILABLE 3
 
 struct rgw_lock_event {
   uint32_t event;		/* RGW_LOCK_EVENT_* */
   struct rgw_fh_hk fh_hk;	/* the file */
-  void *cookie;			/* GRANT:  the caller's, from rgw_lock */
+  void *cookie;			/* GRANT, AVAILABLE:  the caller's, from
+				   rgw_lock */
   uint64_t client_id;		/* RECALL:  whose delegation */
 };
 
@@ -761,15 +765,20 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
    RGW_LOCK_OP_LOCK    type over [offset, offset+length);  0 granted;
                        -EAGAIN a conflict, *conflict filled;  with
                        RGW_LOCK_WAIT, -EINPROGRESS:  queued, and one
-                       RGW_LOCK_EVENT_GRANT with cookie follows
+                       RGW_LOCK_EVENT_GRANT with cookie follows;  with
+                       RGW_LOCK_NOTIFY too, nothing is granted:  one
+                       RGW_LOCK_EVENT_AVAILABLE follows once no held lock
+                       conflicts, and the caller asks again (NFSv4's
+                       polled blocking locks;  NLM's are granted)
    RGW_LOCK_OP_TEST    the same check, nothing taken, never queued;
                        answered from the record, no coordinator needed
    RGW_LOCK_OP_UNLOCK  the range released (POSIX:  whatever owner holds
                        there;  RGW_LOCK_WINDOWS:  the exact lock, -ENOENT
                        for none)
    RGW_LOCK_OP_CANCEL  cookie's queued request removed;  if granted
-                       already, the range released;  0 either way, and no
-                       GRANT for cookie follows its return
+                       already, the range released (with RGW_LOCK_NOTIFY,
+                       never:  nothing was granted);  0 either way, and no
+                       event for cookie follows its return
  type RGW_LOCK_READ (shared) or RGW_LOCK_WRITE (exclusive).  Flags:
  RGW_LOCK_WINDOWS, [MS-FSA] semantics (the owner's, for all its locks);
  RGW_LOCK_TO_EOF, length ignored, POSIX only;  RGW_LOCK_WAIT.  Length 0
@@ -794,6 +803,7 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 #define RGW_LOCK_WAIT         0x0004
 #define RGW_LOCK_RECLAIM      0x0008 /* reserved (recovery):  -EINVAL */
 #define RGW_LOCK_TO_EOF       0x0010
+#define RGW_LOCK_NOTIFY       0x0020 /* with WAIT, or CANCEL */
 
 #define RGW_LOCK_CONFLICT_TO_EOF       0x0001
 #define RGW_LOCK_CONFLICT_ZERO_LENGTH  0x0002

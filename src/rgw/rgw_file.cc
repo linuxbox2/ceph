@@ -4210,7 +4210,8 @@ namespace rgw {
 			  const rgw::sal::Object::FSIOObject::LockOwner& o_in,
 			  uint32_t op, uint8_t type,
 			  const rgw::fsio::lock_range& r, void* cookie,
-			  bool wait, rgw::fsio::lock_conflict* conflict)
+			  bool wait, bool notify,
+			  rgw::fsio::lock_conflict* conflict)
   {
     lock_guard guard(mtx);
     if (!open->established) {
@@ -4234,18 +4235,22 @@ namespace rgw {
       return -EINVAL;
     }
     if (!wait) {
-      return f->fsio_hdl->lock(&dp, o, type, r, 0, {}, conflict);
+      return f->fsio_hdl->lock(&dp, o, type, r, 0, false, {}, conflict);
     }
-    /* pending before it is queued:  its GRANT may come at once */
-    if (int e = fs->pending_add(cookie, {this, open, o, r}); e < 0) {
+    /* pending before it is queued:  its event may come at once */
+    if (int e = fs->pending_add(cookie, {this, open, o, r, notify});
+	e < 0) {
       return e;
     }
     const rgw_fh_hk hk = fh.fh_hk;
     const uint64_t mount = fs->mount_id;
+    const uint32_t event = notify ? RGW_LOCK_EVENT_AVAILABLE :
+      RGW_LOCK_EVENT_GRANT;
     const int ret = f->fsio_hdl->lock(
-      &dp, o, type, r, reinterpret_cast<uintptr_t>(cookie),
-      [hk, cookie, mount] { g_rgwlib->fsio_grant(hk, cookie, mount); },
-      conflict);
+      &dp, o, type, r, reinterpret_cast<uintptr_t>(cookie), notify,
+      [hk, cookie, mount, event] {
+	g_rgwlib->fsio_grant(hk, cookie, mount, event);
+      }, conflict);
     if (ret != -EINPROGRESS) {
       fs->pending_remove(cookie);
     }
@@ -4289,10 +4294,10 @@ namespace rgw {
       pending_locks.erase(i);
     }
     pending_cv.notify_all();
-    if (r == -ENOENT) {
+    if (r == -ENOENT && ev.event == RGW_LOCK_EVENT_GRANT) {
       /* nobody waits for it:  the grant released */
       (void)p.fh->lock(p.open, p.owner, RGW_LOCK_OP_UNLOCK, 0, p.range,
-		       nullptr, false, nullptr);
+		       nullptr, false, false, nullptr);
     }
     return 0;
   }
@@ -5788,12 +5793,16 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     uint32_t flags)
 {
   constexpr uint32_t known = RGW_LOCK_WINDOWS | RGW_LOCK_WAIT |
-    RGW_LOCK_TO_EOF;
+    RGW_LOCK_TO_EOF | RGW_LOCK_NOTIFY;
   if ((flags & ~known) || !owner || op < RGW_LOCK_OP_LOCK ||
       op > RGW_LOCK_OP_CANCEL) {
     return -EINVAL;			// MANDATORY, RECLAIM:  not yet
   }
   const bool wait = flags & RGW_LOCK_WAIT;
+  const bool notify = flags & RGW_LOCK_NOTIFY;
+  if (notify && !wait && op != RGW_LOCK_OP_CANCEL) {
+    return -EINVAL;
+  }
   if ((op == RGW_LOCK_OP_LOCK || op == RGW_LOCK_OP_TEST) &&
       type != RGW_LOCK_READ && type != RGW_LOCK_WRITE) {
     return -EINVAL;
@@ -5847,12 +5856,15 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
     if (fs->pending_cancel(cookie) && rgw_fh->lock_cancel(open, cookie) == 0) {
       return 0;
     }
-    (void)rgw_fh->lock(open, o, RGW_LOCK_OP_UNLOCK, 0, r, nullptr, false,
-		       nullptr);
+    if (!notify) {
+      (void)rgw_fh->lock(open, o, RGW_LOCK_OP_UNLOCK, 0, r, nullptr, false,
+			 false, nullptr);
+    }
     return 0;
   }
   rgw::fsio::lock_conflict c;
-  const int ret = rgw_fh->lock(open, o, op, type, r, cookie, wait, &c);
+  const int ret = rgw_fh->lock(open, o, op, type, r, cookie, wait, notify,
+			       &c);
   if (ret == -EAGAIN && conflict) {
     conflict->type = static_cast<uint32_t>(c.type);
     conflict->offset = c.range.offset;

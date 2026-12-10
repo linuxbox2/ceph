@@ -3601,7 +3601,8 @@ uint64_t stage_owner(lock_table& t, cls_rgw_fsio_lockf_delta& d,
 }
 
 /* §5, (a):  the waiters `owner`'s shrinking unblocks, granted into `t`
- * and `d`;  their ids appended to `granted` */
+ * and `d` -- a notify waiter only told, nothing granted;  their ids
+ * appended to `granted` */
 void wake_into(rgw::fsio::LockCoordinator& co, lock_table& t,
 	       cls_rgw_fsio_lockf_delta& d, rgw::fsio::lock_waits& w,
 	       uint64_t owner, std::vector<uint64_t>& granted)
@@ -3611,6 +3612,9 @@ void wake_into(rgw::fsio::LockCoordinator& co, lock_table& t,
     auto wi = co.waiters().find(q.id);
     if (wi == co.waiters().end()) {
       return -ENOENT;
+    }
+    if (wi->second.notify) {
+      return 0;			// told, not granted:  it asks again
     }
     const uint64_t orow = stage_owner(tt, d, wi->second.client, q.key);
     const rgw::fsio::lock_op op{rgw::fsio::lock_op::LOCK, orow, q.type,
@@ -3626,10 +3630,10 @@ void wake_into(rgw::fsio::LockCoordinator& co, lock_table& t,
 
 /* the grants a write made, out of the waiters once it applied:  their
  * callbacks, to call with no lock held */
-std::vector<std::function<void()>> take_granted(
+std::vector<fu2::unique_function<void()>> take_granted(
   rgw::fsio::LockCoordinator& co, const std::vector<uint64_t>& ids)
 {
-  std::vector<std::function<void()>> v;
+  std::vector<fu2::unique_function<void()>> v;
   for (auto id : ids) {
     if (auto wi = co.waiters().find(id); wi != co.waiters().end()) {
       v.push_back(std::move(wi->second.granted));
@@ -3738,7 +3742,7 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
 
 int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 			  uint8_t type, const rgw::fsio::lock_range& r,
-			  uint64_t wait_id, LockGranted granted,
+			  uint64_t wait_id, bool notify, LockGranted granted,
 			  rgw::fsio::lock_conflict* conflict)
 {
   auto co = store->getRados()->fsio_lock_coordinator;
@@ -3750,7 +3754,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   int result = 0;
   std::optional<rgw::fsio::lock_waits> staged;
   std::vector<uint64_t> ids;
-  std::vector<std::function<void()>> grants;
+  std::vector<fu2::unique_function<void()>> grants;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
@@ -3801,7 +3805,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	return;
       }
       if (result == -EINPROGRESS) {
-	co->waiters()[wait_id] = {c, std::move(granted)};
+	co->waiters()[wait_id] = {c, std::move(granted), notify};
       }
       co->set_waits(head_oid, std::move(*staged));
       grants = take_granted(*co, ids);
@@ -3809,10 +3813,10 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   for (auto& g : grants) {
     g();
   }
-  ldpp_dout_fmt(dpp, 10, "FSIO:  lock {} [{}, {}{}) for open {} on {}:  {}",
-		type, r.offset, r.to_eof ? "eof" : "+",
-		r.to_eof ? 0 : r.length, o.open_id, head_oid,
-		rr < 0 ? rr : result);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  lock {} [{}, {}) for open {} on {}:  {}",
+		type, r.offset,
+		r.to_eof ? std::string("eof") : fmt::format("+{}", r.length),
+		o.open_id, head_oid, rr < 0 ? rr : result);
   return rr < 0 ? rr : result;
 }
 
@@ -3827,7 +3831,7 @@ int RadosFSIOObject::unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
   int result = 0;
   std::optional<rgw::fsio::lock_waits> staged;
   std::vector<uint64_t> ids;
-  std::vector<std::function<void()>> grants;
+  std::vector<fu2::unique_function<void()>> grants;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec)
@@ -3938,7 +3942,7 @@ int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
   }
   std::optional<rgw::fsio::lock_waits> staged;
   std::vector<uint64_t> ids, cancelled;
-  std::vector<std::function<void()>> grants;
+  std::vector<fu2::unique_function<void()>> grants;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec)

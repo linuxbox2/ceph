@@ -1001,7 +1001,7 @@ namespace rgw {
     int lock(file::Open* open_hdl,
 	     const rgw::sal::Object::FSIOObject::LockOwner& o, uint32_t op,
 	     uint8_t type, const rgw::fsio::lock_range& r, void* cookie,
-	     bool wait, rgw::fsio::lock_conflict* conflict);
+	     bool wait, bool notify, rgw::fsio::lock_conflict* conflict);
     /* `cookie`'s queued request removed;  -ENOENT, not queued */
     int lock_cancel(file::Open* open_hdl, void* cookie);
     /* the open's id in the lock record (its deny's and locks' key),
@@ -1369,6 +1369,7 @@ namespace rgw {
       RGWFileHandle::file::Open* open;
       rgw::sal::Object::FSIOObject::LockOwner owner;
       rgw::fsio::lock_range range;
+      bool notify = false;		// RGW_LOCK_NOTIFY:  told, not granted
       bool delivering = false;
     };
     std::mutex pending_mtx;
@@ -1741,7 +1742,8 @@ namespace rgw {
      * lock held;  -ENOENT with none registered, or for a RECALL of a
      * delegation this mount does not hold */
     int lock_event(const rgw_lock_event& ev) {
-      if (ev.event == RGW_LOCK_EVENT_GRANT) {
+      if (ev.event == RGW_LOCK_EVENT_GRANT ||
+	  ev.event == RGW_LOCK_EVENT_AVAILABLE) {
 	return grant_event(ev);
       }
       rgw_lock_event_cb cb;
@@ -1757,9 +1759,9 @@ namespace rgw {
       }
       return cb ? cb(arg, &ev) : -ENOENT;
     }
-    /* §7.2, §7.6:  a GRANT, delivered while its request is pending;  the
-     * callee not taking it (-ENOENT, or none registered), the grant is
-     * released */
+    /* §7.2, §7.6:  a GRANT or AVAILABLE, delivered while its request is
+     * pending;  a GRANT the callee does not take (-ENOENT, or none
+     * registered) is released */
     int grant_event(const rgw_lock_event& ev);
 
     /* §7.2:  a queued request, recorded before it is queued (its GRANT

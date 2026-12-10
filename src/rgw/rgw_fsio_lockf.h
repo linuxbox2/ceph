@@ -6,7 +6,6 @@
 
 #include <compare>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -23,6 +22,7 @@
 #include "include/ceph_assert.h"
 #include "include/denc.h"
 #include "include/encoding.h"
+#include "include/function2.hpp"
 #include "include/interval_set.h"
 #include "common/interval_map.h"
 
@@ -626,7 +626,7 @@ public:
    * order */
   std::vector<uint64_t> wake(
     lock_table& t, uint64_t owner,
-    const std::function<int(lock_table&, const lock_request&)>& grant);
+    fu2::function_view<int(lock_table&, const lock_request&)> grant);
 
 private:
   std::vector<lock_request> queue;

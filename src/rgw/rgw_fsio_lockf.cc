@@ -448,7 +448,7 @@ const lock_request* lock_waits::find(uint64_t id) const
 
 std::vector<uint64_t> lock_waits::wake(
   lock_table& t, uint64_t owner,
-  const std::function<int(lock_table&, const lock_request&)>& grant)
+  fu2::function_view<int(lock_table&, const lock_request&)> grant)
 {
   std::vector<uint64_t> granted;
   for (auto i = queue.begin(); i != queue.end();) {

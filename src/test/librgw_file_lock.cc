@@ -867,7 +867,8 @@ int lk(rgw_open_fd fd, struct rgw_file_handle* fh, const Locker& who,
   return rgw_lock(fs, fh, fd, &o, op, type, off, len, c, cookie, flags);
 }
 
-/* the GRANT events seen for `cookie` */
+/* the GRANT events seen for `cookie`, in any test:  a test's cookies are
+ * static, so no other test's events carry their addresses */
 size_t grants_for(void* cookie)
 {
   std::lock_guard l{seen.mtx};
@@ -878,17 +879,21 @@ size_t grants_for(void* cookie)
 		       });
 }
 
+bool wait_event(void* cookie, uint32_t event, std::chrono::seconds for_)
+{
+  std::unique_lock l{seen.mtx};
+  return seen.cv.wait_for(l, for_, [cookie, event] {
+    return std::any_of(seen.events.begin(), seen.events.end(),
+		       [cookie, event](const rgw_lock_event& e) {
+			 return e.event == event && e.cookie == cookie;
+		       });
+  });
+}
+
 bool wait_grant(void* cookie, std::chrono::seconds for_ =
 		std::chrono::seconds(10))
 {
-  std::unique_lock l{seen.mtx};
-  return seen.cv.wait_for(l, for_, [cookie] {
-    return std::any_of(seen.events.begin(), seen.events.end(),
-		       [cookie](const rgw_lock_event& e) {
-			 return e.event == RGW_LOCK_EVENT_GRANT &&
-			   e.cookie == cookie;
-		       });
-  });
+  return wait_event(cookie, RGW_LOCK_EVENT_GRANT, for_);
 }
 
 } // anonymous namespace
@@ -953,7 +958,7 @@ TEST(FsioLock, WaitedForAndGranted) {
   const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 111, "a"};
   const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 112, "b"};
   const Locker r{RGW_LOCK_OWNER_NFS4_LOCK, 113, "r"};
-  int cookie = 0;
+  static int cookie = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
 			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &cookie));
@@ -982,7 +987,7 @@ TEST(FsioLock, CancelBeforeAndAfterTheGrant) {
   make_file("cancelled", &f, 2);
   const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 121, "a"};
   const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 122, "b"};
-  int before = 0, after = 0;
+  static int before = 0, after = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
 			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &before));
@@ -1016,7 +1021,7 @@ TEST(FsioLock, GrantNotTakenIsReleased) {
   make_file("untaken", &f, 2);
   const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 131, "a"};
   const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 132, "b"};
-  int cookie = 0;
+  static int cookie = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
 			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT, &cookie));
@@ -1056,7 +1061,7 @@ TEST(FsioLock, ReleasedAtClose) {
   const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 141, "a"};
   const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 142, "b"};
   const Locker w{RGW_LOCK_OWNER_NFS4_LOCK, 143, "w"};
-  int unblocked = 0, closed = 0;
+  static int unblocked = 0, closed = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
 			     RGW_LOCK_WRITE, 0, 10, RGW_LOCK_WAIT,
@@ -1107,6 +1112,53 @@ TEST(FsioLock, PosixAndWindowsOwners) {
 		  RGW_LOCK_WINDOWS));
   EXPECT_EQ(-ENOENT, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_UNLOCK, 0, 20, 5,
 			RGW_LOCK_WINDOWS)) << "[MS-FSA]:  unlocks exactly";
+  drop_file(&f);
+}
+
+/* §7.2:  RGW_LOCK_NOTIFY (NFSv4's polled blocking locks):  the queued
+ * request is told AVAILABLE once nothing held conflicts, and nothing is
+ * granted;  asked again, the lock is taken.  CANCEL with NOTIFY never
+ * releases:  an upgrade's cancel leaves the read lock held */
+TEST(FsioLock, NotifiedNotGranted) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
+					RGW_REG_LOCK_EVENTS_FLAG_NONE));
+  File f;
+  make_file("notified", &f, 2);
+  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 171, "a"};
+  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 172, "b"};
+  static int cookie = 0, upgrade = 0;
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10,
+			     RGW_LOCK_WAIT | RGW_LOCK_NOTIFY, &cookie));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  ASSERT_TRUE(wait_event(&cookie, RGW_LOCK_EVENT_AVAILABLE,
+			 std::chrono::seconds(10)));
+  EXPECT_EQ(0u, grants_for(&cookie)) << "told, not granted";
+  EXPECT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE, 0, 10))
+    << "nothing held for the notified request";
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10))
+    << "asked again, taken";
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  /* an upgrade:  b reads, a reads, b asks to write and is told;  its
+   * cancel leaves its read lock */
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
+  ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
+			     RGW_LOCK_WRITE, 0, 10,
+			     RGW_LOCK_WAIT | RGW_LOCK_NOTIFY, &upgrade));
+  ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+  ASSERT_TRUE(wait_event(&upgrade, RGW_LOCK_EVENT_AVAILABLE,
+			 std::chrono::seconds(10)));
+  ASSERT_EQ(0, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_CANCEL, RGW_LOCK_WRITE, 0,
+		  10, RGW_LOCK_NOTIFY, &upgrade));
+  EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE,
+			0, 10)) << "b's read lock kept";
+  EXPECT_EQ(-EINVAL, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+			0, 10, RGW_LOCK_NOTIFY)) << "NOTIFY without WAIT";
   drop_file(&f);
 }
 

@@ -145,7 +145,7 @@ public:
   /* FSIO_LOCKING_DESIGN.md §5, §7.2:  byte-range locks through the
    * coordinator;  its waiters, granted in the write that unblocks them */
   int lock(const DoutPrefixProvider* dpp, const LockOwner& o, uint8_t type,
-	   const rgw::fsio::lock_range& r, uint64_t wait_id,
+	   const rgw::fsio::lock_range& r, uint64_t wait_id, bool notify,
 	   LockGranted granted, rgw::fsio::lock_conflict* conflict) override;
   int unlock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	     const rgw::fsio::lock_range& r) override;

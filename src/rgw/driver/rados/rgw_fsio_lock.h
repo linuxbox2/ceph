@@ -15,7 +15,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -33,10 +32,10 @@ namespace rgw::fsio {
 class LockCoordinator {
 public:
   /* `live`:  whether an incarnation is alive, presence's verdict */
-  using Live = std::function<bool(uint64_t incarnation)>;
+  using Live = fu2::unique_function<bool(uint64_t incarnation)>;
   /* `lease`:  0 while this gateway's lease holds (§4.3), checked before
    * each write of the record;  none:  always held (a test's) */
-  using Lease = std::function<int(const DoutPrefixProvider*)>;
+  using Lease = fu2::unique_function<int(const DoutPrefixProvider*)>;
 
   LockCoordinator(neorados::RADOS& rados, Live live, Lease lease = {})
     : rados(rados), live(std::move(live)), lease(std::move(lease)) {}
@@ -64,10 +63,12 @@ public:
 	     cls_rgw_fsio_lockf_ret* ret = nullptr,
 	     fu2::function_view<void(int)> done = [](int) {});
 
-  /* §5, §7.2:  a queued lock request's client and its grant callback */
+  /* §5, §7.2:  a queued lock request's client and its callback:  at its
+   * grant, or, `notify`, when it could be granted (nothing taken) */
   struct Waiter {
     rgw::fsio::lock_client client;
-    std::function<void()> granted;
+    fu2::unique_function<void()> granted;
+    bool notify = false;
   };
   /* the waiting requests of the head `oid` (a copy, to stage changes
    * on), kept again by set_waits();  every waiter by request id.  Only

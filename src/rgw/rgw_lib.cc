@@ -628,10 +628,12 @@ namespace rgw {
       (void)push(std::move(i));
     }
 
-    /* §7.2:  a queued lock `mount` asked for, granted */
-    void grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount) {
+    /* §7.2:  a queued lock `mount` asked for, granted, or (AVAILABLE)
+     * grantable */
+    void grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount,
+	       uint32_t event) {
       Item i;
-      i.ev.event = RGW_LOCK_EVENT_GRANT;
+      i.ev.event = event;
       i.ev.fh_hk = hk;
       i.ev.cookie = cookie;
       i.mount = mount;
@@ -690,10 +692,11 @@ namespace rgw {
     }
   }
 
-  void RGWLib::fsio_grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount)
+  void RGWLib::fsio_grant(const rgw_fh_hk& hk, void* cookie, uint64_t mount,
+			  uint32_t event)
   {
     if (fsio_lock_events) {
-      fsio_lock_events->grant(hk, cookie, mount);
+      fsio_lock_events->grant(hk, cookie, mount, event);
     }
   }
 
