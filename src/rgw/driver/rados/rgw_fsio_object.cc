@@ -150,8 +150,8 @@ bool is_null(const std::string& instance)
 
 int RadosFSIOObject::leased()
 {
-  if (expiring) {
-    return 0;
+  if (expiring && target == h.incarnation) {
+    return 0;			// its own pass, rearming
   }
   auto* rados = store->getRados();
   uint64_t unset = std::numeric_limits<uint64_t>::max();
@@ -3894,33 +3894,87 @@ int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
   return rr;
 }
 
-void RadosFSIOObject::set_expiring()
+void RadosFSIOObject::set_expiring(uint64_t t, bool live, bool graced)
 {
   expiring = true;
+  target = t;
+  target_live = live;
+  target_graced = graced;
   /* never opened:  the prefix open() sets for the calls that take no dpp
    * (preadv(), through the publish's ETag read;  instance_obj()) */
   ndp.emplace(store->ctx(), dout_subsys);
+}
+
+int RadosFSIOObject::judge(const DoutPrefixProvider* dpp,
+			   cls_rgw_fsio_hdr* hdr)
+{
+  spared = false;
+  judged.reset();
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{head_oid}, head_ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.hdr", &bl, nullptr), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec) {
+    /* no header, no publishing record:  nothing spared */
+    return ceph::from_error_code(ec);
+  }
+  cls_rgw_fsio_hdr d;
+  try {
+    auto it = bl.cbegin();
+    decode(d, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  if (expiring && !target_live && !target_graced) {
+    spared = std::any_of(
+      d.chunk_sets.begin(), d.chunk_sets.end(), [this](const auto& c) {
+	return c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
+	  c.publishing->publisher.incarnation == target &&
+	  !c.publishing->instance.empty();
+      });
+    judged = std::move(bl);
+  }
+  if (hdr) {
+    *hdr = std::move(d);
+  }
+  return 0;
+}
+
+void RadosFSIOObject::guard_judged(neorados::WriteOp& op) const
+{
+  if (judged) {
+    op.cmpxattr("user.rgw.fsio.hdr", neorados::cmp_op::eq, *judged);
+  }
 }
 
 int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 				     bool* cleared)
 {
   *cleared = true;
+  if (int r = judge(dpp); r < 0 && r != -ENOENT && r != -ENODATA) {
+    return r;
+  }
   cls_rgw_fsio_expire_op in;
   in.caller = h;
-  in.expired = {h.incarnation};
+  in.expired = gone();
   cls_rgw_fsio_expire_ret ret;
   neorados::WriteOp op;
+  guard_judged(op);
   op.exec(neorados::cls::rgw_fsio::expire(in, &ret));
   if (int r = exec_head(head_oid, head_ioc, std::move(op)); r == -ENOENT) {
     return 0;				// the head gone, the state with it
+  } else if (r == -ECANCELED) {
+    *cleared = false;			// the header moved:  a later pass's
+    return 0;
   } else if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_expire of incarnation {} on "
-		  "{}:  {}", h.incarnation, head_oid, cpp_strerror(-r));
+		  "{}:  {}", target, head_oid, cpp_strerror(-r));
     return r;
   }
   cls_rgw_fsio_hdr hdr;
-  if (int r = read_header(dpp, &hdr); r == 0) {
+  if (int r = judge(dpp, &hdr); r == 0) {
     for (const auto& c : hdr.chunk_sets) {
       if (c.drained) {
 	if (int d = drain(dpp, c.id); d < 0) {
@@ -3935,7 +3989,7 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
     for (const auto& c : hdr.chunk_sets) {
       if (c.state == cls_rgw_fsio_cs_state::READY ||
 	  (c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
-	   c.publishing->publisher.incarnation == h.incarnation)) {
+	   passes(c.publishing->publisher))) {
 	candidates.push_back(c.id);
       }
     }
@@ -3963,14 +4017,17 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 	return f;
       }
     }
-    /* steps 3-4:  the constructions it abandoned;  then its writers bound
-     * to them, now bound to no shadow, expire too (§3.8) */
+    /* steps 3-4:  the constructions it abandoned, once its grace has
+     * elapsed (§3.8:  before it a resent join may still land);  then its
+     * writers bound to them, now bound to no shadow, expire too */
     cls_rgw_fsio_hdr h2;
     bool abandoned = false;
-    if (int r = read_header(dpp, &h2); r == 0) {
+    if (!target_graced) {
+      *cleared = false;
+    } else if (int r = read_header(dpp, &h2); r == 0) {
       for (const auto& c : h2.chunk_sets) {
 	if (c.state == cls_rgw_fsio_cs_state::CONSTRUCTING && c.shadow &&
-	    c.shadow->constructor.incarnation == h.incarnation) {
+	    c.shadow->constructor.incarnation == target) {
 	  if (int a = abandon_own(dpp, c.id, c.shadow->extent, c.shadow->base);
 	      a < 0) {
 	    return a;
@@ -3990,14 +4047,29 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
   } else if (r != -ENOENT && r != -ENODATA) {
     return r;
   }
+  /* step 10 with R (DECISIONS 2026-12-11):  another incarnation's lock
+   * state, at its takeover:  its delegations, its SMB rows and its waiting
+   * listing go;  its NFS locks and denies stay, held for reclaim or a
+   * window's end.  Its own pass (a lapse) is R4's.  Every pass until its
+   * hint goes, so a zombie's late lock write is undone too */
+  if (target != h.incarnation) {
+    if (int r = drop_dead_locks(dpp); r < 0) {
+      return r;
+    }
+  }
+  /* step 6 waits for grace (H2):  a late call may still land */
+  if (!target_graced) {
+    *cleared = false;
+    return 0;
+  }
   cls_rgw_fsio_drop_seqs_op dop;
-  dop.incarnation = h.incarnation;
+  dop.incarnation = target;
   neorados::WriteOp dw;
   dw.exec(neorados::cls::rgw_fsio::drop_seqs(dop));
   if (int r = exec_head(head_oid, head_ioc, std::move(dw));
       r < 0 && r != -ENOENT) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_drop_seqs of incarnation {} "
-		  "on {}:  {}", h.incarnation, head_oid, cpp_strerror(-r));
+		  "on {}:  {}", target, head_oid, cpp_strerror(-r));
     return r;
   }
   /* its opens record gone with its last count, and no shadow left that
@@ -4005,20 +4077,144 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
    * 3b) */
   ceph::buffer::list bl;
   neorados::ReadOp rop;
-  rop.get_xattr(fmt::format("user.rgw.fsio.m.{:016x}", h.incarnation), &bl,
+  rop.get_xattr(fmt::format("user.rgw.fsio.m.{:016x}", target), &bl,
 		nullptr);
   sys::error_code ec;
   store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
 				std::move(rop), nullptr,
 				ceph::async::use_blocked[ec]);
   *cleared = !!ec;			// ENODATA, or the head gone
+  /* and no lock rows of its left:  the hint leads whatever ends their
+   * window to this head */
+  if (*cleared) {
+    rgw::fsio::lock_table t;
+    if (int r = lock_record(dpp, &t); r < 0) {
+      return r;
+    }
+    *cleared = std::none_of(t.clients.begin(), t.clients.end(),
+			    [this](const auto& c) {
+			      return c.first.incarnation == target;
+			    });
+  }
   if (*cleared && read_header(dpp, &hdr) == 0) {
     for (const auto& c : hdr.chunk_sets) {
       if (c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
-	  c.publishing->publisher.incarnation == h.incarnation) {
+	  passes(c.publishing->publisher)) {
 	*cleared = false;
       }
     }
+  }
+  return 0;
+}
+
+int RadosFSIOObject::lock_record(const DoutPrefixProvider* dpp,
+				 rgw::fsio::lock_table* t)
+{
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{head_oid}, head_ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec == sys::errc::no_such_file_or_directory ||
+      ec == sys::errc::no_message_available) {
+    *t = {};
+    return 0;
+  }
+  if (ec) {
+    return ceph::from_error_code(ec);
+  }
+  cls_rgw_fsio_lockf l;
+  try {
+    auto it = bl.cbegin();
+    decode(l, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  *t = std::move(l.table);
+  return 0;
+}
+
+int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp)
+{
+  const uint64_t dead = target;
+  /* the takeover's removals, as planned from a record:  none, nothing to
+   * write */
+  auto plan = [dead](const std::optional<cls_rgw_fsio_lockf>& rec) {
+    rgw::fsio::LockPlanned p;
+    if (!rec) {
+      return p;
+    }
+    using t = rgw::fsio::lock_owner_type;
+    cls_rgw_fsio_lockf_delta d;
+    for (const auto& dg : rec->table.delegs) {
+      if (dg.row.incarnation == dead) {
+	d.remove_delegs.push_back(dg);
+      }
+    }
+    for (const auto& [row, c] : rec->table.clients) {
+      if (row.incarnation == dead &&
+	  c.owner_type == static_cast<uint32_t>(t::SMB)) {
+	d.remove_clients.push_back(row);	// SMB rows:  not held
+      }
+    }
+    if (d.remove_delegs.empty() && d.remove_clients.empty() &&
+	!rec->waiting.contains(dead)) {
+      return p;
+    }
+    p.delta = std::move(d);
+    p.expired = {dead};
+    return p;
+  };
+  auto* rados = store->getRados();
+  if (auto co = rados->fsio_lock_coordinator) {
+    return co->update(dpp, head_ioc, head_oid, info.bucket.marker, plan, true);
+  }
+  /* no coordinator (an S3 gateway, the harness):  the write is its own,
+   * numbered from the gateway's own counter, the only lock writes this
+   * process makes;  removals only, so never refused */
+  std::optional<cls_rgw_fsio_lockf> rec;
+  {
+    ceph::buffer::list bl;
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{head_oid}, head_ioc,
+      neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (ec == sys::errc::no_such_file_or_directory ||
+	ec == sys::errc::no_message_available) {
+      return 0;
+    }
+    if (ec) {
+      return ceph::from_error_code(ec);
+    }
+    try {
+      auto it = bl.cbegin();
+      decode(rec.emplace(), it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+  }
+  auto p = plan(rec);
+  if (!p.delta) {
+    return 0;
+  }
+  if (int r = leased(); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_lockf_op in;
+  in.incarnation = h.incarnation;
+  in.delta = std::move(*p.delta);
+  in.expired = p.expired;
+  in.marker = info.bucket.marker;
+  in.seq = ++rados->fsio_expirer_lockf_seq;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
+  if (int r = exec_head(head_oid, head_ioc, std::move(op));
+      r < 0 && r != -ENOENT) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the takeover's lock drop of "
+		  "incarnation {} on {}:  {}", dead, head_oid, cpp_strerror(-r));
+    return r;
   }
   return 0;
 }
@@ -4030,13 +4226,14 @@ int RadosFSIOObject::resolve_own(const DoutPrefixProvider* dpp,
   uint64_t epoch = 0;
   {
     cls_rgw_fsio_hdr hdr;
-    if (int r = read_header(dpp, &hdr); r < 0) {
+    if (int r = judge(dpp, &hdr); r < 0) {
       return r == -ENOENT || r == -ENODATA ? 0 : r;
     }
     bool found = false;
     for (const auto& c : hdr.chunk_sets) {
       if (c.id == from && c.state == cls_rgw_fsio_cs_state::PUBLISHING &&
-	  c.publishing && !c.publishing->instance.empty()) {
+	  c.publishing && !c.publishing->instance.empty() &&
+	  passes(c.publishing->publisher)) {
 	intent.instance = c.publishing->instance;
 	intent.token = c.publishing->token;
 	intent.displaced = c.publishing->displaced.value_or("");
@@ -4128,7 +4325,7 @@ int RadosFSIOObject::resolve_own(const DoutPrefixProvider* dpp,
   in.shadow = from;
   in.versioned = true;
   in.complete = true;
-  in.expired = {h.incarnation};
+  in.expired = gone();
   in.marker = info.bucket.marker;
   cls_rgw_fsio_replace_ret ret;
   neorados::WriteOp op;
@@ -4184,7 +4381,9 @@ int RadosFSIOObject::resolve_publish_hint(const DoutPrefixProvider* dpp,
     *drop = true;
     return 0;
   }
-  /* W9, on the instance head;  the incarnation's grace has passed */
+  /* W9, on the instance head;  cases 4 and 5 wait for the incarnation's
+   * grace (H3d, H3e, V4):  before it a zombie may still write its readers'
+   * hints or create the placeholder */
   const auto& inst = hint.key.instance;
   for (const auto& c : hdr.chunk_sets) {
     if ((c.instance && *c.instance == inst) ||
@@ -4203,7 +4402,7 @@ int RadosFSIOObject::resolve_publish_hint(const DoutPrefixProvider* dpp,
 				neorados::ReadOp{}.get_xattrs(&ia), nullptr,
 				ceph::async::use_blocked[ec]);
   if (ec == sys::errc::no_such_file_or_directory) {
-    *drop = true;			// 5:  no instance head
+    *drop = target_graced;		// 5:  no instance head
     return 0;
   }
   if (ec) {
@@ -4222,11 +4421,13 @@ int RadosFSIOObject::resolve_publish_hint(const DoutPrefixProvider* dpp,
     store->get_neorados().execute(
       neorados::Object{head_oid}, head_ioc,
       neorados::ReadOp{}.get_xattr(
-	fmt::format("user.rgw.fsio.m.{:016x}", h.incarnation), &bl, nullptr),
+	fmt::format("user.rgw.fsio.m.{:016x}", target), &bl, nullptr),
       nullptr, ceph::async::use_blocked[oec]);
     if (!oec) {
       return 0;
     }
+  } else if (!target_graced) {
+    return 0;				// 4, before grace
   } else {
     /* 4:  aborted:  the presence hints the publisher wrote for its readers
      * on this instance head go first (H3d, H3e) */
@@ -4330,14 +4531,21 @@ int RadosFSIOObject::abandon_own(const DoutPrefixProvider* dpp,
   }
   cls_rgw_fsio_expire_op in;
   in.caller = h;
-  in.expired = {h.incarnation};
+  in.expired = gone();
   in.clear = cs;
   cls_rgw_fsio_expire_ret ret;
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::expire(in, &ret));
-  if (int e = exec_head(head_oid, head_ioc, std::move(op));
-      e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ENOENT) {
+  const int e = exec_head(head_oid, head_ioc, std::move(op));
+  if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ENOENT) {
     return e;
+  }
+  if (e == 0) {
+    /* the abandoned session ended:  the head's invalidation, as a
+     * discard sends it, so an ended overwrite does not linger (work plan
+     * step 10, stage 4's addition) */
+    store->getRados()->fsio_notify_change(info.bucket, key.name,
+					  std::nullopt, origin);
   }
   if (ret.drained) {
     cls_rgw_fsio_hdr hdr;
@@ -4375,6 +4583,9 @@ int RadosFSIOObject::resolve_uncompleted(const DoutPrefixProvider* dpp,
     }
     return nullptr;
   };
+  if (int r = judge(dpp); r < 0 && r != -ENOENT && r != -ENODATA) {
+    return r;
+  }
   cls_rgw_fsio_hdr hdr;
   const auto* e = entry(&hdr);
   if (!e || e->state == cls_rgw_fsio_cs_state::PUBLISHED) {
@@ -4388,7 +4599,7 @@ int RadosFSIOObject::resolve_uncompleted(const DoutPrefixProvider* dpp,
       }
     }
   } else if (e->state == cls_rgw_fsio_cs_state::PUBLISHING && e->publishing &&
-	     e->publishing->publisher.incarnation == h.incarnation) {
+	     passes(e->publishing->publisher)) {
     if (int r = e->publishing->instance.empty() ? finalize_own(dpp, cs) :
 	  resolve_own(dpp, cs); r < 0) {
       return r;
@@ -4407,13 +4618,14 @@ int RadosFSIOObject::resolve_uncompleted(const DoutPrefixProvider* dpp,
     }
     cls_rgw_fsio_expire_op in;
     in.caller = h;
-    in.expired = {h.incarnation};
+    in.expired = gone();
     in.uncompleted = cs;
     in.intent = intent;
     neorados::WriteOp op;
+    guard_judged(op);
     op.exec(neorados::cls::rgw_fsio::expire(in, nullptr));
     if (int r = exec_head(head_oid, head_ioc, std::move(op));
-	r == -CLS_RGW_ERR_FSIO_CONFLICT) {
+	r == -CLS_RGW_ERR_FSIO_CONFLICT || r == -ECANCELED) {
       if (intent) {
 	unplace(dpp, *intent, intent->token);
       }
@@ -4499,7 +4711,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   bool finalizing = false;
   {
     cls_rgw_fsio_hdr hdr;
-    if (int r = read_header(dpp, &hdr); r < 0) {
+    if (int r = judge(dpp, &hdr); r < 0) {
       return r == -ENOENT || r == -ENODATA ? 0 : r;
     }
     for (const auto& c : hdr.chunk_sets) {
@@ -4530,14 +4742,15 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   cls_rgw_fsio_finalize_op in;
   in.finalizer = h;
   in.from = from;
-  in.expired = {h.incarnation};
+  in.expired = gone();
   in.intent = placed_intent;
   in.aborted = aborted;
   cls_rgw_fsio_finalize_ret ret;
   neorados::WriteOp op;
+  guard_judged(op);
   op.exec(neorados::cls::rgw_fsio::fenced_finalize(in, &ret));
   if (int r = exec_head(head_oid, head_ioc, std::move(op));
-      r == -CLS_RGW_ERR_FSIO_CONFLICT) {
+      r == -CLS_RGW_ERR_FSIO_CONFLICT || r == -ECANCELED) {
     if (placed_intent) {
       unplace(dpp, *placed_intent, placed_intent->token);
     }
@@ -4683,7 +4896,7 @@ int RadosFSIOObject::expire_own_instance(const DoutPrefixProvider* dpp,
     return r;
   }
   cls_rgw_fsio_ocnt_op in;
-  in.expired = {h.incarnation};
+  in.expired = gone();
   cls_rgw_fsio_flags_ret ret;
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::ocnt_expire(in, &ret));
@@ -4691,7 +4904,7 @@ int RadosFSIOObject::expire_own_instance(const DoutPrefixProvider* dpp,
     return 0;				// the version gone, its count with it
   } else if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ocnt_expire of incarnation {} "
-		  "on {}:  {}", h.incarnation, inst_oid, cpp_strerror(-r));
+		  "on {}:  {}", target, inst_oid, cpp_strerror(-r));
     return r;
   }
   return ret.drained ? drain_count(dpp) : 0;
@@ -6640,7 +6853,7 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
     /* the pass's:  its own incarnation's publish, which removes that
      * incarnation's writer opens with it (§4.2, V2) */
     in.complete = true;
-    in.expired = {h.incarnation};
+    in.expired = gone();
   }
   cls_rgw_fsio_replace_ret ret;
   if (int r = publish_wait(dpp, until, [&] {

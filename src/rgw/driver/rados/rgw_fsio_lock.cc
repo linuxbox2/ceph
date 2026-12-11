@@ -475,7 +475,8 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
   for (auto* c : batch) {
     const std::optional<cls_rgw_fsio_lockf> st{staged};
     auto p = c->fn(st);
-    if (!p.delta || p.conflict || p.queued || p.on_refusal) {
+    if (!p.delta || p.conflict || p.queued || p.on_refusal ||
+	!p.expired.empty()) {
       return give_up();
     }
     const auto& d = *p.delta;
@@ -669,6 +670,7 @@ int LockCoordinator::write(
     }
     if (p.delta) {
       in.delta = std::move(*p.delta);
+      in.expired = p.expired;
     }
     in.seq = ++last_seq;
     if (lease) {
@@ -728,6 +730,9 @@ int LockCoordinator::write(
 	    l.waiting.insert(inc);
 	  } else if (in.waiting < 0) {
 	    l.waiting.erase(inc);
+	  }
+	  for (auto e : in.expired) {
+	    l.waiting.erase(e);		// as the class did
 	  }
 	  for (auto want = l.table.next_row(inc).n, cur = next_row_n.load();
 	       cur < want && !next_row_n.compare_exchange_weak(cur, want);) {

@@ -11,6 +11,7 @@
  * then reliable (rgw_mount3), and the reliable cases run. */
 
 #include <fcntl.h>
+#include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,7 +29,10 @@
 #include "include/function2.hpp"
 #include "include/rados/librgw.h"
 #include "include/rados/rgw_file.h"
+#include "common/dout.h"
+#include "global/global_context.h"
 #include "rgw_lib.h"
+#include "rgw_sal.h"
 
 namespace {
 
@@ -58,7 +62,10 @@ struct Upcalls {
 std::vector<const char*> librgw_args(const char* argv0)
 {
   static std::vector<std::string> extra;
-  std::vector<const char*> a{argv0, "--rgw-nfs-attr-revalidate-secs", "3600"};
+  /* the FSIO expirer's grace and interval short, for the crash case */
+  std::vector<const char*> a{argv0, "--rgw-nfs-attr-revalidate-secs", "3600",
+			     "--rgw-fsio-op-timeout", "5",
+			     "--rgw-fsio-expirer-interval", "5"};
   return a;
 }
 
@@ -149,6 +156,20 @@ struct Child {
 			0, &n, RGW_READ_FLAG_NONE);
       return fmt::format("{} {}", r, std::string(buf, n));
     }
+    /* "write name data":  at 0, through its write open */
+    if (cmd == "write") {
+      std::string data;
+      in >> data;
+      struct iovec iov{data.data(), data.size()};
+      uint64_t n = 0;
+      int r = rgw_writev(fds.at("w:" + name), &iov, 1, 0, &n,
+			 RGW_WRITE_FLAG_NONE);
+      return fmt::format("{} {}", r, n);
+    }
+    /* the gateway dies:  no close, no umount, no reply */
+    if (cmd == "crash") {
+      kill(getpid(), SIGKILL);
+    }
     if (cmd == "close" || cmd == "closew") {
       const auto k = cmd == "closew" ? "w:" + name : name;
       int r = rgw_close2(fds.at(k), RGW_CLOSE_FLAG_NONE);
@@ -211,6 +232,35 @@ std::string ask(const std::string& cmd)
   std::string l(line);
   l.erase(l.find_last_not_of("\n") + 1);
   return l;
+}
+
+/* the object's published content, read as S3 reads it, through the SAL:
+ * an NFS open would join a live session instead (§4.7, D4) */
+std::string published(const std::string& name)
+{
+  const DoutPrefix dp{g_ceph_context, ceph_subsys_rgw, "fsio gateways: "};
+  std::unique_ptr<rgw::sal::Bucket> b;
+  if (rgw::g_rgwlib->get_driver()->load_bucket(
+	&dp, rgw_bucket(std::string(), bucket), &b, null_yield) < 0) {
+    return "<no bucket>";
+  }
+  auto obj = b->get_object(rgw_obj_key(name));
+  auto rop = obj->get_read_op();
+  if (int r = rop->prepare(null_yield, &dp); r < 0) {
+    return fmt::format("<prepare {}>", r);
+  }
+  ceph::buffer::list bl;
+  const int64_t size = obj->get_size();
+  for (int64_t ofs = 0; ofs < size; ) {
+    ceph::buffer::list part;
+    const int r = rop->read(ofs, size - 1, part, null_yield, &dp);
+    if (r <= 0) {
+      return fmt::format("<read {}>", r);
+    }
+    ofs += r;
+    bl.claim_append(part);
+  }
+  return bl.to_str();
 }
 
 /* a file written and published by this gateway */
@@ -429,8 +479,30 @@ TEST(FSIOGateways, AMountInTheOtherModeIsRefused)
 				RGW_MOUNT_FLAG_NONE)) << "an unknown mode";
 }
 
+/* step 10 (FSIO_RADOS_DESIGN.md §4.3, §3.7):  the other gateway dies
+ * with a write open and a write it acknowledged:  once its watches lapse
+ * and its grace passes, this gateway's FSIO expirer fence-finalizes its
+ * shadow and publishes the write.  Last:  it ends the other gateway */
+TEST(FSIOGateways, TheOthersCrashIsTakenOver)
+{
+  rgw_file_handle* fh = write_file("crash", "before");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup crash"));
+  ASSERT_EQ("0", ask("openw crash"));
+  ASSERT_EQ("0 6", ask("write crash after!"));
+  EXPECT_EQ("EOF", ask("crash"));
+  /* unpublished until a takeover:  its watches have not yet lapsed */
+  ASSERT_EQ("before", published("crash"));
+  /* the watch timeout, the grace, an expirer interval */
+  EXPECT_TRUE(eventually([] { return published("crash") == "after!"; }, 180))
+    << "the dead gateway's acknowledged write not published:  "
+    << published("crash");
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 int main(int argc, char** argv)
 {
+  signal(SIGPIPE, SIG_IGN);		// the last case's child is gone
   uid = getenv("FSIO_GATEWAYS_UID") ? getenv("FSIO_GATEWAYS_UID") : "testid";
   akey = getenv("AWS_ACCESS_KEY_ID") ? getenv("AWS_ACCESS_KEY_ID") : "";
   skey = getenv("AWS_SECRET_ACCESS_KEY") ? getenv("AWS_SECRET_ACCESS_KEY") : "";

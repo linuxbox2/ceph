@@ -14050,6 +14050,10 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
       return r;
     }
   }
+  /* step 10:  the FSIO expirer, on every FSIO gateway (design §4.3) */
+  if (fsio_watch && !fsio_expirer_thread.joinable()) {
+    fsio_expirer_thread = std::thread([this] { fsio_expirer_run(); });
+  }
   return 0;
 }
 
@@ -14357,6 +14361,165 @@ void RGWRados::fsio_rearm_shutdown()
   if (fsio_rearm_thread.joinable()) {
     fsio_rearm_thread.join();
   }
+  if (fsio_expirer_thread.joinable()) {
+    fsio_expirer_thread.join();
+  }
+}
+
+void RGWRados::fsio_expirer_run()
+{
+  const DoutPrefix dp(cct, dout_subsys, "rgw fsio expirer: ");
+  for (;;) {
+    const auto every =
+      cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_expirer_interval");
+    {
+      std::unique_lock l{fsio_rearm_mtx};
+      if (fsio_rearm_cv.wait_for(l, every, [this] { return fsio_rearm_stop; })) {
+	return;
+      }
+    }
+    if (fsio_rearming) {
+      continue;				// its own pass first
+    }
+    if (int r = fsio_expirer_pass(&dp); r < 0) {
+      ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  the expirer's pass:  {};  again "
+		    "next interval", cpp_strerror(-r));
+    }
+  }
+}
+
+int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
+				bool every_shard)
+{
+  std::lock_guard pass{fsio_expirer_mtx};
+  /* the liveness objects' pool:  presence's, or its own where presence
+   * was not started (a store loaded without it, as the harness does);
+   * the member stays presence's, which other paths test */
+  std::optional<neorados::IOContext> cioc = fsio_control_ioc;
+  if (!cioc) {
+    try {
+      cioc = rgw::init_iocontext(
+	dpp, driver->get_neorados(), svc.zone->get_zone_params().control_pool,
+	rgw::create, ceph::async::use_blocked);
+    } catch (const boost::system::system_error& e) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no ioctx for the control pool:  "
+		    "{}", e.what());
+      return ceph::from_error_code(e.code());
+    }
+  }
+  const uint64_t self = fsio_incarnation();
+  const auto grace =
+    cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_op_timeout");
+  ldpp_dout_fmt(dpp, 20, "FSIO:  the expirer's pass, as {}", self);
+  const auto shards = static_cast<uint32_t>(
+    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+  const int n = cct->_conf->rgw_num_control_oids;
+  auto& neo = driver->get_neorados();
+  auto listing = [&](std::set<uint64_t>* live) {
+    live->clear();
+    if (int r = rgw::fsio::live_incarnations(dpp, neo, *cioc, n, live);
+	r < 0) {
+      return r;
+    }
+    live->insert(self);
+    return 0;
+  };
+  /* the split:  shard i falls to the live incarnation at position
+   * i mod |live|, sorted;  while the live set changes, a shard may be
+   * passed twice (harmless) or by none (the next interval's) */
+  std::set<uint64_t> live;
+  if (int r = listing(&live); r < 0) {
+    return r;
+  }
+  const auto pos = static_cast<uint32_t>(
+    std::distance(live.begin(), live.find(self)));
+  const auto count = static_cast<uint32_t>(live.size());
+  size_t done = 0;
+  for (uint32_t i = 0; i < shards; ++i) {
+    if (!every_shard && i % count != pos) {
+      continue;
+    }
+    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    /* its hints, then a listing taken after them (X29) */
+    std::vector<cls_rgw_fsio_hint> presence, publishes, uncompleted;
+    for (bool unc : {false, true}) {
+      cls_rgw_fsio_hint_list_op lop;
+      lop.uncompleted = unc;
+      for (;;) {
+	cls_rgw_fsio_hint_list_ret ret;
+	neorados::ReadOp op;
+	op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+	sys::error_code ec;
+	neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+		    nullptr, ceph::async::use_blocked[ec]);
+	if (ec == sys::errc::no_such_file_or_directory) {
+	  break;
+	}
+	if (ec) {
+	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  listing {}:  {}", shard,
+			ec.message());
+	  return ceph::from_error_code(ec);
+	}
+	for (const auto& hint : ret.hints) {
+	  if (unc) {
+	    uncompleted.push_back(hint);
+	  } else if (hint.kind == cls_rgw_fsio_hint_kind::PRESENCE) {
+	    presence.push_back(hint);
+	  } else if (hint.kind == cls_rgw_fsio_hint_kind::PUBLISH) {
+	    publishes.push_back(hint);
+	  }
+	}
+	if (!ret.truncated) {
+	  break;
+	}
+	lop.marker = ret.marker;
+      }
+    }
+    if (presence.empty() && publishes.empty() && uncompleted.empty()) {
+      continue;
+    }
+    std::set<uint64_t> after;
+    if (int r = listing(&after); r < 0) {
+      return r;
+    }
+    /* presumed dead:  absent from a listing taken after its hint was read;
+     * its hints handled at presumption, the steps a late op would race
+     * waiting for its grace, from the first presumption (§4.3 rule 3) */
+    const auto now = ceph::mono_clock::now();
+    for (const auto* v : {&presence, &publishes, &uncompleted}) {
+      for (const auto& hint : *v) {
+	/* an uncompleted publish a live gateway handed off is the
+	 * expirer's at once (8j) */
+	const bool alive = after.contains(hint.incarnation);
+	const bool live = v == &uncompleted && alive;
+	if (alive) {
+	  fsio_presumed.erase(hint.incarnation);
+	  if (!live) {
+	    continue;
+	  }
+	}
+	bool graced = false;
+	if (!live) {
+	  auto [it, added] = fsio_presumed.try_emplace(hint.incarnation, now);
+	  graced = now - it->second >= grace;
+	}
+	if (int r = fsio_expire_hint(dpp, shard, hint, {self, 0}, live,
+				     graced);
+	    r < 0) {
+	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  incarnation {}'s hint in {}:  "
+			"{};  the next pass's", hint.incarnation, shard,
+			cpp_strerror(-r));
+	  continue;
+	}
+	++done;
+      }
+    }
+  }
+  if (done) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the expirer's pass:  {} hints of presumed-"
+		  "dead incarnations handled", done);
+  }
+  return 0;
 }
 
 int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
@@ -14403,7 +14566,7 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 	if (hint.kind != cls_rgw_fsio_hint_kind::PRESENCE) {
 	  continue;
 	}
-	if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
+	if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
 	  return r;
 	}
 	++done;
@@ -14415,7 +14578,7 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
     }
   }
   for (const auto& [shard, hint] : publishes) {
-    if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
+    if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
       return r;
     }
   }
@@ -14451,7 +14614,7 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
       lop.marker = ret.marker;
     }
     for (const auto& hint : mine) {
-      if (int r = fsio_expire_own_hint(dpp, shard, hint); r < 0) {
+      if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
 	return r;
       }
       ++uncompleted;
@@ -14463,9 +14626,11 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
   return 0;
 }
 
-int RGWRados::fsio_expire_own_hint(const DoutPrefixProvider* dpp,
-				   const std::string& shard,
-				   const cls_rgw_fsio_hint& hint)
+int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
+			       const std::string& shard,
+			       const cls_rgw_fsio_hint& hint,
+			       const cls_rgw_fsio_handle& caller, bool live,
+			       bool graced)
 {
   /* the target's oid, which keys the hint, as the handle that added it
    * named it */
@@ -14492,9 +14657,8 @@ int RGWRados::fsio_expire_own_hint(const DoutPrefixProvider* dpp,
       return ceph::from_error_code(e.code());
     }
     rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
-				head.oid, std::move(ioc),
-				cls_rgw_fsio_handle{hint.incarnation, 0});
-    o.set_expiring();
+				head.oid, std::move(ioc), caller);
+    o.set_expiring(hint.incarnation, live, graced);
     bool cleared = true;
     const int e =
       hint.kind == cls_rgw_fsio_hint_kind::UNCOMPLETED_PUBLISH ?
@@ -14505,6 +14669,9 @@ int RGWRados::fsio_expire_own_hint(const DoutPrefixProvider* dpp,
       o.expire_own_head(dpp, &cleared);
     if (e < 0) {
       return e;			// the hint stays:  the pass is redone
+    }
+    if (!graced && hint.kind == cls_rgw_fsio_hint_kind::PRESENCE) {
+      return 0;			// a late call may still land (H2)
     }
     if (!cleared) {
       /* state it still holds there:  a later pass's */

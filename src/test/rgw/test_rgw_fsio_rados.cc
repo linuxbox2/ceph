@@ -36,6 +36,7 @@
 #include "global/global_context.h"
 #include "gtest/gtest.h"
 #include "include/neorados/RADOS.hpp"
+#include "include/rados/librados.hpp"
 #include "neorados/cls/rgw_fsio.h"
 #include "neorados/cls/version.h"
 #include "rgw/driver/rados/rgw_fsio_hints.h"
@@ -49,6 +50,7 @@
 #include "common/split.h"
 #include "rgw/rgw_acl.h"
 #include "rgw/rgw_bucket_logging.h"
+#include "rgw/rgw_fh_key.h"
 #include "rgw/rgw_common.h"
 #include "rgw/rgw_hex.h"
 #include "rgw/rgw_object_ownership.h"
@@ -1313,6 +1315,268 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
   auto r2 = open("other", false);
   ASSERT_TRUE(r2) << "no FSIO open after the rearm";
   ASSERT_EQ(0, r2->close(env->dpp.get(), 0));
+}
+
+/* step 10 (design §4.3;  inflight/fsio-expirer-step10.md, increment 2):
+ * the FSIO expirer takes over another incarnation's state:  a second RADOS
+ * client, which never watches the liveness objects, is that incarnation,
+ * every shard passed (the vstart's radosgw is live too, and the split
+ * would give it some of the test's),
+ * presumed dead by the first listing after its hints:  at presumption its
+ * reader opens are expired and its delegation dropped;  after its grace
+ * its abandoned construction is collected and its hints dropped, but the
+ * one its held lock rows keep */
+TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
+{
+  struct Restore {
+    ~Restore() { g_conf().set_val_or_die("rgw_fsio_op_timeout", "30"); }
+  } restore;
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "2");
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  librados::Rados cluster;
+  ASSERT_EQ(0, cluster.init_with_context(g_ceph_context));
+  ASSERT_EQ(0, cluster.connect());
+  auto other = neorados::RADOS::make_with_librados(cluster);
+  const uint64_t dead = other.instance_id();
+  ASSERT_NE(dead, rados->fsio_incarnation());
+  ASSERT_EQ(0, put("r", pattern(9 * MiB, 1)));
+  ASSERT_EQ(0, put("w", pattern(9 * MiB, 2)));
+  const auto shards = static_cast<uint32_t>(
+    g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+  /* the other incarnation's call, through its own client */
+  auto run = [&](neorados::WriteOp op, const std::string& oid,
+		 const neorados::IOContext& ioc) {
+    boost::system::error_code ec;
+    other.execute(neorados::Object{oid}, ioc, std::move(op),
+		  ceph::async::use_blocked[ec]);
+    return ceph::from_error_code(ec);
+  };
+  auto hint = [&](const std::string& key, const rgw_raw_obj& head,
+		  uint64_t handle) {
+    cls_rgw_fsio_hint_op in;
+    in.hint.kind = cls_rgw_fsio_hint_kind::PRESENCE;
+    in.hint.target = cls_rgw_fsio_hint_target::HEAD;
+    in.hint.bucket = bucket->get_key();
+    in.hint.key = rgw_obj_key(key);
+    in.hint.incarnation = dead;
+    in.hint.handle = handle;
+    in.oid = head.oid;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
+    return run(std::move(op), rgw::fsio::open_hint_shard_oid(
+		 rgw::fsio::open_hint_shard(head.oid, shards)),
+	       rados->fsio_hint_ioc());
+  };
+  auto join = [&](const rgw_raw_obj& head, const neorados::IOContext& ioc,
+		  const cls_rgw_fsio_handle& hd, bool writer,
+		  cls_rgw_fsio_join_ret* ret) {
+    cls_rgw_fsio_join_op in;
+    in.caller = hd;
+    in.seq = 1;
+    in.writer = writer;
+    in.nonce = hd.handle;
+    in.counter_seed = 10;
+    in.marker = bucket->get_marker();
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::join(in, ret));
+    return run(std::move(op), head.oid, ioc);
+  };
+  auto& neo = store->get_neorados();
+  const auto rhead = head_of("r");
+  const auto whead = head_of("w");
+  auto rioc = rgw::init_iocontext(env->dpp.get(), neo, rhead.pool,
+				  ceph::async::use_blocked);
+  auto wioc = rgw::init_iocontext(env->dpp.get(), neo, whead.pool,
+				  ceph::async::use_blocked);
+  /* a reader's open */
+  const cls_rgw_fsio_handle rh{dead, 5};
+  ASSERT_EQ(0, hint("r", rhead, rh.handle));
+  ASSERT_EQ(0, join(rhead, rioc, rh, false, nullptr));
+  /* a construction it abandoned */
+  const cls_rgw_fsio_handle wh{dead, 6};
+  ASSERT_EQ(0, hint("w", whead, wh.handle));
+  cls_rgw_fsio_join_ret jret;
+  ASSERT_EQ(0, join(whead, wioc, wh, true, &jret));
+  {
+    cls_rgw_fsio_construct_op in;
+    in.caller = wh;
+    in.seq = 2;
+    in.cs = jret.bound;
+    in.marker = bucket->get_marker();
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::construct(in, nullptr));
+    ASSERT_EQ(0, run(std::move(op), whead.oid, wioc));
+  }
+  auto constructing = [&] {
+    auto rec = records_of(whead, dead);
+    return rec.hdr &&
+      std::any_of(rec.hdr->chunk_sets.begin(), rec.hdr->chunk_sets.end(),
+		  [&](const cls_rgw_fsio_chunk_set& c) {
+		    return c.state == cls_rgw_fsio_cs_state::CONSTRUCTING &&
+		      c.shadow && c.shadow->constructor == wh;
+		  });
+  };
+  ASSERT_TRUE(records_of(rhead, dead).opens);
+  ASSERT_TRUE(constructing());
+  /* this gateway's own changes, as its other mounts receive them, at once
+   * (DECISIONS 2026-12-07):  the abandon's invalidation of "w" (step 10,
+   * stage 4's addition) */
+  struct Recorder : rgw::fsio::Receiver {
+    std::mutex mtx;
+    std::set<std::pair<uint64_t, uint64_t>> seen;
+    void changes(const rgw_fsio_notify&, Ack ack) override {
+      if (ack) {
+	ack();
+      }
+    }
+    void local(const rgw_fsio_notify& n, uint64_t, Ack ack) override {
+      {
+	std::lock_guard l{mtx};
+	for (const auto& c : n.changes) {
+	  seen.insert({c.bucket_hash, c.object_hash});
+	}
+      }
+      if (ack) {
+	ack();
+      }
+    }
+    void trusted(bool) override {}
+    bool invalidated(const rgw_fh_hk& hk) {
+      std::lock_guard l{mtx};
+      return seen.contains({hk.bucket, hk.object});
+    }
+  } recorder;
+  /* the harness starts no present protocol:  a presence and notifier of
+   * the test's own, never started, sending nothing, so a change reaches
+   * only the recorder, at once */
+  struct NoTransport : rgw::fsio::Presence::Transport {
+    int send(const DoutPrefixProvider*, const std::string&,
+	     const rgw_fsio_notify&,
+	     std::vector<RGWSI_Notify::fsio_ack>*) override {
+      return 0;
+    }
+    int watchers(const DoutPrefixProvider*, const std::string&,
+		 std::vector<uint64_t>*) override {
+      return 0;
+    }
+  } transport;
+  ASSERT_FALSE(rados->fsio_presence);
+  ASSERT_FALSE(rados->fsio_notifier);
+  rados->fsio_presence = std::make_unique<rgw::fsio::Presence>(
+    g_ceph_context, transport, rados->fsio_incarnation(), false);
+  rados->fsio_notifier = std::make_unique<rgw::fsio::Notifier>(
+    g_ceph_context, transport, *rados->fsio_presence,
+    rados->fsio_incarnation());
+  rados->fsio_presence->set_receiver(&recorder);
+  struct Unset {
+    RGWRados* r;
+    ~Unset() {
+      r->fsio_notifier.reset();
+      r->fsio_presence.reset();
+    }
+  } unset{rados};
+  const auto whk = rgw::fh_hk_object(bucket->get_key().get_namespaced_name(),
+				     "w");
+  /* step 10 with R (DECISIONS 2026-12-11):  its lock state at the
+   * takeover:  a read delegation and a byte-range lock of its client's,
+   * on a file it has open */
+  ASSERT_EQ(0, put("d", "data"));
+  const auto dhead = head_of("d");
+  auto dioc = rgw::init_iocontext(env->dpp.get(), neo, dhead.pool,
+				  ceph::async::use_blocked);
+  const cls_rgw_fsio_handle dh{dead, 7};
+  ASSERT_EQ(0, hint("d", dhead, dh.handle));
+  ASSERT_EQ(0, join(dhead, dioc, dh, false, nullptr));
+  {
+    cls_rgw_fsio_lockf_op in;
+    in.incarnation = dead;
+    in.seq = 1;
+    rgw::fsio::lock_client c;
+    c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+    c.incarnation = dead;
+    c.client_id = 31;
+    in.delta.add_clients[{dead, 1}] = c;
+    in.delta.add_delegs.push_back({{dead, 1}, rgw::fsio::lock_deleg::READ});
+    in.delta.add_owners[{dead, 2}] =
+      rgw::fsio::lock_owner{{dead, 1}, 1, 0, "o", false, false};
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {dead, 2},
+				 rgw::fsio::lock_type::WRITE, {0, 2, false}});
+    in.marker = bucket->get_marker();
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
+    ASSERT_EQ(0, run(std::move(op), dhead.oid, dioc));
+  }
+  auto lockf = [&] {
+    ceph::buffer::list bl;
+    boost::system::error_code ec;
+    neo.execute(neorados::Object{dhead.oid}, dioc,
+		neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl),
+		nullptr, ceph::async::use_blocked[ec]);
+    std::optional<cls_rgw_fsio_lockf> l;
+    if (!ec) {
+      auto it = bl.cbegin();
+      decode(l.emplace(), it);
+    }
+    return l;
+  };
+  ASSERT_EQ(1u, lockf()->table.delegs.size());
+  /* presumed dead (§4.3 rule 3):  at presumption its reader opens are
+   * expired and its delegation dropped;  its abandoned construction and
+   * every presence hint wait for its grace, a late call of its able to
+   * land until then (§3.8, H2) */
+  /* an open expired:  its handle's counts gone, its last sequence
+   * number kept until grace (§3, Z22) */
+  auto expired = [&](const rgw_raw_obj& head, uint64_t handle) {
+    const auto rec = records_of(head, dead).opens;
+    return rec && !rec->handles.contains(handle) && rec->seqs.contains(handle);
+  };
+  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
+  EXPECT_TRUE(expired(rhead, rh.handle))
+    << "the reader's open kept at presumption";
+  EXPECT_EQ(1u, incarnation_hints(rhead, "r", dead))
+    << "the hint dropped before its grace";
+  EXPECT_TRUE(constructing()) << "collected before its grace";
+  EXPECT_EQ(1u, incarnation_hints(whead, "w", dead))
+    << "the hint dropped before its grace";
+  rados->fsio_presence->local_barrier();
+  EXPECT_FALSE(recorder.invalidated(whk)) << "invalidated before its grace";
+  {
+    const auto at = lockf();
+    ASSERT_TRUE(at) << "the held lock went with the takeover";
+    EXPECT_TRUE(at->table.delegs.empty())
+      << "the delegation kept at presumption";
+    EXPECT_EQ(1u, at->table.owners().size()) << "the lock not held";
+  }
+  EXPECT_TRUE(expired(dhead, dh.handle)) << "its open kept";
+  EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead));
+  /* its grace elapsed:  the construction collected, the hints dropped but
+   * the one its lock rows keep, which leads a window's end to them */
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
+  EXPECT_FALSE(records_of(rhead, dead).opens)
+    << "its last sequence number kept after grace";
+  EXPECT_EQ(0u, incarnation_hints(rhead, "r", dead));
+  EXPECT_FALSE(constructing()) << "the abandoned construction kept";
+  EXPECT_FALSE(records_of(whead, dead).opens) << "its writer's open kept";
+  EXPECT_EQ(0u, incarnation_hints(whead, "w", dead));
+  rados->fsio_presence->local_barrier();
+  EXPECT_TRUE(recorder.invalidated(whk))
+    << "the abandoned session's end not invalidated";
+  const auto after = lockf();
+  ASSERT_TRUE(after) << "the held lock went with the takeover";
+  EXPECT_TRUE(after->table.delegs.empty()) << "the delegation kept";
+  EXPECT_EQ(1u, after->table.owners().size()) << "the lock not held";
+  EXPECT_FALSE(records_of(dhead, dead).opens)
+    << "its last sequence number kept after grace";
+  EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead))
+    << "the hint dropped while its lock rows remain";
+  /* the content is the object's, untouched */
+  std::string back;
+  ASSERT_EQ(0, get("r", &back));
+  EXPECT_TRUE(back == pattern(9 * MiB, 1));
+  cluster.shutdown();
 }
 
 /* rgw_sal.h:  a handle destroyed while still open is closed, which

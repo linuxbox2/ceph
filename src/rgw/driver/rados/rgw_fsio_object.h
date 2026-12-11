@@ -251,20 +251,31 @@ public:
   /* test only:  called by each binding change once it holds its Quiesce
    * (§4.7 open question 4) */
   void on_quiesced(fu2::unique_function<void()> f) { quiesce_hook = std::move(f); }
-  /* §4.3 (DECISIONS 2026-12-08;  self-expiry, increment 2):  the FSIO
-   * expirer's pass over this gateway's own incarnation, through a handle
-   * of its own (handle 0, the expirer's, §3.7) for the hint's head.  Its
-   * writes are the incarnation acting as its own expirer while it
-   * rearms:  not lease-checked */
-  void set_expiring();
+  /* §4.3 (DECISIONS 2026-12-08;  self-expiry, increment 2;  step 10):
+   * the FSIO expirer's pass over `target`'s hints, through the expirer's
+   * own handle 0 (§3.7) for the hint's head, which this object is made
+   * with:  every call is the expirer's, naming `target` in `expired`.
+   * The pass over its own incarnation, while it rearms, is not
+   * lease-checked;  an expirer for another incarnation is.  `live`:  the
+   * target is alive (a hand-off's uncompleted publish, §4.3, 8j):  it is
+   * named in no `expired`, and only what the pass itself took is its.
+   * `graced`:  its grace has elapsed (§4.3 rule 3);  before it, the steps
+   * a late op of a zombie would race wait, and its hints stay */
+  void set_expiring(uint64_t target, bool live = false, bool graced = true);
   /* a presence hint on the head:  fsio_expire for the incarnation (its
    * opens expired, its publishes in flight taken over), every drained
    * chunk set sent and forgotten, then its kept sequence numbers dropped
    * (steps 1, 5, 6;  grace has passed, the rearm waited it).  `cleared`:
    * the head holds none of its state now, so its hint may go;  a shadow
    * it still holds (a writer that constructed) is step 5's fenced
-   * finalize, increment 3, and keeps the hint */
+   * finalize, increment 3, and keeps the hint.  Before grace:  steps 1,
+   * 2 and 5;  step 3's abandon and step 6 wait, and the hint stays */
   int expire_own_head(const DoutPrefixProvider* dpp, bool* cleared);
+  /* the head's lock table, as read;  empty if none */
+  int lock_record(const DoutPrefixProvider* dpp, rgw::fsio::lock_table* t);
+  /* §9, R (DECISIONS 2026-12-11):  `target`'s delegations, SMB rows and
+   * waiting listing removed, by a write naming it dead */
+  int drop_dead_locks(const DoutPrefixProvider* dpp);
   /* a presence hint on an instance head:  fsio_ocnt_expire for the
    * incarnation, and what drained sent and forgotten (H2) */
   int expire_own_instance(const DoutPrefixProvider* dpp,
@@ -694,6 +705,35 @@ private:
    * a close, not one while open */
   std::atomic<bool> stale{false};
   bool expiring = false;	// set_expiring()
+  uint64_t target = 0;		// the incarnation the pass expires
+  bool target_live = false;
+  bool target_graced = true;
+  /* before its grace, the target holds a versioned publish on this head:
+   * named in no call's `expired` here, its publish not the pass's, since
+   * a takeover does not abort its claim and its instance write, rewrite
+   * and link would land after (DECISIONS 2026-12-08, the lease and
+   * grace;  the model's expirable()) */
+  bool spared = false;
+  /* the header `spared` was decided on, which guards the call naming the
+   * target;  none after grace */
+  std::optional<ceph::buffer::list> judged;
+  /* `spared` and `judged`, from the header as it is now */
+  int judge(const DoutPrefixProvider* dpp, cls_rgw_fsio_hdr* hdr = nullptr);
+  /* the call guarded on the header judged:  changed since, ECANCELED, and
+   * the step is a later pass's */
+  void guard_judged(neorados::WriteOp& op) const;
+  /* a publish the pass owns:  a dead target's, or taken over by its
+   * expire (the publisher is then this handle;  §4.3 step 5) */
+  bool passes(const cls_rgw_fsio_handle& publisher) const {
+    return (!target_live && !spared && publisher.incarnation == target) ||
+      publisher == h;
+  }
+  /* the calls' `expired`:  the target, presumed dead;  none when live or
+   * spared */
+  std::set<uint64_t> gone() const {
+    return target_live || spared ? std::set<uint64_t>{} :
+      std::set<uint64_t>{target};
+  }
   /* §2.2:  an op to a head, an instance head or an OLH head that is not
    * an S3 write:  an explicit zero mtime, so the head's RADOS mtime (S3's
    * Last-Modified, RADOS's change attribute) does not move */

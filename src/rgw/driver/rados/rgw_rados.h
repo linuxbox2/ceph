@@ -2017,14 +2017,40 @@ public:
   void fsio_rearm_shutdown();
   /* the pass over this incarnation's own state (plan, increments 2-4) */
   int fsio_expire_own(const DoutPrefixProvider* dpp);
-  int fsio_expire_own_hint(const DoutPrefixProvider* dpp,
-			   const std::string& shard,
-			   const cls_rgw_fsio_hint& hint);
+  /* one hint of a presumed-dead incarnation's, handled by the pass as
+   * `caller` (an expirer's handle 0):  its own when rearming, another
+   * gateway's for step 10's expirer;  `live`, an uncompleted-publish hint
+   * a live gateway left (§4.3, 8j);  `graced`, the incarnation's grace
+   * has elapsed:  before it, the steps that wait for it are left, and a
+   * presence hint stays (§4.3 rule 3, H2) */
+  int fsio_expire_hint(const DoutPrefixProvider* dpp,
+		       const std::string& shard, const cls_rgw_fsio_hint& hint,
+		       const cls_rgw_fsio_handle& caller, bool live = false,
+		       bool graced = true);
   /* a hint removed from its shard;  `oid` the target that keys it */
   int fsio_drop_hint(const DoutPrefixProvider* dpp, const std::string& shard,
 		     const cls_rgw_fsio_hint& hint, const std::string& oid);
+  /* step 10 (design §4.3):  the FSIO expirer's pass over the hint shards
+   * that fall to this gateway among the live (a hash split over the
+   * watcher listing, DECISIONS 2026-12-11), for the incarnations presumed
+   * dead whose grace has passed.  `every_shard`:  every shard, whatever
+   * the split (a test's;  the split is work division, not safety) */
+  int fsio_expirer_pass(const DoutPrefixProvider* dpp,
+			bool every_shard = false);
 private:
   void fsio_rearm(uint64_t gen);
+  void fsio_expirer_run();
+  std::thread fsio_expirer_thread;
+  /* the expirer's:  when it first presumed each incarnation dead, which
+   * its grace runs from;  a restart starts the clock again.  One pass at
+   * a time, under fsio_expirer_mtx */
+  std::mutex fsio_expirer_mtx;
+  std::map<uint64_t, ceph::mono_time> fsio_presumed;
+public:
+  /* the expirer's lock writes' numbers where no coordinator numbers them
+   * (a sequenced call, §4.2) */
+  std::atomic<uint64_t> fsio_expirer_lockf_seq{0};
+private:
   std::thread fsio_rearm_thread;
   std::mutex fsio_rearm_mtx;
   std::condition_variable fsio_rearm_cv;

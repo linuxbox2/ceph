@@ -109,6 +109,9 @@ struct LockPlanned {
   fu2::unique_function<LockPlanned(const lock_conflict&)> on_refusal;
   bool queue_unchecked = false;
   const lock_waits* waits = nullptr;
+  /* §9 (R1):  incarnations presumed dead whose rows the delta removes
+   * (the takeover's);  such a write goes alone, never merged */
+  std::set<uint64_t> expired;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
 LockPlanned planned(const lock_plan& p);
