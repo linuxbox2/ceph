@@ -466,13 +466,10 @@ int bench_lock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
   const int r = co.update(
     dpp, ioc, head, "zone.4125.1",
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      p = rgw::fsio::plan_lock(rec ? rec->table : rgw::fsio::lock_table{},
-			       co.waits_of(head),
-			       {wait_id, key, rgw::fsio::lock_type::WRITE,
-				{ofs, len}, {}, client});
-      auto d = rgw::fsio::planned(p);
-      d.refusal_answers = wait_id == 0 && p.woken.empty();	// as lock()'s
-      return d;
+      return rgw::fsio::plan_lock_call(
+	rec, co.waits_of(head),
+	{wait_id, key, rgw::fsio::lock_type::WRITE, {ofs, len}, {}, client},
+	client.incarnation, &p);
     }, false, nullptr,
     [&](int e) {
       if (e == 0 && p.result == -EINPROGRESS) {

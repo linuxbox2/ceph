@@ -226,6 +226,55 @@ LockPlanned planned(const lock_plan& p)
   return d;
 }
 
+LockPlanned plan_lock_call(const std::optional<cls_rgw_fsio_lockf>& rec,
+			   const lock_waits& waits, const lock_request& q,
+			   uint64_t incarnation, lock_plan* p)
+{
+  const auto& t = rec ? rec->table : lock_table{};
+  *p = plan_lock(t, waits, q);
+  auto others_only = [&] {
+    return p->conflict && p->conflict->owner.incarnation != incarnation &&
+      p->result == -EAGAIN;
+  };
+  if (!q.id && others_only()) {
+    /* its own rows are exact in the copy:  the grant from them alone */
+    auto own = t;
+    std::vector<lock_row> theirs;
+    for (const auto& [row, o] : own.owners()) {
+      if (row.incarnation != incarnation) {
+	theirs.push_back(row);
+      }
+    }
+    for (const auto& row : theirs) {
+      (void)own.remove_owner(row);
+    }
+    auto g = plan_lock(std::move(own), waits, q);
+    if (g.result == 0 && g.woken.empty()) {
+      *p = std::move(g);
+      auto d = planned(*p);
+      d.refusal_answers = true;
+      return d;
+    }
+    *p = plan_lock(t, waits, q);
+  }
+  auto d = planned(*p);
+  d.refusal_answers = !q.id && p->woken.empty();
+  /* queued:  its waiting write is the check, not a read */
+  d.conflict = d.conflict && !d.queued;
+  /* a grant with WAIT refused:  queued behind the lock the reply names,
+   * with no read (the write-up's §11) */
+  if (q.id && p->result == 0 && p->woken.empty()) {
+    d.on_refusal = [t = t, waits = waits, q, p](const lock_conflict& c) {
+      *p = plan_queue(t, waits, q, {c.owner});
+      auto e = planned(*p);
+      e.conflict = false;		// its waiting write is the check
+      e.queue_unchecked = true;
+      return e;
+    };
+  }
+  return d;
+}
+
 int LockCoordinator::apply(const DoutPrefixProvider* dpp,
 			   const neorados::IOContext& ioc,
 			   const std::string& oid, const std::string& marker,
@@ -329,13 +378,15 @@ int LockCoordinator::write(
    * race), or a waiting write no longer blocked (ESTALE):  read, and plan
    * again.  An acquisition gives up after a few;  a release never does */
   static constexpr int tries = 3;
+  std::optional<LockPlanned> next;	// a refused grant's queueing
   for (int t = 0;;) {
     if (!f.rec) {
       f.rec.emplace();			// an empty copy:  as an absent record
     }
     auto& n = f.rec->table.next_rows[inc];
     n = std::max(n, next_row_n);
-    auto p = fn(f.rec);
+    auto p = next ? std::move(*next) : fn(f.rec);
+    next.reset();
     if (p.conflict && !fresh) {
       if (int r = reread(); r < 0) {
 	return r;
@@ -361,7 +412,7 @@ int LockCoordinator::write(
 			 });
     };
     if (p.queued && !waits.empty() &&
-	blocked_elsewhere(waits.requests().back())) {
+	(p.queue_unchecked || blocked_elsewhere(waits.requests().back()))) {
       const auto& q = waits.requests().back();
       in.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
     } else if (!listed) {
@@ -372,9 +423,22 @@ int LockCoordinator::write(
 	}
       }
     }
+    /* leaving is lenient where entering is strict:  a blocker of another
+     * gateway's the copy lacks -- a refusal names one the copy never held
+     * -- still holds it in the set;  staying too long costs a WAKE,
+     * leaving too soon strands a waiter */
+    auto any_other_blocker = [&] {
+      return std::any_of(waits.requests().begin(), waits.requests().end(),
+			 [&](const auto& q) {
+			   return std::any_of(q.blockers.begin(), q.blockers.end(),
+					      [&](const auto& b) {
+						return b.incarnation != inc;
+					      });
+			 });
+    };
     if (in.queue) {
       in.waiting = 1;
-    } else if (listed && !waits_on_others(tab, waits, inc)) {
+    } else if (listed && !any_other_blocker()) {
       in.waiting = -1;
     }
     if (!p.delta && in.waiting <= 0) {
@@ -406,6 +470,10 @@ int LockCoordinator::write(
 	  *ret = r;
 	}
 	return -EAGAIN;
+      }
+      if (p.on_refusal && r.conflict) {
+	next = p.on_refusal(*r.conflict);	// queued, no read
+	continue;
       }
       e = -ESTALE;			// planned from a stale copy, or a race
     } else if (e == 0) {

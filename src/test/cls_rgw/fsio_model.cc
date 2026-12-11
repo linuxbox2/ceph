@@ -421,6 +421,7 @@ struct LkWrite {
   std::optional<cls_rgw_fsio_lockf_queue> queue;   // and its request
   bool fresh = false;            // planned from a read made in this call
   bool nowait = false;           // a lock without WAIT:  a refusal answers it
+  std::optional<rgw::fsio::lock_request> req;   // a lock call's request
   uint8_t tries = 0;             // plans sent
   uint8_t applied = 0;           // ghost:  a send applied, its reply lost
 };
@@ -8887,15 +8888,41 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
     n = std::max(n, lk.rows);
     wr.plan = wr.make(lk.rec->table, lk.waits);
   };
+  /* the driver's plan_lock_call() (the write-up's §11):  a lock without
+   * WAIT whose copy shows a conflict with other gateways' locks only tries
+   * the grant planned from its own rows, the class's refusal answering it */
+  auto try_own = [&] {
+    if (!wr.req || wr.req->id || wr.plan.result != -EAGAIN ||
+	!wr.plan.conflict || wr.plan.conflict->owner.incarnation == g.inc) {
+      return;
+    }
+    auto own = lk.rec->table;
+    std::vector<rgw::fsio::lock_row> theirs;
+    for (const auto& [row, o] : own.owners()) {
+      if (row.incarnation != g.inc) {
+	theirs.push_back(row);
+      }
+    }
+    for (const auto& row : theirs) {
+      (void)own.remove_owner(row);
+    }
+    auto gp = rgw::fsio::plan_lock(std::move(own), lk.waits, *wr.req);
+    if (gp.result == 0 && gp.woken.empty()) {
+      wr.plan = std::move(gp);
+    }
+  };
   plan();
-  /* and a wake's request still waiting:  read before concluding so (a
-   * wake that reads sees an emptied record, §4.3) */
-  if ((wr.plan.result == -EAGAIN || wr.plan.result == -EINPROGRESS ||
+  try_own();
+  /* a conflict found in the copy -- its own rows' -- and a wake's request
+   * still waiting:  read before concluding so (a wake that reads sees an
+   * emptied record, §4.3).  A queued request's waiting write is its check */
+  if ((wr.plan.result == -EAGAIN ||
        (wr.wakes && wr.plan.waits && !wr.plan.waits->empty())) &&
       !wr.fresh) {
     lk_cache(w, g);
     wr.fresh = true;
     plan();
+    try_own();
   }
   /* the record's waiting set (semantic writes):  a write queueing a request
    * another gateway's lock blocks enters it, carrying the request, whatever
@@ -8926,9 +8953,21 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
       }
     }
   }
+  /* leaving is lenient where entering is strict:  a blocker of another
+   * gateway's the copy lacks -- a refusal names one the copy never held --
+   * still holds it in the set */
+  auto any_other_blocker = [&] {
+    return std::any_of(waits.requests().begin(), waits.requests().end(),
+		       [&](const auto& q) {
+			 return std::any_of(q.blockers.begin(), q.blockers.end(),
+					    [&](const auto& b) {
+					      return b.incarnation != g.inc;
+					    });
+		       });
+  };
   if (wr.queue) {
     wr.waiting = 1;
-  } else if (listed && !rgw::fsio::waits_on_others(t, waits, g.inc)) {
+  } else if (listed && !any_other_blocker()) {
     wr.waiting = -1;
   }
   if (!wr.plan.changes && wr.waiting <= 0) {
@@ -8991,6 +9030,21 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
      * nothing else, is told the conflict at once */
     if (wr.nowait && wr.plan.woken.empty()) {
       return lk_done(w, g, -EAGAIN);
+    }
+    /* a lock with WAIT:  queued behind the lock the reply names, its
+     * waiting write next, no read (the write-up's §11) */
+    if (wr.req && wr.req->id && wr.plan.result == 0 &&
+	wr.plan.woken.empty() && out.conflict) {
+      wr.plan = rgw::fsio::plan_queue(
+	lk.rec ? lk.rec->table : rgw::fsio::lock_table{}, lk.waits, *wr.req,
+	{out.conflict->owner});
+      const auto& q = wr.plan.waits->requests().back();
+      wr.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
+      wr.waiting = 1;
+      ++lk.seq;
+      wr.applied = 0;
+      wr.phase = LkPhase::SEND;
+      return std::nullopt;
     }
     wr.phase = LkPhase::REREAD;
     return std::nullopt;
@@ -9434,6 +9488,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		wr.nowait = !wait;
 		rgw::fsio::lock_request q{wait ? lk.next_id : 0, lk_owner(ci), t, r,
 					  {}, lk_client(g, ci), wait == 2};
+		wr.req = q;
 		wr.make = [q = std::move(q)](const auto& t, const auto& waits) {
 		  return rgw::fsio::plan_lock(t, waits, q);
 		};

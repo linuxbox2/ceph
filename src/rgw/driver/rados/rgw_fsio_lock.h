@@ -101,10 +101,24 @@ struct LockPlanned {
   /* a refused grant answers the call:  -EAGAIN, the conflict in the reply
    * (a lock without WAIT, granting nothing else) */
   bool refusal_answers = false;
+  /* a refused grant queues the call (a lock with WAIT, granting nothing
+   * else):  its plan queued behind the reply's conflicting lock, whose
+   * owner the copy may lack, so its waiting write goes whatever the copy
+   * says (`queue_unchecked`), the class checking the block */
+  fu2::unique_function<LockPlanned(const lock_conflict&)> on_refusal;
+  bool queue_unchecked = false;
   const lock_waits* waits = nullptr;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
 LockPlanned planned(const lock_plan& p);
+/* a lock call's plan, `q` from `incarnation`, made from the copy `rec`
+ * into `p`.  A conflict there only with other gateways' locks is tried,
+ * not read first (the write-up's §11):  without WAIT, the grant planned
+ * from its own rows alone, the class's refusal answering it;  with WAIT,
+ * its waiting write, the class listing it or answering not blocked */
+LockPlanned plan_lock_call(const std::optional<cls_rgw_fsio_lockf>& rec,
+			   const lock_waits& waits, const lock_request& q,
+			   uint64_t incarnation, lock_plan* p);
 
 class LockCoordinator {
 public:

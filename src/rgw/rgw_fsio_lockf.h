@@ -771,6 +771,10 @@ lock_plan plan_retract(lock_table t, const lock_waits& w,
 /* every lock and waiting request of `incarnation`'s open `open_id` */
 lock_plan plan_release(lock_table t, const lock_waits& w,
 		       uint64_t incarnation, uint64_t open_id);
+/* §4.3:  `q` queued behind `blockers`, as a refused grant names them:
+ * -EINPROGRESS;  its key's row, its client's in `t` if any */
+lock_plan plan_queue(const lock_table& t, const lock_waits& w,
+		     lock_request q, lock_set<lock_row> blockers);
 /* §4 (L5):  another gateway's locks shrank:  every waiting request
  * checked again against `t`, granted or told as a release here would */
 lock_plan plan_wake(lock_table t, const lock_waits& w);

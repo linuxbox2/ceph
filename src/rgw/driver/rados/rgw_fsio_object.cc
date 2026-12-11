@@ -3656,11 +3656,8 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * lock comes under broke it (fsio_join recalls one, D1b), and while
        * the open stands none is granted.  The record's re-check keeps
        * the state, whatever the order */
-      p = rgw::fsio::plan_lock(rec ? rec->table : lock_table{},
-			       co->waits_of(head_oid), q);
-      auto d = rgw::fsio::planned(p);
-      d.refusal_answers = wait_id == 0 && p.woken.empty();
-      return d;
+      return rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
+				       h.incarnation, &p);
     }, false, &ret,
     [&](int e) {
       if (e < 0) {

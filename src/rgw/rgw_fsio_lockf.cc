@@ -767,6 +767,22 @@ lock_plan plan_release(lock_table t, const lock_waits& w,
   return p;
 }
 
+lock_plan plan_queue(const lock_table& t, const lock_waits& w,
+		     lock_request q, lock_set<lock_row> blockers)
+{
+  lock_plan p;
+  q.key.row = client_row(t, q.client).value_or(lock_row{});
+  q.blockers = std::move(blockers);
+  auto staged = w;
+  if (int e = staged.enqueue(std::move(q)); e < 0) {
+    p.result = e;
+    return p;
+  }
+  p.waits = std::move(staged);
+  p.result = -EINPROGRESS;
+  return p;
+}
+
 lock_plan plan_wake(lock_table t, const lock_waits& w)
 {
   lock_plan p;

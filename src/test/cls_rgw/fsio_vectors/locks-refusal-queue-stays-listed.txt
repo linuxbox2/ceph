@@ -1,0 +1,22 @@
+# the locking design's §4.3 (the write-up's §11):  a refused grant with
+# WAIT queues behind the lock the reply names, whose owner gw1's copy never
+# held.  Its later writes must not take gw1 out of the waiting set for want
+# of that owner in the copy -- leaving is lenient where entering is strict --
+# or gw2's release wakes nobody and gw1's request waits with nothing in its
+# way.  Searched on from there.  Expected clean.
+# replay: search
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_LIMIT=1000000
+gw1 client1 open
+gw1 client1 lock W[0,2) wait
+gw2 client1 open
+gw2 client1 lock R[0,2)
+gw2 client1 lock R[0,2):  fsio_lockf
+gw1 client1 lock W[0,2) wait:  fsio_lockf
+gw1 client1 lock W[0,2) wait:  fsio_lockf
+gw1 client2 open
+gw1 client2 lock R[0,2)
+gw1 client2 lock R[0,2):  fsio_lockf
+gw1 client2 close
+gw1 client2 close:  fsio_lockf
+gw2 client1 close
+gw2 client1 close:  fsio_lockf
