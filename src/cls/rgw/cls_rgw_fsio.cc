@@ -583,14 +583,14 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
   /* FSIO_LOCKING_DESIGN.md §6:  another gateway's client holding a
    * delegation this open conflicts with -- a write delegation against any
    * open, a read one against a writer -- refuses it, nothing changed;  the
-   * gateway recalls it.  Its own clients' are its own to check;  a holder
-   * presumed dead is passed over */
+   * gateway recalls it.  Its own clients' are its own to check.  A holder
+   * presumed dead is not passed over:  its state ends only by its removal
+   * from the record (§9, DECISIONS 2026-12-11) */
   if (h.lockf) {
     for (const auto& d : h.lockf->table.delegs) {
       const auto c = h.lockf->table.clients.find(d.row);
       if (c == h.lockf->table.clients.end() ||
-	  c->second.incarnation == in.caller.incarnation ||
-	  in.expired.count(c->second.incarnation)) {
+	  c->second.incarnation == in.caller.incarnation) {
 	continue;
       }
       if (d.type == rgw::fsio::lock_deleg::WRITE || in.writer) {
@@ -603,8 +603,7 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
      * open counts.  Not recalled:  refused */
     using deny = rgw::fsio::lock_deny;
     for (const auto& n : h.lockf->table.denies) {
-      if (n.incarnation == in.caller.incarnation ||
-	  in.expired.count(n.incarnation)) {
+      if (n.incarnation == in.caller.incarnation) {
 	continue;
       }
       const bool denies_write = (n.deny & deny::WRITE_MAND) ||
@@ -3143,13 +3142,19 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 
 namespace {
 
-/* §4 (L5):  every row the delta adds, changes or removes is `inc`'s:  its
+/* §4 (L5):  every row the delta adds or changes is `inc`'s:  its
  * clients, their owners and delegations, its denies -- a row's id names
- * its incarnation (DECISIONS 2026-12-10, rows numbered per incarnation) */
-bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc)
+ * its incarnation (DECISIONS 2026-12-10, rows numbered per incarnation).
+ * §9 (R1, DECISIONS 2026-12-11):  a removal may also name a row of an
+ * incarnation the caller presumes dead */
+bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc,
+	      const expired_t& expired)
 {
   auto mine = [inc](const rgw::fsio::lock_row& r) {
     return r.incarnation == inc;
+  };
+  auto removable = [&](uint64_t i) {
+    return i == inc || expired.contains(i);
   };
   for (const auto& [row, c] : d.add_clients) {
     if (!mine(row) || c.incarnation != inc) {
@@ -3167,25 +3172,42 @@ bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc)
     }
   }
   for (const auto* v : {&d.remove_owners, &d.remove_clients}) {
-    if (!std::all_of(v->begin(), v->end(), mine)) {
+    for (const auto& r : *v) {
+      if (!removable(r.incarnation)) {
+	return false;
+      }
+    }
+  }
+  for (const auto& e : d.add_delegs) {
+    if (!mine(e.row)) {
       return false;
     }
   }
-  for (const auto* v : {&d.add_delegs, &d.remove_delegs}) {
-    for (const auto& e : *v) {
-      if (!mine(e.row)) {
-	return false;
-      }
+  for (const auto& e : d.remove_delegs) {
+    if (!removable(e.row.incarnation)) {
+      return false;
     }
   }
-  for (const auto* v : {&d.add_denies, &d.remove_denies}) {
-    for (const auto& e : *v) {
-      if (e.incarnation != inc) {
-	return false;
-      }
+  for (const auto& e : d.add_denies) {
+    if (e.incarnation != inc) {
+      return false;
+    }
+  }
+  for (const auto& e : d.remove_denies) {
+    if (!removable(e.incarnation)) {
+      return false;
     }
   }
   return true;
+}
+
+/* §9 (R1):  whether the table holds a row of `inc`'s */
+bool holds_rows(const rgw::fsio::lock_table& t, uint64_t inc)
+{
+  return std::any_of(t.clients.begin(), t.clients.end(),
+		     [inc](const auto& c) { return c.first.incarnation == inc; }) ||
+    std::any_of(t.denies.begin(), t.denies.end(),
+		[inc](const auto& n) { return n.incarnation == inc; });
 }
 
 /* a refused grant's conflict:  one lock the first of its LOCKs conflicts
@@ -3235,7 +3257,11 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     report();
     return 0;
   }
-  if (!own_rows(in.delta, in.incarnation) && !FSIO_SKIP_CHECK(LOCKF_OWN_ROWS)) {
+  if (in.expired.contains(in.incarnation)) {
+    return -EINVAL;			// it cannot presume itself dead
+  }
+  if (!own_rows(in.delta, in.incarnation, in.expired) &&
+      !FSIO_SKIP_CHECK(LOCKF_OWN_ROWS)) {
     return -EPERM;
   }
   cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
@@ -3266,6 +3292,14 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   auto& t = l.table;
   if (int r = in.delta.apply_to(t); r < 0) {
     return r;
+  }
+  /* §9 (R1):  an incarnation presumed dead waits on nothing, and once it
+   * holds no row its counter goes with it:  it numbers no more rows */
+  for (auto e : in.expired) {
+    l.waiting.erase(e);
+    if (!holds_rows(t, e)) {
+      t.next_rows.erase(e);
+    }
   }
   if (!FSIO_SKIP_CHECK(LOCKF_RECHECK)) {
     if (int r = lockf_recheck(h, l); r < 0) {

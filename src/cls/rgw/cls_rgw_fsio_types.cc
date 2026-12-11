@@ -1627,6 +1627,7 @@ void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
   encode_json("queue", queue, f);
   encode_json("marker", marker, f);
   encode_json("seq", seq, f);
+  encode_json("expired", expired, f);
 }
 
 std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances()
@@ -1639,6 +1640,7 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
   i.delta = cls_rgw_fsio_lockf_delta::generate_test_instances().front();
   i.marker = "zone.4125.1";
   i.seq = 5;
+  i.expired = {7};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

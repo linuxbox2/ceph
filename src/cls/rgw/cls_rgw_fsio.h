@@ -785,6 +785,7 @@ struct lockf_in {
   int8_t waiting = 0;               // cls_rgw_fsio_lockf_op's
   std::optional<cls_rgw_fsio_lockf_queue> queue;
   uint64_t seq = 0;                 // the caller's sequenced call
+  expired_t expired;                // presumed dead:  their rows removable
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_version version;   // the record's, if present

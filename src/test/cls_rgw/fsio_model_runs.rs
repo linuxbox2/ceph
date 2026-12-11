@@ -50,7 +50,12 @@ edition = "2021"
 //!
 //! Tiers:
 //!   smoke    small bounds over every configuration kind;  for every change
-//!   quick    the checkpoint tier, before a commit
+//!   quick    the checkpoint tier, before a commit:  every configuration's
+//!            search in full where it is small;  the long ones (QUICK_LONG)
+//!            walked, ten minutes each (2026-12-11, Matt:  "yes, make that
+//!            split and walk the long ones";  "by doing sampling runs
+//!            frequently, we will in aggregate detect latent issues").
+//!            The tier times below predate this:  to be measured again
 //!   dev      a minute's check while building on the core:  one cheap run
 //!            per mechanism (two gateways, two handles, sizes, S3 under a
 //!            writer, creation, discard, hand-off, versioned, a gateway
@@ -360,13 +365,20 @@ fn quick() -> Vec<Run> {
  * gateways:  lost replies alone, zombies alone, then every failure with
  * one call each;  what one turns off another has on, and sample-locks-*
  * has everything on.  Mandatory locks (§6.2), with a write by each client:
- * between gateways, and on one, where a lock not confirmed is taken back */
+ * between gateways, and on one, where a lock not confirmed is taken back.
+ * Recovery (§9, the plan's R1, 2026-12-11):  every run checks that lock
+ * state ends;  a crash and its restart, alone, with lost replies, with
+ * delegations, and with [MS-FSA] owners, one failure kind each;  the
+ * entries with every failure on run without the restart, and
+ * quick-locks-11-recovery, everything with it, is walked */
 fn quick_locks() -> Vec<Run> {
     const QUIET: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")];
     const ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const DELEGS: Env = &[("FSIO_MODEL_LOCK_DELEGS", "1")];
     const WINDOWS: Env = &[("FSIO_MODEL_LOCK_WINDOWS", "1")];
     const MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_RESENDS", "0")];
+    const RESTART: Env = &[("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0")];
+    const NO_RESTART: Env = &[("FSIO_MODEL_LOCK_RESTART", "0")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -376,8 +388,15 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-windows-resend", "11", "2", &[QUIET, WINDOWS]),
         ("quick-locks-21-zombie", "21", "1", &[ZOMBIE]),
         ("quick-locks-11-zombie", "11", "2", &[ZOMBIE]),
-        ("quick-locks-11-deleg", "11", "1", &[DELEGS]),
-        ("quick-locks-11-windows", "11", "1", &[WINDOWS]),
+        ("quick-locks-11-deleg", "11", "1", &[DELEGS, NO_RESTART]),
+        ("quick-locks-11-windows", "11", "1", &[WINDOWS, NO_RESTART]),
+        ("quick-locks-11-restart", "11", "1", &[RESTART]),
+        ("quick-locks-11-restart-resend", "11", "1", &[&[("FSIO_MODEL_ZOMBIES", "0")]]),
+        ("quick-locks-11-restart-deleg", "11", "1", &[RESTART, DELEGS]),
+        ("quick-locks-11-restart-windows", "11", "1", &[RESTART, WINDOWS]),
+        /* every failure, and the restart:  too large a search for quick,
+         * walked */
+        ("quick-locks-11-recovery", "11", "1", &[]),
         ("quick-locks-11-mandatory", "11", "1", &[QUIET, MANDATORY]),
         /* §6.2:  with lost replies:  a resend's reply lists no opens, so
          * the confirm reads them (2026-12-10);  too large a search for
@@ -448,8 +467,29 @@ const QUICK_LONG: &[&str] = &[
     "quick-v-attrs-marker-create", "quick-v-attrs-null", "quick-v-attrs-w-zombie",
     "quick-attrs-w-tags", "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
     "quick-locks-21-zombie", "quick-locks-11-zombie", "quick-locks-11-deleg",
-    "quick-locks-11-mandatory-resend",
+    "quick-locks-11-mandatory-resend", "quick-locks-11-recovery",
+    /* 2026-12-11:  past two minutes each, after the locking efficiency
+     * round and R1 */
+    "quick-locks-21-resend", "quick-locks-11-windows-resend",
+    "quick-locks-11-windows", "quick-locks-11-restart-resend",
 ];
+
+/* quick, daily:  QUICK_LONG walked, capped */
+const QUICK_WALK_SECONDS: &str = "600";
+
+fn quick_tier(seed: u64) -> Vec<Run> {
+    quick()
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| if QUICK_LONG.contains(&r.name.as_str()) {
+            let mut r = walked(r, "quick-walks-", seed + i as u64);
+            r.env.push(("FSIO_MODEL_SECONDS".into(), QUICK_WALK_SECONDS.into()));
+            r
+        } else {
+            r
+        })
+        .collect()
+}
 
 /* group:  quick's longer configurations' searches, capped */
 const GROUP_SECONDS: &str = "120";
@@ -1344,17 +1384,17 @@ fn main() {
     for t in &tiers {
         match t.as_str() {
             "smoke" => runs.extend(smoke()),
-            "quick" => runs.extend(quick()),
+            "quick" => runs.extend(quick_tier(seed)),
             "dev" => runs.extend(dev(&here, seed)),
             "commit" => runs.extend(commit(&here, seed)),
             "group" => runs.extend(group(&here, seed)),
             "daily" => {
-                runs.extend(quick());
+                runs.extend(quick_tier(seed));
                 runs.extend(vectors(&here));
                 runs.extend(skips(&here));
                 runs.extend(sample(seed));
             }
-            "daily-1" => runs.extend(quick()),
+            "daily-1" => runs.extend(quick_tier(seed)),
             "daily-2" => {
                 runs.extend(skips(&here));
                 runs.extend(vectors(&here));

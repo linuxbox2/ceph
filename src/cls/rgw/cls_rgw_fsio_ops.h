@@ -1595,6 +1595,9 @@ struct cls_rgw_fsio_lockf_op {
   std::string marker;            // the bucket's, for the head's effects
   uint64_t seq = 0;              // a sequenced call, the caller's:  one not
                                  // newer than its last applied is a resend
+  /* §9 (R1):  incarnations the caller presumes dead:  the delta may remove
+   * their rows, and they leave the waiting set */
+  std::set<uint64_t> expired;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1604,6 +1607,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(queue, bl);
     encode(marker, bl);
     encode(seq, bl);
+    encode(expired, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1614,6 +1618,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(queue, bl);
     decode(marker, bl);
     decode(seq, bl);
+    decode(expired, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

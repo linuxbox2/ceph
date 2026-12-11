@@ -5306,12 +5306,12 @@ int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
 	  std::optional<cls_rgw_fsio_lockf_queue> queue = std::nullopt,
-	  int8_t waiting = 0)
+	  int8_t waiting = 0, fsio::expired_t expired = {})
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
   return fsio::lockf_apply(h, {inc, d, waiting, std::move(queue),
-			       seq ? seq : ++lockf_seq},
+			       seq ? seq : ++lockf_seq, std::move(expired)},
 			   out ? *out : o, fx ? *fx : f);
 }
 
@@ -5400,8 +5400,9 @@ void lockf_keeps_head()
 /* FSIO_LOCKING_DESIGN.md §6 (D1b):  a join conflicting with another
  * gateway's delegation is refused, nothing changed:  any open against a
  * write delegation, a writer against a read one.  The holder's own
- * gateway's opens pass (it checks its own clients), and so does a join
- * that presumes the holder dead */
+ * gateway's opens pass (it checks its own clients);  a join that presumes
+ * the holder dead does not:  its state ends only by its removal from the
+ * record (§9, DECISIONS 2026-12-11) */
 void join_refuses_delegation()
 {
   auto h = head("C0");
@@ -5416,7 +5417,8 @@ void join_refuses_delegation()
     << "the holder's own gateway";
   fsio::join_in dead{GW2, next_seq(), false, 1, 10};
   dead.expired = {I1};
-  EXPECT_EQ(0, fsio::join(h, dead, jo, fx)) << "the holder presumed dead";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::join(h, dead, jo, fx))
+    << "the holder presumed dead, its delegation still in the record";
   auto g = head("C0");
   ASSERT_EQ(0, lockf(g, I1, grant(1, I1, deleg::READ)));
   EXPECT_EQ(0, fsio::join(g, {GW2, next_seq(), false, 1, 10}, jo, fx))
@@ -5482,7 +5484,8 @@ void join_refuses_share_deny()
       << "the denying gateway's own";
     fsio::join_in dead{GW2, next_seq(), false, 1, 10};
     dead.expired = {I1};
-    EXPECT_EQ(0, fsio::join(h, dead, jo, fx)) << "the denier presumed dead";
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_SHARE_DENIED, fsio::join(h, dead, jo, fx))
+      << "the denier presumed dead, its deny still in the record";
   }
   {
     auto h = with(deny::WRITE);
@@ -5646,6 +5649,47 @@ void lockf_own_rows()
   cls_rgw_fsio_lockf_delta gone;
   gone.remove_owners = {{I2, 7}};
   EXPECT_EQ(0, lockf(h, I2, gone)) << "its own row, gone already";
+}
+
+/* §9 (R1, DECISIONS 2026-12-11):  a write may remove rows of the
+ * incarnations it presumes dead;  every add stays its own.  Those
+ * incarnations leave the waiting set, and their counters go once they
+ * hold no row */
+void lockf_removes_dead_rows()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
+  ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, std::nullopt, 1));
+  ASSERT_TRUE(h.lockf->waiting.contains(I1));
+  const fsio::expired_t dead{I1};
+  /* the rebind:  I1's lock, reclaimed into I2's own rows, in one write */
+  auto rebind = owner_ops(1, 2, false, {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}},
+			  I2);
+  rebind.remove_owners = {{I1, 2}};
+  EXPECT_EQ(-EPERM, lockf(h, I2, rebind)) << "I1 not presumed dead";
+  ASSERT_EQ(0, lockf(h, I2, rebind, nullptr, nullptr, 0, std::nullopt, 0,
+		     dead));
+  EXPECT_FALSE(h.lockf->table.owners().contains({I1, 2}));
+  EXPECT_FALSE(h.lockf->table.clients.contains({I1, 1}))
+    << "its client, with no owner or delegation left";
+  EXPECT_EQ(1u, owner_at(h, 2, I2).write.num_intervals());
+  EXPECT_FALSE(h.lockf->waiting.contains(I1)) << "the dead wait on nothing";
+  EXPECT_TRUE(h.lockf->table.next_rows.contains(I1)) << "it still holds a row";
+  /* an add of the dead's is still another's */
+  cls_rgw_fsio_lockf_delta add;
+  add.add_delegs.push_back({{I1, 3}, deleg::WRITE});
+  EXPECT_EQ(-EPERM, lockf(h, I2, add, nullptr, nullptr, 0, std::nullopt, 0,
+			  dead));
+  /* the drop:  its last row, and its counter with it */
+  cls_rgw_fsio_lockf_delta drop;
+  drop.remove_clients = {{I1, 3}};
+  ASSERT_EQ(0, lockf(h, I2, drop, nullptr, nullptr, 0, std::nullopt, 0, dead));
+  EXPECT_TRUE(h.lockf->table.delegs.empty());
+  EXPECT_FALSE(h.lockf->table.next_rows.contains(I1));
+  EXPECT_EQ(-EINVAL, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 0,
+			   {I2})) << "no caller presumes itself dead";
 }
 
 /* §4:  the lock write is a sequenced call:  a resend (no newer than the
@@ -5902,6 +5946,7 @@ TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
 TEST(cls_rgw_fsio, lockf_semantic) { lockf_semantic(); }
 TEST(cls_rgw_fsio, lockf_queue_blocked) { lockf_queue_blocked(); }
 TEST(cls_rgw_fsio, lockf_own_rows) { lockf_own_rows(); }
+TEST(cls_rgw_fsio, lockf_removes_dead_rows) { lockf_removes_dead_rows(); }
 TEST(cls_rgw_fsio, lockf_waiting) { lockf_waiting(); }
 TEST(cls_rgw_fsio, lockf_resend_after_others_wrote) {
   lockf_resend_after_others_wrote();
@@ -5941,6 +5986,7 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
   const std::vector<std::pair<cls_rgw_fsio_check, void (*)()>> table = {
     {cls_rgw_fsio_check::LOCKF_QUEUE_BLOCKED, lockf_queue_blocked},
     {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_own_rows},
+    {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_removes_dead_rows},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_sequenced},
