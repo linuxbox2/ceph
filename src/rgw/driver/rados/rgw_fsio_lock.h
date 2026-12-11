@@ -98,6 +98,9 @@ struct LockPlanned {
   std::optional<cls_rgw_fsio_lockf_delta> delta;
   bool conflict = false;
   bool queued = false;
+  /* a refused grant answers the call:  -EAGAIN, the conflict in the reply
+   * (a lock without WAIT, granting nothing else) */
+  bool refusal_answers = false;
   const lock_waits* waits = nullptr;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
@@ -110,10 +113,11 @@ public:
   /* `lease`:  0 while this gateway's lease holds (§4.3), checked before
    * each write of the record;  none:  always held (a test's) */
   using Lease = fu2::unique_function<int(const DoutPrefixProvider*)>;
-  /* a WAKE to `incarnation` for the head `oid`;  none:  not sent (a
-   * test's) */
+  /* a WAKE to `incarnation` for the head `oid`, with the releasing
+   * write's delta;  none:  not sent (a test's) */
   using Wake = fu2::unique_function<void(const std::string& oid,
-					 uint64_t incarnation)>;
+					 uint64_t incarnation,
+					 const cls_rgw_fsio_lockf_delta& delta)>;
 
   LockCoordinator(neorados::RADOS& rados, Live live, Lease lease = {},
 		  Wake send_wake = {})
@@ -145,9 +149,16 @@ public:
 	     fu2::function_view<void(int)> done = [](int) {});
 
   /* §4 (L5):  a WAKE for `oid`, or the re-check standing for a lost one:
-   * its waiting requests checked again against the record read afresh,
-   * granted or told */
-  int wake(const DoutPrefixProvider* dpp, const std::string& oid);
+   * its waiting requests checked again, granted or told.  With the
+   * releasing write's `delta` (the write-up's §10, the narrow push), against
+   * the copy with it applied;  a request still waiting is checked again
+   * against the record read afresh.  With none, against the record read
+   * afresh */
+  int wake(const DoutPrefixProvider* dpp, const std::string& oid,
+	   const cls_rgw_fsio_lockf_delta* delta = nullptr);
+  /* for a test:  WAKEs sent, and received with nothing waiting */
+  uint64_t wakes_sent() const { return wakes_sent_; }
+  uint64_t wakes_idle() const { return wakes_idle_; }
   /* wake() for every file with a request waiting here:  the periodic
    * re-check */
   void recheck(const DoutPrefixProvider* dpp);
@@ -200,6 +211,7 @@ private:
   Lease lease;
   Wake send_wake;
   std::atomic<uint64_t> reads_{0};
+  std::atomic<uint64_t> wakes_sent_{0}, wakes_idle_{0};
   std::mutex update_mtx;			// every write's
   /* the writes' numbers:  one counter for every coordinator in the
    * process, so the numbers under any claim -- one incarnation's, and an
@@ -222,7 +234,7 @@ private:
 	    fu2::function_view<LockPlanned(
 	      const std::optional<cls_rgw_fsio_lockf>&)> fn,
 	    bool releases, cls_rgw_fsio_lockf_ret* ret,
-	    lock_set<uint64_t>* tell);
+	    lock_set<uint64_t>* tell, cls_rgw_fsio_lockf_delta* applied);
   /* the incarnations with `oid` open, from its head */
   int open_incarnations(const DoutPrefixProvider* dpp,
 			const neorados::IOContext& ioc, const std::string& oid,

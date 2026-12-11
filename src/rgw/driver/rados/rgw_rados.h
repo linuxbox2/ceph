@@ -325,6 +325,7 @@ struct BILogNopHandler {
 };
 
 namespace rgw::fsio { class Watch; class Inbox; class InboxSink; class LockCoordinator; }
+struct cls_rgw_fsio_lockf_delta;
 
 /* FSIO_RADOS_DESIGN.md §3.5:  an FSIO publish's head write:  the publisher
  * and the shadow it froze;  tags, for a tracking-only head, the content's
@@ -2068,7 +2069,8 @@ public:
   void fsio_arm_recheck();
   /* §4 (L5):  a WAKE for the head `head_oid` to `incarnation` */
   int fsio_send_wake(const DoutPrefixProvider* dpp,
-		     const std::string& head_oid, uint64_t incarnation);
+		     const std::string& head_oid, uint64_t incarnation,
+		     const cls_rgw_fsio_lockf_delta& delta);
   /* FSIO_LOCKING_DESIGN.md §6.2:  tells `incarnation` a head's mandatory
    * locks changed:  0 once it checks its I/O against them */
   int fsio_send_mandatory(const DoutPrefixProvider* dpp,

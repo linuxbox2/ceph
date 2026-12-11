@@ -122,6 +122,10 @@ struct rgw_fsio_lock_msg {
   std::string bucket;			// the bucket's full name, as fh_key hashes it
   std::string key;			// the object's name
   uint64_t client_id = 0;		// RECALL:  whose delegation
+  /* WAKE:  the releasing write's delta, encoded (the driver's
+   * cls_rgw_fsio_lockf_delta), so the waiter re-checks without a read;
+   * empty, none */
+  ceph::buffer::list delta;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -130,6 +134,7 @@ struct rgw_fsio_lock_msg {
     encode(bucket, bl);
     encode(key, bl);
     encode(client_id, bl);
+    encode(delta, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -139,6 +144,7 @@ struct rgw_fsio_lock_msg {
     decode(bucket, bl);
     decode(key, bl);
     decode(client_id, bl);
+    decode(delta, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter* f) const;

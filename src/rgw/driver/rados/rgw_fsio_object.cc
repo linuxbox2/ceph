@@ -3648,6 +3648,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 				  notify};
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
+  cls_rgw_fsio_lockf_ret ret;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
@@ -3657,8 +3658,10 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * the state, whatever the order */
       p = rgw::fsio::plan_lock(rec ? rec->table : lock_table{},
 			       co->waits_of(head_oid), q);
-      return rgw::fsio::planned(p);
-    }, false, nullptr,
+      auto d = rgw::fsio::planned(p);
+      d.refusal_answers = wait_id == 0 && p.woken.empty();
+      return d;
+    }, false, &ret,
     [&](int e) {
       if (e < 0) {
 	return;
@@ -3668,7 +3671,9 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
       }
       grants = co->take_granted(head_oid, p);
     });
-  if (conflict && p.conflict) {
+  if (conflict && rr == -EAGAIN && ret.conflict) {
+    *conflict = *ret.conflict;		// the class's refusal's
+  } else if (conflict && p.conflict) {
     *conflict = *p.conflict;
   }
   for (auto& g : grants) {

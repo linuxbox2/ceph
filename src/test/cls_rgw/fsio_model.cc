@@ -420,6 +420,7 @@ struct LkWrite {
   int8_t waiting = 0;            // cls_rgw_fsio_lockf_op's
   std::optional<cls_rgw_fsio_lockf_queue> queue;   // and its request
   bool fresh = false;            // planned from a read made in this call
+  bool nowait = false;           // a lock without WAIT:  a refusal answers it
   uint8_t tries = 0;             // plans sent
   uint8_t applied = 0;           // ghost:  a send applied, its reply lost
 };
@@ -457,6 +458,10 @@ struct Lk {
   bool cached = false;
   std::optional<cls_rgw_fsio_lockf> rec;
   uint8_t wake = 0;              // a wake sent here, not yet arrived
+  /* the releasing writes' deltas the wakes carry (the narrow push), in
+   * order;  `wake_bare`:  one carried none (a re-check), so it reads */
+  std::vector<cls_rgw_fsio_lockf_delta> wake_deltas;
+  uint8_t wake_bare = 0;
   uint64_t rows = 1;             // LockCoordinator::next_row_n
   uint64_t seq = 0;              // LockCoordinator::last_seq
   uint64_t next_id = 1;
@@ -8506,6 +8511,7 @@ void Lk::encode(ceph::buffer::list& bl) const
     encode(false, bl);
   }
   encode(wake, bl); encode(rows, bl);
+  encode(wake_deltas, bl); encode(wake_bare, bl);
   encode(next_id, bl); encode(lost, bl);
   encode(write.has_value(), bl);
   if (write) {
@@ -8517,6 +8523,7 @@ void Lk::encode(ceph::buffer::list& bl) const
     encode(write->deleg, bl); encode(write->undoes, bl);
     encode(write->wakes, bl); encode(write->waiting, bl);
     encode(write->queue, bl); encode(write->fresh, bl);
+    encode(write->nowait, bl);
     encode(write->tries, bl); encode(write->applied, bl);
     encode(static_cast<int32_t>(p.result), bl);
     if (p.changes) {
@@ -8761,7 +8768,8 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
     return std::nullopt;
   }
   if (wr.wakes && r < 0) {
-    lk.wake = 1;			// checked again later
+    lk.wake = 1;			// checked again later, by a read
+    lk.wake_bare = 1;
     return std::nullopt;
   }
   if (r < 0) {
@@ -8880,7 +8888,10 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
     wr.plan = wr.make(lk.rec->table, lk.waits);
   };
   plan();
-  if ((wr.plan.result == -EAGAIN || wr.plan.result == -EINPROGRESS) &&
+  /* and a wake's request still waiting:  read before concluding so (a
+   * wake that reads sees an emptied record, §4.3) */
+  if ((wr.plan.result == -EAGAIN || wr.plan.result == -EINPROGRESS ||
+       (wr.wakes && wr.plan.waits && !wr.plan.waits->empty())) &&
       !wr.fresh) {
     lk_cache(w, g);
     wr.fresh = true;
@@ -8976,6 +8987,11 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
   /* semantic writes:  a grant refused, its copy stale or a race:  read,
    * and plan again */
   if (r == 0 && out.refused) {
+    /* the class's answer, authoritative:  a lock without WAIT, granting
+     * nothing else, is told the conflict at once */
+    if (wr.nowait && wr.plan.woken.empty()) {
+      return lk_done(w, g, -EAGAIN);
+    }
     wr.phase = LkPhase::REREAD;
     return std::nullopt;
   }
@@ -8995,6 +9011,7 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
       for (auto& o : w.gws) {
 	if (o.inc != g.inc && o.alive && tell.contains(o.inc)) {
 	  o.lk->wake = 1;
+	  o.lk->wake_deltas.push_back(in.delta);
 	}
       }
     }
@@ -9209,13 +9226,33 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       })) {
     add(fmt::format("gw{} re-checks its waiters", g0.inc), [](World&, Gw& g) {
       g.lk->wake = 1;
+      g.lk->wake_bare = 1;
       return std::nullopt;
     });
   }
   if (lk0.wake && !lk0.confirm) {
     add(fmt::format("gw{} wake arrives", g0.inc), [](World& w, Gw& g) {
-      g.lk->wake = 0;
-      g.lk->cached = false;
+      auto& lk = *g.lk;
+      /* the narrow push (the write-up's §10):  the releasing writes'
+       * deltas applied to the copy;  one that does not apply, or a wake
+       * with none, and the record is read */
+      if (lk.cached && !lk.wake_bare) {
+	auto l = lk.rec.value_or(cls_rgw_fsio_lockf{});
+	bool ok = true;
+	for (const auto& d : lk.wake_deltas) {
+	  ok = ok && d.apply_to(l.table) == 0;
+	}
+	if (ok) {
+	  lk.rec = std::move(l);
+	} else {
+	  lk.cached = false;
+	}
+      } else {
+	lk.cached = false;
+      }
+      lk.wake = 0;
+      lk.wake_bare = 0;
+      lk.wake_deltas.clear();
       LkWrite wr;
       wr.what = "wake";
       wr.wakes = true;
@@ -9394,6 +9431,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		wr.what = what;
 		wr.type = static_cast<uint8_t>(t);
 		wr.range = r;
+		wr.nowait = !wait;
 		rgw::fsio::lock_request q{wait ? lk.next_id : 0, lk_owner(ci), t, r,
 					  {}, lk_client(g, ci), wait == 2};
 		wr.make = [q = std::move(q)](const auto& t, const auto& waits) {

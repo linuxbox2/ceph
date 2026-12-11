@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "common/dout.h"
@@ -230,17 +231,19 @@ TEST_F(FsioLock, AnotherGatewaysWriteCostsNothing)
 }
 
 /* §4 (L5):  a request another gateway's lock blocks:  its gateway listed as
- * waiting;  the unlock wakes it, and the wake grants it */
+ * waiting;  the unlock wakes it, and the wake, carrying the unlock's delta,
+ * grants it with no read */
 TEST_F(FsioLock, WakeTellsTheWaitingGateway)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
   const auto A = na->instance_id(), B = nb->instance_id();
-  std::vector<std::pair<std::string, uint64_t>> woke;
+  std::vector<std::tuple<std::string, uint64_t, cls_rgw_fsio_lockf_delta>> woke;
   rgw::fsio::LockCoordinator ca(
     *na, [](uint64_t) { return true; }, {},
-    [&woke](const std::string& oid, uint64_t inc) {
-      woke.emplace_back(oid, inc);
+    [&woke](const std::string& oid, uint64_t inc,
+	    const cls_rgw_fsio_lockf_delta& delta) {
+      woke.emplace_back(oid, inc, delta);
     });
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   constexpr auto W = rgw::fsio::lock_type::WRITE;
@@ -293,11 +296,14 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
       return rgw::fsio::planned(pa);
     }, true));
   ASSERT_EQ(1u, woke.size());
-  EXPECT_EQ(head, woke[0].first);
-  EXPECT_EQ(B, woke[0].second);
+  EXPECT_EQ(head, std::get<0>(woke[0]));
+  EXPECT_EQ(B, std::get<1>(woke[0]));
   EXPECT_FALSE(granted);
-  ASSERT_EQ(0, cb.wake(&dpp, head));
+  const auto reads = cb.reads();
+  ASSERT_EQ(0, cb.wake(&dpp, head, &std::get<2>(woke[0])));
   EXPECT_TRUE(granted) << "the wake granted it";
+  EXPECT_EQ(reads, cb.reads())
+    << "the unlock's delta in the wake (the narrow push):  no read";
   ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
   ASSERT_TRUE(rec);
   EXPECT_TRUE(rec->waiting.empty()) << "and B left the waiting set";
@@ -464,7 +470,9 @@ int bench_lock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
 			       co.waits_of(head),
 			       {wait_id, key, rgw::fsio::lock_type::WRITE,
 				{ofs, len}, {}, client});
-      return rgw::fsio::planned(p);
+      auto d = rgw::fsio::planned(p);
+      d.refusal_answers = wait_id == 0 && p.woken.empty();	// as lock()'s
+      return d;
     }, false, nullptr,
     [&](int e) {
       if (e == 0 && p.result == -EINPROGRESS) {
@@ -624,13 +632,20 @@ TEST_F(FsioLock, BenchReleaseToGrant)
   const auto A = na->instance_id(), B = nb->instance_id();
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   std::vector<uint64_t> woke;
+  cls_rgw_fsio_lockf_delta woke_delta;
   rgw::fsio::LockCoordinator ca(
     *na, [](uint64_t) { return true; }, {},
-    [&woke](const std::string&, uint64_t inc) { woke.push_back(inc); });
+    [&woke, &woke_delta](const std::string&, uint64_t inc,
+			 const cls_rgw_fsio_lockf_delta& delta) {
+      woke.push_back(inc);
+      woke_delta = delta;
+    });
   const auto ac = nlm_client(A, 1), bc = nlm_client(B, 2);
   const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
   const int n = std::max(1, bench_iterations() / 10);
   Lat unlock_to_grant, unlock, wake;
+  const auto reads0 = cb.reads();
+  uint64_t wake_reads = 0;
   for (int i = 0; i < n; ++i) {
     ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, ac, key, 0, 10));
     bool granted = false;
@@ -641,8 +656,10 @@ TEST_F(FsioLock, BenchReleaseToGrant)
     ASSERT_EQ(0, bench_unlock(ca, &dpp, ioc, head, ac, key, 0, 10));
     const auto u = std::chrono::steady_clock::now();
     ASSERT_EQ(std::vector<uint64_t>{B}, woke);
-    ASSERT_EQ(0, cb.wake(&dpp, head));
+    const auto before = cb.reads();
+    ASSERT_EQ(0, cb.wake(&dpp, head, &woke_delta));
     const auto g = std::chrono::steady_clock::now();
+    wake_reads += cb.reads() - before;
     ASSERT_TRUE(granted);
     unlock.add(u - s);
     wake.add(g - u);
@@ -666,11 +683,85 @@ TEST_F(FsioLock, BenchReleaseToGrant)
     msg.add(std::chrono::steady_clock::now() - s);
   }
   inbox->stop();
-  std::cout << fmt::format("[bench] release to grant, the wake in process:\n"
+  std::cout << fmt::format("[bench] release to grant, the wake in process, "
+			   "carrying the unlock's delta:\n"
 			   "  A's unlock      {}\n  B's wake, grant {}\n"
 			   "  unlock to grant {}\n  an inbox message, "
-			   "its reply  {}\n", unlock.show(), wake.show(),
-			   unlock_to_grant.show(), msg.show());
+			   "its reply  {}\n  B's reads:  {} in its wakes, {} in "
+			   "all;  WAKEs sent {}, idle {}\n", unlock.show(),
+			   wake.show(), unlock_to_grant.show(), msg.show(),
+			   wake_reads, cb.reads() - reads0,
+			   ca.wakes_sent(), cb.wakes_idle());
+}
+
+/* §8, case 4:  two gateways contending for one range, no WAIT:  each in a
+ * loop takes the range or is told it conflicts, and unlocks what it took.
+ * The conflict path's reads:  a conflict found in a copy not read in the
+ * call is read again before it is answered (the write-up's §10) */
+TEST_F(FsioLock, BenchTwoGatewaysContended)
+{
+  if (!bench_on()) {
+    GTEST_SKIP() << "FSIO_LOCK_BENCH=1 to run";
+  }
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  const int n = bench_iterations();
+  struct Side {
+    rgw::fsio::LockCoordinator* co;
+    uint64_t inc;
+    Lat lat;
+    int granted = 0, conflict = 0, busy = 0, failed = 0;
+    uint64_t reads = 0;
+  };
+  Side sides[2] = {{&ca, na->instance_id(), {}}, {&cb, nb->instance_id(), {}}};
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<std::thread> ts;
+  for (auto& sd : sides) {
+    ts.emplace_back([&, sp = &sd] {
+      const auto c = nlm_client(sp->inc, 1);
+      const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+      const auto r0 = sp->co->reads();
+      for (int i = 0; i < n; ++i) {
+	auto s = std::chrono::steady_clock::now();
+	const int r = bench_lock(*sp->co, &dpp, ioc, head, c, key, 0, 10);
+	sp->lat.add(std::chrono::steady_clock::now() - s);
+	if (r == -EAGAIN) {
+	  ++sp->conflict;
+	  continue;
+	} else if (r == -EBUSY) {
+	  ++sp->busy;
+	  continue;
+	} else if (r < 0) {
+	  ++sp->failed;
+	  continue;
+	}
+	++sp->granted;
+	s = std::chrono::steady_clock::now();
+	if (bench_unlock(*sp->co, &dpp, ioc, head, c, key, 0, 10) < 0) {
+	  ++sp->failed;
+	}
+	sp->lat.add(std::chrono::steady_clock::now() - s);
+      }
+      sp->reads = sp->co->reads() - r0;
+    });
+  }
+  for (auto& t : ts) {
+    t.join();
+  }
+  const double secs = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - t0).count();
+  std::cout << fmt::format("[bench] two gateways contending for one range, "
+			   "no WAIT:  {:.0f} calls/s together\n",
+			   (2 * n + sides[0].granted + sides[1].granted) / secs);
+  for (auto& sd : sides) {
+    std::cout << fmt::format("  gw{:x}:  granted {}, conflict {}, -EBUSY {}, "
+			     "failed {};  reads {}\n    {}\n", sd.inc,
+			     sd.granted, sd.conflict, sd.busy, sd.failed,
+			     sd.reads, sd.lat.show());
+    EXPECT_EQ(0, sd.failed);
+  }
 }
 
 /* §4.3:  presence's verdict:  an incarnation watching a liveness object */

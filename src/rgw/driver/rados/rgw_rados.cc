@@ -13957,9 +13957,18 @@ struct FSIOLockForward : rgw::fsio::InboxSink {
     }
     /* §4 (L5):  the driver's own, its waiters', on the sink's thread */
     if (m.type == rgw_fsio_lock_msg::WAKE) {
-      return s->run([co = co, oid = m.key] {
+      std::optional<cls_rgw_fsio_lockf_delta> delta;
+      if (m.delta.length()) {
+	try {
+	  auto it = m.delta.cbegin();
+	  decode(delta.emplace(), it);
+	} catch (const ceph::buffer::error&) {
+	  delta.reset();		// woken all the same, by a read
+	}
+      }
+      return s->run([co = co, oid = m.key, delta = std::move(delta)] {
 	NoDoutPrefix dpp(g_ceph_context, ceph_subsys_rgw);
-	(void)co->wake(&dpp, oid);
+	(void)co->wake(&dpp, oid, delta ? &*delta : nullptr);
       });
     }
     return s->handle(m, notifier_id);
@@ -14025,9 +14034,10 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
 	return live.count(incarnation) > 0;
       },
       [this](const DoutPrefixProvider* dpp) { return fsio_lease(dpp); },
-      [this](const std::string& oid, uint64_t incarnation) {
+      [this](const std::string& oid, uint64_t incarnation,
+	     const cls_rgw_fsio_lockf_delta& delta) {
 	NoDoutPrefix ndp(cct, dout_subsys);
-	(void)fsio_send_wake(&ndp, oid, incarnation);
+	(void)fsio_send_wake(&ndp, oid, incarnation, delta);
       });
     fsio_arm_recheck();
     fsio_lock_forward = std::make_unique<FSIOLockForward>(
@@ -14241,7 +14251,8 @@ int RGWRados::fsio_recall(const DoutPrefixProvider* dpp,
 
 int RGWRados::fsio_send_wake(const DoutPrefixProvider* dpp,
 			     const std::string& head_oid,
-			     uint64_t incarnation)
+			     uint64_t incarnation,
+			     const cls_rgw_fsio_lockf_delta& delta)
 {
   if (!fsio_control_ioc) {
     return -ENOTSUP;
@@ -14250,6 +14261,7 @@ int RGWRados::fsio_send_wake(const DoutPrefixProvider* dpp,
   m.type = rgw_fsio_lock_msg::WAKE;
   m.origin = fsio_incarnation();
   m.key = head_oid;
+  encode(delta, m.delta);
   rgw_fsio_lock_reply reply;
   const int r = rgw::fsio::send(dpp, driver->get_neorados(), *fsio_control_ioc,
 				incarnation, m, std::chrono::seconds(2), &reply);

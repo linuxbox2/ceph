@@ -277,13 +277,14 @@ int LockCoordinator::update(
   bool releases, cls_rgw_fsio_lockf_ret* ret, fu2::function_view<void(int)> done)
 {
   lock_set<uint64_t> tell;
+  cls_rgw_fsio_lockf_delta applied;
   int r;
   {
     std::lock_guard l{update_mtx};
     auto& f = files[oid];
     f.ioc = ioc;
     f.marker = marker;
-    r = write(dpp, oid, f, fn, releases, ret, &tell);
+    r = write(dpp, oid, f, fn, releases, ret, &tell, &applied);
     done(r);
     /* §4 (L5):  kept while it holds something of this gateway's to know;
      * any other file is believed absent, which costs a write against a
@@ -296,8 +297,9 @@ int LockCoordinator::update(
   for (auto inc : tell) {
     ldpp_dout_fmt(dpp, 10, "FSIO:  a lock on {} shrank:  waking incarnation "
 		  "{}", oid, inc);
+    ++wakes_sent_;
     if (send_wake) {
-      send_wake(oid, inc);
+      send_wake(oid, inc, applied);
     }
   }
   return r;
@@ -306,7 +308,8 @@ int LockCoordinator::update(
 int LockCoordinator::write(
   const DoutPrefixProvider* dpp, const std::string& oid, File& f,
   fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
-  bool releases, cls_rgw_fsio_lockf_ret* ret, lock_set<uint64_t>* tell)
+  bool releases, cls_rgw_fsio_lockf_ret* ret, lock_set<uint64_t>* tell,
+  cls_rgw_fsio_lockf_delta* applied)
 {
   const uint64_t inc = rados.instance_id();
   bool fresh = false;		// read in this call
@@ -396,6 +399,14 @@ int LockCoordinator::write(
     if (e == 0 && r.refused) {
       ldpp_dout_fmt(dpp, 10, "FSIO:  a grant on {} refused, another owner's "
 		    "lock in the record", oid);
+      /* the class's answer, authoritative:  a lock without WAIT is told
+       * the conflict at once, no read and no retry */
+      if (p.refusal_answers) {
+	if (ret) {
+	  *ret = r;
+	}
+	return -EAGAIN;
+      }
       e = -ESTALE;			// planned from a stale copy, or a race
     } else if (e == 0) {
       /* §4.3:  a lock shrank:  those the record listed when the write
@@ -408,6 +419,7 @@ int LockCoordinator::write(
 	  *tell = r.waiting;
 	}
 	tell->erase(inc);
+	*applied = in.delta;
       }
       /* the copy:  its own delta applied, as the object class applied it;
        * other gateways' rows as last read.  A resend's:  not known */
@@ -452,7 +464,8 @@ int LockCoordinator::write(
 }
 
 int LockCoordinator::wake(const DoutPrefixProvider* dpp,
-			  const std::string& oid)
+			  const std::string& oid,
+			  const cls_rgw_fsio_lockf_delta* delta)
 {
   neorados::IOContext ioc;
   std::string marker;
@@ -460,11 +473,25 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
     std::lock_guard l{update_mtx};
     auto i = files.find(oid);
     if (i == files.end() || i->second.waits.empty()) {
+      ++wakes_idle_;
       return 0;
     }
-    ioc = i->second.ioc;
-    marker = i->second.marker;
-    i->second.known = false;		// read afresh
+    auto& f = i->second;
+    ioc = f.ioc;
+    marker = f.marker;
+    /* the narrow push (the write-up's §10):  the releasing write's delta,
+     * applied to the copy -- its sender's rows only;  one that does not
+     * apply, or none, and the record is read */
+    if (delta && f.known) {
+      auto l = f.rec.value_or(cls_rgw_fsio_lockf{});
+      if (delta->apply_to(l.table) == 0) {
+	f.rec = std::move(l);
+      } else {
+	f.known = false;
+      }
+    } else {
+      f.known = false;
+    }
   }
   lock_plan p;
   std::vector<Waiter> grants;
@@ -472,7 +499,12 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
     dpp, ioc, oid, marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       p = plan_wake(rec ? rec->table : lock_table{}, waits_of(oid));
-      return planned(p);
+      auto d = planned(p);
+      /* a request still waiting may be waiting on a copy stale elsewhere:
+       * read before concluding so (and a wake that reads sees an emptied
+       * record, §4.3) */
+      d.conflict = p.waits && !p.waits->empty();
+      return d;
     }, false, nullptr,
     [&](int e) {
       if (e == 0) {
