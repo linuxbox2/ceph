@@ -188,7 +188,7 @@ inline std::ostream& operator<<(std::ostream& out, const lock_pos& l) {
   return out << fmt::format("{}", l);
 }
 
-/* §7.1:  who holds a lock;  RGW_LOCK_OWNER_* in rgw_file.h */
+/* §7.1:  who holds a lock;  RGW_STATE_OWNER_* in rgw_file.h */
 enum class lock_owner_type : uint32_t {
   NFS4_LOCK = 1,
   NFS4_OPEN = 2,

@@ -5822,7 +5822,7 @@ int rgw_close2(rgw_open_fd open_fd, uint32_t flags)
    a delegation (FSIO_LOCKING_DESIGN.md §7.4)
 */
 int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
-	      rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	      rgw_open_fd open_fd, const struct rgw_state_owner *owner,
 	      uint32_t type, uint32_t flags)
 {
   if (flags != RGW_DELEG_FLAG_NONE || !owner || type > RGW_DELEG_WRITE) {
@@ -5831,9 +5831,9 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   /* §7.1:  lengths within the cap, no NULL with a length;  a delegation's
    * owner is a v4 client */
   auto bad = [](uint32_t len, const char* p) {
-    return len > RGW_LOCK_OWNER_MAX || (len && !p);
+    return len > RGW_STATE_OWNER_MAX || (len && !p);
   };
-  if (owner->owner_type != RGW_LOCK_OWNER_NFS4_CLIENT ||
+  if (owner->owner_type != RGW_STATE_OWNER_NFS4_CLIENT ||
       bad(owner->client_len, owner->client) ||
       bad(owner->owner_len, owner->owner) ||
       bad(owner->reclaim_len, owner->reclaim)) {
@@ -5860,7 +5860,7 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
    a byte-range lock (FSIO_LOCKING_DESIGN.md §7.2)
 */
 int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
-	     rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	     rgw_open_fd open_fd, const struct rgw_state_owner *owner,
 	     uint32_t op, uint32_t type, uint64_t offset, uint64_t length,
 	     struct rgw_lock_conflict *conflict, void *cookie,
 	     uint32_t flags)
@@ -5889,10 +5889,10 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
     return -EINVAL;
   }
   auto bad = [](uint32_t len, const char* p) {
-    return len > RGW_LOCK_OWNER_MAX || (len && !p);
+    return len > RGW_STATE_OWNER_MAX || (len && !p);
   };
-  if (owner->owner_type < RGW_LOCK_OWNER_NFS4_LOCK ||
-      owner->owner_type > RGW_LOCK_OWNER_SMB ||
+  if (owner->owner_type < RGW_STATE_OWNER_NFS4_LOCK ||
+      owner->owner_type > RGW_STATE_OWNER_SMB ||
       bad(owner->client_len, owner->client) ||
       bad(owner->owner_len, owner->owner) ||
       bad(owner->reclaim_len, owner->reclaim)) {

@@ -719,23 +719,24 @@ int rgw_close(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 int rgw_close2(rgw_open_fd open_fd, uint32_t flags);
 
 /*
- who holds a lock or a delegation (FSIO_LOCKING_DESIGN.md §7.1).  Integers
+ who holds state:  an open, a lock or a delegation, as ganesha's
+ state_owner_t (FSIO_LOCKING_DESIGN.md §7.1).  Integers
  are typed, and librgw encodes them in a fixed byte order;  opaque values
  are a pointer and a length, copied during the call, never kept by
- address.  -EINVAL for a length over RGW_LOCK_OWNER_MAX, NULL with a
+ address.  -EINVAL for a length over RGW_STATE_OWNER_MAX, NULL with a
  non-zero length, or a field the owner type requires missing.  reclaim is
  the client's long-form identity (NFSv4 co_ownerid)
 */
-#define RGW_LOCK_OWNER_NFS4_LOCK    1
-#define RGW_LOCK_OWNER_NFS4_OPEN    2
-#define RGW_LOCK_OWNER_NFS4_CLIENT  3
-#define RGW_LOCK_OWNER_NLM          4
-#define RGW_LOCK_OWNER_SMB          5
+#define RGW_STATE_OWNER_NFS4_LOCK    1
+#define RGW_STATE_OWNER_NFS4_OPEN    2
+#define RGW_STATE_OWNER_NFS4_CLIENT  3
+#define RGW_STATE_OWNER_NLM          4
+#define RGW_STATE_OWNER_SMB          5
 
-#define RGW_LOCK_OWNER_MAX          1024
+#define RGW_STATE_OWNER_MAX          1024
 
-struct rgw_lock_owner {
-  uint32_t owner_type;		/* RGW_LOCK_OWNER_* */
+struct rgw_state_owner {
+  uint32_t owner_type;		/* RGW_STATE_OWNER_* */
   uint64_t client_id;		/* v4 clientid;  SMB numeric client part */
   uint64_t owner_id;		/* NLM svid;  SMB lock key */
   uint32_t client_len;
@@ -748,7 +749,7 @@ struct rgw_lock_owner {
 
 /*
  a delegation on the file of a per-open open_fd (FSIO_LOCKING_DESIGN.md
- §7.4):  RGW_DELEG_READ or _WRITE for owner, an RGW_LOCK_OWNER_NFS4_CLIENT
+ §7.4):  RGW_DELEG_READ or _WRITE for owner, an RGW_STATE_OWNER_NFS4_CLIENT
  with its client_id and reclaim;  RGW_DELEG_NONE returns it.  Granted
  against the file's delegations and other gateways' opens in one call;
  the caller checks its own clients.  0;  -EAGAIN, no delegation;  -EBUSY,
@@ -764,7 +765,7 @@ struct rgw_lock_owner {
 #define RGW_DELEG_FLAG_NONE    0x0000
 
 int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
-	      rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	      rgw_open_fd open_fd, const struct rgw_state_owner *owner,
 	      uint32_t type, uint32_t flags);
 
 /*
@@ -831,7 +832,7 @@ struct rgw_lock_conflict {
 };
 
 int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
-	     rgw_open_fd open_fd, const struct rgw_lock_owner *owner,
+	     rgw_open_fd open_fd, const struct rgw_state_owner *owner,
 	     uint32_t op, uint32_t type, uint64_t offset, uint64_t length,
 	     struct rgw_lock_conflict *conflict, void *cookie,
 	     uint32_t flags);

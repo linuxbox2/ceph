@@ -111,9 +111,9 @@ int recall(const std::string& key, uint64_t client)
 struct Client {
   uint64_t id;
   std::string reclaim;
-  rgw_lock_owner owner() const {
-    rgw_lock_owner o{};
-    o.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+  rgw_state_owner owner() const {
+    rgw_state_owner o{};
+    o.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
     o.client_id = id;
     o.reclaim_len = reclaim.size();
     o.reclaim = reclaim.data();
@@ -388,7 +388,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   {
     cls_rgw_fsio_lockf_op in;
     rgw::fsio::lock_client c;
-    c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+    c.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = 51;
     c.client_owner = "host51";
@@ -428,7 +428,7 @@ int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant)
   cls_rgw_fsio_lockf_op in;
   if (grant) {
     rgw::fsio::lock_client c;
-    c.owner_type = RGW_LOCK_OWNER_NFS4_CLIENT;
+    c.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = client;
     c.client_owner = fmt::format("host{}", client);
@@ -783,11 +783,11 @@ TEST(FsioLock, DelegationValidation) {
   File f;
   make_file(name, &f);
   auto o = Client{41, "host41"}.owner();
-  o.owner_type = RGW_LOCK_OWNER_NFS4_LOCK;
+  o.owner_type = RGW_STATE_OWNER_NFS4_LOCK;
   EXPECT_EQ(-EINVAL, rgw_deleg(fs, f.fh, f.fds[0], &o, RGW_DELEG_READ,
 			       RGW_DELEG_FLAG_NONE)) << "not a client";
   o = Client{41, "host41"}.owner();
-  o.reclaim_len = RGW_LOCK_OWNER_MAX + 1;
+  o.reclaim_len = RGW_STATE_OWNER_MAX + 1;
   EXPECT_EQ(-EINVAL, rgw_deleg(fs, f.fh, f.fds[0], &o, RGW_DELEG_READ,
 			       RGW_DELEG_FLAG_NONE)) << "over the cap";
   o = Client{41, "host41"}.owner();
@@ -810,14 +810,14 @@ namespace {
 
 /* a lock owner, as FSAL_RGW passes one:  v4 by default */
 struct Locker {
-  uint32_t type = RGW_LOCK_OWNER_NFS4_LOCK;
+  uint32_t type = RGW_STATE_OWNER_NFS4_LOCK;
   uint64_t client_id = 0;
   std::string owner;
   uint64_t owner_id = 0;
   std::string client;
   std::string reclaim;
-  rgw_lock_owner get() const {
-    rgw_lock_owner o{};
+  rgw_state_owner get() const {
+    rgw_state_owner o{};
     o.owner_type = type;
     o.client_id = client_id;
     o.owner_id = owner_id;
@@ -880,8 +880,8 @@ TEST(FsioLock, LocksConflictAndReport) {
   }
   File f;
   make_file("ranges", &f, 2);
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 101, "a"};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 102, "b"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 101, "a"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 102, "b"};
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   rgw_lock_conflict c{};
   EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
@@ -928,8 +928,8 @@ TEST(FsioLock, LocksOutliveTheDelegationsReturn) {
   File f;
   make_file(name, &f, 2);
   const Client c{181, "host181"};
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, c.id, "a", 0, "", c.reclaim};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 182, "b", 0, "", "host182"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, c.id, "a", 0, "", c.reclaim};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 182, "b", 0, "", "host182"};
   ASSERT_EQ(0, deleg(f.fh, f.fds[0], c, RGW_DELEG_READ));
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(0, deleg(f.fh, f.fds[0], c, RGW_DELEG_NONE));
@@ -959,9 +959,9 @@ TEST(FsioLock, WaitedForAndGranted) {
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   File f;
   make_file("waited", &f, 3);
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 111, "a"};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 112, "b"};
-  const Locker r{RGW_LOCK_OWNER_NFS4_LOCK, 113, "r"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 111, "a"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 112, "b"};
+  const Locker r{RGW_STATE_OWNER_NFS4_LOCK, 113, "r"};
   static int cookie = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
@@ -987,7 +987,7 @@ int foreign_lock(const Head& hd, bool take)
   const rgw::fsio::lock_range r{0, 10};
   if (take) {
     rgw::fsio::lock_client c;
-    c.owner_type = RGW_LOCK_OWNER_NLM;
+    c.owner_type = RGW_STATE_OWNER_NLM;
     c.incarnation = sender->instance_id();
     c.client = "host401";
     in.delta.add_clients[srow(1)] = c;
@@ -1014,8 +1014,8 @@ TEST(FsioLock, AnotherGatewaysReleaseWakesAWaiter) {
   const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
   const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_lease");
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 402, "b"};
-  const Locker c{RGW_LOCK_OWNER_NFS4_LOCK, 403, "c"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 402, "b"};
+  const Locker c{RGW_STATE_OWNER_NFS4_LOCK, 403, "c"};
   static int woken = 0, rechecked = 0;
   for (const bool wake : {true, false}) {
     SCOPED_TRACE(wake);
@@ -1079,10 +1079,10 @@ TEST(FsioLock, OneReleaseGrantsTwoNewClients) {
     SCOPED_TRACE(closes);
     File f;
     make_file(closes ? "two-by-close" : "two-by-unlock", &f, 4);
-    const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 191, "a"};
-    const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 192, "b"};
-    const Locker c{RGW_LOCK_OWNER_NFS4_LOCK, 193, "c"};
-    const Locker d{RGW_LOCK_OWNER_NFS4_LOCK, 194, "d"};
+    const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 191, "a"};
+    const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 192, "b"};
+    const Locker c{RGW_STATE_OWNER_NFS4_LOCK, 193, "c"};
+    const Locker d{RGW_STATE_OWNER_NFS4_LOCK, 194, "d"};
     auto& ck = cookies[closes];
     ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
 		    0, 10));
@@ -1121,9 +1121,9 @@ TEST(FsioLock, OneUnlockGrantsTwoNlmHosts) {
   make_file("two-nlm-hosts", &f, 0);
   rgw_open_fd g = nullptr;
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &g, nullptr, O_RDWR, RGW_OPEN_FLAG_V3));
-  const Locker a{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlm-a"};
-  const Locker b{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlm-b"};
-  const Locker c{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlm-c"};
+  const Locker a{RGW_STATE_OWNER_NLM, 0, "", 4242, "nlm-a"};
+  const Locker b{RGW_STATE_OWNER_NLM, 0, "", 4242, "nlm-b"};
+  const Locker c{RGW_STATE_OWNER_NLM, 0, "", 4242, "nlm-c"};
   ASSERT_EQ(0, lk(g, f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(g, f.fh, b, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
 			     0, 10, RGW_LOCK_WAIT, &cookies[0]));
@@ -1151,8 +1151,8 @@ TEST(FsioLock, CancelBeforeAndAfterTheGrant) {
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   File f;
   make_file("cancelled", &f, 2);
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 121, "a"};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 122, "b"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 121, "a"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 122, "b"};
   static int before = 0, after = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
@@ -1185,8 +1185,8 @@ TEST(FsioLock, GrantNotTakenIsReleased) {
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   File f;
   make_file("untaken", &f, 2);
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 131, "a"};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 132, "b"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 131, "a"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 132, "b"};
   static int cookie = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
@@ -1224,9 +1224,9 @@ TEST(FsioLock, ReleasedAtClose) {
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   File f;
   make_file("closed", &f, 3);
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 141, "a"};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 142, "b"};
-  const Locker w{RGW_LOCK_OWNER_NFS4_LOCK, 143, "w"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 141, "a"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 142, "b"};
+  const Locker w{RGW_STATE_OWNER_NFS4_LOCK, 143, "w"};
   static int unblocked = 0, closed = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
@@ -1259,8 +1259,8 @@ TEST(FsioLock, PosixAndWindowsOwners) {
   }
   File f;
   make_file("mixed", &f, 2);
-  const Locker p{RGW_LOCK_OWNER_NFS4_LOCK, 151, "p"};
-  Locker s{RGW_LOCK_OWNER_SMB, 152, "", 7, "smbclient"};
+  const Locker p{RGW_STATE_OWNER_NFS4_LOCK, 151, "p"};
+  Locker s{RGW_STATE_OWNER_SMB, 152, "", 7, "smbclient"};
   ASSERT_EQ(0, lk(f.fds[0], f.fh, p, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   rgw_lock_conflict c{};
   EXPECT_EQ(-EAGAIN, lk(f.fds[1], f.fh, s, RGW_LOCK_OP_LOCK, RGW_LOCK_READ,
@@ -1293,8 +1293,8 @@ TEST(FsioLock, NotifiedNotGranted) {
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   File f;
   make_file("notified", &f, 2);
-  const Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 171, "a"};
-  const Locker b{RGW_LOCK_OWNER_NFS4_LOCK, 172, "b"};
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 171, "a"};
+  const Locker b{RGW_STATE_OWNER_NFS4_LOCK, 172, "b"};
   static int cookie = 0, upgrade = 0;
   ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   ASSERT_EQ(-EINPROGRESS, lk(f.fds[1], f.fh, b, RGW_LOCK_OP_LOCK,
@@ -1335,7 +1335,7 @@ TEST(FsioLock, LockValidation) {
   }
   File f;
   make_file("lockchecks", &f);
-  Locker a{RGW_LOCK_OWNER_NFS4_LOCK, 161, "a"};
+  Locker a{RGW_STATE_OWNER_NFS4_LOCK, 161, "a"};
   int cookie = 0;
   EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
 			0, 1, RGW_LOCK_RECLAIM)) << "not yet";
@@ -1363,7 +1363,7 @@ TEST(FsioLock, LockValidation) {
   /* NLM through the global open_fd */
   rgw_open_fd g = nullptr;
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &g, nullptr, O_RDONLY, RGW_OPEN_FLAG_V3));
-  const Locker n{RGW_LOCK_OWNER_NLM, 0, "", 4242, "nlmhost"};
+  const Locker n{RGW_STATE_OWNER_NLM, 0, "", 4242, "nlmhost"};
   EXPECT_EQ(0, lk(g, f.fh, n, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
   EXPECT_EQ(0, lk(g, f.fh, n, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
   drop_file(&f);
@@ -1403,7 +1403,7 @@ TEST(FsioLock, MandatoryLocksBlockIo) {
   const auto s1 = open(O_RDWR, RGW_OPEN_FLAG_SMB);
   const auto s2 = open(O_RDWR, RGW_OPEN_FLAG_SMB);
   ASSERT_EQ(0, wr(nfs, 0, 100));
-  const Locker smb{RGW_LOCK_OWNER_SMB, 201, "", 7, "smbclient"};
+  const Locker smb{RGW_STATE_OWNER_SMB, 201, "", 7, "smbclient"};
   constexpr uint32_t flags = RGW_LOCK_WINDOWS | RGW_LOCK_MANDATORY;
   /* advisory:  blocks nothing */
   ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 100,
@@ -1482,7 +1482,7 @@ int foreign_mandatory(const Head& hd, bool take)
   const rgw::fsio::lock_range r{0, 10};
   if (take) {
     rgw::fsio::lock_client c;
-    c.owner_type = RGW_LOCK_OWNER_SMB;
+    c.owner_type = RGW_STATE_OWNER_SMB;
     c.incarnation = sender->instance_id();
     c.client_id = 301;
     in.delta.add_clients[srow(1)] = c;
@@ -1528,7 +1528,7 @@ TEST(FsioLock, MandatoryLockNeedsTheOthersToConfirm) {
   f.fds.push_back(s1);
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &n, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
   f.fds.push_back(n);
-  const Locker smb{RGW_LOCK_OWNER_SMB, 302, "", 7, "smbclient"};
+  const Locker smb{RGW_STATE_OWNER_SMB, 302, "", 7, "smbclient"};
   constexpr uint32_t flags = RGW_LOCK_WINDOWS | RGW_LOCK_MANDATORY;
   auto lock = [&] {
     return lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10, flags);
@@ -1581,7 +1581,7 @@ TEST(FsioLock, BenchMandatoryLock) {
   rgw_open_fd s1 = nullptr;
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &s1, nullptr, O_RDWR, RGW_OPEN_FLAG_SMB));
   f.fds.push_back(s1);
-  const Locker smb{RGW_LOCK_OWNER_SMB, 303, "", 7, "smbclient"};
+  const Locker smb{RGW_STATE_OWNER_SMB, 303, "", 7, "smbclient"};
   constexpr uint32_t flags = RGW_LOCK_WINDOWS | RGW_LOCK_MANDATORY;
   ASSERT_EQ(0, foreign_join(name, true, 1));	// a writer elsewhere
   MandatorySink sink;

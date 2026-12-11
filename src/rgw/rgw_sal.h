@@ -1426,7 +1426,7 @@ class Object {
       static constexpr uint32_t DELEG_READ = 1;
       static constexpr uint32_t DELEG_WRITE = 2;
       struct LockClient {
-	uint32_t owner_type = 0;	// rgw_file.h's RGW_LOCK_OWNER_*
+	uint32_t owner_type = 0;	// rgw_file.h's RGW_STATE_OWNER_*
 	uint64_t client_id = 0;
 	std::string client;		// NLM caller name;  SMB opaque part
 	std::string client_owner;	// the long-form identity
