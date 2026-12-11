@@ -379,6 +379,7 @@ fn quick_locks() -> Vec<Run> {
     const MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_RESENDS", "0")];
     const RESTART: Env = &[("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const NO_RESTART: Env = &[("FSIO_MODEL_LOCK_RESTART", "0")];
+    const DENIES: Env = &[("FSIO_MODEL_LOCK_DENIES", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -394,6 +395,12 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-restart-resend", "11", "1", &[&[("FSIO_MODEL_ZOMBIES", "0")]]),
         ("quick-locks-11-restart-deleg", "11", "1", &[RESTART, DELEGS]),
         ("quick-locks-11-restart-windows", "11", "1", &[RESTART, WINDOWS]),
+        /* share denies under their client's row (R1, 2026-12-11):  with
+         * lost replies;  a restart, its reclaim rebinding the deny;  a
+         * zombie, whose takeover expires its opens */
+        ("quick-locks-11-denies", "11", "1", &[QUIET, DENIES]),
+        ("quick-locks-11-restart-denies", "11", "1", &[RESTART, DENIES]),
+        ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
         ("quick-locks-11-recovery", "11", "1", &[]),
@@ -472,6 +479,9 @@ const QUICK_LONG: &[&str] = &[
      * round and R1 */
     "quick-locks-21-resend", "quick-locks-11-windows-resend",
     "quick-locks-11-windows", "quick-locks-11-restart-resend",
+    "quick-locks-11-restart-denies", "quick-locks-11-zombie-denies",
+    /* the takeover expiring opens (R1 increment 2):  past a minute */
+    "quick-locks-11-restart", "quick-locks-11-restart-deleg",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */

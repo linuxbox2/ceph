@@ -624,6 +624,8 @@ typedef void* rgw_open_fd;
       the intended alternatives (NFSv4 XDR, POSIX.1e, RGW's own policy);
       which are accepted, and what RGW stores natively, is unsettled.
 */
+struct rgw_state_owner;
+
 struct rgw_open_args
 {
   uint32_t createmode;   /* RGW_CREATEMODE_*;  zero means "do not create" */
@@ -634,6 +636,10 @@ struct rgw_open_args
   void* acl;             /* reserved -- must be NULL */
   uint32_t acl_len;      /* reserved -- must be 0 */
   uint32_t acl_encoding; /* reserved -- must be RGW_ACL_ENCODING_NONE */
+  /* the open's owner (an NFSv4 open owner, an SMB client), whose client
+     its share denies are kept under;  required with RGW_OPEN_FLAG_DENY_*,
+     and kept for the open's rgw_reopen2.  NULL:  none */
+  const struct rgw_state_owner* owner;
 };
 
 /*
@@ -858,8 +864,9 @@ int rgw_release2(rgw_open_fd open_fd, uint32_t flags);
 */
 /* the access mode comes from posix_flags;  flags carries the share denies
    (RGW_OPEN_FLAG_DENY_*), which replace the open's, as NFSv4's
-   OPEN_DOWNGRADE changes both;  any other flag is -EINVAL.  A conflict is
-   -RGW_ERR_SHARE_DENIED, the open unchanged */
+   OPEN_DOWNGRADE changes both;  any other flag is -EINVAL, and so is a
+   deny on an open made with no owner (rgw_open_args.owner).  A conflict
+   is -RGW_ERR_SHARE_DENIED, the open unchanged */
 int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags);
 
 /*

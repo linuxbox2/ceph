@@ -4146,8 +4146,9 @@ namespace rgw {
 	}
       }
       /* §7.5:  its share deny with it */
-      if (open->deny && f->fsio_hdl) {
-	if (int r = f->fsio_hdl->share(&dp, open->open_id, 0); r < 0) {
+      if (open->deny && f->fsio_hdl && open->owner_client) {
+	if (int r = f->fsio_hdl->share(&dp, *open->owner_client,
+				       open->open_id, 0); r < 0) {
 	  ldpp_dout_fmt(&dp, 0, "ERROR: {} {}:  removing open {}'s share "
 			"deny:  {}", __func__, object_name(), open->open_id, r);
 	}
@@ -4258,8 +4259,12 @@ namespace rgw {
     if (d == open->deny) {
       return 0;
     }
+    if (!open->owner_client) {
+      return -EINVAL;			// a deny is its owner's client's
+    }
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw share: ");
-    const int r = f->fsio_hdl->share(&dp, open_id_of(open), d);
+    const int r = f->fsio_hdl->share(&dp, *open->owner_client,
+				     open_id_of(open), d);
     if (r == 0) {
       open->deny = d;
     }
@@ -5684,11 +5689,40 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   if (!rgw_fh->is_file())
     return -EISDIR;
 
-  /* §7.5:  share denies, on a per-open open_fd only */
+  /* §7.5:  share denies, on a per-open open_fd only, under its owner */
   const uint32_t deny = flags & RGW_OPEN_FLAG_DENY_MASK;
   const bool smb = flags & RGW_OPEN_FLAG_SMB;	// §6.2, likewise
   if ((deny || smb) && (flags & RGW_OPEN_FLAG_V3)) {
     return -EINVAL;
+  }
+  const rgw_state_owner* owner = args ? args->owner : nullptr;
+  if (owner && (flags & RGW_OPEN_FLAG_V3)) {
+    return -EINVAL;
+  }
+  if (deny && !owner) {
+    return -EINVAL;
+  }
+  std::optional<rgw::sal::Object::FSIOObject::LockClient> owner_client;
+  if (owner) {
+    auto bad = [](uint32_t len, const char* p) {
+      return len > RGW_STATE_OWNER_MAX || (len && !p);
+    };
+    if (owner->owner_type < RGW_STATE_OWNER_NFS4_LOCK ||
+	owner->owner_type > RGW_STATE_OWNER_SMB ||
+	bad(owner->client_len, owner->client) ||
+	bad(owner->owner_len, owner->owner) ||
+	bad(owner->reclaim_len, owner->reclaim)) {
+      return -EINVAL;
+    }
+    auto& c = owner_client.emplace();
+    c.owner_type = owner->owner_type;
+    c.client_id = owner->client_id;
+    if (owner->client_len) {
+      c.client.assign(owner->client, owner->client_len);
+    }
+    if (owner->reclaim_len) {
+      c.client_owner.assign(owner->reclaim, owner->reclaim_len);
+    }
   }
   flags &= ~(RGW_OPEN_FLAG_DENY_MASK | RGW_OPEN_FLAG_SMB);
   RGWFileHandle::file::Open* open{nullptr};
@@ -5701,6 +5735,7 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   }
   if (rc == 0) {
     open->smb = smb;
+    open->owner_client = std::move(owner_client);
   }
   if (rc == 0 && deny) {
     if (rc = rgw_fh->share(open, deny); rc < 0) {

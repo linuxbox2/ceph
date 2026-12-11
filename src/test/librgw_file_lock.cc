@@ -540,24 +540,40 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
 }
 
 /* the sender's gateway writes (`add`) or removes its open 9's share
- * deny `deny` on hd's file */
+ * deny `deny` on hd's file, under its client's row (DECISIONS
+ * 2026-12-11);  the removal takes the client with it */
 int foreign_deny(const Head& hd, uint8_t deny, bool add)
 {
+  static uint64_t n = 0;
   const uint64_t other = sender->instance_id();
   cls_rgw_fsio_lockf_op in;
   if (add) {
-    in.delta.add_denies.push_back({other, 9, deny});
+    rgw::fsio::lock_client c;
+    c.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
+    c.incarnation = other;
+    c.client_id = 9;
+    in.delta.add_clients[{other, ++n}] = c;
+    in.delta.add_denies.push_back({{other, n}, 9, deny});
   } else {
-    in.delta.remove_denies.push_back({other, 9, deny});
+    in.delta.remove_denies.push_back({{other, n}, 9, deny});
   }
   return foreign_lockf(hd, std::move(in));
 }
 
+/* an open's owner:  a v4 open owner of client 501 */
+const rgw_state_owner open_owner{RGW_STATE_OWNER_NFS4_OPEN, 501, 0, 0,
+				 nullptr, 2, "oo", 7, "host501"};
+
+/* an open;  with share denies, under open_owner (rgw_open_args.owner) */
 int open_fd(struct rgw_file_handle* fh, rgw_open_fd* fd, uint32_t posix,
-	    uint32_t flags)
+	    uint32_t flags, const rgw_state_owner* owner = &open_owner)
 {
   *fd = nullptr;
-  return rgw_open2(fs, fh, fd, nullptr, posix, flags);
+  rgw_open_args args{};
+  args.owner = owner;
+  const bool v3 = flags & RGW_OPEN_FLAG_V3;
+  return rgw_open2(fs, fh, fd, v3 && !(flags & RGW_OPEN_FLAG_DENY_MASK) ?
+		   nullptr : &args, posix, flags);
 }
 
 void drop_fd(rgw_open_fd fd)
@@ -620,8 +636,9 @@ TEST(FsioLock, AnotherGatewaysShareDenyRefusesAnOpen) {
 
 /* §7.5:  this gateway's share deny refuses another gateway's join, and is
  * refused against another gateway's open;  a downgrade (rgw_reopen2)
- * replaces it, the close removes it;  denies on the global open_fd, or
- * other flags on rgw_reopen2, are -EINVAL */
+ * replaces it, the close removes it;  denies on the global open_fd, a
+ * deny with no owner (at the open or its downgrade), or other flags on
+ * rgw_reopen2, are -EINVAL */
 TEST(FsioLock, ShareDenyAgainstAnotherGateway) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
@@ -679,6 +696,12 @@ TEST(FsioLock, ShareDenyAgainstAnotherGateway) {
       << "denies on the global open_fd";
     EXPECT_EQ(-EINVAL, rgw_reopen2(f.fds[0], O_RDONLY, RGW_OPEN_FLAG_CREATE))
       << "a flag other than the denies on rgw_reopen2";
+    EXPECT_EQ(-EINVAL, open_fd(f.fh, &g, O_RDONLY, RGW_OPEN_FLAG_DENY_READ,
+			       nullptr))
+      << "a deny with no owner";
+    EXPECT_EQ(nullptr, g);
+    EXPECT_EQ(-EINVAL, rgw_reopen2(f.fds[0], O_RDONLY, RGW_OPEN_FLAG_DENY_READ))
+      << "a downgrade's deny on an open made with no owner";
     drop_file(&f);
   }
 }

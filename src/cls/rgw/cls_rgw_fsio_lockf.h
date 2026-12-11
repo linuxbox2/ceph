@@ -117,7 +117,8 @@ struct cls_rgw_fsio_lockf_delta {
   /* a lock or delegation call's changes, as planned (rgw_fsio_lockf.h) */
   explicit cls_rgw_fsio_lockf_delta(const rgw::fsio::lock_changes& c)
     : add_clients(c.add_clients), add_delegs(c.add_delegs),
-      remove_delegs(c.remove_delegs), add_owners(c.add_owners),
+      remove_delegs(c.remove_delegs), add_denies(c.add_denies),
+      remove_denies(c.remove_denies), add_owners(c.add_owners),
       lock_ops(c.lock_ops), remove_owners(c.remove_owners) {}
 
   /* applied to `t`:  clients and owners added in the order of their rows,

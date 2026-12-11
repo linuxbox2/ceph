@@ -159,8 +159,8 @@ public:
   std::optional<uint32_t> io_admit(uint64_t open_id, uint8_t access,
 				   uint64_t ofs, uint64_t length) override;
   void io_release(uint32_t admitted) override;
-  int share(const DoutPrefixProvider* dpp, uint64_t open_id,
-	    uint8_t deny) override;
+  int share(const DoutPrefixProvider* dpp, const LockClient& client,
+	    uint64_t open_id, uint8_t deny) override;
   /* §7.5:  the writer joins for the global open, past DENY_WRITE */
   bool bypass_deny_write = false;
   /* §6:  the delegations of other gateways' clients its open conflicts

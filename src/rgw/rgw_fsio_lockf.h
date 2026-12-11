@@ -292,26 +292,28 @@ struct lock_deleg {
 WRITE_CLASS_ENCODER(lock_deleg)
 
 /* §6, §7.5:  a share deny, kept only for an open that denies something;
- * keyed by its open */
+ * keyed by its client's row and its open (DECISIONS 2026-12-11:  a
+ * reclaimed open's deny is rebound with its client, as its locks are) */
 struct lock_deny {
   /* RGW_OPEN_FLAG_DENY_READ, _DENY_WRITE, _DENY_WRITE_MAND */
   static constexpr uint8_t READ = 1, WRITE = 2, WRITE_MAND = 4;
-  uint64_t incarnation = 0;
+  lock_row row;                    // the client's, of its incarnation
   uint64_t open_id = 0;
   uint8_t deny = 0;
 
   auto operator<=>(const lock_deny&) const = default;
+  uint64_t incarnation() const { return row.incarnation; }
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
-    encode(incarnation, bl);
+    encode(row, bl);
     encode(open_id, bl);
     encode(deny, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
-    decode(incarnation, bl);
+    decode(row, bl);
     decode(open_id, bl);
     decode(deny, bl);
     DECODE_FINISH(bl);
@@ -643,13 +645,14 @@ public:
   int apply(const lock_op& op);
   /* the owner and all its locks */
   int remove_owner(const lock_row& owner);
-  /* owners left holding no lock, gone;  then clients left with no owner
-   * and no delegation */
+  /* owners left holding no lock, gone;  then clients left with no owner,
+   * no delegation and no deny */
   void drop_unused();
   /* no two owners' held locks conflict:  the invariant every grant keeps,
    * and the object class's re-check (§4) */
   bool consistent() const;
-  /* the client, its delegations, and its owners with their locks */
+  /* the client, its delegations and denies, and its owners with their
+   * locks */
   void remove_client(const lock_row& row);
 
   void encode(ceph::buffer::list& bl) const;
@@ -734,6 +737,8 @@ struct lock_changes {
   std::vector<lock_row> remove_owners;
   std::vector<lock_deleg> add_delegs;
   std::vector<lock_deleg> remove_delegs;
+  std::vector<lock_deny> add_denies;
+  std::vector<lock_deny> remove_denies;
 };
 
 /*
@@ -786,6 +791,11 @@ bool waits_on_others(const lock_table& t, const lock_waits& w,
  * client and file;  0 returns it */
 lock_plan plan_deleg(const lock_table& t, const lock_client& client,
 		     uint8_t type);
+/* §7.5:  `client`'s open `open_id` denies `deny`, replacing what it
+ * denied;  0 denies nothing.  Under the client's row, made if it has
+ * none */
+lock_plan plan_deny(const lock_table& t, const lock_client& client,
+		    uint64_t open_id, uint8_t deny);
 
 } // namespace rgw::fsio
 

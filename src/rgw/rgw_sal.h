@@ -1501,8 +1501,10 @@ class Object {
       virtual void set_write_delegated(bool d) {}
       /* FSIO_LOCKING_DESIGN.md §7.5:  this open's share deny on the file
        * (rgw::fsio::lock_deny's bits), replacing what it denied;  0
-       * removes it.  -ETXTBSY:  another gateway's open conflicts */
-      virtual int share(const DoutPrefixProvider* dpp, uint64_t open_id,
+       * removes it.  Kept under `client`'s row (DECISIONS 2026-12-11).
+       * -ETXTBSY:  another gateway's open conflicts */
+      virtual int share(const DoutPrefixProvider* dpp,
+			const LockClient& client, uint64_t open_id,
 			uint8_t deny) {
 	return -ENOTSUP;
       }

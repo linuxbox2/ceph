@@ -1549,8 +1549,11 @@ int cls_rgw_fsio_lockf_delta::apply_to(rgw::fsio::lock_table& t) const
     std::erase(t.denies, e);
   }
   for (const auto& e : d.add_denies) {
+    if (!t.clients.contains(e.row)) {
+      return -EINVAL;			// a deny is its client's
+    }
     auto i = std::find_if(t.denies.begin(), t.denies.end(), [&](const auto& n) {
-      return n.incarnation == e.incarnation && n.open_id == e.open_id;
+      return n.row == e.row && n.open_id == e.open_id;
     });
     if (i == t.denies.end()) {
       t.denies.push_back(e);
@@ -1609,8 +1612,8 @@ std::list<cls_rgw_fsio_lockf_delta> cls_rgw_fsio_lockf_delta::generate_test_inst
   i.remove_clients.push_back({1, 2});
   i.add_delegs.push_back({{1, 1}, rgw::fsio::lock_deleg::READ});
   i.remove_delegs.push_back({{1, 2}, rgw::fsio::lock_deleg::WRITE});
-  i.add_denies.push_back({1, 3, rgw::fsio::lock_deny::READ});
-  i.remove_denies.push_back({1, 4, rgw::fsio::lock_deny::WRITE});
+  i.add_denies.push_back({{1, 1}, 3, rgw::fsio::lock_deny::READ});
+  i.remove_denies.push_back({{1, 1}, 4, rgw::fsio::lock_deny::WRITE});
   i.add_owners[{1, 3}] = rgw::fsio::lock_owner::generate_test_instances().front();
   i.lock_ops = {rgw::fsio::lock_op::generate_test_instances().front()};
   i.remove_owners.push_back({1, 4});

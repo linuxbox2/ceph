@@ -603,7 +603,7 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
      * open counts.  Not recalled:  refused */
     using deny = rgw::fsio::lock_deny;
     for (const auto& n : h.lockf->table.denies) {
-      if (n.incarnation == in.caller.incarnation) {
+      if (n.incarnation() == in.caller.incarnation) {
 	continue;
       }
       const bool denies_write = (n.deny & deny::WRITE_MAND) ||
@@ -3131,7 +3131,8 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
     }
     const bool deny_write = n.deny & (deny::WRITE | deny::WRITE_MAND);
     /* deny read conflicts with any access, deny write with a writer */
-    if (others_open(h, n.incarnation, !(n.deny & deny::READ) && deny_write)) {
+    if (others_open(h, n.incarnation(),
+		    !(n.deny & deny::READ) && deny_write)) {
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
@@ -3189,25 +3190,24 @@ bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc,
     }
   }
   for (const auto& e : d.add_denies) {
-    if (e.incarnation != inc) {
+    if (!mine(e.row)) {
       return false;
     }
   }
   for (const auto& e : d.remove_denies) {
-    if (!removable(e.incarnation)) {
+    if (!removable(e.incarnation())) {
       return false;
     }
   }
   return true;
 }
 
-/* §9 (R1):  whether the table holds a row of `inc`'s */
+/* §9 (R1):  whether the table holds a row of `inc`'s:  every owner,
+ * delegation and deny is under a client row */
 bool holds_rows(const rgw::fsio::lock_table& t, uint64_t inc)
 {
   return std::any_of(t.clients.begin(), t.clients.end(),
-		     [inc](const auto& c) { return c.first.incarnation == inc; }) ||
-    std::any_of(t.denies.begin(), t.denies.end(),
-		[inc](const auto& n) { return n.incarnation == inc; });
+		     [inc](const auto& c) { return c.first.incarnation == inc; });
 }
 
 /* a refused grant's conflict:  one lock the first of its LOCKs conflicts

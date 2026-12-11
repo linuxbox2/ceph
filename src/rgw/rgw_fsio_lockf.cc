@@ -381,6 +381,9 @@ void lock_table::drop_unused()
   for (const auto& d : delegs) {
     used.insert(d.row);
   }
+  for (const auto& n : denies) {
+    used.insert(n.row);
+  }
   for (auto c = clients.begin(); c != clients.end();) {
     c = used.contains(c->first) ? std::next(c) : clients.erase(c);
   }
@@ -420,6 +423,7 @@ void lock_table::remove_client(const lock_row& row)
 {
   clients.erase(row);
   std::erase_if(delegs, [&row](const auto& d) { return d.row == row; });
+  std::erase_if(denies, [&row](const auto& n) { return n.row == row; });
   for (auto o = owners_.begin(); o != owners_.end();) {
     if (o->second.key.row == row) {
       cover_owner(o->first, o->second, false);
@@ -843,6 +847,35 @@ lock_plan plan_deleg(const lock_table& t, const lock_client& client,
   return p;
 }
 
+lock_plan plan_deny(const lock_table& t, const lock_client& client,
+		    uint64_t open_id, uint8_t deny)
+{
+  lock_plan p;
+  auto row = client_row(t, client);
+  std::optional<lock_deny> held;
+  for (const auto& n : t.denies) {
+    if (row && n.row == *row && n.open_id == open_id) {
+      held = n;
+    }
+  }
+  if (deny == (held ? held->deny : 0)) {
+    return p;				// denied, or not, already
+  }
+  lock_changes d;
+  if (held) {
+    d.remove_denies.push_back(*held);
+  }
+  if (deny) {
+    if (!row) {
+      row = t.next_row(client.incarnation);
+      d.add_clients[*row] = client;
+    }
+    d.add_denies.push_back({*row, open_id, deny});
+  }
+  p.changes = std::move(d);
+  return p;
+}
+
 void lock_row::dump(ceph::Formatter *f) const
 {
   encode_json("incarnation", incarnation, f);
@@ -915,7 +948,7 @@ std::list<lock_deleg> lock_deleg::generate_test_instances()
 
 void lock_deny::dump(ceph::Formatter *f) const
 {
-  encode_json("incarnation", incarnation, f);
+  encode_json("row", row, f);
   encode_json("open_id", open_id, f);
   encode_json("deny", static_cast<int>(deny), f);
 }
@@ -923,7 +956,7 @@ void lock_deny::dump(ceph::Formatter *f) const
 std::list<lock_deny> lock_deny::generate_test_instances()
 {
   std::list<lock_deny> o;
-  o.push_back(lock_deny{1, 2, lock_deny::WRITE_MAND});
+  o.push_back(lock_deny{{1, 1}, 2, lock_deny::WRITE_MAND});
   o.emplace_back();
   return o;
 }
@@ -1027,7 +1060,7 @@ std::list<lock_table> lock_table::generate_test_instances()
   t.windows_lock({1, 4}, lock_type::READ, lock_range{20, 0, false});
   t.windows_lock({1, 4}, lock_type::WRITE, lock_range{30, 5, false});
   t.delegs.push_back({{1, 1}, lock_deleg::READ});
-  t.denies.push_back({1, 3, lock_deny::WRITE});
+  t.denies.push_back({{1, 1}, 3, lock_deny::WRITE});
   o.push_back(std::move(t));
   o.emplace_back();
   return o;

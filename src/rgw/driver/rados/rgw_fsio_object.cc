@@ -3595,7 +3595,8 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
     }, want == 0);
 }
 
-int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
+int RadosFSIOObject::share(const DoutPrefixProvider* dpp,
+			   const LockClient& client, uint64_t open_id,
 			   uint8_t deny)
 {
   auto coordinator = store->getRados()->fsio_lock_coordinator;
@@ -3604,31 +3605,15 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp, uint64_t open_id,
   if (!coordinator) {
     return -EBUSY;			// no coordinator in this gateway
   }
-  const uint64_t inc = h.incarnation;
-  /* §7.5:  the open's entry replaced;  the record's re-check judges it
-   * against other gateways' opens:  a conflict is -EAGAIN there */
+  /* §7.5:  the open's entry replaced, under its client's row;  the
+   * record's re-check judges it against other gateways' opens:  a
+   * conflict is -EAGAIN there */
   const int r = coordinator->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
-    [&](const std::optional<cls_rgw_fsio_lockf>& rec)
-      -> rgw::fsio::LockPlanned {
-      cls_rgw_fsio_lockf_delta delta;
-      if (rec) {
-	for (const auto& n : rec->table.denies) {
-	  if (n.incarnation == inc && n.open_id == open_id) {
-	    if (n.deny == deny) {
-	      return {};		// held already
-	    }
-	    delta.remove_denies.push_back(n);
-	  }
-	}
-      }
-      if (deny) {
-	delta.add_denies.push_back(rgw::fsio::lock_deny{inc, open_id, deny});
-      }
-      if (delta.add_denies.empty() && delta.remove_denies.empty()) {
-	return {};
-      }
-      return {std::move(delta)};
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      return rgw::fsio::planned(rgw::fsio::plan_deny(
+	rec ? rec->table : rgw::fsio::lock_table{},
+	lock_client_of(client, h.incarnation), open_id, deny));
     }, deny == 0);
   return r == -EAGAIN ? -ETXTBSY : r;
 }

@@ -273,6 +273,9 @@ namespace rgw {
          * record's bits), removed at its close;  its entry's key.  Under
          * the handle's mtx */
         uint8_t deny{0};
+        /* §7.5:  its owner's client (rgw_open_args.owner), whose row its
+         * deny is kept under;  none, it may deny nothing */
+        std::optional<rgw::sal::Object::FSIOObject::LockClient> owner_client;
         uint64_t open_id{0};
         /* §6.2:  RGW_OPEN_FLAG_SMB, set before the open_fd is returned */
         bool smb{false};

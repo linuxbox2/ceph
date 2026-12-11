@@ -309,14 +309,13 @@ std::vector<LockCoordinator::Waiter> LockCoordinator::take_granted(
 }
 
 namespace {
-/* whether the record holds a row of `inc`'s:  a client, or a deny */
+/* whether the record holds a row of `inc`'s:  a client, which every
+ * owner, delegation and deny is under */
 bool holds_own(const std::optional<cls_rgw_fsio_lockf>& rec, uint64_t inc)
 {
   return rec &&
-    (std::any_of(rec->table.clients.begin(), rec->table.clients.end(),
-		 [inc](const auto& c) { return c.second.incarnation == inc; }) ||
-     std::any_of(rec->table.denies.begin(), rec->table.denies.end(),
-		 [inc](const auto& n) { return n.incarnation == inc; }));
+    std::any_of(rec->table.clients.begin(), rec->table.clients.end(),
+		[inc](const auto& c) { return c.second.incarnation == inc; });
 }
 } // anonymous namespace
 

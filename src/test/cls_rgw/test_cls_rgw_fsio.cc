@@ -5360,10 +5360,10 @@ void lockf_recheck()
   EXPECT_EQ(0, lockf(g, I1, grant(1, I1, deleg::READ)));
   /* a deny write passes another's reader;  a deny read does not */
   cls_rgw_fsio_lockf_delta dw;
-  dw.add_denies.push_back({I1, 7, deny::WRITE_MAND});
+  dw.add_denies.push_back({{I1, 1}, 7, deny::WRITE_MAND});
   EXPECT_EQ(0, lockf(g, I1, dw));
   cls_rgw_fsio_lockf_delta dr;
-  dr.add_denies.push_back({I1, 8, deny::READ});
+  dr.add_denies.push_back({{I1, 1}, 8, deny::READ});
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(g, I1, dr));
 }
 
@@ -5468,7 +5468,8 @@ void join_refuses_share_deny()
   auto with = [](uint8_t d) {
     auto h = head("C0");
     cls_rgw_fsio_lockf_delta dl;
-    dl.add_denies.push_back({I1, 7, d});
+    dl.add_clients[{I1, 1}] = nfs4_client(I1, 1);
+    dl.add_denies.push_back({{I1, 1}, 7, d});
     EXPECT_EQ(0, lockf(h, I1, dl));
     return h;
   };
@@ -5639,7 +5640,7 @@ void lockf_own_rows()
   }
   {
     cls_rgw_fsio_lockf_delta d;
-    d.add_denies = {{I1, 1, rgw::fsio::lock_deny::WRITE}};
+    d.add_denies = {{{I1, 1}, 1, rgw::fsio::lock_deny::WRITE}};
     bad.emplace_back("another's deny", d);
   }
   for (const auto& [what, d] : bad) {
@@ -5690,6 +5691,42 @@ void lockf_removes_dead_rows()
   EXPECT_FALSE(h.lockf->table.next_rows.contains(I1));
   EXPECT_EQ(-EINVAL, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 0,
 			   {I2})) << "no caller presumes itself dead";
+}
+
+/* §7.5 (DECISIONS 2026-12-11):  a share deny is kept under its client's
+ * row:  it needs one, keeps it, and goes with it;  a reclaim rebinds it
+ * from a dead incarnation's client into the reclaimer's */
+void lockf_deny_is_its_clients()
+{
+  auto h = head("C0");
+  cls_rgw_fsio_lockf_delta bare;
+  bare.add_denies.push_back({{I1, 1}, 7, deny::WRITE});
+  EXPECT_EQ(-EINVAL, lockf(h, I1, bare)) << "a deny with no client row";
+  EXPECT_FALSE(h.lockf);
+  auto with = bare;
+  with.add_clients[{I1, 1}] = nfs4_client(I1, 1);
+  ASSERT_EQ(0, lockf(h, I1, with));
+  EXPECT_TRUE(h.lockf->table.clients.contains({I1, 1}))
+    << "the deny keeps its client";
+  /* the reclaim:  the dead client's deny, under the reclaimer's client,
+   * its new open */
+  cls_rgw_fsio_lockf_delta rebind;
+  rebind.add_clients[{I2, 1}] = nfs4_client(I2, 1);
+  rebind.add_denies.push_back({{I2, 1}, 9, deny::WRITE});
+  rebind.remove_denies.push_back({{I1, 1}, 7, deny::WRITE});
+  EXPECT_EQ(-EPERM, lockf(h, I2, rebind)) << "I1 not presumed dead";
+  ASSERT_EQ(0, lockf(h, I2, rebind, nullptr, nullptr, 0, std::nullopt, 0,
+		     {I1}));
+  EXPECT_EQ((std::vector<rgw::fsio::lock_deny>{{{I2, 1}, 9, deny::WRITE}}),
+	    h.lockf->table.denies);
+  EXPECT_FALSE(h.lockf->table.clients.contains({I1, 1}))
+    << "the dead client, with nothing left";
+  EXPECT_FALSE(h.lockf->table.next_rows.contains(I1));
+  /* the client's removal takes its deny */
+  cls_rgw_fsio_lockf_delta gone;
+  gone.remove_clients = {{I2, 1}};
+  ASSERT_EQ(0, lockf(h, I2, gone));
+  EXPECT_FALSE(h.lockf) << "nothing left";
 }
 
 /* §4:  the lock write is a sequenced call:  a resend (no newer than the
@@ -5947,6 +5984,7 @@ TEST(cls_rgw_fsio, lockf_semantic) { lockf_semantic(); }
 TEST(cls_rgw_fsio, lockf_queue_blocked) { lockf_queue_blocked(); }
 TEST(cls_rgw_fsio, lockf_own_rows) { lockf_own_rows(); }
 TEST(cls_rgw_fsio, lockf_removes_dead_rows) { lockf_removes_dead_rows(); }
+TEST(cls_rgw_fsio, lockf_deny_is_its_clients) { lockf_deny_is_its_clients(); }
 TEST(cls_rgw_fsio, lockf_waiting) { lockf_waiting(); }
 TEST(cls_rgw_fsio, lockf_resend_after_others_wrote) {
   lockf_resend_after_others_wrote();
