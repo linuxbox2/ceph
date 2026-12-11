@@ -294,10 +294,11 @@ std::vector<LockCoordinator::Waiter> LockCoordinator::take_granted(
   if (!p.waits) {
     return v;
   }
+  set_waits(oid, std::move(*p.waits));
+  std::lock_guard l{waiters_mtx};
   for (auto id : p.cancelled) {
     waiters_.erase(id);
   }
-  set_waits(oid, std::move(*p.waits));
   for (auto id : p.woken) {
     if (auto wi = waiters_.find(id); wi != waiters_.end()) {
       v.push_back(std::move(wi->second));
@@ -319,6 +320,49 @@ bool holds_own(const std::optional<cls_rgw_fsio_lockf>& rec, uint64_t inc)
 }
 } // anonymous namespace
 
+std::shared_ptr<LockCoordinator::File> LockCoordinator::file_of(
+  const std::string& oid)
+{
+  std::lock_guard l{files_mtx};
+  auto& f = files[oid];
+  if (!f) {
+    f = std::make_shared<File>();
+  }
+  return f;
+}
+
+rgw::fsio::lock_waits LockCoordinator::waits_of(const std::string& oid) const
+{
+  std::shared_ptr<File> f;
+  {
+    std::lock_guard l{files_mtx};
+    auto i = files.find(oid);
+    if (i == files.end()) {
+      return {};
+    }
+    f = i->second;
+  }
+  return f->waits;			// the caller holds f->mtx
+}
+
+void LockCoordinator::set_waits(const std::string& oid,
+				rgw::fsio::lock_waits w)
+{
+  file_of(oid)->waits = std::move(w);	// the caller holds its mutex
+}
+
+void LockCoordinator::add_waiter(uint64_t id, Waiter w)
+{
+  std::lock_guard l{waiters_mtx};
+  waiters_[id] = std::move(w);
+}
+
+void LockCoordinator::erase_waiter(uint64_t id)
+{
+  std::lock_guard l{waiters_mtx};
+  waiters_.erase(id);
+}
+
 int LockCoordinator::update(
   const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
   const std::string& oid, const std::string& marker,
@@ -328,18 +372,28 @@ int LockCoordinator::update(
   lock_set<uint64_t> tell;
   cls_rgw_fsio_lockf_delta applied;
   int r;
+  auto fp = file_of(oid);
+  bool prune;
   {
-    std::lock_guard l{update_mtx};
-    auto& f = files[oid];
+    auto& f = *fp;
+    std::lock_guard l{f.mtx};
     f.ioc = ioc;
     f.marker = marker;
     r = write(dpp, oid, f, fn, releases, ret, &tell, &applied);
     done(r);
     /* §4 (L5):  kept while it holds something of this gateway's to know;
-     * any other file is believed absent, which costs a write against a
-     * record another gateway made an -ESTALE and a read */
-    if (f.known && f.waits.empty() && !holds_own(f.rec, rados.instance_id())) {
-      files.erase(oid);
+     * any other file is believed absent, which costs a refusal and a read
+     * at most */
+    prune = f.known && f.waits.empty() &&
+      !holds_own(f.rec, rados.instance_id());
+  }
+  if (prune) {
+    /* only if no other call holds it:  a waiter there would lose its
+     * queue to an entry made new */
+    std::lock_guard l{files_mtx};
+    if (auto i = files.find(oid); i != files.end() && i->second == fp &&
+	fp.use_count() == 2) {
+      files.erase(i);
     }
   }
   ldpp_dout_fmt(dpp, 10, "FSIO:  lock update of {}:  {}", oid, r);
@@ -384,7 +438,7 @@ int LockCoordinator::write(
       f.rec.emplace();			// an empty copy:  as an absent record
     }
     auto& n = f.rec->table.next_rows[inc];
-    n = std::max(n, next_row_n);
+    n = std::max(n, next_row_n.load());
     auto p = next ? std::move(*next) : fn(f.rec);
     next.reset();
     if (p.conflict && !fresh) {
@@ -504,7 +558,9 @@ int LockCoordinator::write(
 	  } else if (in.waiting < 0) {
 	    l.waiting.erase(inc);
 	  }
-	  next_row_n = std::max(next_row_n, l.table.next_row(inc).n);
+	  for (auto want = l.table.next_row(inc).n, cur = next_row_n.load();
+	       cur < want && !next_row_n.compare_exchange_weak(cur, want);) {
+	  }
 	  f.rec = std::move(l);
 	}
       }
@@ -537,14 +593,24 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
 {
   neorados::IOContext ioc;
   std::string marker;
+  std::shared_ptr<File> fp;
   {
-    std::lock_guard l{update_mtx};
-    auto i = files.find(oid);
-    if (i == files.end() || i->second.waits.empty()) {
+    std::lock_guard l{files_mtx};
+    if (auto i = files.find(oid); i != files.end()) {
+      fp = i->second;
+    }
+  }
+  {
+    if (!fp) {
       ++wakes_idle_;
       return 0;
     }
-    auto& f = i->second;
+    auto& f = *fp;
+    std::lock_guard l{f.mtx};
+    if (f.waits.empty()) {
+      ++wakes_idle_;
+      return 0;
+    }
     ioc = f.ioc;
     marker = f.marker;
     /* the narrow push (the write-up's §10):  the releasing write's delta,
@@ -589,13 +655,16 @@ void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
 {
   /* every file with a waiting request:  the copy kept here may be what is
    * stale */
-  std::vector<std::string> oids;
+  std::vector<std::pair<std::string, std::shared_ptr<File>>> all;
   {
-    std::lock_guard l{update_mtx};
-    for (const auto& [oid, f] : files) {
-      if (!f.waits.empty()) {
-	oids.push_back(oid);
-      }
+    std::lock_guard l{files_mtx};
+    all.assign(files.begin(), files.end());
+  }
+  std::vector<std::string> oids;
+  for (const auto& [oid, f] : all) {
+    std::lock_guard l{f->mtx};
+    if (!f->waits.empty()) {
+      oids.push_back(oid);
     }
   }
   for (const auto& oid : oids) {

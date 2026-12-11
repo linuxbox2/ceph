@@ -148,7 +148,7 @@ public:
    * head `oid` in `ioc`, the bucket's `marker`, applied to that record and
    * no other:  if another gateway wrote since, it is read again and `fn`
    * called again, so `fn` keeps only its last answer.  Serialized with
-   * every other write of this gateway.  A sequenced call, its number newer
+   * this gateway's other writes to the same file;  other files' go on.  A sequenced call, its number newer
    * than any before, so a resend after a lost reply applies nothing twice.
    * Nothing to write, nothing written (0).  -EBUSY:  contended, an
    * acquisition given up;  `releases` retries until it applies (each
@@ -181,16 +181,14 @@ public:
    * `notify`, when it could be granted (nothing taken) */
   using Waiter = fu2::unique_function<void()>;
   /* the waiting requests of the head `oid` (a copy, to stage changes
-   * on), kept again by set_waits();  every waiter by request id.  Only
-   * within update()'s `fn` and `done`, under its mutex */
-  rgw::fsio::lock_waits waits_of(const std::string& oid) const {
-    auto i = files.find(oid);
-    return i == files.end() ? rgw::fsio::lock_waits{} : i->second.waits;
-  }
-  void set_waits(const std::string& oid, rgw::fsio::lock_waits w) {
-    files[oid].waits = std::move(w);
-  }
-  std::map<uint64_t, Waiter>& waiters() { return waiters_; }
+   * on), kept again by set_waits().  Only within update()'s `fn` and
+   * `done`, under the file's mutex */
+  rgw::fsio::lock_waits waits_of(const std::string& oid) const;
+  void set_waits(const std::string& oid, rgw::fsio::lock_waits w);
+  /* every waiter by request id:  one added when its request is queued,
+   * one taken back on its cancel */
+  void add_waiter(uint64_t id, Waiter w);
+  void erase_waiter(uint64_t id);
   /* a plan whose write applied, or had nothing to write:  its queue kept;
    * the callbacks of those it woke, to call with no lock held.  Within
    * `done` */
@@ -210,8 +208,10 @@ public:
   uint64_t reads() const { return reads_; }
 
 private:
-  /* one file's, under update_mtx */
+  /* one file's, under its own mutex:  a write to one file does not wait
+   * for another's (tactic 4) */
   struct File {
+    std::mutex mtx;			// what follows, and the file's writes
     bool known = true;			// `rec` is the record as last written,
 					// or read;  an entry made new:  absent
     std::optional<cls_rgw_fsio_lockf> rec;
@@ -226,23 +226,26 @@ private:
   Wake send_wake;
   std::atomic<uint64_t> reads_{0};
   std::atomic<uint64_t> wakes_sent_{0}, wakes_idle_{0};
-  std::mutex update_mtx;			// every write's
   /* the writes' numbers:  one counter for every coordinator in the
-   * process, so the numbers under any claim -- one incarnation's, and an
-   * incarnation is one process's -- only grow, whichever coordinator
-   * object writes.  One coordinator per incarnation orders its writes
-   * (update_mtx);  two writing one file at once would not be ordered */
+   * process, so an incarnation's numbers only grow, whichever coordinator
+   * object writes;  a file's writes, under its mutex, take them in order */
   static inline std::atomic<uint64_t> last_seq{0};
-  /* under update_mtx:  the files with a record holding this gateway's
-   * rows, or its waiting requests, or not known;  any other is believed
-   * absent, which a write against it corrects */
-  std::map<std::string, File> files;			// by head oid
+  /* the files with a record holding this gateway's rows, or its waiting
+   * requests, or not known;  any other is believed absent, which a write
+   * against it corrects.  The map under files_mtx, held only to look up;
+   * each File under its own.  A file's mutex may be held while taking
+   * files_mtx, never the reverse */
+  mutable std::mutex files_mtx;
+  std::map<std::string, std::shared_ptr<File>> files;	// by head oid
+  std::mutex waiters_mtx;
   std::map<uint64_t, Waiter> waiters_;			// by request id
   /* this incarnation's next row (rows numbered per incarnation):  one
    * counter for every file, never lower than any record's for it -- only
    * this gateway advances that -- so a copy dropped or emptied never
    * numbers a row twice */
-  uint64_t next_row_n = 1;
+  std::atomic<uint64_t> next_row_n{1};
+
+  std::shared_ptr<File> file_of(const std::string& oid);
 
   int write(const DoutPrefixProvider* dpp, const std::string& oid, File& f,
 	    fu2::function_view<LockPlanned(

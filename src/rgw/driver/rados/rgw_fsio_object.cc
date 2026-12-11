@@ -3664,7 +3664,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	return;
       }
       if (p.result == -EINPROGRESS) {
-	co->waiters()[wait_id] = std::move(granted);
+	co->add_waiter(wait_id, std::move(granted));
       }
       grants = co->take_granted(head_oid, p);
     });
@@ -3874,7 +3874,7 @@ int RadosFSIOObject::lock_cancel(const DoutPrefixProvider* dpp,
       auto w = co->waits_of(head_oid);
       if (w.cancel(wait_id)) {
 	co->set_waits(head_oid, std::move(w));
-	co->waiters().erase(wait_id);
+	co->erase_waiter(wait_id);
 	result = 0;
       }
     });

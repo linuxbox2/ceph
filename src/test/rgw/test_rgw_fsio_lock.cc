@@ -277,7 +277,7 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
     }, false, nullptr,
     [&](int e) {
       ASSERT_EQ(0, e);
-      cb.waiters()[7] = [&granted] { granted = true; };
+      cb.add_waiter(7, [&granted] { granted = true; });
       (void)cb.take_granted(head, pb);
     }));
   ASSERT_EQ(-EINPROGRESS, pb.result);
@@ -472,7 +472,7 @@ int bench_lock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
     }, false, nullptr,
     [&](int e) {
       if (e == 0 && p.result == -EINPROGRESS) {
-	co.waiters()[wait_id] = std::move(granted);
+	co.add_waiter(wait_id, std::move(granted));
       }
       if (e == 0) {
 	(void)co.take_granted(head, p);
@@ -757,6 +757,65 @@ TEST_F(FsioLock, BenchTwoGatewaysContended)
 			     sd.granted, sd.conflict, sd.busy, sd.failed,
 			     sd.reads, sd.lat.show());
     EXPECT_EQ(0, sd.failed);
+  }
+}
+
+/* §8, cases 6 and 7 (tactic 4):  one gateway, 8 threads, each its own
+ * client locking and unlocking its own range:  of one file (what a group
+ * commit would batch), and of 8 files (what one coordinator-wide mutex
+ * serializes for nothing) */
+TEST_F(FsioLock, BenchOneGatewayManyClients)
+{
+  if (!bench_on()) {
+    GTEST_SKIP() << "FSIO_LOCK_BENCH=1 to run";
+  }
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  constexpr int K = 8;
+  const int n = std::max(1, bench_iterations() / 4);
+  for (const bool one_file : {true, false}) {
+    rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+    std::vector<std::string> heads;
+    for (int k = 0; k < (one_file ? 1 : K); ++k) {
+      heads.push_back(make_head());
+    }
+    std::vector<Lat> lat(K);
+    std::atomic<int> failed{0};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> ts;
+    for (int k = 0; k < K; ++k) {
+      ts.emplace_back([&, k] {
+	const auto& head = heads[one_file ? 0 : k];
+	const auto c = nlm_client(na->instance_id(), 100 + k);
+	const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+	const uint64_t ofs = one_file ? 20 * k : 0;
+	for (int i = 0; i < n; ++i) {
+	  auto s = std::chrono::steady_clock::now();
+	  if (bench_lock(ca, &dpp, ioc, head, c, key, ofs, 10) < 0) {
+	    ++failed;
+	    continue;
+	  }
+	  lat[k].add(std::chrono::steady_clock::now() - s);
+	  s = std::chrono::steady_clock::now();
+	  if (bench_unlock(ca, &dpp, ioc, head, c, key, ofs, 10) < 0) {
+	    ++failed;
+	  }
+	  lat[k].add(std::chrono::steady_clock::now() - s);
+	}
+      });
+    }
+    for (auto& t : ts) {
+      t.join();
+    }
+    const double secs = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - t0).count();
+    Lat all;
+    for (auto& l : lat) {
+      all.us.insert(all.us.end(), l.us.begin(), l.us.end());
+    }
+    fmt::print("[bench] one gateway, {} clients, {}:  {:.0f} calls/s together, "
+	       "failed {}\n  {}\n", K, one_file ? "one file" : "a file each",
+	       2 * K * n / secs, failed.load(), all.show());
+    EXPECT_EQ(0, failed.load());
   }
 }
 
