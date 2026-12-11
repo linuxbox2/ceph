@@ -748,7 +748,9 @@ private:
   std::shared_ptr<rgw::fsio::MandatoryLocks> mandatory;
   /* every gateway with the file open, this one among them, checks its I/O
    * against the record's mandatory locks:  0;  else -EBUSY */
-  int confirm_mandatory(const DoutPrefixProvider* dpp);
+  /* `ret`, the lock write's reply:  whom to ask, unless it overflowed */
+  int confirm_mandatory(const DoutPrefixProvider* dpp,
+			const cls_rgw_fsio_lockf_ret* ret = nullptr);
   /* `op`:  lock_op::UNLOCK, or RETRACT of `type` */
   int remove_lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 		  uint8_t op, uint8_t type, const rgw::fsio::lock_range& r);

@@ -163,10 +163,11 @@ edition = "2021"
 //! step 3, element 5).  Its CLONE_LATENCY
 //! lines go into the summary;  the harness's limit is 20 minutes for it.
 //!
-//! `--lock-bench` runs the lock protocol's benchmarks alone, the
-//! coordinator test's Bench* cases (FSIO_LOCK_BENCH=1):  one gateway, two
-//! on disjoint ranges of one file, release to grant (the L5 write-up's §8).
-//! Their `[bench]` blocks are in the harness's log.
+//! `--lock-bench` runs the lock protocol's benchmarks alone (FSIO_LOCK_BENCH=1):
+//! in the harness step, the coordinator test's Bench* cases (one gateway, two
+//! on disjoint ranges of one file, release to grant, two contending);  in the
+//! librgw-rados step, the librgw lock test's (a mandatory lock with another
+//! gateway confirming).  Their `[bench]` blocks are in the steps' logs.
 //!
 //! `--reuse` keeps a RADOS cluster between runs, for a quick loop while
 //! prototyping:  if the build directory's cluster answers, the run skips
@@ -498,6 +499,9 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     sh("cls", "cls_rgw's link_olh expectation", format!(
                         "env CEPH_CONF={conf} bin/ceph_test_cls_rgw --gtest_filter='*link_olh_expect_current/Replicated'")),
                 ],
+                "librgw-rados" if o.lock_bench => vec![sh("librgw-rados", "the lock benchmarks through librgw", format!(
+                    "env CEPH_CONF={conf} FSIO_LOCK_BENCH=1 AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}' \
+                     bin/ceph_test_librgw_file_lock --gtest_filter='*.INIT:*Bench*:*.SHUTDOWN'"))],
                 "librgw-rados" => vec![
                     sh("librgw-rados", "the librgw test", format!(
                         "env CEPH_CONF={conf} AWS_ACCESS_KEY_ID={AWS_KEY} AWS_SECRET_ACCESS_KEY='{AWS_SECRET}' \
@@ -1323,8 +1327,8 @@ fn parse_args() -> Opts {
     if clone_latency && !steps.contains(&"harness") {
         die("--clone-latency runs the harness:  name the harness step");
     }
-    if lock_bench && !steps.contains(&"harness") {
-        die("--lock-bench runs the harness:  name the harness step");
+    if lock_bench && !steps.contains(&"harness") && !steps.contains(&"librgw-rados") {
+        die("--lock-bench runs the harness's and librgw's benchmarks:  name a step");
     }
     if pools.is_empty() {
         pools.push(Pool::Replicated);

@@ -793,6 +793,9 @@ struct lockf_out {
   bool refused = false;
   std::optional<rgw::fsio::lock_conflict> conflict;
   rgw::fsio::lock_set<uint64_t> waiting;
+  /* a mandatory lock granted:  the other incarnations with the file open,
+   * CLS_RGW_FSIO_OPEN_READER, _WRITER */
+  rgw::fsio::lock_map<uint64_t, uint8_t> opens;
 };
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx);

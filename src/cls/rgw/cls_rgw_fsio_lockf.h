@@ -83,6 +83,11 @@ struct cls_rgw_fsio_lockf {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf)
 
+/* §6.2:  how an incarnation has the file open, in a mandatory grant's
+ * reply (cls_rgw_fsio_lockf_ret::opens) */
+inline constexpr uint8_t CLS_RGW_FSIO_OPEN_READER = 1;
+inline constexpr uint8_t CLS_RGW_FSIO_OPEN_WRITER = 2;
+
 /* §3:  the record's cap, its encoded size:  a write that grows it past
  * this returns -ENOLCK;  one that shrinks it is never refused */
 inline constexpr size_t CLS_RGW_FSIO_LOCKF_MAX_BYTES = 64 * 1024;

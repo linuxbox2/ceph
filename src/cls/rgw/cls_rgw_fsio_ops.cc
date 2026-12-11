@@ -1794,6 +1794,7 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.refused = lout.refused;
     ret.conflict = lout.conflict;
     ret.waiting = lout.waiting;
+    ret.opens = lout.opens;
     return r;
   });
   if (r < 0) {
@@ -1802,6 +1803,12 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
   /* the reply's cap (§2.7 rule 4):  a waiting set too large goes, marked,
    * and the releaser tells every incarnation with the file open */
   encode(ret, *out);
+  if (out->length() > CLS_RGW_FSIO_REPLY_MAX_BYTES) {
+    ret.opens.clear();			// the caller reads them
+    ret.opens_overflow = true;
+    out->clear();
+    encode(ret, *out);
+  }
   if (out->length() > CLS_RGW_FSIO_REPLY_MAX_BYTES) {
     ret.waiting.clear();
     ret.waiting_overflow = true;

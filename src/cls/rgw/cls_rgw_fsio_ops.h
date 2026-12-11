@@ -1633,6 +1633,15 @@ struct cls_rgw_fsio_lockf_ret {
    * too large for the reply, none and `waiting_overflow` */
   rgw::fsio::lock_set<uint64_t> waiting;
   bool waiting_overflow = false;
+  /* a write granting a mandatory lock (§6.2):  the other incarnations with
+   * the file open as it applied, OPEN_READER and OPEN_WRITER bits, whom the
+   * grant is confirmed by;  too large for the reply, none and
+   * `opens_overflow`, and the caller reads them -- as it does after a
+   * resend, answered already applied before they are listed */
+  static constexpr uint8_t OPEN_READER = CLS_RGW_FSIO_OPEN_READER;
+  static constexpr uint8_t OPEN_WRITER = CLS_RGW_FSIO_OPEN_WRITER;
+  rgw::fsio::lock_map<uint64_t, uint8_t> opens;
+  bool opens_overflow = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1643,6 +1652,8 @@ struct cls_rgw_fsio_lockf_ret {
     encode(conflict, bl);
     encode(waiting, bl);
     encode(waiting_overflow, bl);
+    encode(opens, bl);
+    encode(opens_overflow, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1654,6 +1665,8 @@ struct cls_rgw_fsio_lockf_ret {
     decode(conflict, bl);
     decode(waiting, bl);
     decode(waiting_overflow, bl);
+    decode(opens, bl);
+    decode(opens_overflow, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

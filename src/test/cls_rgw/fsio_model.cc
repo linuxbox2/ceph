@@ -422,6 +422,9 @@ struct LkWrite {
   bool fresh = false;            // planned from a read made in this call
   bool nowait = false;           // a lock without WAIT:  a refusal answers it
   std::optional<rgw::fsio::lock_request> req;   // a lock call's request
+  /* a mandatory grant's reply:  who had the file open as it applied (none:
+   * a resend's reply, which does not list them) */
+  std::optional<std::set<uint64_t>> opens_listed;
   uint8_t tries = 0;             // plans sent
   uint8_t applied = 0;           // ghost:  a send applied, its reply lost
 };
@@ -8524,7 +8527,7 @@ void Lk::encode(ceph::buffer::list& bl) const
     encode(write->deleg, bl); encode(write->undoes, bl);
     encode(write->wakes, bl); encode(write->waiting, bl);
     encode(write->queue, bl); encode(write->fresh, bl);
-    encode(write->nowait, bl);
+    encode(write->nowait, bl); encode(write->opens_listed, bl);
     encode(write->tries, bl); encode(write->applied, bl);
     encode(static_cast<int32_t>(p.result), bl);
     if (p.changes) {
@@ -8815,6 +8818,10 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
 	c.unknown[b] = 1;		// in the record, not yet told
       }
     }
+    if (wr.opens_listed) {		// the reply's list
+      cf.listed = true;
+      cf.ask = *wr.opens_listed;
+    }
     lk.confirm = std::move(cf);
   } else if (res == 0 && !wr.wakes) {
     lk_tell(c, wr.type, wr.range, wr.closes);
@@ -9069,6 +9076,19 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
 	}
       }
     }
+    /* §6.2:  a mandatory grant's reply lists who has the file open as it
+     * applied;  a resend's does not */
+    if (!out.already_applied && cfg.lock_mandatory && wr.type) {
+      std::set<uint64_t> ask;
+      for (const auto& o : w.gws) {
+	if (o.inc != g.inc &&
+	    std::any_of(o.lk->clients.begin(), o.lk->clients.end(),
+			[](const auto& c) { return c.open == 1 || c.open == 3; })) {
+	  ask.insert(o.inc);
+	}
+      }
+      wr.opens_listed = std::move(ask);
+    }
     /* the copy:  its own delta applied, as the object class applied it;
      * other gateways' rows as last read.  A resend's:  not known */
     if (out.already_applied) {
@@ -9183,7 +9203,9 @@ void confirm_actions(
 	  return std::nullopt;
 	});
   }
-  if (cf.listed && cf.ask.empty() && !waits) {
+  /* its own gateway's I/O first, as confirm_mandatory() does:  the reply's
+   * list may already be in */
+  if (cf.own && cf.listed && cf.ask.empty() && !waits) {
     add(who + ":  granted", [](World&, Gw& g) {
       const auto cf = std::move(*g.lk->confirm);
       g.lk->confirm.reset();

@@ -3677,7 +3677,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
     g();
   }
   if (rr == 0 && p.result == 0 && o.mandatory) {
-    if (int e = confirm_mandatory(dpp); e < 0) {
+    if (int e = confirm_mandatory(dpp, &ret); e < 0) {
       (void)remove_lock(dpp, o, rgw::fsio::lock_op::RETRACT, type, r);
       return e;
     }
@@ -3709,7 +3709,8 @@ void RadosFSIOObject::io_release(uint32_t admitted)
   }
 }
 
-int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp,
+				       const cls_rgw_fsio_lockf_ret* ret)
 {
   auto* rados = store->getRados();
   /* this process's I/O, as another gateway's */
@@ -3720,48 +3721,58 @@ int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp)
       done.get() < 0) {
     return -EBUSY;
   }
-  /* who has it open, read after the lock was written:  an open since then
-   * found the lock record, and read it */
-  boost::container::flat_map<std::string, ceph::buffer::list> attrs;
-  sys::error_code ec;
-  store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
-				neorados::ReadOp{}.get_xattrs(&attrs), nullptr,
-				ceph::async::use_blocked[ec]);
-  if (ec) {
-    return -EBUSY;
-  }
-  static const std::string opens = "user.rgw.fsio.m.";
-  for (const auto& [k, v] : attrs) {
-    if (!k.starts_with(opens)) {
-      continue;
-    }
-    const auto inc = std::stoull(k.substr(opens.size()), nullptr, 16);
-    if (inc == h.incarnation) {
-      continue;
-    }
-    cls_rgw_fsio_opens o;
-    try {
-      auto it = v.cbegin();
-      decode(o, it);
-    } catch (const ceph::buffer::error&) {
+  /* who has it open as the lock was written -- an open since then found
+   * the lock record, and read it:  the write's reply's list;  too large for
+   * the reply, or a resend's reply (answered already applied, before the
+   * class lists them), read */
+  rgw::fsio::lock_map<uint64_t, uint8_t> who;
+  if (ret && !ret->opens_overflow && !ret->already_applied) {
+    who = ret->opens;
+  } else {
+    boost::container::flat_map<std::string, ceph::buffer::list> attrs;
+    sys::error_code ec;
+    store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				  neorados::ReadOp{}.get_xattrs(&attrs), nullptr,
+				  ceph::async::use_blocked[ec]);
+    if (ec) {
       return -EBUSY;
     }
-    uint64_t readers = 0, writers = 0;
-    for (const auto& [hdl, ho] : o.handles) {
-      for (const auto& [id, c] : ho.chunk_sets) {
-	readers += c.readers;
-	writers += c.writers;
+    static const std::string opens = "user.rgw.fsio.m.";
+    for (const auto& [k, v] : attrs) {
+      if (!k.starts_with(opens)) {
+	continue;
+      }
+      const auto inc = std::stoull(k.substr(opens.size()), nullptr, 16);
+      if (inc == h.incarnation) {
+	continue;
+      }
+      cls_rgw_fsio_opens o;
+      try {
+	auto it = v.cbegin();
+	decode(o, it);
+      } catch (const ceph::buffer::error&) {
+	return -EBUSY;
+      }
+      uint8_t bits = 0;
+      for (const auto& [hdl, ho] : o.handles) {
+	for (const auto& [id, c] : ho.chunk_sets) {
+	  bits |= (c.readers ? cls_rgw_fsio_lockf_ret::OPEN_READER : 0) |
+	    (c.writers ? cls_rgw_fsio_lockf_ret::OPEN_WRITER : 0);
+	}
+      }
+      if (bits) {
+	who[inc] = bits;
       }
     }
-    if (!readers && !writers) {
-      continue;
-    }
+  }
+  for (const auto& [inc, bits] : who) {
     if (rados->fsio_send_mandatory(dpp, head_oid, inc) == 0) {
       continue;
     }
     /* a writer's late writes end only when it is taken over, its chunks
      * fenced and its open removed;  a dead reader changes nothing */
-    if (writers || rados->fsio_lock_coordinator->is_live(inc)) {
+    if ((bits & cls_rgw_fsio_lockf_ret::OPEN_WRITER) ||
+	rados->fsio_lock_coordinator->is_live(inc)) {
       ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {} has {} open and did not "
 		    "confirm its mandatory locks", inc, head_oid);
       return -EBUSY;

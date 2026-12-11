@@ -1653,6 +1653,15 @@ void cls_rgw_fsio_lockf_ret::dump(ceph::Formatter *f) const
   encode_json("conflict", conflict, f);
   encode_json("waiting", waiting, f);
   encode_json("waiting_overflow", waiting_overflow, f);
+  f->open_array_section("opens");
+  for (const auto& [inc, bits] : opens) {
+    f->open_object_section("open");
+    encode_json("incarnation", inc, f);
+    encode_json("how", static_cast<int>(bits), f);
+    f->close_section();
+  }
+  f->close_section();
+  encode_json("opens_overflow", opens_overflow, f);
 }
 
 void cls_rgw_fsio_lockf_queue::dump(ceph::Formatter *f) const
@@ -1682,6 +1691,7 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
   i.refused = true;
   i.conflict = rgw::fsio::lock_conflict::generate_test_instances().front();
   i.waiting = {3};
+  i.opens = {{4, cls_rgw_fsio_lockf_ret::OPEN_WRITER}};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

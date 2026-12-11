@@ -10,7 +10,6 @@
 #include <atomic>
 #include <chrono>
 #include <future>
-#include <iostream>
 #include <set>
 #include <string>
 #include <thread>
@@ -545,7 +544,7 @@ TEST_F(FsioLock, BenchOneGateway)
     ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
     read.add(std::chrono::steady_clock::now() - s);
   }
-  std::cout << fmt::format("[bench] one gateway:  {:.0f} calls/s, {} reads "
+  fmt::print("[bench] one gateway:  {:.0f} calls/s, {} reads "
 			   "in {} calls\n  lock    {}\n  unlock  {}\n  "
 			   "a read  {}  (before L5 each call read first)\n",
 			   2 * n / secs, reads, 2 * n, lock.show(),
@@ -606,10 +605,10 @@ TEST_F(FsioLock, BenchTwoGatewaysDisjoint)
   }
   const double secs = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - t0).count();
-  std::cout << fmt::format("[bench] two gateways, disjoint ranges of one "
+  fmt::print("[bench] two gateways, disjoint ranges of one "
 			   "file:  {:.0f} calls/s together\n", 4 * n / secs);
   for (auto& sd : sides) {
-    std::cout << fmt::format("  gw{:x}:  reads {} in {} calls, -EBUSY {}, "
+    fmt::print("  gw{:x}:  reads {} in {} calls, -EBUSY {}, "
 			     "failed {}\n    {}\n", sd.inc, sd.reads, 2 * n,
 			     sd.busy, sd.failed, sd.lat.show());
     EXPECT_EQ(0, sd.failed);
@@ -680,7 +679,7 @@ TEST_F(FsioLock, BenchReleaseToGrant)
     msg.add(std::chrono::steady_clock::now() - s);
   }
   inbox->stop();
-  std::cout << fmt::format("[bench] release to grant, the wake in process, "
+  fmt::print("[bench] release to grant, the wake in process, "
 			   "carrying the unlock's delta:\n"
 			   "  A's unlock      {}\n  B's wake, grant {}\n"
 			   "  unlock to grant {}\n  an inbox message, "
@@ -749,11 +748,11 @@ TEST_F(FsioLock, BenchTwoGatewaysContended)
   }
   const double secs = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - t0).count();
-  std::cout << fmt::format("[bench] two gateways contending for one range, "
+  fmt::print("[bench] two gateways contending for one range, "
 			   "no WAIT:  {:.0f} calls/s together\n",
 			   (2 * n + sides[0].granted + sides[1].granted) / secs);
   for (auto& sd : sides) {
-    std::cout << fmt::format("  gw{:x}:  granted {}, conflict {}, -EBUSY {}, "
+    fmt::print("  gw{:x}:  granted {}, conflict {}, -EBUSY {}, "
 			     "failed {};  reads {}\n    {}\n", sd.inc,
 			     sd.granted, sd.conflict, sd.busy, sd.failed,
 			     sd.reads, sd.lat.show());

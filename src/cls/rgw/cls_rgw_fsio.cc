@@ -3323,6 +3323,33 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     }
     return 0;
   }
+  /* §6.2:  a mandatory lock granted:  whom it is confirmed by, as the write
+   * applies -- an open after it finds the record */
+  const bool mandatory = std::any_of(
+    in.delta.lock_ops.begin(), in.delta.lock_ops.end(), [&](const auto& op) {
+      if (op.op != rgw::fsio::lock_op::LOCK) {
+	return false;
+      }
+      auto o = l.table.owners().find(op.owner);
+      return o != l.table.owners().end() && o->second.key.mandatory;
+    });
+  if (mandatory) {
+    for (const auto& [inc, op] : h.opens) {
+      if (inc == in.incarnation) {
+	continue;
+      }
+      uint8_t bits = 0;
+      for (const auto& [hdl, ho] : op.handles) {
+	for (const auto& [id, c] : ho.chunk_sets) {
+	  bits |= (c.readers ? CLS_RGW_FSIO_OPEN_READER : 0) |
+	    (c.writers ? CLS_RGW_FSIO_OPEN_WRITER : 0);
+	}
+      }
+      if (bits) {
+	out.opens[inc] = bits;
+      }
+    }
+  }
   h.lockf = std::move(l);
   report();
   return 0;

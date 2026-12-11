@@ -9,6 +9,7 @@
  * librgw's own thread, in order, naming the file by the handle key librgw
  * gives it. */
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -1560,6 +1561,60 @@ TEST(FsioLock, MandatoryLockNeedsTheOthersToConfirm) {
   static int cookie;
   EXPECT_EQ(-EINVAL, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10,
 			flags | RGW_LOCK_WAIT, &cookie)) << "without NOTIFY";
+  inbox->stop();
+  drop_file(&f);
+}
+
+/* §8, case 5 (FSIO_LOCK_BENCH=1):  a mandatory lock taken and released
+ * while another gateway has the file open for writing, its inbox
+ * confirming at once:  the lock's write, its own I/O's confirm, the read
+ * of who has the file open, and the MANDATORY round trip */
+TEST(FsioLock, BenchMandatoryLock) {
+  const char* b = getenv("FSIO_LOCK_BENCH");
+  if (!ready || !b || std::string_view(b) != "1") {
+    GTEST_SKIP() << "FSIO_LOCK_BENCH=1 to run";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const std::string name = "bench-mandatory";
+  File f;
+  make_file(name, &f, 0);
+  rgw_open_fd s1 = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, f.fh, &s1, nullptr, O_RDWR, RGW_OPEN_FLAG_SMB));
+  f.fds.push_back(s1);
+  const Locker smb{RGW_LOCK_OWNER_SMB, 303, "", 7, "smbclient"};
+  constexpr uint32_t flags = RGW_LOCK_WINDOWS | RGW_LOCK_MANDATORY;
+  ASSERT_EQ(0, foreign_join(name, true, 1));	// a writer elsewhere
+  MandatorySink sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
+  ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  const int n = 200;
+  std::vector<double> lock_us, unlock_us;
+  for (int i = 0; i < n; ++i) {
+    auto t0 = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10,
+		    flags));
+    auto t1 = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, lk(s1, f.fh, smb, RGW_LOCK_OP_UNLOCK, 0, 0, 10, flags));
+    auto t2 = std::chrono::steady_clock::now();
+    lock_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    unlock_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+  }
+  auto show = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    double sum = 0;
+    for (auto u : v) {
+      sum += u;
+    }
+    auto at = [&](double q) {
+      return v[std::min(v.size() - 1, static_cast<size_t>(q * v.size()))];
+    };
+    return fmt::format("n {}  mean {:.0f} us  p50 {:.0f}  p90 {:.0f}  p99 {:.0f}",
+		       v.size(), sum / v.size(), at(0.5), at(0.9), at(0.99));
+  };
+  fmt::print("[bench] a mandatory lock, another gateway writing "
+			   "and confirming:\n  lock    {}\n  unlock  {}\n"
+			   "  MANDATORY confirms {}\n", show(lock_us),
+			   show(unlock_us), sink.got.load());
   inbox->stop();
   drop_file(&f);
 }
