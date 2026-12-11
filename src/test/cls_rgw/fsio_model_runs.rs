@@ -379,6 +379,11 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-deleg", "11", "1", &[DELEGS]),
         ("quick-locks-11-windows", "11", "1", &[WINDOWS]),
         ("quick-locks-11-mandatory", "11", "1", &[QUIET, MANDATORY]),
+        /* §6.2:  with lost replies:  a resend's reply lists no opens, so
+         * the confirm reads them (2026-12-10);  too large a search for
+         * quick, walked */
+        ("quick-locks-11-mandatory-resend", "11", "1",
+         &[QUIET, &[("FSIO_MODEL_LOCK_MANDATORY", "1")]]),
         ("quick-locks-2-mandatory-windows", "2", "2", &[QUIET, MANDATORY, WINDOWS]),
     ];
     configs
@@ -443,6 +448,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-v-attrs-marker-create", "quick-v-attrs-null", "quick-v-attrs-w-zombie",
     "quick-attrs-w-tags", "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
     "quick-locks-21-zombie", "quick-locks-11-zombie", "quick-locks-11-deleg",
+    "quick-locks-11-mandatory-resend",
 ];
 
 /* group:  quick's longer configurations' searches, capped */
