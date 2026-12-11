@@ -760,6 +760,38 @@ TEST_F(FsioLock, BenchTwoGatewaysContended)
   }
 }
 
+/* tactic 4, the group commit:  calls on one file arriving while a write is
+ * out share the next write;  every call answered, and nothing left behind */
+TEST_F(FsioLock, ConcurrentCallsShareWrites)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  constexpr int K = 8, N = 20;
+  std::atomic<int> failed{0};
+  std::vector<std::thread> ts;
+  for (int k = 0; k < K; ++k) {
+    ts.emplace_back([&, k] {
+      const auto c = nlm_client(na->instance_id(), 200 + k);
+      const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+      for (int i = 0; i < N; ++i) {
+	if (bench_lock(ca, &dpp, ioc, head, c, key, 20 * k, 10) != 0 ||
+	    bench_unlock(ca, &dpp, ioc, head, c, key, 20 * k, 10) != 0) {
+	  ++failed;
+	}
+      }
+    });
+  }
+  for (auto& t : ts) {
+    t.join();
+  }
+  EXPECT_EQ(0, failed.load()) << "every call answered 0";
+  EXPECT_LT(0u, ca.merged_writes()) << "some calls shared a write";
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+  EXPECT_FALSE(rec) << "every lock released, the record gone";
+}
+
 /* §8, cases 6 and 7 (tactic 4):  one gateway, 8 threads, each its own
  * client locking and unlocking its own range:  of one file (what a group
  * commit would batch), and of 8 files (what one coordinator-wide mutex
@@ -813,8 +845,9 @@ TEST_F(FsioLock, BenchOneGatewayManyClients)
       all.us.insert(all.us.end(), l.us.begin(), l.us.end());
     }
     fmt::print("[bench] one gateway, {} clients, {}:  {:.0f} calls/s together, "
-	       "failed {}\n  {}\n", K, one_file ? "one file" : "a file each",
-	       2 * K * n / secs, failed.load(), all.show());
+	       "failed {};  merged writes {}, carrying {} calls\n  {}\n", K,
+	       one_file ? "one file" : "a file each", 2 * K * n / secs,
+	       failed.load(), ca.merged_writes(), ca.merged_calls(), all.show());
     EXPECT_EQ(0, failed.load());
   }
 }

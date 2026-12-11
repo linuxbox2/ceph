@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -172,6 +173,9 @@ public:
 	   const cls_rgw_fsio_lockf_delta* delta = nullptr);
   /* for a test:  WAKEs sent, and received with nothing waiting */
   uint64_t wakes_sent() const { return wakes_sent_; }
+  /* for a test:  merged writes, and the calls they carried */
+  uint64_t merged_writes() const { return merged_writes_; }
+  uint64_t merged_calls() const { return merged_calls_; }
   uint64_t wakes_idle() const { return wakes_idle_; }
   /* wake() for every file with a request waiting here:  the periodic
    * re-check */
@@ -210,8 +214,25 @@ public:
 private:
   /* one file's, under its own mutex:  a write to one file does not wait
    * for another's (tactic 4) */
+  /* one call of update(), while it waits in a file's batch (tactic 4) */
+  struct Call {
+    fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn;
+    bool releases = false;
+    cls_rgw_fsio_lockf_ret* ret = nullptr;
+    fu2::function_view<void(int)> done;
+    int r = 0;
+    bool finished = false;
+    lock_set<uint64_t> tell;
+    cls_rgw_fsio_lockf_delta applied;
+  };
   struct File {
-    std::mutex mtx;			// what follows, and the file's writes
+    std::mutex mtx;			// what follows
+    /* a group commit:  one call writes at a time, the mutex released while
+     * its write is out;  calls arriving meanwhile wait in `pending`, and
+     * the writer takes them all as its next batch, in arrival order */
+    bool writing = false;
+    std::vector<Call*> pending;
+    std::condition_variable cv;
     bool known = true;			// `rec` is the record as last written,
 					// or read;  an entry made new:  absent
     std::optional<cls_rgw_fsio_lockf> rec;
@@ -226,6 +247,7 @@ private:
   Wake send_wake;
   std::atomic<uint64_t> reads_{0};
   std::atomic<uint64_t> wakes_sent_{0}, wakes_idle_{0};
+  std::atomic<uint64_t> merged_writes_{0}, merged_calls_{0};
   /* the writes' numbers:  one counter for every coordinator in the
    * process, so an incarnation's numbers only grow, whichever coordinator
    * object writes;  a file's writes, under its mutex, take them in order */
@@ -247,7 +269,15 @@ private:
 
   std::shared_ptr<File> file_of(const std::string& oid);
 
+  /* a batch:  merged into one write when every call's plan allows, else
+   * one at a time */
+  void run(const DoutPrefixProvider* dpp, const std::string& oid, File& f,
+	   std::unique_lock<std::mutex>& l, std::vector<Call*>& batch);
+  bool merged(const DoutPrefixProvider* dpp, const std::string& oid,
+	      File& f, std::unique_lock<std::mutex>& l,
+	      std::vector<Call*>& batch);
   int write(const DoutPrefixProvider* dpp, const std::string& oid, File& f,
+	    std::unique_lock<std::mutex>& l,
 	    fu2::function_view<LockPlanned(
 	      const std::optional<cls_rgw_fsio_lockf>&)> fn,
 	    bool releases, cls_rgw_fsio_lockf_ret* ret,

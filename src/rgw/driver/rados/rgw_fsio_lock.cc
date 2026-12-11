@@ -369,24 +369,44 @@ int LockCoordinator::update(
   fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
   bool releases, cls_rgw_fsio_lockf_ret* ret, fu2::function_view<void(int)> done)
 {
-  lock_set<uint64_t> tell;
-  cls_rgw_fsio_lockf_delta applied;
-  int r;
+  Call me;
+  me.fn = fn;
+  me.releases = releases;
+  me.ret = ret;
+  me.done = done;
   auto fp = file_of(oid);
   bool prune;
   {
     auto& f = *fp;
-    std::lock_guard l{f.mtx};
+    std::unique_lock l{f.mtx};
     f.ioc = ioc;
     f.marker = marker;
-    r = write(dpp, oid, f, fn, releases, ret, &tell, &applied);
-    done(r);
+    if (f.writing) {
+      /* a write is out:  wait to go in the next batch */
+      f.pending.push_back(&me);
+      f.cv.wait(l, [&me] { return me.finished; });
+    } else {
+      f.writing = true;
+      std::vector<Call*> batch{&me};
+      for (;;) {
+	run(dpp, oid, f, l, batch);
+	if (f.pending.empty()) {
+	  break;
+	}
+	batch = std::move(f.pending);
+	f.pending.clear();
+      }
+      f.writing = false;
+    }
     /* §4 (L5):  kept while it holds something of this gateway's to know;
      * any other file is believed absent, which costs a refusal and a read
      * at most */
-    prune = f.known && f.waits.empty() &&
+    prune = !f.writing && f.known && f.waits.empty() &&
       !holds_own(f.rec, rados.instance_id());
   }
+  const int r = me.r;
+  const auto& tell = me.tell;
+  const auto& applied = me.applied;
   if (prune) {
     /* only if no other call holds it:  a waiter there would lose its
      * queue to an entry made new */
@@ -408,8 +428,158 @@ int LockCoordinator::update(
   return r;
 }
 
+void LockCoordinator::run(const DoutPrefixProvider* dpp,
+			  const std::string& oid, File& f,
+			  std::unique_lock<std::mutex>& l,
+			  std::vector<Call*>& batch)
+{
+  if (batch.size() > 1 && merged(dpp, oid, f, l, batch)) {
+    return;
+  }
+  for (auto* c : batch) {
+    c->r = write(dpp, oid, f, l, c->fn, c->releases, c->ret, &c->tell,
+		 &c->applied);
+    c->done(c->r);
+    c->finished = true;
+    f.cv.notify_all();
+  }
+}
+
+/* tactic 4, a group commit:  every call of the batch planned in turn
+ * against the copy as the calls before it leave it, their deltas one
+ * write.  Only calls whose plan is a plain write:  new clients and owners,
+ * lock ops, owner removals -- delegations and denies apply_to() orders
+ * removes before adds, which across calls could reorder them -- no
+ * conflict, nothing queued, and the waiting set unchanged or left.  Not,
+ * or the write refused:  false, nothing kept, and the batch goes one call
+ * at a time */
+bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
+			     const std::string& oid, File& f,
+			     std::unique_lock<std::mutex>& l,
+			     std::vector<Call*>& batch)
+{
+  const uint64_t inc = rados.instance_id();
+  if (!f.known) {
+    return false;
+  }
+  const auto saved_waits = f.waits;
+  auto give_up = [&] {
+    f.waits = saved_waits;
+    return false;
+  };
+  cls_rgw_fsio_lockf staged = f.rec.value_or(cls_rgw_fsio_lockf{});
+  auto& n = staged.table.next_rows[inc];
+  n = std::max(n, next_row_n.load());
+  cls_rgw_fsio_lockf_op in;
+  in.incarnation = inc;
+  in.marker = f.marker;
+  for (auto* c : batch) {
+    const std::optional<cls_rgw_fsio_lockf> st{staged};
+    auto p = c->fn(st);
+    if (!p.delta || p.conflict || p.queued || p.on_refusal) {
+      return give_up();
+    }
+    const auto& d = *p.delta;
+    if (!d.remove_clients.empty() || !d.add_delegs.empty() ||
+	!d.remove_delegs.empty() || !d.add_denies.empty() ||
+	!d.remove_denies.empty() || d.apply_to(staged.table) < 0) {
+      return give_up();
+    }
+    if (p.waits) {
+      f.waits = *p.waits;		// the next call's plan sees its queue
+    }
+    in.delta.add_clients.insert(d.add_clients.begin(), d.add_clients.end());
+    in.delta.add_owners.insert(d.add_owners.begin(), d.add_owners.end());
+    in.delta.lock_ops.insert(in.delta.lock_ops.end(), d.lock_ops.begin(),
+			     d.lock_ops.end());
+    in.delta.remove_owners.insert(in.delta.remove_owners.end(),
+				  d.remove_owners.begin(),
+				  d.remove_owners.end());
+  }
+  /* the waiting set:  left, if nothing waits on another gateway's lock;
+   * entering it is a write of its own */
+  const bool listed = f.rec && f.rec->waiting.contains(inc);
+  const bool others = std::any_of(
+    f.waits.requests().begin(), f.waits.requests().end(), [&](const auto& q) {
+      return std::any_of(q.blockers.begin(), q.blockers.end(),
+			 [&](const auto& b) { return b.incarnation != inc; });
+    });
+  if (others && !listed) {
+    return give_up();
+  }
+  in.waiting = listed && !others ? -1 : 0;
+  in.seq = ++last_seq;
+  if (lease) {
+    if (int e = lease(dpp); e < 0) {
+      return give_up();
+    }
+  }
+  cls_rgw_fsio_lockf_ret r;
+  sys::error_code ec;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::lockf(in, &r));
+  l.unlock();
+  rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
+		ceph::async::use_blocked[ec]);
+  l.lock();
+  const int e = ceph::from_error_code(ec);
+  if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ESTALE) {
+    /* applied or not, not known:  each call is answered so, as alone */
+    f.known = false;
+    f.waits = saved_waits;
+    for (auto* c : batch) {
+      c->r = e;
+      c->done(e);
+      c->finished = true;
+    }
+    f.cv.notify_all();
+    return true;
+  }
+  if (e < 0 || r.refused) {
+    return give_up();			// one at a time
+  }
+  ldpp_dout_fmt(dpp, 10, "FSIO:  {} lock calls on {} in one write",
+		batch.size(), oid);
+  ++merged_writes_;
+  merged_calls_ += batch.size();
+  if (in.delta.shrinks()) {
+    auto& tell = batch.front()->tell;
+    if (r.already_applied || r.waiting_overflow) {
+      (void)open_incarnations(dpp, f.ioc, oid, &tell);
+    } else {
+      tell = r.waiting;
+    }
+    tell.erase(inc);
+    batch.front()->applied = in.delta;
+  }
+  if (r.already_applied) {
+    f.known = false;			// read at the next call
+  } else {
+    staged.version = {inc, in.seq};
+    if (in.waiting < 0) {
+      staged.waiting.erase(inc);
+    }
+    for (auto want = staged.table.next_row(inc).n, cur = next_row_n.load();
+	 cur < want && !next_row_n.compare_exchange_weak(cur, want);) {
+    }
+    f.rec = std::move(staged);
+  }
+  f.waits = saved_waits;		// each call's done keeps its queue
+  for (auto* c : batch) {
+    if (c->ret) {
+      *c->ret = r;
+    }
+    c->r = 0;
+    c->done(0);
+    c->finished = true;
+  }
+  f.cv.notify_all();
+  return true;
+}
+
 int LockCoordinator::write(
   const DoutPrefixProvider* dpp, const std::string& oid, File& f,
+  std::unique_lock<std::mutex>& l,
   fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
   bool releases, cls_rgw_fsio_lockf_ret* ret, lock_set<uint64_t>* tell,
   cls_rgw_fsio_lockf_delta* applied)
@@ -511,8 +681,10 @@ int LockCoordinator::write(
     sys::error_code ec;
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, &r));
+    l.unlock();				// calls arriving meanwhile queue
     rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
 		  ceph::async::use_blocked[ec]);
+    l.lock();
     int e = ceph::from_error_code(ec);
     if (e == 0 && r.refused) {
       ldpp_dout_fmt(dpp, 10, "FSIO:  a grant on {} refused, another owner's "
