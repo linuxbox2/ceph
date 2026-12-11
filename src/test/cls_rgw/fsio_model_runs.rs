@@ -916,10 +916,10 @@ fn skip_table() -> Vec<Check> {
         /* the locking design's §6.3 (2026-12-09):  a write-delegated
          * writer builds from the content it joined */
         ("DELEGATED_WRITER_KEEPS_GENERATION", unv, DELEG_WW, true),
-        /* the locking design's §4:  a delta applied only to the version it
-         * was planned from, and the sequenced call (LOCKF_OWN_ROWS guards
-         * against a gateway no model plan makes:  the unit tests') */
-        ("LOCKF_VERSION", locks, LOCKS_QUIET, true),
+        /* the locking design's §4 (semantic writes):  a waiting write's
+         * request still blocked, and the sequenced call (LOCKF_OWN_ROWS
+         * guards against a gateway no model plan makes:  the unit tests') */
+        ("LOCKF_QUEUE_BLOCKED", locks, LOCKS_QUIET, true),
         ("LOCKF_SEQ", locks,
          &[("FSIO_MODEL_ROLES", "2"), ("FSIO_MODEL_LOCK_WINDOWS", "1"),
            ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")], true),
@@ -927,10 +927,9 @@ fn skip_table() -> Vec<Check> {
          * is done, and read by an open that finds a lock record */
         ("MANDATORY_CONFIRM_AFTER_IO", locks, LOCKS_MANDATORY, true),
         ("MANDATORY_OPEN_READS_LOCKS", locks, LOCKS_MANDATORY, true),
-        /* every plan is made from the record it is applied to, so the
-         * ranges' re-check shows only with that check skipped too (kept as
-         * a vector:  a search may stop at the other's EEXIST) */
-        ("LOCKF_VERSION,LOCKF_RANGE_RECHECK", locks, LOCKS_QUIET, true),
+        /* semantic writes:  a grant from a stale copy is refused by the
+         * ranges' re-check alone (kept as a vector too) */
+        ("LOCKF_RANGE_RECHECK", locks, LOCKS_QUIET, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

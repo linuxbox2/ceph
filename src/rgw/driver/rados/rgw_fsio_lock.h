@@ -91,11 +91,13 @@ private:
   void drain(std::unique_lock<std::mutex>& l);
 };
 
-/* a lock call decided:  what it writes, whether it answers a conflict,
- * and the queue it leaves (none:  unchanged) */
+/* a lock call decided:  what it writes, whether it answers a conflict
+ * (and whether by queueing the request, the queue's last), and the queue
+ * it leaves (none:  unchanged) */
 struct LockPlanned {
   std::optional<cls_rgw_fsio_lockf_delta> delta;
   bool conflict = false;
+  bool queued = false;
   const lock_waits* waits = nullptr;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
@@ -210,16 +212,21 @@ private:
    * absent, which a write against it corrects */
   std::map<std::string, File> files;			// by head oid
   std::map<uint64_t, Waiter> waiters_;			// by request id
+  /* this incarnation's next row (rows numbered per incarnation):  one
+   * counter for every file, never lower than any record's for it -- only
+   * this gateway advances that -- so a copy dropped or emptied never
+   * numbers a row twice */
+  uint64_t next_row_n = 1;
 
   int write(const DoutPrefixProvider* dpp, const std::string& oid, File& f,
 	    fu2::function_view<LockPlanned(
 	      const std::optional<cls_rgw_fsio_lockf>&)> fn,
 	    bool releases, cls_rgw_fsio_lockf_ret* ret,
-	    std::set<uint64_t>* tell);
+	    lock_set<uint64_t>* tell);
   /* the incarnations with `oid` open, from its head */
   int open_incarnations(const DoutPrefixProvider* dpp,
 			const neorados::IOContext& ioc, const std::string& oid,
-			std::set<uint64_t>* out);
+			lock_set<uint64_t>* out);
   std::mutex mandatory_mtx;
   std::map<std::string, std::weak_ptr<MandatoryLocks>> mandatory;	// by head oid
 };

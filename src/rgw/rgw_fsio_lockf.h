@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <vector>
 
+#include <boost/container/flat_map.hpp>
+#include <boost/container/flat_set.hpp>
 #include <fmt/format.h>
 
 #include "include/buffer.h"
@@ -37,6 +39,13 @@ namespace ceph { class Formatter; }
  */
 
 namespace rgw::fsio {
+
+/* the lock table's maps and sets:  small, copied with each plan and decoded
+ * with each write, and decoded in order, so contiguous */
+template <typename K, typename V>
+using lock_map = boost::container::flat_map<K, V>;
+template <typename K>
+using lock_set = boost::container::flat_set<K>;
 
 /**
  * lock_pos
@@ -194,6 +203,34 @@ enum class lock_type : uint8_t {
   WRITE = 2,
 };
 
+/* §3 (DECISIONS 2026-12-10, semantic writes):  a row of the client or
+ * owner table, numbered per incarnation -- a client's under its
+ * incarnation, an owner's under its client's -- so gateways never take
+ * each other's;  n from 1, 0 none */
+struct lock_row {
+  uint64_t incarnation = 0;
+  uint64_t n = 0;
+
+  auto operator<=>(const lock_row&) const = default;
+  bool valid() const { return n != 0; }
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(incarnation, bl);
+    encode(n, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(incarnation, bl);
+    decode(n, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<lock_row> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(lock_row)
+
 /* §3:  a row of the client table;  owners and delegations name their
  * client by row */
 struct lock_client {
@@ -232,7 +269,7 @@ WRITE_CLASS_ENCODER(lock_client)
 /* §6:  a delegation, held by a client row */
 struct lock_deleg {
   static constexpr uint8_t READ = 1, WRITE = 2;   // RGW_DELEG_READ, _WRITE
-  uint64_t row = 0;
+  lock_row row;
   uint8_t type = 0;
 
   auto operator<=>(const lock_deleg&) const = default;
@@ -343,7 +380,7 @@ WRITE_CLASS_ENCODER(lock_range)
 /* §7.1, §7.2:  who holds byte-range locks:  a client's lock owner under
  * one open, with POSIX's or [MS-FSA]'s semantics */
 struct lock_owner {
-  uint64_t row = 0;                // the client's
+  lock_row row;                    // the client's
   uint64_t open_id = 0;            // the open the locks come under
   uint64_t owner_id = 0;           // NLM svid;  SMB lock key
   std::string owner;               // lock_owner4/open_owner4;  SMB opaque
@@ -408,13 +445,13 @@ struct owner_locks {
  * lock from a range with the point inside it);  counted, since [MS-FSA]
  * locks of one owner stack */
 struct lock_holder {
-  uint64_t owner = 0;
+  lock_row owner;
   lock_type type = lock_type::READ;
   bool zero_length = false;
 
   auto operator<=>(const lock_holder&) const = default;
 };
-using lock_holders = std::map<lock_holder, uint32_t>;
+using lock_holders = lock_map<lock_holder, uint32_t>;
 
 struct lock_coverage_policy {
   lock_holders split(lock_pos, lock_pos, const lock_holders& v) const {
@@ -458,7 +495,7 @@ struct lock_op {
    * POSIX, the range unlocked, what it had replaced there not restored */
   static constexpr uint8_t RETRACT = 3;
   uint8_t op = LOCK;
-  uint64_t owner = 0;              // its row
+  lock_row owner;
   lock_type type = lock_type::READ;  // LOCK's
   lock_range range;
 
@@ -489,18 +526,38 @@ WRITE_CLASS_ENCODER(lock_op)
 
 /* §7.3:  one lock a request conflicts with */
 struct lock_conflict {
-  uint64_t owner = 0;              // its owner's row
+  lock_row owner;
   lock_type type = lock_type::READ;
   lock_range range;
 
   auto operator<=>(const lock_conflict&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(owner, bl);
+    encode(static_cast<uint8_t>(type), bl);
+    encode(range, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(owner, bl);
+    uint8_t t;
+    decode(t, bl);
+    type = static_cast<lock_type>(t);
+    decode(range, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<lock_conflict> generate_test_instances();
 };
+WRITE_CLASS_ENCODER(lock_conflict)
 
 /* a request checked against the table:  the owners whose locks block it
  * (the wait edges, §5), and one of their conflicting locks;  none, the
  * request may be granted */
 struct lock_check {
-  std::set<uint64_t> blockers;
+  lock_set<lock_row> blockers;
   std::optional<lock_conflict> first;
 
   bool clear() const { return blockers.empty(); }
@@ -512,16 +569,17 @@ struct lock_check {
  * One file's locks, shares and delegations (FSIO_LOCKING_DESIGN.md §3,
  * §5):  the client table, the owners and their locks, the whole-file
  * table (delegations, denies), and the coverage map derived from the
- * owners.  Row ids, clients' and owners' alike, are never reused within a
- * table.  The structure only:  whether a lock may be granted is the
+ * owners.  Row ids, clients' and owners' alike, are numbered per
+ * incarnation and never reused within a table.  The structure only:  whether a lock may be granted is the
  * engine's conflict test, over coverage().  Mutators return 0, -EINVAL
  * for an invalid range or the wrong owner semantics, -ENOENT for an
  * unknown owner;  none asserts, since the object class runs them
  */
 class lock_table {
 public:
-  uint64_t next_row = 1;
-  std::map<uint64_t, lock_client> clients;   // by row
+  /* per incarnation, its next row's n;  absent:  1 */
+  lock_map<uint64_t, uint64_t> next_rows;
+  lock_map<lock_row, lock_client> clients;   // by row
   std::vector<lock_deleg> delegs;
   std::vector<lock_deny> denies;
 
@@ -530,13 +588,18 @@ public:
       denies.empty();
   }
   bool operator==(const lock_table& o) const {
-    return next_row == o.next_row && clients == o.clients &&
+    return next_rows == o.next_rows && clients == o.clients &&
       owners_ == o.owners_ && delegs == o.delegs && denies == o.denies;
   }
 
-  const std::map<uint64_t, owner_locks>& owners() const { return owners_; }
+  const lock_map<lock_row, owner_locks>& owners() const { return owners_; }
   const lock_coverage& coverage() const { return coverage_; }
-  std::optional<uint64_t> find_owner(const lock_owner& key) const;
+  std::optional<lock_row> find_owner(const lock_owner& key) const;
+  /* `incarnation`'s next row */
+  lock_row next_row(uint64_t incarnation) const {
+    auto i = next_rows.find(incarnation);
+    return {incarnation, i == next_rows.end() ? 1 : i->second};
+  }
 
   /* whether `key` may hold `type` over `r` (§5, [MS-FSA] 2.1.4.10):
    * another owner's lock conflicts when either is WRITE (exclusive);
@@ -560,23 +623,26 @@ public:
   /* an owner's locks are mandatory:  without, io_conflict() finds none */
   bool has_mandatory() const;
 
-  /* a new owner at `row`, at least next_row, of a client in the table */
-  int add_owner(uint64_t row, const lock_owner& key);
+  /* a new client at `row`, of its incarnation, at least its next row */
+  int add_client(const lock_row& row, const lock_client& c);
+  /* a new owner at `row`, of its client's incarnation, at least its next
+   * row, of a client in the table */
+  int add_owner(const lock_row& row, const lock_owner& key);
   /* POSIX same-owner semantics:  `type` over the range replaces what the
    * owner held there (upgrade, downgrade), merging with what it adjoins;
    * an unlock splits */
-  int posix_lock(uint64_t owner, lock_type type, const lock_range& r);
-  int posix_unlock(uint64_t owner, const lock_range& r);
+  int posix_lock(const lock_row& owner, lock_type type, const lock_range& r);
+  int posix_unlock(const lock_row& owner, const lock_range& r);
   /* [MS-FSA]:  a lock appends a record;  an unlock removes the first
    * matching exclusive record, else the last matching shared one, and
    * returns -ENOENT when none matches */
-  int windows_lock(uint64_t owner, lock_type type, const lock_range& r);
-  int windows_unlock(uint64_t owner, const lock_range& r);
-  int windows_retract(uint64_t owner, lock_type type, const lock_range& r);
+  int windows_lock(const lock_row& owner, lock_type type, const lock_range& r);
+  int windows_unlock(const lock_row& owner, const lock_range& r);
+  int windows_retract(const lock_row& owner, lock_type type, const lock_range& r);
   /* `op` on its owner, by the owner's semantics;  as the mutators */
   int apply(const lock_op& op);
   /* the owner and all its locks */
-  int remove_owner(uint64_t owner);
+  int remove_owner(const lock_row& owner);
   /* owners left holding no lock, gone;  then clients left with no owner
    * and no delegation */
   void drop_unused();
@@ -584,7 +650,7 @@ public:
    * and the object class's re-check (§4) */
   bool consistent() const;
   /* the client, its delegations, and its owners with their locks */
-  void remove_client(uint64_t row);
+  void remove_client(const lock_row& row);
 
   void encode(ceph::buffer::list& bl) const;
   /* rebuilds the coverage map;  an invalid range is malformed input */
@@ -593,7 +659,7 @@ public:
   static std::list<lock_table> generate_test_instances();
 
 private:
-  std::map<uint64_t, owner_locks> owners_;   // by row
+  lock_map<lock_row, owner_locks> owners_;   // by row
   lock_coverage coverage_;
 
   void cover(const lock_holder& h, lock_pos off, lock_pos len, bool add);
@@ -601,11 +667,12 @@ private:
   lock_range lock_over(const lock_holder& h, lock_pos off,
 		       lock_pos len) const;
   /* a POSIX set interval's coverage:  its bytes and interior boundaries */
-  void cover_posix(uint64_t owner, lock_type type, lock_pos start,
+  void cover_posix(const lock_row& owner, lock_type type, lock_pos start,
 		   lock_pos len, bool add);
-  int posix_change(uint64_t owner, std::optional<lock_type> type,
+  int posix_change(const lock_row& owner, std::optional<lock_type> type,
 		   const lock_range& r);
-  void cover_owner(uint64_t row, const owner_locks& o, bool add);
+  void cover_owner(const lock_row& row, const owner_locks& o, bool add);
+  void took_row(const lock_row& row);
 };
 WRITE_CLASS_ENCODER(lock_table)
 
@@ -615,8 +682,8 @@ struct lock_request {
   lock_owner key;
   lock_type type = lock_type::READ;
   lock_range range;
-  std::set<uint64_t> blockers;     // owner rows, from lock_table::check()
-  lock_client client;              // key.row is its row when last checked, or 0
+  lock_set<lock_row> blockers;     // owner rows, from lock_table::check()
+  lock_client client;              // key.row is its row when last checked, or none
   bool notify = false;             // told when it could be granted, not granted
 
   bool operator==(const lock_request&) const = default;
@@ -650,7 +717,7 @@ public:
    * keeps its place, with its new blockers.  Returns the granted ids, in
    * order */
   std::vector<uint64_t> wake(
-    lock_table& t, uint64_t owner,
+    lock_table& t, lock_row owner,
     fu2::function_view<int(lock_table&, const lock_request&)> grant);
 
 private:
@@ -658,13 +725,13 @@ private:
 };
 
 /* what a lock or delegation call changes in the file's table:  clients and
- * owners at rows from its next_row, then the lock ops in order, then
- * removals */
+ * owners at rows from their incarnation's next row, then the lock ops in
+ * order, then removals */
 struct lock_changes {
-  std::map<uint64_t, lock_client> add_clients;
-  std::map<uint64_t, lock_owner> add_owners;
+  lock_map<lock_row, lock_client> add_clients;
+  lock_map<lock_row, lock_owner> add_owners;
   std::vector<lock_op> lock_ops;
-  std::vector<uint64_t> remove_owners;
+  std::vector<lock_row> remove_owners;
   std::vector<lock_deleg> add_delegs;
   std::vector<lock_deleg> remove_delegs;
 };

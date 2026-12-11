@@ -5298,63 +5298,30 @@ rgw::fsio::lock_client nfs4_client(uint64_t inc, uint64_t id)
   return c;
 }
 
-/* a gateway's write:  `inc`'s delta, planned from the record as it is
- * unless `expect` names the version it was planned from (none:  absent);
- * a sequenced call, numbered afresh unless `seq` is given */
-using read_version = std::optional<cls_rgw_fsio_lockf_version>;
+/* a gateway's write:  `inc`'s delta, with no version condition (semantic
+ * writes);  a waiting write with `queue`;  a sequenced call, numbered
+ * afresh unless `seq` is given */
 uint64_t lockf_seq = 0;
 int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
-	  std::optional<read_version> expect = std::nullopt,
+	  std::optional<cls_rgw_fsio_lockf_queue> queue = std::nullopt,
 	  int8_t waiting = 0)
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
-  const read_version now = h.lockf ? read_version{h.lockf->version} :
-    std::nullopt;
-  return fsio::lockf_apply(h, {inc, expect.value_or(now), d, waiting,
+  return fsio::lockf_apply(h, {inc, d, waiting, std::move(queue),
 			       seq ? seq : ++lockf_seq},
 			   out ? *out : o, fx ? *fx : f);
 }
 
-/* a delegation to a new client row */
+/* a delegation to a new client row of `inc`'s */
 cls_rgw_fsio_lockf_delta grant(uint64_t row, uint64_t inc, uint8_t type)
 {
   cls_rgw_fsio_lockf_delta d;
-  d.add_clients[row] = nfs4_client(inc, row);
-  d.add_delegs.push_back({row, type});
+  d.add_clients[{inc, row}] = nfs4_client(inc, row);
+  d.add_delegs.push_back({{inc, row}, type});
   return d;
-}
-
-/* §4.2 (L5):  any gateway writes, against the version it read:  the
- * write by which, and its number;  a write planned from an older version,
- * or from an absent record, changes nothing */
-void lockf_version()
-{
-  auto h = head("C0");
-  fsio::lockf_out out;
-  ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ), &out));
-  ASSERT_TRUE(h.lockf);
-  EXPECT_EQ(I1, out.version.incarnation);
-  const auto read = h.lockf->version;
-  ASSERT_EQ(0, lockf(h, I2, grant(2, I2, deleg::READ), &out))
-    << "another gateway writes its own rows";
-  EXPECT_EQ(I2, out.version.incarnation);
-  const auto before = *h.lockf;
-  EXPECT_EQ(-ESTALE, lockf(h, I1, grant(3, I1, deleg::READ), nullptr,
-			   nullptr, 0, read_version{read}))
-    << "written since it was read";
-  EXPECT_EQ(before, *h.lockf) << "a stale write changes nothing";
-  EXPECT_EQ(-ESTALE, lockf(h, I1, grant(3, I1, deleg::READ), nullptr,
-			   nullptr, 0, read_version{}))
-    << "planned from no record";
-  EXPECT_EQ(before, *h.lockf);
-  auto g = head("C0");
-  EXPECT_EQ(-ESTALE, lockf(g, I1, grant(1, I1, deleg::READ), nullptr,
-			   nullptr, 0, read_version{read}))
-    << "planned from a record since emptied";
-  EXPECT_FALSE(g.lockf);
 }
 
 /* §4 (L5):  the waiting set:  a write enters or leaves its own
@@ -5364,12 +5331,12 @@ void lockf_waiting()
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
   ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 1));
-  EXPECT_EQ(std::set<uint64_t>{I2}, h.lockf->waiting);
+  EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2}), h.lockf->waiting);
   ASSERT_EQ(0, lockf(h, I3, {}, nullptr, nullptr, 0, std::nullopt, 1));
   ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, -1));
-  EXPECT_EQ(std::set<uint64_t>{I3}, h.lockf->waiting);
+  EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I3}), h.lockf->waiting);
   cls_rgw_fsio_lockf_delta rm;
-  rm.remove_clients = {1};
+  rm.remove_clients = {{I1, 1}};
   ASSERT_EQ(0, lockf(h, I1, rm));
   EXPECT_FALSE(h.lockf) << "emptied, the record goes, the set with it";
 }
@@ -5421,7 +5388,7 @@ void lockf_keeps_head()
   EXPECT_FALSE(lfx.remove_head) << "the lock record keeps the head";
   ASSERT_TRUE(h.lockf);
   cls_rgw_fsio_lockf_delta rm;
-  rm.remove_clients.push_back(1);
+  rm.remove_clients.push_back({I2, 1});
   fsio::lockf_out out;
   cls_rgw_fsio_effects rfx;
   ASSERT_EQ(0, lockf(h, I2, rm, &out, &rfx));
@@ -5548,17 +5515,87 @@ cls_rgw_fsio_lockf_delta owner_ops(uint64_t row, uint64_t orow, bool windows,
 				   std::vector<lock_op> ops, uint64_t inc = I1)
 {
   cls_rgw_fsio_lockf_delta d;
-  d.add_clients[row] = nfs4_client(inc, row);
-  d.add_owners[orow] = lock_owner{row, 1, 0, fmt::format("o{}", orow),
-				  windows};
+  d.add_clients[{inc, row}] = nfs4_client(inc, row);
+  d.add_owners[{inc, orow}] = lock_owner{{inc, row}, 1, 0,
+					 fmt::format("o{}", orow), windows};
   d.lock_ops = std::move(ops);
   return d;
 }
 
 const rgw::fsio::owner_locks& owner_at(const cls_rgw_fsio_head& h,
-				       uint64_t row)
+				       uint64_t row, uint64_t inc = I1)
 {
-  return h.lockf->table.owners().at(row);
+  return h.lockf->table.owners().at({inc, row});
+}
+
+/* §4 (semantic writes, DECISIONS 2026-12-10):  no version condition:
+ * gateways write their own rows whatever was written since;  the version
+ * says who wrote last.  A grant conflicting with another owner's lock is
+ * refused:  0, nothing applied, the call not counted (its resend judged
+ * again), one conflicting lock in the reply */
+void lockf_semantic()
+{
+  auto h = head("C0");
+  fsio::lockf_out out;
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}}),
+		     &out));
+  EXPECT_EQ(I1, out.version.incarnation);
+  ASSERT_EQ(0, lockf(h, I2, grant(1, I2, deleg::READ), &out))
+    << "another gateway writes its own rows";
+  EXPECT_EQ(I2, out.version.incarnation);
+  ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ), &out))
+    << "and the first, after it, with no version to match";
+  const auto before = *h.lockf;
+  const uint64_t seq = ++lockf_seq;
+  ASSERT_EQ(0, lockf(h, I2, owner_ops(2, 3, false,
+				       {{lock_op::LOCK, {I2, 3}, LR, {5, 10}}},
+				       I2), &out, nullptr, seq));
+  EXPECT_TRUE(out.refused) << "a grant over another owner's lock";
+  EXPECT_FALSE(out.already_applied);
+  ASSERT_TRUE(out.conflict);
+  EXPECT_EQ((rgw::fsio::lock_row{I1, 2}), out.conflict->owner);
+  EXPECT_EQ(LW, out.conflict->type);
+  EXPECT_EQ((lock_range{0, 10, false}), out.conflict->range);
+  EXPECT_EQ(before, *h.lockf) << "a refused grant changes nothing";
+  ASSERT_EQ(0, lockf(h, I2, owner_ops(2, 3, false,
+				       {{lock_op::LOCK, {I2, 3}, LR, {10, 10}}},
+				       I2), &out, nullptr, seq));
+  EXPECT_FALSE(out.refused);
+  EXPECT_FALSE(out.already_applied) << "the refused call was not counted";
+}
+
+/* §4.3 (semantic writes):  a waiting write lists its caller only while
+ * another incarnation's lock blocks its request:  else ESTALE, nothing
+ * changed;  its own locks never count.  The reply carries the waiting set
+ * as the write found it */
+void lockf_queue_blocked()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  cls_rgw_fsio_lockf_queue q{lock_owner{{}, 1, 0, "w", false}, LW, {5, 10}};
+  fsio::lockf_out out;
+  ASSERT_EQ(0, lockf(h, I2, {}, &out, nullptr, 0, q, 1));
+  EXPECT_TRUE(out.waiting.empty()) << "as the write found it";
+  EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2}), h.lockf->waiting);
+  ASSERT_EQ(0, lockf(h, I3, {}, &out, nullptr, 0, q, 1));
+  EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2}), out.waiting);
+  const auto before = *h.lockf;
+  cls_rgw_fsio_lockf_queue clear{lock_owner{{}, 1, 0, "w", false}, LW,
+				 {20, 10}};
+  EXPECT_EQ(-ESTALE, lockf(h, I3, {}, nullptr, nullptr, 0, clear, 1))
+    << "nothing blocks it";
+  EXPECT_EQ(before, *h.lockf);
+  cls_rgw_fsio_lockf_queue own{lock_owner{{I1, 1}, 1, 0, "o2", false}, LW,
+			       {5, 10}};
+  EXPECT_EQ(-ESTALE, lockf(h, I1, {}, nullptr, nullptr, 0, own, 1))
+    << "only its own incarnation's lock in the way";
+  cls_rgw_fsio_lockf_delta un;
+  un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}}};
+  ASSERT_EQ(0, lockf(h, I1, un, &out));
+  EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2, I3}), out.waiting)
+    << "whom the unlock wakes";
 }
 
 /* §4 (L5):  a gateway adds, changes and removes only its own clients'
@@ -5567,34 +5604,34 @@ void lockf_own_rows()
 {
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
-				       {{lock_op::LOCK, 2, LR, {0, 10}}})));
+				       {{lock_op::LOCK, {I1, 2}, LR, {0, 10}}})));
   ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
   const auto before = *h.lockf;
   std::vector<std::pair<std::string, cls_rgw_fsio_lockf_delta>> bad;
   bad.emplace_back("another's client", grant(4, I1, deleg::READ));
   {
     cls_rgw_fsio_lockf_delta d;
-    d.add_owners[4] = lock_owner{1, 2, 0, "x", false};
+    d.add_owners[{I1, 4}] = lock_owner{{I1, 1}, 2, 0, "x", false};
     bad.emplace_back("an owner of another's client", d);
   }
   {
     cls_rgw_fsio_lockf_delta d;
-    d.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 10}}};
+    d.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}}};
     bad.emplace_back("another's owner's lock", d);
   }
   {
     cls_rgw_fsio_lockf_delta d;
-    d.remove_owners = {2};
+    d.remove_owners = {{I1, 2}};
     bad.emplace_back("another's owner removed", d);
   }
   {
     cls_rgw_fsio_lockf_delta d;
-    d.remove_clients = {3};
+    d.remove_clients = {{I1, 3}};
     bad.emplace_back("another's client removed", d);
   }
   {
     cls_rgw_fsio_lockf_delta d;
-    d.remove_delegs = {{3, deleg::READ}};
+    d.remove_delegs = {{{I1, 3}, deleg::READ}};
     bad.emplace_back("another's delegation returned", d);
   }
   {
@@ -5607,8 +5644,8 @@ void lockf_own_rows()
     EXPECT_EQ(before, *h.lockf) << what;
   }
   cls_rgw_fsio_lockf_delta gone;
-  gone.remove_owners = {7};
-  EXPECT_EQ(0, lockf(h, I2, gone)) << "a row already gone is nobody's";
+  gone.remove_owners = {{I2, 7}};
+  EXPECT_EQ(0, lockf(h, I2, gone)) << "its own row, gone already";
 }
 
 /* §4:  the lock write is a sequenced call:  a resend (no newer than the
@@ -5617,7 +5654,7 @@ void lockf_own_rows()
 void lockf_sequenced()
 {
   auto h = head("C0");
-  const auto d = owner_ops(1, 2, true, {{lock_op::LOCK, 2, LR, {0, 10}}});
+  const auto d = owner_ops(1, 2, true, {{lock_op::LOCK, {I1, 2}, LR, {0, 10}}});
   fsio::lockf_out out;
   ASSERT_EQ(0, lockf(h, I1, d, &out, nullptr, 10));
   EXPECT_EQ((cls_rgw_fsio_lockf_version{I1, 10}), out.version);
@@ -5625,16 +5662,16 @@ void lockf_sequenced()
   EXPECT_TRUE(out.already_applied);
   EXPECT_EQ(1u, owner_at(h, 2).records.size()) << "a resend stacks nothing";
   cls_rgw_fsio_lockf_delta again;
-  again.lock_ops = {{lock_op::LOCK, 2, LR, {0, 10}}};
+  again.lock_ops = {{lock_op::LOCK, {I1, 2}, LR, {0, 10}}};
   ASSERT_EQ(0, lockf(h, I1, again, &out, nullptr, 11));
   EXPECT_FALSE(out.already_applied);
   EXPECT_EQ(2u, owner_at(h, 2).records.size()) << "a new call stacks";
   /* another gateway's first call, whatever this one's number */
   ASSERT_EQ(0, lockf(h, I2, owner_ops(3, 4, true,
-				       {{lock_op::LOCK, 4, LR, {20, 10}}}, I2),
+				       {{lock_op::LOCK, {I2, 4}, LR, {20, 10}}}, I2),
 		     &out, nullptr, 1));
   EXPECT_FALSE(out.already_applied);
-  EXPECT_EQ(1u, owner_at(h, 4).records.size());
+  EXPECT_EQ(1u, owner_at(h, 4, I2).records.size());
   EXPECT_EQ((cls_rgw_fsio_lockf_version{I2, 1}), out.version);
 }
 
@@ -5644,10 +5681,10 @@ void lockf_resend_after_others_wrote()
 {
   const auto lock = [](uint64_t row, uint64_t inc = I1) {
     return owner_ops(row, row + 1, true,
-		     {{lock_op::LOCK, row + 1, LR, {0, 10}}}, inc);
+		     {{lock_op::LOCK, {inc, row + 1}, LR, {0, 10}}}, inc);
   };
   cls_rgw_fsio_lockf_delta un;
-  un.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 10}}};
+  un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}}};
   auto opened = [] {
     auto h = head("C0");
     fsio::join_out jo;
@@ -5672,8 +5709,8 @@ void lockf_resend_after_others_wrote()
   ASSERT_EQ(0, lockf(h, I1, un, &out, nullptr, seq));
   EXPECT_TRUE(out.already_applied);
   EXPECT_EQ(taken, *h.lockf) << "the other's record untouched";
-  EXPECT_EQ(-ESTALE, lockf(h, I1, un, nullptr, nullptr, 0, read_version{}))
-    << "a new call, planned from the record it emptied";
+  EXPECT_EQ(0, lockf(h, I1, un)) << "a new call:  an unlock of nothing";
+  EXPECT_EQ(taken.table, h.lockf->table) << "the other's rows untouched";
   /* a lock, then another gateway's write:  not stacked twice */
   auto g = opened();
   const auto first = ++lockf_seq;
@@ -5693,46 +5730,46 @@ void lockf_owners()
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1,
 		     owner_ops(1, 2, false,
-			       {{lock_op::LOCK, 2, LW, {0, 10}}})));
+			       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
   cls_rgw_fsio_lockf_delta bad;
-  bad.add_owners[1] = lock_owner{1, 1, 0, "x", false};
+  bad.add_owners[{I1, 1}] = lock_owner{{I1, 1}, 1, 0, "x", false};
   EXPECT_EQ(-EINVAL, lockf(h, I1, bad)) << "below next_row";
   bad.add_owners.clear();
-  bad.add_owners[9] = lock_owner{7, 1, 0, "x", false};
+  bad.add_owners[{I1, 9}] = lock_owner{{I1, 7}, 1, 0, "x", false};
   EXPECT_EQ(-EINVAL, lockf(h, I1, bad)) << "no such client";
   bad.add_owners.clear();
-  bad.add_owners[2] = lock_owner{1, 1, 0, "other", false};
+  bad.add_owners[{I1, 2}] = lock_owner{{I1, 1}, 1, 0, "other", false};
   EXPECT_EQ(-EEXIST, lockf(h, I1, bad)) << "a held row, another owner";
   cls_rgw_fsio_lockf_delta un;
-  un.lock_ops = {{lock_op::UNLOCK, 2, LR, {2, 3}}};
+  un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {2, 3}}};
   ASSERT_EQ(0, lockf(h, I1, un));
   EXPECT_EQ(2u, owner_at(h, 2).write.num_intervals()) << "an unlock splits";
-  un.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 10}}};
+  un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}}};
   /* another client's lock keeps the record, not the emptied owner */
   ASSERT_EQ(0, lockf(h, I1,
 		     owner_ops(3, 4, false,
-			       {{lock_op::LOCK, 4, LR, {20, 10}}})));
+			       {{lock_op::LOCK, {I1, 4}, LR, {20, 10}}})));
   ASSERT_EQ(0, lockf(h, I1, un));
   ASSERT_TRUE(h.lockf);
-  EXPECT_FALSE(h.lockf->table.owners().contains(2)) << "emptied, dropped";
-  EXPECT_FALSE(h.lockf->table.clients.contains(1)) << "its client with it";
-  EXPECT_TRUE(h.lockf->table.clients.contains(3));
-  EXPECT_EQ(5u, h.lockf->table.next_row) << "a dropped row is not reused";
+  EXPECT_FALSE(h.lockf->table.owners().contains(rgw::fsio::lock_row{I1, 2})) << "emptied, dropped";
+  EXPECT_FALSE(h.lockf->table.clients.contains(rgw::fsio::lock_row{I1, 1})) << "its client with it";
+  EXPECT_TRUE(h.lockf->table.clients.contains(rgw::fsio::lock_row{I1, 3}));
+  EXPECT_EQ(5u, h.lockf->table.next_row(I1).n) << "a dropped row is not reused";
   cls_rgw_fsio_lockf_delta last;
-  last.lock_ops = {{lock_op::UNLOCK, 4, LR, {20, 10}}};
+  last.lock_ops = {{lock_op::UNLOCK, {I1, 4}, LR, {20, 10}}};
   ASSERT_EQ(0, lockf(h, I1, last));
   EXPECT_FALSE(h.lockf) << "the last lock's unlock takes the record";
   /* the resend of that last unlock, after the record went */
-  un.add_clients[1] = nfs4_client(I1, 1);
+  un.add_clients[{I1, 1}] = nfs4_client(I1, 1);
   EXPECT_EQ(0, lockf(h, I1, un)) << "an unlock of nothing";
   EXPECT_FALSE(h.lockf) << "and it makes no record";
   /* a removed client takes its owners */
   auto g = head("C0");
   ASSERT_EQ(0, lockf(g, I1,
 		     owner_ops(1, 2, false,
-			       {{lock_op::LOCK, 2, LR, {0, 10}}})));
+			       {{lock_op::LOCK, {I1, 2}, LR, {0, 10}}})));
   cls_rgw_fsio_lockf_delta rm;
-  rm.remove_clients.push_back(1);
+  rm.remove_clients.push_back({I1, 1});
   ASSERT_EQ(0, lockf(g, I1, rm));
   EXPECT_FALSE(g.lockf);
 }
@@ -5744,12 +5781,12 @@ void lockf_grants_two_new_clients()
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1,
 		     owner_ops(1, 2, false,
-			       {{lock_op::LOCK, 2, LW, {0, 10}}})));
+			       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
   rgw::fsio::lock_waits w;
   for (uint64_t id : {3, 4}) {
     auto p = rgw::fsio::plan_lock(
       h.lockf->table, w,
-      {id, lock_owner{0, id, 0, "w", false}, LR, {0, 10}, {},
+      {id, lock_owner{{}, id, 0, "w", false}, LR, {0, 10}, {},
        nfs4_client(I1, id)});
     ASSERT_EQ(-EINPROGRESS, p.result);
     w = std::move(*p.waits);
@@ -5765,10 +5802,10 @@ void lockf_grants_two_new_clients()
   for (const auto& [row, o] : t.owners()) {
     EXPECT_FALSE(o.read.empty());
     EXPECT_TRUE(t.clients.contains(o.key.row));
-    EXPECT_LT(row, t.next_row);
+    EXPECT_LT(row, t.next_row(I1));
   }
   /* one row for a client and an owner:  still EINVAL */
-  auto same = owner_ops(20, 20, false, {{lock_op::LOCK, 20, LR, {50, 1}}});
+  auto same = owner_ops(20, 20, false, {{lock_op::LOCK, {I1, 20}, LR, {50, 1}}});
   EXPECT_EQ(-EINVAL, lockf(h, I1, same));
 }
 
@@ -5778,16 +5815,16 @@ void lockf_client_row_shared()
 {
   for (const bool deleg_first : {true, false}) {
     auto h = head("C0");
-    auto d = owner_ops(1, 2, false, {{lock_op::LOCK, 2, LW, {0, 10}}});
-    d.add_delegs.push_back({1, deleg::READ});
+    auto d = owner_ops(1, 2, false, {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}});
+    d.add_delegs.push_back({{I1, 1}, deleg::READ});
     ASSERT_EQ(0, lockf(h, I1, d));
     cls_rgw_fsio_lockf_delta ret, un;
-    ret.remove_delegs.push_back({1, deleg::READ});
-    un.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 10}}};
+    ret.remove_delegs.push_back({{I1, 1}, deleg::READ});
+    un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}}};
     ASSERT_EQ(0, lockf(h, I1, deleg_first ? ret : un));
     ASSERT_TRUE(h.lockf);
-    EXPECT_TRUE(h.lockf->table.clients.contains(1));
-    EXPECT_EQ(deleg_first, h.lockf->table.owners().contains(2));
+    EXPECT_TRUE(h.lockf->table.clients.contains(rgw::fsio::lock_row{I1, 1}));
+    EXPECT_EQ(deleg_first, h.lockf->table.owners().contains(rgw::fsio::lock_row{I1, 2}));
     EXPECT_EQ(deleg_first, h.lockf->table.delegs.empty());
     ASSERT_EQ(0, lockf(h, I1, deleg_first ? un : ret));
     EXPECT_FALSE(h.lockf);
@@ -5795,30 +5832,32 @@ void lockf_client_row_shared()
 }
 
 /* §5, §6:  the re-check of ranges:  two owners' conflicting locks, and a
- * lock beside another client's write delegation, conflict;  the
+ * lock beside another client's write delegation, are refused;  the
  * delegation's own client may lock */
 void lockf_range_recheck()
 {
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1,
 		     owner_ops(1, 2, false,
-			       {{lock_op::LOCK, 2, LW, {0, 10}}})));
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
-	    lockf(h, I1, owner_ops(3, 4, false,
-				      {{lock_op::LOCK, 4, LR, {5, 10}}})));
+			       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  fsio::lockf_out out;
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(3, 4, false,
+				      {{lock_op::LOCK, {I1, 4}, LR, {5, 10}}}),
+		     &out));
+  EXPECT_TRUE(out.refused);
   EXPECT_EQ(0, lockf(h, I1, owner_ops(3, 4, false,
-					  {{lock_op::LOCK, 4, LR, {10, 10}}})))
+					  {{lock_op::LOCK, {I1, 4}, LR, {10, 10}}})))
     << "adjacent";
   auto g = head("C0");
   ASSERT_EQ(0, lockf(g, I1, grant(1, I1, deleg::WRITE)));
   cls_rgw_fsio_lockf_delta own;
-  own.add_owners[2] = lock_owner{1, 1, 0, "o", false};
-  own.lock_ops = {{lock_op::LOCK, 2, LW, {0, 10}}};
+  own.add_owners[{I1, 2}] = lock_owner{{I1, 1}, 1, 0, "o", false};
+  own.lock_ops = {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}};
   EXPECT_EQ(0, lockf(g, I1, own)) << "the delegation's own client";
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
-	    lockf(g, I1, owner_ops(3, 4, false,
-				      {{lock_op::LOCK, 4, LR, {20, 1}}})))
-    << "beside another client's write delegation";
+  ASSERT_EQ(0, lockf(g, I1, owner_ops(3, 4, false,
+				      {{lock_op::LOCK, {I1, 4}, LR, {20, 1}}}),
+		     &out));
+  EXPECT_TRUE(out.refused) << "beside another client's write delegation";
 }
 
 /* §3:  a write growing the record past the cap returns -ENOLCK;  one
@@ -5827,10 +5866,10 @@ void lockf_cap()
 {
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, true,
-					  {{lock_op::LOCK, 2, LR, {0, 1}}})));
+					  {{lock_op::LOCK, {I1, 2}, LR, {0, 1}}})));
   std::vector<lock_op> many;
   for (uint64_t i = 1; i <= 4000; ++i) {
-    many.push_back({lock_op::LOCK, 2, LR, {i * 2, 1}});
+    many.push_back({lock_op::LOCK, {I1, 2}, LR, {i * 2, 1}});
   }
   cls_rgw_fsio_lockf_delta d;
   d.lock_ops = many;
@@ -5841,7 +5880,7 @@ void lockf_cap()
   fsio::skipped_check = cls_rgw_fsio_check::NONE;
   ASSERT_EQ(0, grew);
   cls_rgw_fsio_lockf_delta un;
-  un.lock_ops = {{lock_op::UNLOCK, 2, LR, {0, 1}}};
+  un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 1}}};
   EXPECT_EQ(0, lockf(h, I1, un)) << "a shrinking write";
 }
 
@@ -5860,7 +5899,8 @@ TEST(cls_rgw_fsio, supersede_waits_on_delegation) {
   supersede_waits_on_delegation();
 }
 TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
-TEST(cls_rgw_fsio, lockf_version) { lockf_version(); }
+TEST(cls_rgw_fsio, lockf_semantic) { lockf_semantic(); }
+TEST(cls_rgw_fsio, lockf_queue_blocked) { lockf_queue_blocked(); }
 TEST(cls_rgw_fsio, lockf_own_rows) { lockf_own_rows(); }
 TEST(cls_rgw_fsio, lockf_waiting) { lockf_waiting(); }
 TEST(cls_rgw_fsio, lockf_resend_after_others_wrote) {
@@ -5884,10 +5924,10 @@ TEST(cls_rgw_fsio, lockf_delta_idempotent)
   EXPECT_EQ(once.table, h.lockf->table)
     << "and the adds, sent again in a new call, change nothing";
   cls_rgw_fsio_lockf_delta other;
-  other.add_clients[1] = nfs4_client(I1, 99);
+  other.add_clients[{I1, 1}] = nfs4_client(I1, 99);
   EXPECT_EQ(-EEXIST, lockf(h, I1, other));
   cls_rgw_fsio_lockf_delta rm;
-  rm.remove_clients.push_back(1);
+  rm.remove_clients.push_back({I1, 1});
   ASSERT_EQ(0, lockf(h, I1, rm));
   ASSERT_FALSE(h.lockf);
   ASSERT_EQ(0, lockf(h, I1, grant(5, I1, deleg::READ)));
@@ -5899,7 +5939,7 @@ TEST(cls_rgw_fsio, lockf_delta_idempotent)
 TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
 {
   const std::vector<std::pair<cls_rgw_fsio_check, void (*)()>> table = {
-    {cls_rgw_fsio_check::LOCKF_VERSION, lockf_version},
+    {cls_rgw_fsio_check::LOCKF_QUEUE_BLOCKED, lockf_queue_blocked},
     {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_own_rows},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},

@@ -132,7 +132,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   NULL_REMOVAL_BUILDS_FROM_CLONE,      // construct:  the removed null version's writer builds from its clone
   OLH_CLEAR_STRIPS,                    // olh_clear_strips:  FSIO state keeps the head, stripped to tracking-only
   LOCKF_KEEPS_HEAD,                    // settle:  a lock record keeps a tracking-only head
-  LOCKF_VERSION,                       // lockf_apply:  the delta's record the record still
+  LOCKF_QUEUE_BLOCKED,                 // lockf_apply:  a waiting write's request still blocked
   LOCKF_RECHECK,                       // lockf_apply:  the whole-file re-check
   LOCKF_SEQ,                           // lockf_apply:  a resend of a sequenced write applied once
   LOCKF_RANGE_RECHECK,                 // lockf_apply:  owners' locks against each other and write delegations
@@ -768,27 +768,31 @@ int s3_setattrs(cls_rgw_fsio_head& h,
 		const std::map<std::string, ceph::buffer::list>& xattrs,
 		const s3_setattrs_in& in, s3_setattrs_out& out);
 
-/* FSIO_LOCKING_DESIGN.md §4 (L5):  a gateway's write of the lock record.
- * A resend is answered first, already applied.  Then the record must be at
- * `expect` (none:  absent), the version the delta was planned from, else
- * ESTALE:  so while the caller has the file open ESTALE is a write that did
- * not apply.  The delta may touch only the caller's own clients' rows,
- * denies and delegations, else EPERM.  It is applied, then re-checked
- * (always on):  no two conflicting delegations, no delegation against
- * another incarnation's opens, no deny against another incarnation's
- * access, no two owners' conflicting locks.  An emptied record goes */
+/* FSIO_LOCKING_DESIGN.md §4 (L5, semantic writes):  a gateway's write of
+ * the lock record.  A resend is answered first, already applied.  The
+ * delta may touch only the caller's own clients' rows, denies and
+ * delegations, else EPERM.  A waiting write (`queue`) lists the caller
+ * only while another incarnation's lock blocks its request, else ESTALE.
+ * The delta is applied, then re-checked (always on):  no two conflicting
+ * delegations, no delegation against another incarnation's opens, no deny
+ * against another incarnation's access (CONFLICT);  no two owners'
+ * conflicting locks, else refused:  0, nothing applied, the call not
+ * counted, one conflicting lock in `out`.  An emptied record goes.
+ * `out.waiting`:  the waiting set as the write found it */
 struct lockf_in {
   uint64_t incarnation = 0;
-  std::optional<cls_rgw_fsio_lockf_version> expect;
   cls_rgw_fsio_lockf_delta delta;
   int8_t waiting = 0;               // cls_rgw_fsio_lockf_op's
+  std::optional<cls_rgw_fsio_lockf_queue> queue;
   uint64_t seq = 0;                 // the caller's sequenced call
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_version version;   // the record's, if present
   bool present = false;
-  uint64_t next_row = 0;
   bool already_applied = false;     // a resend:  nothing changed
+  bool refused = false;
+  std::optional<rgw::fsio::lock_conflict> conflict;
+  rgw::fsio::lock_set<uint64_t> waiting;
 };
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx);

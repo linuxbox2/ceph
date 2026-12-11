@@ -10,7 +10,7 @@ edition = "2021"
 //!   fsio_validate.rs [--dry-run] [--no-build] [--build DIR]
 //!                    [--filter PATTERN] [--timeout SECS] [--reuse]
 //!                    [--tests] [--progress] [--debug-rgw LEVEL]
-//!                    [--clone-latency] [--ramdisk] [--no-vstart-debug]
+//!                    [--clone-latency] [--lock-bench] [--ramdisk] [--no-vstart-debug]
 //!                    [--pool KIND[,KIND...]] [--ganesha-build DIR]
 //!                    [--pynfs DIR] STEP|PRESET...
 //!
@@ -163,6 +163,11 @@ edition = "2021"
 //! step 3, element 5).  Its CLONE_LATENCY
 //! lines go into the summary;  the harness's limit is 20 minutes for it.
 //!
+//! `--lock-bench` runs the lock protocol's benchmarks alone, the
+//! coordinator test's Bench* cases (FSIO_LOCK_BENCH=1):  one gateway, two
+//! on disjoint ranges of one file, release to grant (the L5 write-up's §8).
+//! Their `[bench]` blocks are in the harness's log.
+//!
 //! `--reuse` keeps a RADOS cluster between runs, for a quick loop while
 //! prototyping:  if the build directory's cluster answers, the run skips
 //! the stop and the fresh vstart (it still enables fsio, which is
@@ -250,6 +255,7 @@ struct Opts {
     progress: bool,
     debug_rgw: Option<u32>,
     clone_latency: bool,
+    lock_bench: bool,
     ramdisk: bool,
     vstart_debug: bool,
     pools: Vec<Pool>,
@@ -658,6 +664,9 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     summary.extend(extra.into_inner());
                     continue;
                 }
+                "harness" if o.lock_bench => vec![sh("harness", "the lock protocol's benchmarks", format!(
+                    "env CEPH_CONF={conf} FSIO_LOCK_BENCH=1 bin/ceph_test_rgw_fsio_lock \
+                     --gtest_filter='*Bench*'"))],
                 "harness" if o.clone_latency => vec![sh("harness", "the clone latency", format!(
                     "env CEPH_CONF={conf} bin/ceph_test_rgw_fsio_rados \
                      --gtest_also_run_disabled_tests --gtest_filter='*CloneLatency*'"))],
@@ -1239,6 +1248,7 @@ fn parse_args() -> Opts {
     let mut progress = false;
     let mut debug_rgw: Option<u32> = None;
     let mut clone_latency = false;
+    let mut lock_bench = false;
     let mut ramdisk = false;
     let mut vstart_debug = true;
     let mut pools: Vec<Pool> = Vec::new();
@@ -1254,6 +1264,7 @@ fn parse_args() -> Opts {
             "--debug-rgw" => debug_rgw = Some(args.next().and_then(|v| v.parse().ok())
                                               .unwrap_or_else(|| die("--debug-rgw needs a level"))),
             "--clone-latency" => clone_latency = true,
+            "--lock-bench" => lock_bench = true,
             "--ramdisk" => ramdisk = true,
             "--no-vstart-debug" => vstart_debug = false,
             "--ganesha-build" => ganesha_build = Some(PathBuf::from(
@@ -1284,7 +1295,7 @@ fn parse_args() -> Opts {
              * named, never implied */
             "full" => steps.extend(STEPS.iter().filter(|s| !["ganesha", "s3-rados"].contains(*s))),
             "-h" | "--help" => {
-                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] [--pynfs DIR] STEP|PRESET...\n\
+                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--lock-bench] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] [--pynfs DIR] STEP|PRESET...\n\
                           steps:  {}\npresets:  driver core full", STEPS.join(" "));
                 std::process::exit(0);
             }
@@ -1311,6 +1322,9 @@ fn parse_args() -> Opts {
     }
     if clone_latency && !steps.contains(&"harness") {
         die("--clone-latency runs the harness:  name the harness step");
+    }
+    if lock_bench && !steps.contains(&"harness") {
+        die("--lock-bench runs the harness:  name the harness step");
     }
     if pools.is_empty() {
         pools.push(Pool::Replicated);
@@ -1356,7 +1370,7 @@ fn parse_args() -> Opts {
     let ganesha_build = ganesha_build.map(|d| d.canonicalize().unwrap_or(d));
     let pynfs = pynfs.map(|d| d.canonicalize().unwrap_or(d));
     Opts { dry_run, build, build_dir, src, steps: ordered, filter, timeout, reuse, tests, progress,
-           debug_rgw, clone_latency, ramdisk, vstart_debug, pools, s3tests, ganesha_build, pynfs }
+           debug_rgw, clone_latency, lock_bench, ramdisk, vstart_debug, pools, s3tests, ganesha_build, pynfs }
 }
 
 fn capture(cwd: &Path, argv: &[&str]) -> String {

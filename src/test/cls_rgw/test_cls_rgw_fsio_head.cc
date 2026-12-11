@@ -1874,8 +1874,9 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   c.incarnation = GW1.incarnation;
   c.client_id = 1;
   c.client_owner = "host1";
-  op.delta.add_clients[1] = c;
-  op.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
+  op.delta.add_clients[{GW1.incarnation, 1}] = c;
+  op.delta.add_delegs.push_back({{GW1.incarnation, 1},
+				 rgw::fsio::lock_deleg::READ});
   op.seq = 1;				// a sequenced call, numbered upward
   cls_rgw_fsio_lockf_ret ret;
   EXPECT_EQ(-EPERM, call(head, cls::rgw::method::fsio_lockf, op, &ret,
@@ -1884,11 +1885,9 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   EXPECT_TRUE(ret.present);
   EXPECT_EQ((cls_rgw_fsio_lockf_version{GW1.incarnation, 1}), ret.version);
   EXPECT_LE(0, getxattr(head, "user.rgw.fsio.lockf"));
-  const auto version = ret.version;
-  /* a write planned from a stale version fails on the OSD too */
-  auto stale = op;
-  stale.seq = 5;
-  EXPECT_EQ(-ESTALE, call(head, cls::rgw::method::fsio_lockf, stale, &ret));
+  /* its resend is answered already applied on the OSD too */
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
+  EXPECT_TRUE(ret.already_applied);
   /* a join reports the record */
   const auto j = join(head, 1, false);
   EXPECT_TRUE(j.lockf);
@@ -1914,10 +1913,9 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   /* the last lock goes, and the head with it */
   cls_rgw_fsio_lockf_op rm;
   rm.incarnation = GW1.incarnation;
-  rm.expect = version;
   rm.marker = MARKER;
   rm.seq = 2;
-  rm.delta.remove_clients.push_back(1);
+  rm.delta.remove_clients.push_back({GW1.incarnation, 1});
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
   EXPECT_FALSE(ret.present);
   uint64_t size;
@@ -1942,17 +1940,18 @@ TEST_F(FsioHead, LockWriteResentAfterTheRecordWent)
     static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
   c.incarnation = GW1.incarnation;
   c.client_id = 1;
-  op.delta.add_clients[1] = c;
-  op.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
+  op.delta.add_clients[{GW1.incarnation, 1}] = c;
+  op.delta.add_delegs.push_back({{GW1.incarnation, 1},
+				 rgw::fsio::lock_deleg::READ});
   cls_rgw_fsio_lockf_ret ret;
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
   EXPECT_FALSE(ret.already_applied);
   cls_rgw_fsio_lockf_op rm;
   rm.incarnation = GW1.incarnation;
-  rm.expect = ret.version;
   rm.marker = MARKER;
   rm.seq = 2;
-  rm.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::READ});
+  rm.delta.remove_delegs.push_back({{GW1.incarnation, 1},
+				    rgw::fsio::lock_deleg::READ});
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
   EXPECT_FALSE(ret.present);
   EXPECT_FALSE(ret.already_applied);

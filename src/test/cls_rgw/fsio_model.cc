@@ -73,8 +73,9 @@
  * cancel and close, over a file of LOCK_BYTES bytes, through the engine's
  * plans (rgw_fsio_lockf.h) and fsio_lockf;  no data is written.  Every
  * gateway writes its own clients' locks (L5), planned from its cached
- * record and written against that record's version:  a step for the plan,
- * for each send, and for each read and plan after an ESTALE, so another
+ * record -- its own rows exact -- with no version condition (semantic
+ * writes):  a step for the plan, for each send, and for each read and plan
+ * after a refused grant or a waiting write no longer blocked, so another
  * gateway acts between any two;  a conflict found in the cache is read
  * again before it is answered;  a call's reply may be lost
  * (FSIO_MODEL_RESENDS per gateway) and the call resent.  A write that
@@ -416,9 +417,8 @@ struct LkWrite {
   std::optional<uint8_t> deleg;  // a delegation call:  its type, 0 a return
   bool undoes = false;           // a mandatory lock not confirmed, taken out
   bool wakes = false;            // a wake's re-check of the waiting requests
-  /* the record's version the plan was made from;  none:  absent */
-  std::optional<cls_rgw_fsio_lockf_version> expect;
   int8_t waiting = 0;            // cls_rgw_fsio_lockf_op's
+  std::optional<cls_rgw_fsio_lockf_queue> queue;   // and its request
   bool fresh = false;            // planned from a read made in this call
   uint8_t tries = 0;             // plans sent
   uint8_t applied = 0;           // ghost:  a send applied, its reply lost
@@ -457,6 +457,7 @@ struct Lk {
   bool cached = false;
   std::optional<cls_rgw_fsio_lockf> rec;
   uint8_t wake = 0;              // a wake sent here, not yet arrived
+  uint64_t rows = 1;             // LockCoordinator::next_row_n
   uint64_t seq = 0;              // LockCoordinator::last_seq
   uint64_t next_id = 1;
   uint8_t lost = 0;              // replies lost
@@ -1843,9 +1844,6 @@ struct World {
 	const auto rv = g.lk->rec ? std::optional{g.lk->rec->version} :
 	  std::nullopt;
 	encode(g.lk->cached && rv == now, bl);
-	if (g.lk->write) {
-	  encode(g.lk->write->expect == now, bl);
-	}
       }
     }
     /* a handle record's last_seq equals its handle's counter (Z22,
@@ -8507,7 +8505,7 @@ void Lk::encode(ceph::buffer::list& bl) const
   } else {
     encode(false, bl);
   }
-  encode(wake, bl);
+  encode(wake, bl); encode(rows, bl);
   encode(next_id, bl); encode(lost, bl);
   encode(write.has_value(), bl);
   if (write) {
@@ -8518,7 +8516,7 @@ void Lk::encode(ceph::buffer::list& bl) const
     encode(write->type, bl); encode(write->range, bl);
     encode(write->deleg, bl); encode(write->undoes, bl);
     encode(write->wakes, bl); encode(write->waiting, bl);
-    encode(write->fresh, bl);
+    encode(write->queue, bl); encode(write->fresh, bl);
     encode(write->tries, bl); encode(write->applied, bl);
     encode(static_cast<int32_t>(p.result), bl);
     if (p.changes) {
@@ -8543,7 +8541,7 @@ rgw::fsio::lock_client lk_client(const Gw& g, size_t ci)
 /* its one open's id, its one owner;  the row is the plan's to find */
 rgw::fsio::lock_owner lk_owner(size_t ci)
 {
-  return {0, ci + 1, 0, "o", cfg.lock_windows, cfg.lock_mandatory};
+  return {{}, ci + 1, 0, "o", cfg.lock_windows, cfg.lock_mandatory};
 }
 
 std::string lk_name(const Gw& g, size_t ci)
@@ -8567,8 +8565,8 @@ bool lk_covers(const rgw::fsio::lock_range& r, size_t b)
 }
 
 /* the owner's row in the record, by its client's identity */
-std::optional<uint64_t> lk_row(const rgw::fsio::lock_table& t, const Gw& g,
-			       size_t ci)
+std::optional<rgw::fsio::lock_row> lk_row(const rgw::fsio::lock_table& t,
+					   const Gw& g, size_t ci)
 {
   const auto c = lk_client(g, ci);
   for (const auto& [row, rc] : t.clients) {
@@ -8852,10 +8850,11 @@ void lk_cache(const World& w, Gw& g)
   g.lk->rec = w.head.lockf;
 }
 
-/* LockCoordinator::update()'s plan, from the cached record, read first
- * when none is cached, or after an ESTALE;  a conflict found in a cache
- * not read in this call is read again before it is answered.  Then
- * nothing to write, or a write to send */
+/* LockCoordinator::update()'s plan, from the cached record -- its own rows
+ * exact, other gateways' as last read -- read first when none is cached,
+ * or after an ESTALE or a refusal;  a conflict found in a cache not read in
+ * this call is read again before it is answered.  Then nothing to write, or
+ * a write to send, with no version condition (semantic writes) */
 std::optional<std::string> lk_plan(World& w, Gw& g)
 {
   auto& lk = *g.lk;
@@ -8873,8 +8872,12 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
     wr.fresh = true;
   }
   auto plan = [&] {
-    wr.plan = wr.make(lk.rec ? lk.rec->table : rgw::fsio::lock_table{},
-		      lk.waits);
+    if (!lk.rec) {
+      lk.rec.emplace();			// an empty copy:  as an absent record
+    }
+    auto& n = lk.rec->table.next_rows[g.inc];
+    n = std::max(n, lk.rows);
+    wr.plan = wr.make(lk.rec->table, lk.waits);
   };
   plan();
   if ((wr.plan.result == -EAGAIN || wr.plan.result == -EINPROGRESS) &&
@@ -8883,17 +8886,43 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
     wr.fresh = true;
     plan();
   }
-  /* the record's waiting set:  entered while a request here waits on
-   * another gateway's lock, left with a write made anyway */
+  /* the record's waiting set (semantic writes):  a write queueing a request
+   * another gateway's lock blocks enters it, carrying the request, whatever
+   * the copy says;  so does one leaving such a request waiting while the
+   * copy does not list it (an emptied record took the set with it:  a
+   * wake reads first, so it sees that);  one leaving no such request
+   * leaves it, if the copy lists it */
   const auto& t = lk.rec ? lk.rec->table : rgw::fsio::lock_table{};
-  const bool others = rgw::fsio::waits_on_others(
-    t, wr.plan.waits ? *wr.plan.waits : lk.waits, g.inc);
+  const auto& waits = wr.plan.waits ? *wr.plan.waits : lk.waits;
   const bool listed = lk.rec && lk.rec->waiting.contains(g.inc);
-  wr.waiting = others && !listed ? 1 : !others && listed ? -1 : 0;
+  auto blocked_elsewhere = [&](const rgw::fsio::lock_request& q) {
+    return std::any_of(q.blockers.begin(), q.blockers.end(),
+		       [&](const auto& b) {
+			 return b.incarnation != g.inc && t.owners().contains(b);
+		       });
+  };
+  wr.queue.reset();
+  wr.waiting = 0;
+  if (wr.plan.result == -EINPROGRESS &&
+      blocked_elsewhere(waits.requests().back())) {
+    const auto& q = waits.requests().back();
+    wr.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
+  } else if (!listed) {
+    for (const auto& q : waits.requests()) {
+      if (blocked_elsewhere(q)) {
+	wr.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
+	break;
+      }
+    }
+  }
+  if (wr.queue) {
+    wr.waiting = 1;
+  } else if (listed && !rgw::fsio::waits_on_others(t, waits, g.inc)) {
+    wr.waiting = -1;
+  }
   if (!wr.plan.changes && wr.waiting <= 0) {
     return lk_done(w, g, 0);
   }
-  wr.expect = lk.rec ? std::optional{lk.rec->version} : std::nullopt;
   ++lk.seq;
   if (!releases) {
     ++wr.tries;
@@ -8916,11 +8945,11 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
   auto& wr = *lk.write;
   fsio::lockf_in in;
   in.incarnation = g.inc;
-  in.expect = wr.expect;
   if (wr.plan.changes) {
     in.delta = cls_rgw_fsio_lockf_delta{*wr.plan.changes};
   }
   in.waiting = wr.waiting;
+  in.queue = wr.queue;
   in.seq = lk.seq;
   fsio::lockf_out out;
   cls_rgw_fsio_effects fx;
@@ -8938,24 +8967,30 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
   }
   if (lose) {
     ++lk.lost;
-    if (r == 0) {
+    if (r == 0 && !out.refused) {	// a refusal applies nothing
       wr.applied = 1;
       lk_unknown(w, g, wr);
     }
     return std::nullopt;		// the Objecter sends the same op again
   }
+  /* semantic writes:  a grant refused, its copy stale or a race:  read,
+   * and plan again */
+  if (r == 0 && out.refused) {
+    wr.phase = LkPhase::REREAD;
+    return std::nullopt;
+  }
   if (r == 0) {
-    /* §4 (L5):  a lock shrank:  the gateways listed as waiting on
-     * another's are told;  a resend's caller, not knowing what was listed
-     * when it applied, tells every gateway with the file open */
+    /* §4 (L5):  a lock shrank:  the gateways the record listed as waiting
+     * when the write applied are told (the reply's);  a resend's caller,
+     * not knowing them, tells every gateway with the file open */
     if (wr.plan.changes && in.delta.shrinks()) {
-      std::set<uint64_t> tell;
+      rgw::fsio::lock_set<uint64_t> tell;
       if (out.already_applied) {
 	for (const auto& [i, o] : w.head.opens) {
 	  tell.insert(i);
 	}
-      } else if (before.lockf) {
-	tell = before.lockf->waiting;
+      } else {
+	tell = out.waiting;
       }
       for (auto& o : w.gws) {
 	if (o.inc != g.inc && o.alive && tell.contains(o.inc)) {
@@ -8963,10 +8998,24 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
 	}
       }
     }
+    /* the copy:  its own delta applied, as the object class applied it;
+     * other gateways' rows as last read.  A resend's:  not known */
     if (out.already_applied) {
-      lk.cached = false;		// written since, maybe
+      lk.cached = false;
     } else {
-      lk_cache(w, g);
+      auto l = lk.rec.value_or(cls_rgw_fsio_lockf{});
+      if (in.delta.apply_to(l.table) < 0) {
+	lk.cached = false;
+      } else {
+	l.version = {g.inc, in.seq};
+	if (in.waiting > 0) {
+	  l.waiting.insert(g.inc);
+	} else if (in.waiting < 0) {
+	  l.waiting.erase(g.inc);
+	}
+	lk.rows = std::max(lk.rows, l.table.next_row(g.inc).n);
+	lk.rec = std::move(l);
+      }
     }
     return lk_done(w, g, 0);
   }
@@ -10657,7 +10706,7 @@ TEST(FSIOModel, Explore)
       {"DELEGATED_WRITER_KEEPS_GENERATION",
        cls_rgw_fsio_check::DELEGATED_WRITER_KEEPS_GENERATION},
       {"LOCKF_SEQ", cls_rgw_fsio_check::LOCKF_SEQ},
-      {"LOCKF_VERSION", cls_rgw_fsio_check::LOCKF_VERSION},
+      {"LOCKF_QUEUE_BLOCKED", cls_rgw_fsio_check::LOCKF_QUEUE_BLOCKED},
       {"LOCKF_OWN_ROWS", cls_rgw_fsio_check::LOCKF_OWN_ROWS},
       {"LOCKF_RANGE_RECHECK", cls_rgw_fsio_check::LOCKF_RANGE_RECHECK},
       {"MANDATORY_CONFIRM_AFTER_IO",

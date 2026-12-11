@@ -56,7 +56,7 @@ struct cls_rgw_fsio_lockf {
   cls_rgw_fsio_lockf_version version;
   /* §4 (L5):  incarnations with a request waiting on another's lock, told
    * when a lock shrinks */
-  std::set<uint64_t> waiting;
+  rgw::fsio::lock_set<uint64_t> waiting;
   rgw::fsio::lock_table table;
 
   bool empty() const {
@@ -87,26 +87,26 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf)
  * this returns -ENOLCK;  one that shrinks it is never refused */
 inline constexpr size_t CLS_RGW_FSIO_LOCKF_MAX_BYTES = 64 * 1024;
 
-/* §4:  a gateway's write:  a delta to the record as it read it, in a
+/* §4:  a gateway's write:  a delta to its own clients' rows, in a
  * sequenced call (a resend after a lost reply applies nothing twice).  Adds and
  * removes of clients, delegations and denies are idempotent besides;  a
  * removed client row takes its delegations and owners with it, and a
  * client left with neither is dropped */
 struct cls_rgw_fsio_lockf_delta {
-  /* rows the coordinator chose, each at least the record's next_row;
+  /* rows the gateway numbered, each at least its incarnation's next row;
    * clients and owners are added together, in the order of their rows */
-  std::map<uint64_t, rgw::fsio::lock_client> add_clients;
-  std::vector<uint64_t> remove_clients;
+  rgw::fsio::lock_map<rgw::fsio::lock_row, rgw::fsio::lock_client> add_clients;
+  std::vector<rgw::fsio::lock_row> remove_clients;
   std::vector<rgw::fsio::lock_deleg> add_delegs;
   std::vector<rgw::fsio::lock_deleg> remove_delegs;
   std::vector<rgw::fsio::lock_deny> add_denies;
   std::vector<rgw::fsio::lock_deny> remove_denies;
-  /* owners at rows the coordinator chose, each at least next_row, of
-   * clients in the record;  then the lock ops, in order;  then removals.
-   * An owner left holding nothing is dropped */
-  std::map<uint64_t, rgw::fsio::lock_owner> add_owners;
+  /* owners at rows the gateway numbered, of clients in the record;  then
+   * the lock ops, in order;  then removals.  An owner left holding nothing
+   * is dropped */
+  rgw::fsio::lock_map<rgw::fsio::lock_row, rgw::fsio::lock_owner> add_owners;
   std::vector<rgw::fsio::lock_op> lock_ops;
-  std::vector<uint64_t> remove_owners;
+  std::vector<rgw::fsio::lock_row> remove_owners;
 
   cls_rgw_fsio_lockf_delta() = default;
   /* a lock or delegation call's changes, as planned (rgw_fsio_lockf.h) */
@@ -155,3 +155,32 @@ struct cls_rgw_fsio_lockf_delta {
   static std::list<cls_rgw_fsio_lockf_delta> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_delta)
+
+/* §4.3 (semantic writes, DECISIONS 2026-12-10):  a waiting write's
+ * request, the lock it waits to take:  the class lists the caller only
+ * while another incarnation's lock blocks it */
+struct cls_rgw_fsio_lockf_queue {
+  rgw::fsio::lock_owner key;        // its row, if its client has one
+  rgw::fsio::lock_type type = rgw::fsio::lock_type::READ;
+  rgw::fsio::lock_range range;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(key, bl);
+    encode(static_cast<uint8_t>(type), bl);
+    encode(range, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(key, bl);
+    uint8_t t;
+    decode(t, bl);
+    type = static_cast<rgw::fsio::lock_type>(t);
+    decode(range, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_lockf_queue> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_queue)

@@ -3144,53 +3144,36 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 namespace {
 
 /* §4 (L5):  every row the delta adds, changes or removes is `inc`'s:  its
- * clients, their owners and delegations, its denies;  a row already gone
- * is nobody's */
-bool own_rows(const rgw::fsio::lock_table& t, const cls_rgw_fsio_lockf_delta& d,
-	      uint64_t inc)
+ * clients, their owners and delegations, its denies -- a row's id names
+ * its incarnation (DECISIONS 2026-12-10, rows numbered per incarnation) */
+bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc)
 {
-  auto client_is = [&](uint64_t row) {
-    if (auto c = d.add_clients.find(row); c != d.add_clients.end()) {
-      return c->second.incarnation == inc;
-    }
-    auto c = t.clients.find(row);
-    return c == t.clients.end() || c->second.incarnation == inc;
-  };
-  auto owner_is = [&](uint64_t row) {
-    if (auto o = d.add_owners.find(row); o != d.add_owners.end()) {
-      return client_is(o->second.row);
-    }
-    auto o = t.owners().find(row);
-    return o == t.owners().end() || client_is(o->second.key.row);
+  auto mine = [inc](const rgw::fsio::lock_row& r) {
+    return r.incarnation == inc;
   };
   for (const auto& [row, c] : d.add_clients) {
-    if (c.incarnation != inc) {
+    if (!mine(row) || c.incarnation != inc) {
       return false;
     }
   }
   for (const auto& [row, key] : d.add_owners) {
-    if (!client_is(key.row)) {
+    if (!mine(row) || !mine(key.row)) {
       return false;
     }
   }
   for (const auto& op : d.lock_ops) {
-    if (!owner_is(op.owner)) {
+    if (!mine(op.owner)) {
       return false;
     }
   }
-  for (auto row : d.remove_owners) {
-    if (!owner_is(row)) {
-      return false;
-    }
-  }
-  for (auto row : d.remove_clients) {
-    if (!client_is(row)) {
+  for (const auto* v : {&d.remove_owners, &d.remove_clients}) {
+    if (!std::all_of(v->begin(), v->end(), mine)) {
       return false;
     }
   }
   for (const auto* v : {&d.add_delegs, &d.remove_delegs}) {
     for (const auto& e : *v) {
-      if (!client_is(e.row)) {
+      if (!mine(e.row)) {
 	return false;
       }
     }
@@ -3205,6 +3188,29 @@ bool own_rows(const rgw::fsio::lock_table& t, const cls_rgw_fsio_lockf_delta& d,
   return true;
 }
 
+/* a refused grant's conflict:  one lock the first of its LOCKs conflicts
+ * with, in the record as the write found it */
+std::optional<rgw::fsio::lock_conflict> grant_conflict(
+  const rgw::fsio::lock_table& t, const cls_rgw_fsio_lockf_delta& d)
+{
+  for (const auto& op : d.lock_ops) {
+    if (op.op != rgw::fsio::lock_op::LOCK) {
+      continue;
+    }
+    std::optional<rgw::fsio::lock_owner> key;
+    if (auto o = d.add_owners.find(op.owner); o != d.add_owners.end()) {
+      key = o->second;
+    } else if (auto o = t.owners().find(op.owner); o != t.owners().end()) {
+      key = o->second.key;
+    }
+    rgw::fsio::lock_check c;
+    if (key && t.check(*key, op.type, op.range, &c) == 0 && c.first) {
+      return c.first;
+    }
+  }
+  return std::nullopt;
+}
+
 } // anonymous namespace
 
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
@@ -3215,7 +3221,6 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     if (h.lockf) {
       out.present = true;
       out.version = h.lockf->version;
-      out.next_row = h.lockf->table.next_row;
     }
   };
   /* §4:  a sequenced call:  one not newer than the last its incarnation
@@ -3230,16 +3235,26 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     report();
     return 0;
   }
-  /* §4.2 (L5):  the delta was planned from the record at `expect`:  written
-   * since, emptied, or made, it is ESTALE, and the caller plans again */
-  const auto now = h.lockf ? std::optional{h.lockf->version} : std::nullopt;
-  if (now != in.expect && !FSIO_SKIP_CHECK(LOCKF_VERSION)) {
-    return -ESTALE;
+  if (!own_rows(in.delta, in.incarnation) && !FSIO_SKIP_CHECK(LOCKF_OWN_ROWS)) {
+    return -EPERM;
   }
   cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
-  if (!own_rows(l.table, in.delta, in.incarnation) &&
-      !FSIO_SKIP_CHECK(LOCKF_OWN_ROWS)) {
-    return -EPERM;
+  out.waiting = l.waiting;		// as the write found it:  whom to wake
+  /* §4.3 (semantic writes):  a waiting write lists its caller only while
+   * another incarnation's lock still blocks its request;  else ESTALE,
+   * and the caller plans again */
+  if (in.queue && !FSIO_SKIP_CHECK(LOCKF_QUEUE_BLOCKED)) {
+    rgw::fsio::lock_check c;
+    if (l.table.check(in.queue->key, in.queue->type, in.queue->range,
+		      &c) < 0) {
+      return -EINVAL;
+    }
+    if (std::none_of(c.blockers.begin(), c.blockers.end(),
+		     [&](const auto& r) {
+		       return r.incarnation != in.incarnation;
+		     })) {
+      return -ESTALE;
+    }
   }
   l.version = {in.incarnation, in.seq};
   if (in.waiting > 0) {
@@ -3258,20 +3273,25 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     }
   }
   /* §5, §6:  no two owners' locks conflict;  no lock beside another
-   * client's write delegation, which is recalled first */
+   * client's write delegation, which is recalled first.  Semantic writes:
+   * a grant from a stale copy is refused here, a success with nothing
+   * applied and the call not counted, its conflict in the reply */
   if (!FSIO_SKIP_CHECK(LOCKF_RANGE_RECHECK)) {
-    if (!t.consistent()) {
-      return -CLS_RGW_ERR_FSIO_CONFLICT;
-    }
+    bool ok = t.consistent();
     for (const auto& dg : t.delegs) {
       if (dg.type != rgw::fsio::lock_deleg::WRITE) {
 	continue;
       }
       for (const auto& [row, o] : t.owners()) {
-	if (o.key.row != dg.row) {
-	  return -CLS_RGW_ERR_FSIO_CONFLICT;
-	}
+	ok = ok && o.key.row == dg.row;
       }
+    }
+    if (!ok) {
+      out.refused = true;
+      out.conflict = grant_conflict(
+	h.lockf ? h.lockf->table : rgw::fsio::lock_table{}, in.delta);
+      report();
+      return 0;
     }
   }
   /* §3:  the cap, on a write that grows the record */

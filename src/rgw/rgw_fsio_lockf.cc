@@ -14,7 +14,7 @@
 
 namespace rgw::fsio {
 
-std::optional<uint64_t> lock_table::find_owner(const lock_owner& key) const
+std::optional<lock_row> lock_table::find_owner(const lock_owner& key) const
 {
   for (const auto& [row, o] : owners_) {
     if (o.key == key) {
@@ -157,13 +157,33 @@ lock_range lock_table::lock_over(const lock_holder& h, lock_pos off,
   return {};
 }
 
-int lock_table::add_owner(uint64_t row, const lock_owner& key)
+void lock_table::took_row(const lock_row& row)
 {
-  if (row < next_row || !clients.contains(key.row) || find_owner(key)) {
+  auto& n = next_rows[row.incarnation];
+  n = std::max(n, row.n + 1);
+}
+
+int lock_table::add_client(const lock_row& row, const lock_client& c)
+{
+  if (!row.valid() || row.incarnation != c.incarnation ||
+      row.n < next_row(row.incarnation).n) {
+    return -EINVAL;
+  }
+  clients[row] = c;
+  took_row(row);
+  return 0;
+}
+
+int lock_table::add_owner(const lock_row& row, const lock_owner& key)
+{
+  auto c = clients.find(key.row);
+  if (!row.valid() || c == clients.end() ||
+      row.incarnation != c->second.incarnation ||
+      row.n < next_row(row.incarnation).n || find_owner(key)) {
     return -EINVAL;
   }
   owners_[row].key = key;
-  next_row = row + 1;
+  took_row(row);
   return 0;
 }
 
@@ -178,7 +198,7 @@ void lock_table::cover(const lock_holder& h, lock_pos off, lock_pos len,
   }
 }
 
-void lock_table::cover_posix(uint64_t owner, lock_type type, lock_pos start,
+void lock_table::cover_posix(const lock_row& owner, lock_type type, lock_pos start,
 			     lock_pos len, bool add)
 {
   /* [2s, 2e) covers [2s+1, 2e):  the bytes, and the boundaries between
@@ -187,7 +207,7 @@ void lock_table::cover_posix(uint64_t owner, lock_type type, lock_pos start,
 	len - lock_pos::span(1), add);
 }
 
-int lock_table::posix_change(uint64_t owner, std::optional<lock_type> type,
+int lock_table::posix_change(const lock_row& owner, std::optional<lock_type> type,
 			     const lock_range& r)
 {
   auto o = owners_.find(owner);
@@ -235,7 +255,7 @@ int lock_table::posix_change(uint64_t owner, std::optional<lock_type> type,
   return 0;
 }
 
-int lock_table::posix_lock(uint64_t owner, lock_type type,
+int lock_table::posix_lock(const lock_row& owner, lock_type type,
 			   const lock_range& r)
 {
   if (type != lock_type::READ && type != lock_type::WRITE) {
@@ -244,12 +264,12 @@ int lock_table::posix_lock(uint64_t owner, lock_type type,
   return posix_change(owner, type, r);
 }
 
-int lock_table::posix_unlock(uint64_t owner, const lock_range& r)
+int lock_table::posix_unlock(const lock_row& owner, const lock_range& r)
 {
   return posix_change(owner, std::nullopt, r);
 }
 
-int lock_table::windows_lock(uint64_t owner, lock_type type,
+int lock_table::windows_lock(const lock_row& owner, lock_type type,
 			     const lock_range& r)
 {
   auto o = owners_.find(owner);
@@ -266,7 +286,7 @@ int lock_table::windows_lock(uint64_t owner, lock_type type,
   return 0;
 }
 
-int lock_table::windows_unlock(uint64_t owner, const lock_range& r)
+int lock_table::windows_unlock(const lock_row& owner, const lock_range& r)
 {
   auto o = owners_.find(owner);
   if (o == owners_.end()) {
@@ -293,7 +313,7 @@ int lock_table::windows_unlock(uint64_t owner, const lock_range& r)
   return 0;
 }
 
-int lock_table::windows_retract(uint64_t owner, lock_type type,
+int lock_table::windows_retract(const lock_row& owner, lock_type type,
 				const lock_range& r)
 {
   auto o = owners_.find(owner);
@@ -314,7 +334,7 @@ int lock_table::windows_retract(uint64_t owner, lock_type type,
   return 0;
 }
 
-void lock_table::cover_owner(uint64_t row, const owner_locks& o, bool add)
+void lock_table::cover_owner(const lock_row& row, const owner_locks& o, bool add)
 {
   for (const auto t : {lock_type::READ, lock_type::WRITE}) {
     const auto& s = t == lock_type::READ ? o.read : o.write;
@@ -351,17 +371,19 @@ int lock_table::apply(const lock_op& op)
 
 void lock_table::drop_unused()
 {
-  std::erase_if(owners_, [](const auto& o) { return o.second.empty(); });
-  std::set<uint64_t> used;
+  for (auto o = owners_.begin(); o != owners_.end();) {
+    o = o->second.empty() ? owners_.erase(o) : std::next(o);
+  }
+  lock_set<lock_row> used;
   for (const auto& [row, o] : owners_) {
     used.insert(o.key.row);
   }
   for (const auto& d : delegs) {
     used.insert(d.row);
   }
-  std::erase_if(clients, [&used](const auto& c) {
-    return !used.contains(c.first);
-  });
+  for (auto c = clients.begin(); c != clients.end();) {
+    c = used.contains(c->first) ? std::next(c) : clients.erase(c);
+  }
 }
 
 bool lock_table::consistent() const
@@ -383,7 +405,7 @@ bool lock_table::consistent() const
   return true;
 }
 
-int lock_table::remove_owner(uint64_t owner)
+int lock_table::remove_owner(const lock_row& owner)
 {
   auto o = owners_.find(owner);
   if (o == owners_.end()) {
@@ -394,10 +416,10 @@ int lock_table::remove_owner(uint64_t owner)
   return 0;
 }
 
-void lock_table::remove_client(uint64_t row)
+void lock_table::remove_client(const lock_row& row)
 {
   clients.erase(row);
-  std::erase_if(delegs, [row](const auto& d) { return d.row == row; });
+  std::erase_if(delegs, [&row](const auto& d) { return d.row == row; });
   for (auto o = owners_.begin(); o != owners_.end();) {
     if (o->second.key.row == row) {
       cover_owner(o->first, o->second, false);
@@ -425,7 +447,7 @@ std::vector<lock_range> posix_ranges(const owner_locks::posix_set& s)
 void lock_table::encode(ceph::buffer::list& bl) const
 {
   ENCODE_START(1, 1, bl);
-  encode(next_row, bl);
+  encode(next_rows, bl);
   encode(clients, bl);
   encode(static_cast<uint32_t>(owners_.size()), bl);
   for (const auto& [row, o] : owners_) {
@@ -448,14 +470,20 @@ void lock_table::decode(ceph::buffer::list::const_iterator& bl)
 {
   using ceph::buffer::malformed_input;
   DECODE_START(1, bl);
-  decode(next_row, bl);
+  decode(next_rows, bl);
   decode(clients, bl);
+  for (const auto& [row, c] : clients) {
+    if (!row.valid() || row.incarnation != c.incarnation ||
+	row.n >= next_row(row.incarnation).n) {
+      throw malformed_input("lock_table: an invalid client row");
+    }
+  }
   owners_.clear();
   coverage_ = lock_coverage{};
   uint32_t n;
   decode(n, bl);
   for (uint32_t k = 0; k < n; ++k) {
-    uint64_t row;
+    lock_row row;
     lock_owner key;
     std::vector<lock_range> read, write;
     decode(row, bl);
@@ -488,7 +516,8 @@ void lock_table::decode(ceph::buffer::list::const_iterator& bl)
       }
       o.records.push_back(w);
     }
-    if (row >= next_row || owners_.contains(row)) {
+    if (!row.valid() || row.n >= next_row(row.incarnation).n ||
+	owners_.contains(row)) {
       throw malformed_input("lock_table: an invalid owner row");
     }
     owners_[row] = std::move(o);
@@ -503,7 +532,7 @@ void lock_table::decode(ceph::buffer::list::const_iterator& bl)
 
 namespace {
 
-std::optional<uint64_t> client_row(const lock_table& t, const lock_client& c)
+std::optional<lock_row> client_row(const lock_table& t, const lock_client& c)
 {
   for (const auto& [row, rc] : t.clients) {
     if (rc == c) {
@@ -537,7 +566,7 @@ const lock_request* lock_waits::find(uint64_t id) const
 }
 
 std::vector<uint64_t> lock_waits::wake(
-  lock_table& t, uint64_t owner,
+  lock_table& t, lock_row owner,
   fu2::function_view<int(lock_table&, const lock_request&)> grant)
 {
   std::vector<uint64_t> granted;
@@ -548,7 +577,7 @@ std::vector<uint64_t> lock_waits::wake(
     }
     /* its client may have gained a row since, or lost it and gained
      * another:  by a stale one its own locks would be another owner's */
-    i->key.row = client_row(t, i->client).value_or(0);
+    i->key.row = client_row(t, i->client).value_or(lock_row{});
     lock_check c;
     if (t.check(i->key, i->type, i->range, &c) < 0) {
       ++i;				// enqueued valid;  never here
@@ -571,22 +600,22 @@ std::vector<uint64_t> lock_waits::wake(
 
 namespace {
 
-/* the owner's row, its client and it added to `t` and `d` when new */
-uint64_t stage_owner(lock_table& t, lock_changes& d, const lock_client& c,
+/* the owner's row, its client and it added to `t` and `d` when new, at
+ * the client's incarnation's next rows */
+lock_row stage_owner(lock_table& t, lock_changes& d, const lock_client& c,
 		     lock_owner key)
 {
   auto row = client_row(t, c);
   if (!row) {
-    row = t.next_row;
-    t.clients[*row] = c;
-    t.next_row = *row + 1;
+    row = t.next_row(c.incarnation);
+    (void)t.add_client(*row, c);	// a fresh row of its incarnation
     d.add_clients[*row] = c;
   }
   key.row = *row;
   if (auto o = t.find_owner(key)) {
     return *o;
   }
-  const uint64_t orow = t.next_row;
+  const auto orow = t.next_row(c.incarnation);
   (void)t.add_owner(orow, key);		// a fresh row, a known client
   d.add_owners[orow] = key;
   return orow;
@@ -596,16 +625,16 @@ uint64_t stage_owner(lock_table& t, lock_changes& d, const lock_client& c,
  * and `d` -- a notify waiter only told, nothing granted;  their ids
  * appended to `woken`.  A grant may itself shrink what its owner held (a
  * downgrade), so each owner granted to is taken in turn */
-void wake_into(lock_table& t, lock_changes& d, lock_waits& w, uint64_t owner,
-	       std::vector<uint64_t>& woken)
+void wake_into(lock_table& t, lock_changes& d, lock_waits& w,
+	       const lock_row& owner, std::vector<uint64_t>& woken)
 {
-  std::vector<uint64_t> shrank{owner};
+  std::vector<lock_row> shrank{owner};
   for (size_t i = 0; i < shrank.size(); ++i) {
     auto ids = w.wake(t, shrank[i], [&](lock_table& tt, const lock_request& q) {
       if (q.notify) {
 	return 0;			// told, not granted:  it asks again
       }
-      const uint64_t orow = stage_owner(tt, d, q.client, q.key);
+      const auto orow = stage_owner(tt, d, q.client, q.key);
       const lock_op op{lock_op::LOCK, orow, q.type, q.range};
       if (int e = tt.apply(op); e < 0) {
 	return e;
@@ -623,7 +652,7 @@ void wake_into(lock_table& t, lock_changes& d, lock_waits& w, uint64_t owner,
 lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
 {
   lock_plan p;
-  q.key.row = client_row(t, q.client).value_or(0);
+  q.key.row = client_row(t, q.client).value_or(lock_row{});
   lock_check chk;
   if (int e = t.check(q.key, q.type, q.range, &chk); e < 0) {
     p.result = e;
@@ -646,7 +675,7 @@ lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
     return p;
   }
   lock_changes d;
-  const uint64_t orow = stage_owner(t, d, q.client, q.key);
+  const auto orow = stage_owner(t, d, q.client, q.key);
   d.lock_ops.push_back({lock_op::LOCK, orow, q.type, q.range});
   if (int e = t.apply(d.lock_ops.back()); e < 0) {
     p.result = e;
@@ -665,7 +694,7 @@ lock_plan plan_removal(lock_table t, const lock_waits& w,
 		       lock_type type, const lock_range& r)
 {
   lock_plan p;
-  key.row = client_row(t, client).value_or(0);
+  key.row = client_row(t, client).value_or(lock_row{});
   const auto orow = t.find_owner(key);
   if (!orow) {
     p.result = key.windows ? -ENOENT : 0;	// POSIX:  nothing held there
@@ -715,7 +744,7 @@ lock_plan plan_release(lock_table t, const lock_waits& w,
   for (auto id : p.cancelled) {
     p.waits->cancel(id);
   }
-  std::vector<uint64_t> released;
+  std::vector<lock_row> released;
   for (const auto& [row, ol] : t.owners()) {
     auto ci = t.clients.find(ol.key.row);
     if (ol.key.open_id == open_id && ci != t.clients.end() &&
@@ -741,7 +770,7 @@ lock_plan plan_release(lock_table t, const lock_waits& w,
 lock_plan plan_wake(lock_table t, const lock_waits& w)
 {
   lock_plan p;
-  std::set<uint64_t> blockers;
+  lock_set<lock_row> blockers;
   for (const auto& q : w.requests()) {
     blockers.insert(q.blockers.begin(), q.blockers.end());
   }
@@ -760,13 +789,8 @@ bool waits_on_others(const lock_table& t, const lock_waits& w,
 		     uint64_t incarnation)
 {
   for (const auto& q : w.requests()) {
-    for (auto row : q.blockers) {
-      auto o = t.owners().find(row);
-      if (o == t.owners().end()) {
-	continue;
-      }
-      auto c = t.clients.find(o->second.key.row);
-      if (c != t.clients.end() && c->second.incarnation != incarnation) {
+    for (const auto& row : q.blockers) {
+      if (row.incarnation != incarnation && t.owners().contains(row)) {
 	return true;
       }
     }
@@ -794,13 +818,42 @@ lock_plan plan_deleg(const lock_table& t, const lock_client& client,
   }
   if (type) {
     if (!row) {
-      row = t.next_row;
+      row = t.next_row(client.incarnation);
       d.add_clients[*row] = client;
     }
     d.add_delegs.push_back({*row, type});
   }
   p.changes = std::move(d);
   return p;
+}
+
+void lock_row::dump(ceph::Formatter *f) const
+{
+  encode_json("incarnation", incarnation, f);
+  encode_json("n", n, f);
+}
+
+std::list<lock_row> lock_row::generate_test_instances()
+{
+  std::list<lock_row> o;
+  o.push_back(lock_row{1, 2});
+  o.emplace_back();
+  return o;
+}
+
+void lock_conflict::dump(ceph::Formatter *f) const
+{
+  encode_json("owner", owner, f);
+  encode_json("type", static_cast<int>(type), f);
+  encode_json("range", range, f);
+}
+
+std::list<lock_conflict> lock_conflict::generate_test_instances()
+{
+  std::list<lock_conflict> o;
+  o.push_back(lock_conflict{{1, 3}, lock_type::WRITE, {10, 5, false}});
+  o.emplace_back();
+  return o;
 }
 
 void lock_client::dump(ceph::Formatter *f) const
@@ -839,7 +892,7 @@ void lock_deleg::dump(ceph::Formatter *f) const
 std::list<lock_deleg> lock_deleg::generate_test_instances()
 {
   std::list<lock_deleg> o;
-  o.push_back(lock_deleg{1, lock_deleg::WRITE});
+  o.push_back(lock_deleg{{1, 1}, lock_deleg::WRITE});
   o.emplace_back();
   return o;
 }
@@ -886,8 +939,8 @@ void lock_op::dump(ceph::Formatter *f) const
 std::list<lock_op> lock_op::generate_test_instances()
 {
   std::list<lock_op> o;
-  o.push_back(lock_op{lock_op::LOCK, 3, lock_type::WRITE, {10, 5, false}});
-  o.push_back(lock_op{lock_op::UNLOCK, 3, lock_type::READ, {0, 0, true}});
+  o.push_back(lock_op{lock_op::LOCK, {1, 3}, lock_type::WRITE, {10, 5, false}});
+  o.push_back(lock_op{lock_op::UNLOCK, {1, 3}, lock_type::READ, {0, 0, true}});
   o.emplace_back();
   return o;
 }
@@ -905,15 +958,15 @@ void lock_owner::dump(ceph::Formatter *f) const
 std::list<lock_owner> lock_owner::generate_test_instances()
 {
   std::list<lock_owner> o;
-  o.push_back(lock_owner{1, 2, 0, "lockowner", false});
-  o.push_back(lock_owner{1, 3, 7, "", true, true});
+  o.push_back(lock_owner{{1, 1}, 2, 0, "lockowner", false});
+  o.push_back(lock_owner{{1, 1}, 3, 7, "", true, true});
   o.emplace_back();
   return o;
 }
 
 void lock_table::dump(ceph::Formatter *f) const
 {
-  encode_json("next_row", next_row, f);
+  encode_json("next_rows", next_rows, f);
   f->open_array_section("clients");
   for (const auto& [row, c] : clients) {
     f->open_object_section("client");
@@ -949,16 +1002,15 @@ std::list<lock_table> lock_table::generate_test_instances()
   std::list<lock_table> o;
   lock_table t;
   const auto c = lock_client::generate_test_instances();
-  t.clients[1] = c.front();
-  t.clients[2] = *std::next(c.begin());
-  t.next_row = 3;
-  t.add_owner(3, lock_owner{1, 2, 0, "lockowner", false});
-  t.posix_lock(3, lock_type::READ, lock_range{0, 10, false});
-  t.posix_lock(3, lock_type::WRITE, lock_range{100, 0, true});
-  t.add_owner(4, lock_owner{2, 3, 7, "", true});
-  t.windows_lock(4, lock_type::READ, lock_range{20, 0, false});
-  t.windows_lock(4, lock_type::WRITE, lock_range{30, 5, false});
-  t.delegs.push_back({1, lock_deleg::READ});
+  t.add_client({1, 1}, c.front());
+  t.add_client({1, 2}, *std::next(c.begin()));
+  t.add_owner({1, 3}, lock_owner{{1, 1}, 2, 0, "lockowner", false});
+  t.posix_lock({1, 3}, lock_type::READ, lock_range{0, 10, false});
+  t.posix_lock({1, 3}, lock_type::WRITE, lock_range{100, 0, true});
+  t.add_owner({1, 4}, lock_owner{{1, 2}, 3, 7, "", true});
+  t.windows_lock({1, 4}, lock_type::READ, lock_range{20, 0, false});
+  t.windows_lock({1, 4}, lock_type::WRITE, lock_range{30, 5, false});
+  t.delegs.push_back({{1, 1}, lock_deleg::READ});
   t.denies.push_back({1, 3, lock_deny::WRITE});
   o.push_back(std::move(t));
   o.emplace_back();

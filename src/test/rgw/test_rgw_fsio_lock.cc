@@ -6,11 +6,15 @@
  * unicast with a reply;  every gateway writing its own clients' rows
  * against the version it holds;  a waiter woken across gateways */
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <future>
+#include <iostream>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "common/dout.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
@@ -77,8 +81,8 @@ protected:
     c.incarnation = inc;
     c.client_id = row;
     c.client_owner = fmt::format("host{}", row);
-    d.add_clients[row] = c;
-    d.add_delegs.push_back({row, rgw::fsio::lock_deleg::READ});
+    d.add_clients[{inc, row}] = c;
+    d.add_delegs.push_back({{inc, row}, rgw::fsio::lock_deleg::READ});
     return d;
   }
 };
@@ -161,17 +165,18 @@ TEST_F(FsioLock, EveryGatewayWritesItsOwn)
     << "A alive, B writes its own";
   EXPECT_EQ(B, ret.version.incarnation);
   cls_rgw_fsio_lockf_delta theirs;
-  theirs.remove_clients = {1};
+  theirs.remove_clients = {{A, 1}};
   EXPECT_EQ(-EPERM, cb.apply(&dpp, ioc, head, "zone.4125.1", theirs))
     << "another gateway's row";
 
   ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(4, A), &ret));
-  EXPECT_LT(read_a, ca.reads()) << "B wrote between:  read again";
+  EXPECT_EQ(read_a, ca.reads())
+    << "B wrote between:  no version condition, still no read";
   EXPECT_EQ(A, ret.version.incarnation);
 
   cls_rgw_fsio_lockf_delta rma, rmb;
-  rma.remove_clients = {1, 2, 4};
-  rmb.remove_clients = {3};
+  rma.remove_clients = {{A, 1}, {A, 2}, {A, 4}};
+  rmb.remove_clients = {{B, 3}};
   ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", rma));
   ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", rmb, &ret));
   EXPECT_FALSE(ret.present);
@@ -180,10 +185,10 @@ TEST_F(FsioLock, EveryGatewayWritesItsOwn)
   EXPECT_FALSE(rec) << "the emptied record went";
 }
 
-/* §4.2:  a delta is applied only to the version it was planned from:
- * another gateway writes between the plan and the write, adding a row
- * or removing one;  the delta is planned again */
-TEST_F(FsioLock, PlansAgainAfterAnotherGatewaysWrite)
+/* §4 (semantic writes):  another gateway's write between the plan and
+ * the write -- a row added or removed -- costs nothing:  the write applies
+ * first time, planned once, and the rows are each gateway's own */
+TEST_F(FsioLock, AnotherGatewaysWriteCostsNothing)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto A = na->instance_id(), B = nb->instance_id();
@@ -193,26 +198,28 @@ TEST_F(FsioLock, PlansAgainAfterAnotherGatewaysWrite)
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
     rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
     ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
-    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(2, B)));
+    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(1, B)));
     cls_rgw_fsio_lockf_delta rm;
-    rm.remove_clients = {1};
+    rm.remove_clients = {{A, 1}};
     int made = 0, ended = 0;
+    const auto reads = cb.reads();
     cls_rgw_fsio_lockf_ret ret;
     EXPECT_EQ(0, cb.update(
       &dpp, ioc, head, "zone.4125.1",
       [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
 	if (made++ == 0) {
 	  EXPECT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1",
-				removes ? rm : grant(3, A)));
+				removes ? rm : grant(2, A)));
 	}
 	return rgw::fsio::LockPlanned{
-	  grant(rec ? rec->table.next_row : 1, B)};
+	  grant(rec ? rec->table.next_row(B).n : 1, B)};
       }, false, &ret, [&](int r) {
 	EXPECT_EQ(0, r);
 	++ended;
       }));
-    EXPECT_EQ(2, made) << "made again from the record as it then was";
+    EXPECT_EQ(1, made) << "planned once";
     EXPECT_EQ(1, ended);
+    EXPECT_EQ(reads, cb.reads()) << "and nothing read";
     EXPECT_EQ(B, ret.version.incarnation);
     std::optional<cls_rgw_fsio_lockf> rec;
     ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
@@ -244,7 +251,7 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
     c.client = fmt::format("host{}", inc);
     return c;
   };
-  const rgw::fsio::lock_owner key{0, 1, 1, "", false, false};
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
   /* A's lock */
   rgw::fsio::lock_plan pa;
   ASSERT_EQ(0, ca.update(
@@ -275,7 +282,8 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
   ASSERT_TRUE(rec);
-  EXPECT_EQ(std::set<uint64_t>{B}, rec->waiting) << "B listed as waiting";
+  EXPECT_EQ(rgw::fsio::lock_set<uint64_t>{B}, rec->waiting)
+    << "B listed as waiting";
   /* A unlocks:  B is told */
   ASSERT_EQ(0, ca.update(
     &dpp, ioc, head, "zone.4125.1",
@@ -315,7 +323,8 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
 			 rgw::fsio::lock_owner_type::NFS4_CLIENT);
 		       c.incarnation = A;
 		       c.client_id = client;
-		       const uint64_t row = rec ? rec->table.next_row : 1;
+		       const auto row = rec ? rec->table.next_row(A) :
+			 rgw::fsio::lock_row{A, 1};
 		       d.add_clients[row] = c;
 		       d.add_delegs.push_back(
 			 {row, rgw::fsio::lock_deleg::READ});
@@ -372,9 +381,9 @@ TEST_F(FsioLock, ConfirmWaitsForTheIoBeforeIt)
   rgw::fsio::lock_client c;
   c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::SMB);
   c.incarnation = B;
-  d.add_clients[1] = c;
-  d.add_owners[2] = rgw::fsio::lock_owner{1, 5, 7, "", true, true};
-  d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2, W, {0, 10}});
+  d.add_clients[{B, 1}] = c;
+  d.add_owners[{B, 2}] = rgw::fsio::lock_owner{{B, 1}, 5, 7, "", true, true};
+  d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {B, 2}, W, {0, 10}});
   ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", d));
   auto first = confirm();
   EXPECT_FALSE(answered(first, 500)) << "a write from before it remains";
@@ -390,6 +399,278 @@ TEST_F(FsioLock, ConfirmWaitsForTheIoBeforeIt)
   m->release(*since);
   ASSERT_TRUE(answered(second, 10000));
   EXPECT_EQ(0, second.get());
+}
+
+namespace {
+
+/* FSIO_LOCK_BENCH=1:  the lock protocol's latency and throughput (the L5
+ * write-up's §8);  skipped otherwise */
+bool bench_on()
+{
+  const char* b = getenv("FSIO_LOCK_BENCH");
+  return b && std::string_view(b) == "1";
+}
+int bench_iterations()
+{
+  const char* n = getenv("FSIO_LOCK_BENCH_N");
+  return n ? std::max(1, atoi(n)) : 2000;
+}
+
+/* microseconds, as collected */
+struct Lat {
+  std::vector<double> us;
+  void add(std::chrono::steady_clock::duration d) {
+    us.push_back(std::chrono::duration<double, std::micro>(d).count());
+  }
+  std::string show() {
+    if (us.empty()) {
+      return "none";
+    }
+    std::sort(us.begin(), us.end());
+    auto at = [&](double q) {
+      return us[std::min(us.size() - 1, static_cast<size_t>(q * us.size()))];
+    };
+    double sum = 0;
+    for (auto u : us) {
+      sum += u;
+    }
+    return fmt::format("n {}  mean {:.0f} us  p50 {:.0f}  p90 {:.0f}  p99 {:.0f}  "
+		       "max {:.0f}", us.size(), sum / us.size(), at(0.5),
+		       at(0.9), at(0.99), us.back());
+  }
+};
+
+rgw::fsio::lock_client nlm_client(uint64_t inc, uint64_t n)
+{
+  rgw::fsio::lock_client c;
+  c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::NLM);
+  c.incarnation = inc;
+  c.client = fmt::format("host{}", n);
+  return c;
+}
+
+/* one exclusive lock call of `client` over [ofs, ofs+len):  its result */
+int bench_lock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
+	       const neorados::IOContext& ioc, const std::string& head,
+	       const rgw::fsio::lock_client& client,
+	       const rgw::fsio::lock_owner& key, uint64_t ofs, uint64_t len,
+	       uint64_t wait_id = 0, fu2::unique_function<void()> granted = {})
+{
+  rgw::fsio::lock_plan p;
+  const int r = co.update(
+    dpp, ioc, head, "zone.4125.1",
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      p = rgw::fsio::plan_lock(rec ? rec->table : rgw::fsio::lock_table{},
+			       co.waits_of(head),
+			       {wait_id, key, rgw::fsio::lock_type::WRITE,
+				{ofs, len}, {}, client});
+      return rgw::fsio::planned(p);
+    }, false, nullptr,
+    [&](int e) {
+      if (e == 0 && p.result == -EINPROGRESS) {
+	co.waiters()[wait_id] = std::move(granted);
+      }
+      if (e == 0) {
+	(void)co.take_granted(head, p);
+      }
+    });
+  return r < 0 ? r : p.result;
+}
+
+int bench_unlock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
+		 const neorados::IOContext& ioc, const std::string& head,
+		 const rgw::fsio::lock_client& client,
+		 const rgw::fsio::lock_owner& key, uint64_t ofs, uint64_t len)
+{
+  rgw::fsio::lock_plan p;
+  std::vector<rgw::fsio::LockCoordinator::Waiter> grants;
+  const int r = co.update(
+    dpp, ioc, head, "zone.4125.1",
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      p = rgw::fsio::plan_unlock(rec ? rec->table : rgw::fsio::lock_table{},
+				 co.waits_of(head), client, key, {ofs, len});
+      return rgw::fsio::planned(p);
+    }, true, nullptr,
+    [&](int e) {
+      if (e == 0) {
+	grants = co.take_granted(head, p);
+      }
+    });
+  for (auto& g : grants) {
+    g();
+  }
+  return r < 0 ? r : p.result;
+}
+
+} // anonymous namespace
+
+/* §8, case 1:  one gateway, uncontended:  a lock and an unlock per
+ * iteration;  and a read of the record, what each call cost before L5
+ * besides its write */
+TEST_F(FsioLock, BenchOneGateway)
+{
+  if (!bench_on()) {
+    GTEST_SKIP() << "FSIO_LOCK_BENCH=1 to run";
+  }
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  const auto c = nlm_client(A, 1);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  const int n = bench_iterations();
+  Lat lock, unlock, read;
+  const auto reads0 = ca.reads();
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < n; ++i) {
+    auto s = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
+    lock.add(std::chrono::steady_clock::now() - s);
+    s = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, bench_unlock(ca, &dpp, ioc, head, c, key, 0, 10));
+    unlock.add(std::chrono::steady_clock::now() - s);
+  }
+  const double secs = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - t0).count();
+  const auto reads = ca.reads() - reads0;
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
+  for (int i = 0; i < n; ++i) {
+    auto s = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+    read.add(std::chrono::steady_clock::now() - s);
+  }
+  std::cout << fmt::format("[bench] one gateway:  {:.0f} calls/s, {} reads "
+			   "in {} calls\n  lock    {}\n  unlock  {}\n  "
+			   "a read  {}  (before L5 each call read first)\n",
+			   2 * n / secs, reads, 2 * n, lock.show(),
+			   unlock.show(), read.show());
+}
+
+/* §8, case 2:  two gateways locking disjoint ranges of one file at once,
+ * each its own thread:  every call after the other's write is planned
+ * from a stale copy */
+TEST_F(FsioLock, BenchTwoGatewaysDisjoint)
+{
+  if (!bench_on()) {
+    GTEST_SKIP() << "FSIO_LOCK_BENCH=1 to run";
+  }
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  const int n = bench_iterations();
+  struct Side {
+    rgw::fsio::LockCoordinator* co;
+    uint64_t inc, ofs;
+    Lat lat;
+    int busy = 0, failed = 0;
+    uint64_t reads = 0;
+  };
+  Side sides[2] = {{&ca, na->instance_id(), 0, {}},
+		   {&cb, nb->instance_id(), 100, {}}};
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<std::thread> ts;
+  for (auto& sd : sides) {
+    ts.emplace_back([&, sp = &sd] {
+      const auto c = nlm_client(sp->inc, 1);
+      const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+      const auto r0 = sp->co->reads();
+      for (int i = 0; i < n; ++i) {
+	auto s = std::chrono::steady_clock::now();
+	int r = bench_lock(*sp->co, &dpp, ioc, head, c, key, sp->ofs, 10);
+	sp->lat.add(std::chrono::steady_clock::now() - s);
+	if (r == -EBUSY) {
+	  ++sp->busy;
+	  continue;
+	} else if (r < 0) {
+	  ++sp->failed;
+	  continue;
+	}
+	s = std::chrono::steady_clock::now();
+	if (bench_unlock(*sp->co, &dpp, ioc, head, c, key, sp->ofs, 10) < 0) {
+	  ++sp->failed;
+	}
+	sp->lat.add(std::chrono::steady_clock::now() - s);
+      }
+      sp->reads = sp->co->reads() - r0;
+    });
+  }
+  for (auto& t : ts) {
+    t.join();
+  }
+  const double secs = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - t0).count();
+  std::cout << fmt::format("[bench] two gateways, disjoint ranges of one "
+			   "file:  {:.0f} calls/s together\n", 4 * n / secs);
+  for (auto& sd : sides) {
+    std::cout << fmt::format("  gw{:x}:  reads {} in {} calls, -EBUSY {}, "
+			     "failed {}\n    {}\n", sd.inc, sd.reads, 2 * n,
+			     sd.busy, sd.failed, sd.lat.show());
+    EXPECT_EQ(0, sd.failed);
+  }
+}
+
+/* §8, case 3:  release to grant:  A holds a lock, B waits on it;  A's
+ * unlock, the wake delivered in process, B granted.  The inbox's round
+ * trip, which a WAKE adds, measured apart */
+TEST_F(FsioLock, BenchReleaseToGrant)
+{
+  if (!bench_on()) {
+    GTEST_SKIP() << "FSIO_LOCK_BENCH=1 to run";
+  }
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id(), B = nb->instance_id();
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  std::vector<uint64_t> woke;
+  rgw::fsio::LockCoordinator ca(
+    *na, [](uint64_t) { return true; }, {},
+    [&woke](const std::string&, uint64_t inc) { woke.push_back(inc); });
+  const auto ac = nlm_client(A, 1), bc = nlm_client(B, 2);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  const int n = std::max(1, bench_iterations() / 10);
+  Lat unlock_to_grant, unlock, wake;
+  for (int i = 0; i < n; ++i) {
+    ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, ac, key, 0, 10));
+    bool granted = false;
+    ASSERT_EQ(-EINPROGRESS, bench_lock(cb, &dpp, ioc, head, bc, key, 0, 10,
+				       1000 + i, [&granted] { granted = true; }));
+    woke.clear();
+    const auto s = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, bench_unlock(ca, &dpp, ioc, head, ac, key, 0, 10));
+    const auto u = std::chrono::steady_clock::now();
+    ASSERT_EQ(std::vector<uint64_t>{B}, woke);
+    ASSERT_EQ(0, cb.wake(&dpp, head));
+    const auto g = std::chrono::steady_clock::now();
+    ASSERT_TRUE(granted);
+    unlock.add(u - s);
+    wake.add(g - u);
+    unlock_to_grant.add(g - s);
+    ASSERT_EQ(0, bench_unlock(cb, &dpp, ioc, head, bc, key, 0, 10));
+  }
+  /* the inbox's round trip:  a message and its reply */
+  Sink sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*nb);
+  ASSERT_EQ(0, inbox->start(&dpp, rgw_pool(pool), &sink));
+  rgw_fsio_lock_msg m;
+  m.type = rgw_fsio_lock_msg::WAKE;
+  m.origin = A;
+  m.key = head;
+  Lat msg;
+  for (int i = 0; i < n; ++i) {
+    rgw_fsio_lock_reply reply;
+    const auto s = std::chrono::steady_clock::now();
+    ASSERT_EQ(0, rgw::fsio::send(&dpp, *na, ioc, B, m,
+				 std::chrono::seconds(5), &reply));
+    msg.add(std::chrono::steady_clock::now() - s);
+  }
+  inbox->stop();
+  std::cout << fmt::format("[bench] release to grant, the wake in process:\n"
+			   "  A's unlock      {}\n  B's wake, grant {}\n"
+			   "  unlock to grant {}\n  an inbox message, "
+			   "its reply  {}\n", unlock.show(), wake.show(),
+			   unlock_to_grant.show(), msg.show());
 }
 
 /* §4.3:  presence's verdict:  an incarnation watching a liveness object */

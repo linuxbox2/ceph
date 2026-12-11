@@ -1771,7 +1771,7 @@ int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
-/* FSIO_LOCKING_DESIGN.md §4:  a coordinator's write of the lock record */
+/* FSIO_LOCKING_DESIGN.md §4:  a gateway's write of the lock record */
 int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
 		   ceph::buffer::list* out)
 {
@@ -1784,20 +1784,30 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
   }
   cls_rgw_fsio_lockf_ret ret;
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
-    fsio::lockf_in lin{op.incarnation, op.expect, op.delta, op.waiting,
+    fsio::lockf_in lin{op.incarnation, op.delta, op.waiting, op.queue,
 		       op.seq};
     fsio::lockf_out lout;
     int r = fsio::lockf_apply(h, lin, lout, fx);
     ret.present = lout.present;
     ret.version = lout.version;
-    ret.next_row = lout.next_row;
     ret.already_applied = lout.already_applied;
+    ret.refused = lout.refused;
+    ret.conflict = lout.conflict;
+    ret.waiting = lout.waiting;
     return r;
   });
   if (r < 0) {
     return r;
   }
+  /* the reply's cap (§2.7 rule 4):  a waiting set too large goes, marked,
+   * and the releaser tells every incarnation with the file open */
   encode(ret, *out);
+  if (out->length() > CLS_RGW_FSIO_REPLY_MAX_BYTES) {
+    ret.waiting.clear();
+    ret.waiting_overflow = true;
+    out->clear();
+    encode(ret, *out);
+  }
   return 0;
 }
 

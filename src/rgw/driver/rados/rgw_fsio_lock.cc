@@ -221,6 +221,7 @@ LockPlanned planned(const lock_plan& p)
     d.delta = cls_rgw_fsio_lockf_delta{*p.changes};
   }
   d.conflict = p.result == -EAGAIN || p.result == -EINPROGRESS;
+  d.queued = p.result == -EINPROGRESS;
   d.waits = p.waits ? &*p.waits : nullptr;
   return d;
 }
@@ -275,7 +276,7 @@ int LockCoordinator::update(
   fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
   bool releases, cls_rgw_fsio_lockf_ret* ret, fu2::function_view<void(int)> done)
 {
-  std::set<uint64_t> tell;
+  lock_set<uint64_t> tell;
   int r;
   {
     std::lock_guard l{update_mtx};
@@ -305,7 +306,7 @@ int LockCoordinator::update(
 int LockCoordinator::write(
   const DoutPrefixProvider* dpp, const std::string& oid, File& f,
   fu2::function_view<LockPlanned(const std::optional<cls_rgw_fsio_lockf>&)> fn,
-  bool releases, cls_rgw_fsio_lockf_ret* ret, std::set<uint64_t>* tell)
+  bool releases, cls_rgw_fsio_lockf_ret* ret, lock_set<uint64_t>* tell)
 {
   const uint64_t inc = rados.instance_id();
   bool fresh = false;		// read in this call
@@ -320,11 +321,17 @@ int LockCoordinator::write(
       return r;
     }
   }
-  /* ESTALE:  not applied (a resend of one that was is answered so), the
-   * record not the version the plan was made from:  read, and planned
+  /* semantic writes (DECISIONS 2026-12-10):  no version condition.  A
+   * grant refused (another owner's lock in the record, the copy stale or a
+   * race), or a waiting write no longer blocked (ESTALE):  read, and plan
    * again.  An acquisition gives up after a few;  a release never does */
   static constexpr int tries = 3;
   for (int t = 0;;) {
+    if (!f.rec) {
+      f.rec.emplace();			// an empty copy:  as an absent record
+    }
+    auto& n = f.rec->table.next_rows[inc];
+    n = std::max(n, next_row_n);
     auto p = fn(f.rec);
     if (p.conflict && !fresh) {
       if (int r = reread(); r < 0) {
@@ -332,22 +339,47 @@ int LockCoordinator::write(
       }
       continue;
     }
-    /* the record's waiting set:  entered while a request here waits on
-     * another gateway's lock, left with a write made anyway */
-    const bool others = waits_on_others(
-      f.rec ? f.rec->table : lock_table{}, p.waits ? *p.waits : f.waits, inc);
-    const bool listed = f.rec && f.rec->waiting.contains(inc);
+    const auto& waits = p.waits ? *p.waits : f.waits;
     cls_rgw_fsio_lockf_op in;
     in.incarnation = inc;
     in.marker = f.marker;
-    in.waiting = others && !listed ? 1 : !others && listed ? -1 : 0;
+    /* the record's waiting set:  a write queueing a request another
+     * gateway's lock blocks enters it, carrying the request, whatever the
+     * copy says;  so does one leaving such a request waiting while the
+     * copy does not list it (an emptied record took the set with it:  a
+     * wake reads first, so it sees that);  one leaving no such request
+     * leaves it, if the copy lists it */
+    const auto& tab = f.rec ? f.rec->table : lock_table{};
+    const bool listed = f.rec && f.rec->waiting.contains(inc);
+    auto blocked_elsewhere = [&](const lock_request& q) {
+      return std::any_of(q.blockers.begin(), q.blockers.end(),
+			 [&](const auto& b) {
+			   return b.incarnation != inc && tab.owners().contains(b);
+			 });
+    };
+    if (p.queued && !waits.empty() &&
+	blocked_elsewhere(waits.requests().back())) {
+      const auto& q = waits.requests().back();
+      in.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
+    } else if (!listed) {
+      for (const auto& q : waits.requests()) {
+	if (blocked_elsewhere(q)) {
+	  in.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
+	  break;
+	}
+      }
+    }
+    if (in.queue) {
+      in.waiting = 1;
+    } else if (listed && !waits_on_others(tab, waits, inc)) {
+      in.waiting = -1;
+    }
     if (!p.delta && in.waiting <= 0) {
       return 0;
     }
     if (p.delta) {
       in.delta = std::move(*p.delta);
     }
-    in.expect = f.rec ? std::optional{f.rec->version} : std::nullopt;
     in.seq = ++last_seq;
     if (lease) {
       if (int e = lease(dpp); e < 0) {
@@ -360,21 +392,28 @@ int LockCoordinator::write(
     op.exec(neorados::cls::rgw_fsio::lockf(in, &r));
     rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
 		  ceph::async::use_blocked[ec]);
-    const int e = ceph::from_error_code(ec);
-    if (e == 0) {
-      const bool shrank = in.delta.shrinks();
-      if (r.already_applied) {
-	/* a resend:  whom the record listed when it applied is not known */
-	if (shrank) {
+    int e = ceph::from_error_code(ec);
+    if (e == 0 && r.refused) {
+      ldpp_dout_fmt(dpp, 10, "FSIO:  a grant on {} refused, another owner's "
+		    "lock in the record", oid);
+      e = -ESTALE;			// planned from a stale copy, or a race
+    } else if (e == 0) {
+      /* §4.3:  a lock shrank:  those the record listed when the write
+       * applied are woken (the reply's);  a resend, or a set too large for
+       * the reply, every incarnation with the file open */
+      if (in.delta.shrinks()) {
+	if (r.already_applied || r.waiting_overflow) {
 	  (void)open_incarnations(dpp, f.ioc, oid, tell);
+	} else {
+	  *tell = r.waiting;
 	}
+	tell->erase(inc);
+      }
+      /* the copy:  its own delta applied, as the object class applied it;
+       * other gateways' rows as last read.  A resend's:  not known */
+      if (r.already_applied) {
 	(void)reread();
       } else {
-	if (shrank && f.rec) {
-	  *tell = f.rec->waiting;
-	}
-	/* the record now:  the one written over, this delta applied, as
-	 * the object class applied it */
 	auto l = f.rec.value_or(cls_rgw_fsio_lockf{});
 	if (in.delta.apply_to(l.table) < 0) {
 	  (void)reread();
@@ -385,10 +424,10 @@ int LockCoordinator::write(
 	  } else if (in.waiting < 0) {
 	    l.waiting.erase(inc);
 	  }
-	  f.rec = l.empty() ? std::nullopt : std::make_optional(std::move(l));
+	  next_row_n = std::max(next_row_n, l.table.next_row(inc).n);
+	  f.rec = std::move(l);
 	}
       }
-      tell->erase(inc);
       if (ret) {
 	*ret = r;
       }
@@ -467,7 +506,7 @@ void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
 int LockCoordinator::open_incarnations(const DoutPrefixProvider* dpp,
 				       const neorados::IOContext& ioc,
 				       const std::string& oid,
-				       std::set<uint64_t>* out)
+				       lock_set<uint64_t>* out)
 {
   boost::container::flat_map<std::string, ceph::buffer::list> attrs;
   sys::error_code ec;

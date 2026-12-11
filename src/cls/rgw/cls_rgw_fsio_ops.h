@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <list>
 #include <optional>
 #include <string>
@@ -18,6 +19,9 @@
 
 #include "include/encoding.h"
 #include "include/rados/cls_traits.hpp"
+
+/* every fsio_* reply's cap:  osd_max_write_op_reply_len as FSIO requires it */
+inline constexpr size_t CLS_RGW_FSIO_REPLY_MAX_BYTES = 128;
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw/cls_rgw_fsio_attrs.h"
 #include "cls/rgw/cls_rgw_fsio_lockf.h"
@@ -1578,14 +1582,16 @@ struct cls_rgw_fsio_stat_ret {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_ret)
 
 /* fsio_lockf (FSIO_LOCKING_DESIGN.md §4):  a gateway's write of the lock
- * record:  a delta to its own clients' rows, planned from the record at
- * `expect` (none:  absent) */
+ * record:  a delta to its own clients' rows (semantic writes, DECISIONS
+ * 2026-12-10:  no version condition) */
 struct cls_rgw_fsio_lockf_op {
   uint64_t incarnation = 0;      // the caller, origin-checked
-  std::optional<cls_rgw_fsio_lockf_version> expect;
   cls_rgw_fsio_lockf_delta delta;
   int8_t waiting = 0;            // the caller enters the record's waiting
                                  // set (1), leaves it (-1), or neither
+  /* with waiting 1:  the request it waits on, which another incarnation's
+   * lock must still block */
+  std::optional<cls_rgw_fsio_lockf_queue> queue;
   std::string marker;            // the bucket's, for the head's effects
   uint64_t seq = 0;              // a sequenced call, the caller's:  one not
                                  // newer than its last applied is a resend
@@ -1593,9 +1599,9 @@ struct cls_rgw_fsio_lockf_op {
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(incarnation, bl);
-    encode(expect, bl);
     encode(delta, bl);
     encode(waiting, bl);
+    encode(queue, bl);
     encode(marker, bl);
     encode(seq, bl);
     ENCODE_FINISH(bl);
@@ -1603,9 +1609,9 @@ struct cls_rgw_fsio_lockf_op {
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(incarnation, bl);
-    decode(expect, bl);
     decode(delta, bl);
     decode(waiting, bl);
+    decode(queue, bl);
     decode(marker, bl);
     decode(seq, bl);
     DECODE_FINISH(bl);
@@ -1618,23 +1624,36 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_op)
 struct cls_rgw_fsio_lockf_ret {
   bool present = false;          // the record remains
   cls_rgw_fsio_lockf_version version;  // its version, if present
-  uint64_t next_row = 0;
   bool already_applied = false;  // a resend:  nothing changed
+  /* a grant another owner's lock conflicts with:  nothing applied, the
+   * call not counted (a resend is judged again);  one such lock */
+  bool refused = false;
+  std::optional<rgw::fsio::lock_conflict> conflict;
+  /* the waiting set as the write found it:  whom a shrinking write wakes;
+   * too large for the reply, none and `waiting_overflow` */
+  rgw::fsio::lock_set<uint64_t> waiting;
+  bool waiting_overflow = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(present, bl);
     encode(version, bl);
-    encode(next_row, bl);
     encode(already_applied, bl);
+    encode(refused, bl);
+    encode(conflict, bl);
+    encode(waiting, bl);
+    encode(waiting_overflow, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(present, bl);
     decode(version, bl);
-    decode(next_row, bl);
     decode(already_applied, bl);
+    decode(refused, bl);
+    decode(conflict, bl);
+    decode(waiting, bl);
+    decode(waiting_overflow, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

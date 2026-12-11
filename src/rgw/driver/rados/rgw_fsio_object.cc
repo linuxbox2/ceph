@@ -3569,7 +3569,7 @@ rgw::fsio::lock_client lock_client_of(
 rgw::fsio::lock_owner key_of(
   const rgw::sal::Object::FSIOObject::LockOwner& o)
 {
-  return {0, o.open_id, o.owner_id, o.owner, o.windows, o.mandatory};
+  return {{}, o.open_id, o.owner_id, o.owner, o.windows, o.mandatory};
 }
 
 } // anonymous namespace

@@ -200,26 +200,17 @@ int sender_exec(const Head& hd, neorados::WriteOp op)
 
 int foreign_join(const std::string& name, bool writer, uint64_t handle);
 
-/* the sender's write of hd's lock record, against the version it reads
- * first, as a gateway does after an -ESTALE */
+/* the sender's row `n`:  its incarnation's (rows numbered per
+ * incarnation) */
+rgw::fsio::lock_row srow(uint64_t n)
+{
+  return {sender->instance_id(), n};
+}
+
+/* the sender's write of hd's lock record, its own rows, with no version
+ * condition (semantic writes) */
 int foreign_lockf(const Head& hd, cls_rgw_fsio_lockf_op in)
 {
-  ceph::buffer::list bl;
-  boost::system::error_code ec, xec;
-  neorados::ReadOp rop;
-  rop.get_xattr("user.rgw.fsio.lockf", &bl, &xec);
-  sender->execute(neorados::Object{hd.oid}, hd.ioc, std::move(rop), nullptr,
-		  ceph::async::use_blocked[ec]);
-  in.expect.reset();
-  if (!ec && !xec && bl.length()) {
-    cls_rgw_fsio_lockf l;
-    auto it = bl.cbegin();
-    decode(l, it);
-    in.expect = l.version;
-  } else if (ec && ec != boost::system::errc::no_such_file_or_directory &&
-	     ec != boost::system::errc::no_message_available) {
-    return ceph::from_error_code(ec);
-  }
   in.incarnation = sender->instance_id();
   in.seq = ++foreign_seq;
   in.marker = hd.marker;
@@ -400,8 +391,8 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
     c.incarnation = other;
     c.client_id = 51;
     c.client_owner = "host51";
-    in.delta.add_clients[1] = c;
-    in.delta.add_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
+    in.delta.add_clients[srow(1)] = c;
+    in.delta.add_delegs.push_back({srow(1), rgw::fsio::lock_deleg::WRITE});
     ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
   }
   rgw_open_fd fd = nullptr;
@@ -418,7 +409,7 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   /* returned:  the open goes ahead */
   {
     cls_rgw_fsio_lockf_op in;
-    in.delta.remove_delegs.push_back({1, rgw::fsio::lock_deleg::WRITE});
+    in.delta.remove_delegs.push_back({srow(1), rgw::fsio::lock_deleg::WRITE});
     ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
   }
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
@@ -440,10 +431,10 @@ int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant)
     c.incarnation = other;
     c.client_id = client;
     c.client_owner = fmt::format("host{}", client);
-    in.delta.add_clients[1] = c;
-    in.delta.add_delegs.push_back({1, type});
+    in.delta.add_clients[srow(1)] = c;
+    in.delta.add_delegs.push_back({srow(1), type});
   } else {
-    in.delta.remove_delegs.push_back({1, type});
+    in.delta.remove_delegs.push_back({srow(1), type});
   }
   return foreign_lockf(hd, std::move(in));
 }
@@ -998,13 +989,13 @@ int foreign_lock(const Head& hd, bool take)
     c.owner_type = RGW_LOCK_OWNER_NLM;
     c.incarnation = sender->instance_id();
     c.client = "host401";
-    in.delta.add_clients[1] = c;
-    in.delta.add_owners[2] = rgw::fsio::lock_owner{1, 77, 401, "", false,
+    in.delta.add_clients[srow(1)] = c;
+    in.delta.add_owners[srow(2)] = rgw::fsio::lock_owner{srow(1), 77, 401, "", false,
 						    false};
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2,
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, srow(2),
 				 rgw::fsio::lock_type::WRITE, r});
   } else {
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, 2,
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, srow(2),
 				 rgw::fsio::lock_type::READ, r});
   }
   return foreign_lockf(hd, std::move(in));
@@ -1046,7 +1037,7 @@ TEST(FsioLock, AnotherGatewaysReleaseWakesAWaiter) {
       cls_rgw_fsio_lockf l;
       auto it = bl.cbegin();
       decode(l, it);
-      EXPECT_EQ(std::set<uint64_t>{incarnation()}, l.waiting)
+      EXPECT_EQ(rgw::fsio::lock_set<uint64_t>{incarnation()}, l.waiting)
 	<< "listed as waiting on another gateway's lock";
     }
     ASSERT_EQ(0, foreign_lock(hd, false));
@@ -1493,12 +1484,12 @@ int foreign_mandatory(const Head& hd, bool take)
     c.owner_type = RGW_LOCK_OWNER_SMB;
     c.incarnation = sender->instance_id();
     c.client_id = 301;
-    in.delta.add_clients[1] = c;
-    in.delta.add_owners[2] = rgw::fsio::lock_owner{1, 77, 7, "", true, true};
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, 2,
+    in.delta.add_clients[srow(1)] = c;
+    in.delta.add_owners[srow(2)] = rgw::fsio::lock_owner{srow(1), 77, 7, "", true, true};
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, srow(2),
 				 rgw::fsio::lock_type::WRITE, r});
   } else {
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, 2,
+    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, srow(2),
 				 rgw::fsio::lock_type::READ, r});
   }
   return foreign_lockf(hd, std::move(in));

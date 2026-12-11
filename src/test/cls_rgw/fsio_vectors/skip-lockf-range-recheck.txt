@@ -1,9 +1,9 @@
 # LOCKF_RANGE_RECHECK:  the locking design's §4, the re-check of owners'
 # locks against each other.  gw2 plans a read lock from a record gw1 then
-# empties, and makes again with client 2's write lock.  LOCKF_VERSION
-# fails gw2's write, so both are skipped;  the re-check alone would still
-# refuse the delta.  Replayed with neither, both are told they hold byte 0.
-# skip: LOCKF_VERSION,LOCKF_RANGE_RECHECK
+# empties, and makes again with client 2's write lock.  Under semantic
+# writes nothing else stands in the way:  with the re-check skipped, both
+# are told they hold byte 0.
+# skip: LOCKF_RANGE_RECHECK
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0
 gw1 client1 open
 gw1 client1 lock R[0,2)
