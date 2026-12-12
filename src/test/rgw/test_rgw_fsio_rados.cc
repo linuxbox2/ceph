@@ -39,7 +39,7 @@
 #include "include/rados/librados.hpp"
 #include "neorados/cls/rgw_fsio.h"
 #include "neorados/cls/version.h"
-#include "rgw/driver/rados/rgw_fsio_hints.h"
+#include "rgw/driver/rados/rgw_fsio_state_index.h"
 #include "rgw/driver/rados/rgw_fsio_node.h"
 #include "rgw/driver/rados/rgw_fsio_object.h"
 #include "rgw/driver/rados/rgw_fsio_watch.h"
@@ -527,26 +527,26 @@ protected:
     return nullptr;
   }
 
-  /* the presence hints a handle holds on a head or an instance head,
+  /* the open hints a handle holds on a head or an instance head,
    * found on the shard of that head's oid (§2.7);  a shard holds other
    * instance heads' hints too, so an instance head's are its own key's */
-  int presence_hints(const rgw_raw_obj& head, const cls_rgw_fsio_handle& h,
+  int open_hints(const rgw_raw_obj& head, const cls_rgw_fsio_handle& h,
 		     cls_rgw_fsio_hint_target target =
 		       cls_rgw_fsio_hint_target::HEAD,
 		     cls_rgw_fsio_hint_kind kind =
-		       cls_rgw_fsio_hint_kind::PRESENCE) {
+		       cls_rgw_fsio_hint_kind::OPEN) {
     auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
     const auto shards = static_cast<uint32_t>(
-      g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
-    const auto shard = rgw::fsio::open_hint_shard_oid(
-      rgw::fsio::open_hint_shard(head.oid, shards));
+      g_conf().get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
+    const auto shard = rgw::fsio::state_index_shard_oid(
+      rgw::fsio::state_index_shard(head.oid, shards));
     cls_rgw_fsio_hint_list_op in;
     in.bucket = bucket->get_key();
     in.incarnation = h.incarnation;
     cls_rgw_fsio_hint_list_ret ret;
     neorados::ReadOp op;
-    op.exec(neorados::cls::rgw_fsio::open_hint_list(in, &ret));
-    neo().execute(neorados::Object{shard}, rados->fsio_hint_ioc(),
+    op.exec(neorados::cls::rgw_fsio::state_index_list(in, &ret));
+    neo().execute(neorados::Object{shard}, rados->fsio_state_index_ioc(),
 		  std::move(op), nullptr, ceph::async::use_blocked);
     return std::count_if(ret.hints.begin(), ret.hints.end(),
 			 [&](const cls_rgw_fsio_hint& x) {
@@ -696,7 +696,7 @@ TEST_F(FSIORados, IncarnationIsTheOriginAndAWatcher)
   ASSERT_EQ(0, ceph::from_error_code(ec));
 }
 
-/* the driver's step 3, the open:  a reader's open adds its presence hint
+/* the driver's step 3, the open:  a reader's open adds its open hint
  * and binds its handle to the published chunk set;  its close takes both
  * away, leaving no FSIO state (FSIO design §3.1, §3.4, §4.3) */
 TEST_F(FSIORados, ReaderBindsPublished)
@@ -725,12 +725,12 @@ TEST_F(FSIORados, ReaderBindsPublished)
   ASSERT_NE(rec.hdr->chunk_sets.end(), e);
   EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, e->state);
   EXPECT_FALSE(rec.hdr->cur_shadow);
-  EXPECT_EQ(1, presence_hints(head, h));
+  EXPECT_EQ(1, open_hints(head, h));
 
   ASSERT_EQ(0, fh->close(env->dpp.get(),
 			 rgw::sal::Object::FSIOObject::CLOSE_FLAG_NONE));
   EXPECT_FALSE(records_of(head, h.incarnation).any_fsio);
-  EXPECT_EQ(0, presence_hints(head, h));
+  EXPECT_EQ(0, open_hints(head, h));
   std::string back;
   ASSERT_EQ(0, get("obj", &back));
   EXPECT_EQ(std::string(9 << 20, 'r'), back);
@@ -1161,12 +1161,12 @@ TEST_F(FSIORados, RearmAbandonsAConstruction)
 		ceph::async::use_blocked[ec]);
     return ceph::from_error_code(ec);
   };
-  /* its presence hint, as a handle adds it before joining */
+  /* its open hint, as a handle adds it before joining */
   {
     const auto shards = static_cast<uint32_t>(
-      g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+      g_conf().get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
     cls_rgw_fsio_hint_op in;
-    in.hint.kind = cls_rgw_fsio_hint_kind::PRESENCE;
+    in.hint.kind = cls_rgw_fsio_hint_kind::OPEN;
     in.hint.target = cls_rgw_fsio_hint_target::HEAD;
     in.hint.bucket = bucket->get_key();
     in.hint.key = rgw_obj_key("obj");
@@ -1174,10 +1174,10 @@ TEST_F(FSIORados, RearmAbandonsAConstruction)
     in.hint.handle = hd.handle;
     in.oid = head.oid;
     neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
-    ASSERT_EQ(0, run(std::move(op), rgw::fsio::open_hint_shard_oid(
-		       rgw::fsio::open_hint_shard(head.oid, shards)),
-		     rados->fsio_hint_ioc()));
+    op.exec(neorados::cls::rgw_fsio::state_index_add(in));
+    ASSERT_EQ(0, run(std::move(op), rgw::fsio::state_index_shard_oid(
+		       rgw::fsio::state_index_shard(head.oid, shards)),
+		     rados->fsio_state_index_ioc()));
   }
   cls_rgw_fsio_join_ret jret;
   {
@@ -1225,26 +1225,26 @@ TEST_F(FSIORados, RearmAbandonsAConstruction)
   EXPECT_EQ(0u, incarnation_hints(head, "obj", inc));
 }
 
-/* an incarnation's presence hints, any handle's, on the head of `key`,
+/* an incarnation's open hints, any handle's, on the head of `key`,
  * in that head's shard */
 static size_t incarnation_hints(const rgw_raw_obj& head,
 				const std::string& key, uint64_t inc)
 {
   auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
   const auto shards = static_cast<uint32_t>(
-    g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    g_conf().get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   cls_rgw_fsio_hint_list_op in;
   in.incarnation = inc;
   cls_rgw_fsio_hint_list_ret ret;
   neorados::ReadOp op;
-  op.exec(neorados::cls::rgw_fsio::open_hint_list(in, &ret));
+  op.exec(neorados::cls::rgw_fsio::state_index_list(in, &ret));
   static_cast<rgw::sal::RadosStore*>(env->driver)->get_neorados().execute(
-    neorados::Object{rgw::fsio::open_hint_shard_oid(
-	rgw::fsio::open_hint_shard(head.oid, shards))},
-    rados->fsio_hint_ioc(), std::move(op), nullptr, ceph::async::use_blocked);
+    neorados::Object{rgw::fsio::state_index_shard_oid(
+	rgw::fsio::state_index_shard(head.oid, shards))},
+    rados->fsio_state_index_ioc(), std::move(op), nullptr, ceph::async::use_blocked);
   return std::count_if(ret.hints.begin(), ret.hints.end(),
 		       [&](const cls_rgw_fsio_hint& h) {
-			 return h.kind == cls_rgw_fsio_hint_kind::PRESENCE &&
+			 return h.kind == cls_rgw_fsio_hint_kind::OPEN &&
 			   h.target == cls_rgw_fsio_hint_target::HEAD &&
 			   h.incarnation == inc && h.key.name == key;
 		       });
@@ -1255,7 +1255,7 @@ static size_t incarnation_hints(const rgw_raw_obj& head,
  * before return ESTALE, a new open EAGAIN while it rearms;  after
  * rgw_fsio_op_timeout it runs the expirer's pass over its own state, then
  * watches again and serves.  The pass expires its reader's open and
- * drops that presence hint (increment 2), and fence-finalizes the shadow
+ * drops that open hint (increment 2), and fence-finalizes the shadow
  * its writer wrote, publishing what it acknowledged, then drops that hint
  * too (increment 3, §3.7) */
 TEST_F(FSIORados, EveryDroppedWatchRearms)
@@ -1345,7 +1345,7 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   ASSERT_EQ(0, put("r", pattern(9 * MiB, 1)));
   ASSERT_EQ(0, put("w", pattern(9 * MiB, 2)));
   const auto shards = static_cast<uint32_t>(
-    g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    g_conf().get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   /* the other incarnation's call, through its own client */
   auto run = [&](neorados::WriteOp op, const std::string& oid,
 		 const neorados::IOContext& ioc) {
@@ -1357,7 +1357,7 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   auto hint = [&](const std::string& key, const rgw_raw_obj& head,
 		  uint64_t handle) {
     cls_rgw_fsio_hint_op in;
-    in.hint.kind = cls_rgw_fsio_hint_kind::PRESENCE;
+    in.hint.kind = cls_rgw_fsio_hint_kind::OPEN;
     in.hint.target = cls_rgw_fsio_hint_target::HEAD;
     in.hint.bucket = bucket->get_key();
     in.hint.key = rgw_obj_key(key);
@@ -1365,10 +1365,10 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
     in.hint.handle = handle;
     in.oid = head.oid;
     neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
-    return run(std::move(op), rgw::fsio::open_hint_shard_oid(
-		 rgw::fsio::open_hint_shard(head.oid, shards)),
-	       rados->fsio_hint_ioc());
+    op.exec(neorados::cls::rgw_fsio::state_index_add(in));
+    return run(std::move(op), rgw::fsio::state_index_shard_oid(
+		 rgw::fsio::state_index_shard(head.oid, shards)),
+	       rados->fsio_state_index_ioc());
   };
   auto join = [&](const rgw_raw_obj& head, const neorados::IOContext& ioc,
 		  const cls_rgw_fsio_handle& hd, bool writer,
@@ -1525,7 +1525,7 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   ASSERT_EQ(1u, lockf()->table.delegs.size());
   /* presumed dead (§4.3 rule 3):  at presumption its reader opens are
    * expired and its delegation dropped;  its abandoned construction and
-   * every presence hint wait for its grace, a late call of its able to
+   * every open hint wait for its grace, a late call of its able to
    * land until then (§3.8, H2) */
   /* an open expired:  its handle's counts gone, its last sequence
    * number kept until grace (§3, Z22) */
@@ -2759,7 +2759,7 @@ TEST_F(FSIORadosGCVersioned, RejoinFollowsANewVersion)
 }
 
 /* §3, Z22:  a leave applied but its reply lost leaves nothing of the
- * handle's on the head, so its presence hint goes */
+ * handle's on the head, so its open hint goes */
 /* FSIO replaces a head in the bucket's own namespace only:  a multipart
  * upload's meta object, in its namespace and absent until its
  * initiation, is created as RGW creates it, so the upload is found */
@@ -2790,10 +2790,10 @@ TEST_F(FSIORados, ReaderCloseHeardTwiceDropsItsHint)
   ASSERT_TRUE(r);
   const auto head = head_of("obj");
   const auto h = rados_fsio(r)->handle();
-  ASSERT_EQ(1, presence_hints(head, h));
+  ASSERT_EQ(1, open_hints(head, h));
   rados_fsio(r)->send_sequenced_twice(true);
   ASSERT_EQ(0, r->close(env->dpp.get(), 0));
-  EXPECT_EQ(0, presence_hints(head, h));
+  EXPECT_EQ(0, open_hints(head, h));
   auto rec = records_of(head, h.incarnation);
   EXPECT_FALSE(rec.opens && rec.opens->handles.count(h.handle));
 }
@@ -2852,7 +2852,7 @@ TEST_F(FSIORados, ClosedWriterKeepsItsWritesUntilThePublish)
     const auto& mine = rec.opens->handles.at(h1.handle);
     EXPECT_EQ(std::optional(id), mine.kept_reader);
     EXPECT_EQ(1u, mine.chunk_sets.at(id).readers);
-    EXPECT_EQ(1, presence_hints(head, h1)) << "the kept count's hint";
+    EXPECT_EQ(1, open_hints(head, h1)) << "the kept count's hint";
     /* close-to-open:  its own writes, from the shadow */
     EXPECT_EQ(int64_t(10 * MiB + 3), size_of(w1));
     EXPECT_EQ("one", read(w1, 10 * MiB, 3));
@@ -2873,7 +2873,7 @@ TEST_F(FSIORados, ClosedWriterKeepsItsWritesUntilThePublish)
     EXPECT_FALSE(rec.opens && (rec.opens->handles.count(h1.handle) ||
 			       rec.opens->seqs.count(h1.handle)))
       << "the handle left state on the head";
-    EXPECT_EQ(0, presence_hints(head, h1));
+    EXPECT_EQ(0, open_hints(head, h1));
     if (!release_first) {
       ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
     }
@@ -2966,7 +2966,7 @@ TEST_F(FSIORadosGC, LastWriterPublishes)
   EXPECT_EQ("same", diff(now, want, a));
   const auto head = head_of("obj");
   EXPECT_FALSE(records_of(head, h.incarnation).any_fsio);
-  EXPECT_EQ(0, presence_hints(head, h, cls_rgw_fsio_hint_target::HEAD,
+  EXPECT_EQ(0, open_hints(head, h, cls_rgw_fsio_hint_target::HEAD,
 			      cls_rgw_fsio_hint_kind::PUBLISH));
   EXPECT_FALSE(gc_entries(ha.tag).empty()) << "the replaced tail was not sent";
   ASSERT_EQ(0, gc_pass());
@@ -3106,7 +3106,7 @@ TEST_F(FSIORadosGC, AmbiguousPublishDecidesAsTheExpirer)
   std::string now;
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_EQ('Z', now[4 * MiB]);
-  EXPECT_EQ(0, presence_hints(head_of("obj"), h,
+  EXPECT_EQ(0, open_hints(head_of("obj"), h,
 			      cls_rgw_fsio_hint_target::HEAD,
 			      cls_rgw_fsio_hint_kind::PUBLISH));
   EXPECT_EQ(1u, gc_entries(ha.tag).size()) << "the replaced content's GC";
@@ -5345,7 +5345,7 @@ TEST_F(FSIORadosCreate, CreateReservesItsFirstRun)
 }
 
 /* §4.3, 2026-11-25:  a close with nothing to drain removes its publish
- * hint and its presence hint in one op:  two ops to the shard, the
+ * hint and its open hint in one op:  two ops to the shard, the
  * publish hint's add and the removal, and neither hint left */
 TEST_F(FSIORadosCreate, CloseRemovesBothHintsInOneOp)
 {
@@ -5357,8 +5357,8 @@ TEST_F(FSIORadosCreate, CloseRemovesBothHintsInOneOp)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
   EXPECT_EQ(before + 2, rados_fsio(w)->hint_ops());
   const auto head = head_of("hints");
-  EXPECT_EQ(0, presence_hints(head, hdl));
-  EXPECT_EQ(0, presence_hints(head, hdl, cls_rgw_fsio_hint_target::HEAD,
+  EXPECT_EQ(0, open_hints(head, hdl));
+  EXPECT_EQ(0, open_hints(head, hdl, cls_rgw_fsio_hint_target::HEAD,
 			      cls_rgw_fsio_hint_kind::PUBLISH));
 }
 
@@ -5859,8 +5859,8 @@ TEST_F(FSIORadosVersioned, VersionedReaderCountsOnTheInstance)
   auto oc = ocnt_of(ih);
   ASSERT_TRUE(oc);
   EXPECT_EQ(1u, oc->holders.count(h));
-  EXPECT_EQ(1, presence_hints(ih, h, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
-  EXPECT_EQ(1, presence_hints(olh, h));
+  EXPECT_EQ(1, open_hints(ih, h, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
+  EXPECT_EQ(1, open_hints(olh, h));
   auto rec = records_of(olh, h.incarnation);
   ASSERT_TRUE(rec.hdr);
   EXPECT_EQ(inst, rec.hdr->cur_instance);
@@ -5871,8 +5871,8 @@ TEST_F(FSIORadosVersioned, VersionedReaderCountsOnTheInstance)
 			 rgw::sal::Object::FSIOObject::CLOSE_FLAG_NONE));
   oc = ocnt_of(ih);
   EXPECT_TRUE(!oc || !oc->holders.count(h));
-  EXPECT_EQ(0, presence_hints(ih, h, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
-  EXPECT_EQ(0, presence_hints(olh, h));
+  EXPECT_EQ(0, open_hints(ih, h, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
+  EXPECT_EQ(0, open_hints(olh, h));
   EXPECT_FALSE(records_of(olh, h.incarnation).any_fsio);
 }
 
@@ -6784,7 +6784,7 @@ TEST_F(FSIORadosVersionedPublish, VersionedPublishMakesANewVersion)
   EXPECT_EQ((std::set<std::string>{i1, i2}), versions("obj"));
   const auto ih = instance_of("obj", i2);
   EXPECT_FALSE(xattr_of(ih, "user.rgw.fsio.claim")) << "the claim was left";
-  EXPECT_EQ(0, presence_hints(ih, h, cls_rgw_fsio_hint_target::INSTANCE_HEAD,
+  EXPECT_EQ(0, open_hints(ih, h, cls_rgw_fsio_hint_target::INSTANCE_HEAD,
 			      cls_rgw_fsio_hint_kind::PUBLISH));
   EXPECT_FALSE(records_of(head_of("obj"), h.incarnation).any_fsio);
 }
@@ -6808,7 +6808,7 @@ TEST_F(FSIORadosVersionedPublish, PublisherCountsItsReaders)
   ASSERT_EQ(0, a->end_write(env->dpp.get(), 0));	// b still writes
   const auto pa = rados_fsio(a)->placed_instance();
   EXPECT_FALSE(bytes_of(instance_of("obj", pa))) << "a placeholder was left";
-  EXPECT_EQ(0, presence_hints(instance_of("obj", pa), ha,
+  EXPECT_EQ(0, open_hints(instance_of("obj", pa), ha,
 			      cls_rgw_fsio_hint_target::INSTANCE_HEAD,
 			      cls_rgw_fsio_hint_kind::PUBLISH));
   ASSERT_EQ(0, b->end_write(env->dpp.get(), 0));
@@ -6818,11 +6818,11 @@ TEST_F(FSIORadosVersionedPublish, PublisherCountsItsReaders)
   auto oc = ocnt_of(ih);
   ASSERT_TRUE(oc);
   EXPECT_EQ(1u, oc->holders.count(ha));
-  EXPECT_EQ(1, presence_hints(ih, ha, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
+  EXPECT_EQ(1, open_hints(ih, ha, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
   ASSERT_EQ(0, a->close(env->dpp.get(), 0));
   oc = ocnt_of(ih);
   EXPECT_TRUE(!oc || !oc->holders.count(ha));
-  EXPECT_EQ(0, presence_hints(ih, ha, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
+  EXPECT_EQ(0, open_hints(ih, ha, cls_rgw_fsio_hint_target::INSTANCE_HEAD));
 }
 
 /* W10:  a publish that cannot reach its instance write aborts its claim,
@@ -6843,7 +6843,7 @@ TEST_F(FSIORadosVersionedPublish, ReleaseBeforeTheInstanceWrite)
   EXPECT_GT(0, w->end_write(env->dpp.get(), 0));
   const auto p = rados_fsio(w)->placed_instance();
   EXPECT_FALSE(bytes_of(instance_of("obj", p))) << "the placeholder was left";
-  EXPECT_EQ(0, presence_hints(instance_of("obj", p), h,
+  EXPECT_EQ(0, open_hints(instance_of("obj", p), h,
 			      cls_rgw_fsio_hint_target::INSTANCE_HEAD,
 			      cls_rgw_fsio_hint_kind::PUBLISH));
   EXPECT_EQ(i1, olh_instance("obj"));
@@ -7127,16 +7127,16 @@ static size_t uncompleted_hints(const rgw_raw_obj& head,
 {
   auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
   const auto shards = static_cast<uint32_t>(
-    g_conf().get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    g_conf().get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   cls_rgw_fsio_hint_list_op in;
   in.uncompleted = true;
   cls_rgw_fsio_hint_list_ret ret;
   neorados::ReadOp op;
-  op.exec(neorados::cls::rgw_fsio::open_hint_list(in, &ret));
+  op.exec(neorados::cls::rgw_fsio::state_index_list(in, &ret));
   static_cast<rgw::sal::RadosStore*>(env->driver)->get_neorados().execute(
-    neorados::Object{rgw::fsio::open_hint_shard_oid(
-	rgw::fsio::open_hint_shard(head.oid, shards))},
-    rados->fsio_hint_ioc(), std::move(op), nullptr, ceph::async::use_blocked);
+    neorados::Object{rgw::fsio::state_index_shard_oid(
+	rgw::fsio::state_index_shard(head.oid, shards))},
+    rados->fsio_state_index_ioc(), std::move(op), nullptr, ceph::async::use_blocked);
   return std::count_if(ret.hints.begin(), ret.hints.end(),
 		       [&](const cls_rgw_fsio_hint& h) {
 			 return h.r && *h.r == cs;

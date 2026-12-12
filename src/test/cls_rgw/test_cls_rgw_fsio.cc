@@ -1549,7 +1549,7 @@ TEST(cls_rgw_fsio_versioned, ocnt_add_and_remove)
 }
 
 /* §3, §4.3:  a version that is gone adds nothing and returns gone, with
- * held telling the caller whether to keep its presence hint */
+ * held telling the caller whether to keep its open hint */
 TEST(cls_rgw_fsio_versioned, ocnt_add_to_a_removed_version_returns_gone)
 {
   auto ih = instance_head("C1");

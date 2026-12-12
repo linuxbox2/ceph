@@ -16,4 +16,4 @@ gw2 crash
 expirer grace 2
 expirer abandon S1.12
 gw1 construct-leave S1.12
-# => the head holds 1.1's state with no presence hint
+# => the head holds 1.1's state with no open hint

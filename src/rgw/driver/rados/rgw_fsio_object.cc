@@ -35,7 +35,7 @@
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
 #include "rgw_bucket_sync.h"
-#include "rgw_fsio_hints.h"
+#include "rgw_fsio_state_index.h"
 #include "rgw_fsio_lock.h"
 #include "rgw_obj_manifest.h"
 #include "rgw_object_expirer_core.h"
@@ -257,10 +257,10 @@ std::optional<RadosFSIOObject::Phases> RadosFSIOObject::phases() const
 }
 #endif
 
-cls_rgw_fsio_hint_op RadosFSIOObject::presence_op(bool on_instance) const
+cls_rgw_fsio_hint_op RadosFSIOObject::open_op(bool on_instance) const
 {
   cls_rgw_fsio_hint_op in;
-  in.hint.kind = cls_rgw_fsio_hint_kind::PRESENCE;
+  in.hint.kind = cls_rgw_fsio_hint_kind::OPEN;
   in.hint.target = on_instance ? cls_rgw_fsio_hint_target::INSTANCE_HEAD
 			       : cls_rgw_fsio_hint_target::HEAD;
   in.hint.bucket = info.bucket;
@@ -289,8 +289,8 @@ std::string RadosFSIOObject::hint_shard(const DoutPrefixProvider* dpp,
 					const std::string& oid) const
 {
   const auto shards = static_cast<uint32_t>(
-    dpp->get_cct()->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
-  return rgw::fsio::open_hint_shard_oid(rgw::fsio::open_hint_shard(oid, shards));
+    dpp->get_cct()->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
+  return rgw::fsio::state_index_shard_oid(rgw::fsio::state_index_shard(oid, shards));
 }
 
 int RadosFSIOObject::unhint_both(const DoutPrefixProvider* dpp,
@@ -299,35 +299,35 @@ int RadosFSIOObject::unhint_both(const DoutPrefixProvider* dpp,
   Timed timed{*this, Phase::hint_out};	// plan 9g
   /* both on the head's shard;  the publish hint first, as when apart */
   neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::open_hint_remove(publish_op(r)));
-  op.exec(neorados::cls::rgw_fsio::open_hint_remove(presence_op(false)));
+  op.exec(neorados::cls::rgw_fsio::state_index_remove(publish_op(r)));
+  op.exec(neorados::cls::rgw_fsio::state_index_remove(open_op(false)));
   ++n_hint_ops;
-  int e = exec(hint_shard(dpp, head_oid), store->getRados()->fsio_hint_ioc(),
+  int e = exec(hint_shard(dpp, head_oid), store->getRados()->fsio_state_index_ioc(),
 	       std::move(op));
   if (e < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  removing the publish hint for {} and "
-		  "the presence hint of {}.{} on {}:  {}", r.to_str(),
+		  "the open hint of {}.{} on {}:  {}", r.to_str(),
 		  h.incarnation, h.handle, head_oid, cpp_strerror(-e));
   }
   return e;
 }
 
-int RadosFSIOObject::presence_hint(const DoutPrefixProvider* dpp, bool add,
+int RadosFSIOObject::open_hint(const DoutPrefixProvider* dpp, bool add,
 				   bool on_instance)
 {
   Timed timed{*this, add ? Phase::hint_in : Phase::hint_out};	// plan 9g
-  const auto in = presence_op(on_instance);
+  const auto in = open_op(on_instance);
   const auto shard = hint_shard(dpp, in.oid);
   neorados::WriteOp op;
   if (add) {
-    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
+    op.exec(neorados::cls::rgw_fsio::state_index_add(in));
   } else {
-    op.exec(neorados::cls::rgw_fsio::open_hint_remove(in));
+    op.exec(neorados::cls::rgw_fsio::state_index_remove(in));
   }
   ++n_hint_ops;
-  int r = exec(shard, store->getRados()->fsio_hint_ioc(), std::move(op));
+  int r = exec(shard, store->getRados()->fsio_state_index_ioc(), std::move(op));
   if (r < 0) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  {} the presence hint of {}.{} on "
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  {} the open hint of {}.{} on "
 		  "{}:  {}", (add ? "adding" : "removing"), h.incarnation,
 		  h.handle, in.oid, cpp_strerror(-r));
   }
@@ -436,7 +436,7 @@ int RadosFSIOObject::ocnt_add(const DoutPrefixProvider* dpp)
     return ceph::from_error_code(e.code());
   }
   /* §4.3:  the hint before every ocnt_add */
-  if (int r = presence_hint(dpp, true, true); r < 0) {
+  if (int r = open_hint(dpp, true, true); r < 0) {
     return r;
   }
   inst_hinted = true;
@@ -466,7 +466,7 @@ int RadosFSIOObject::ocnt_add(const DoutPrefixProvider* dpp)
    * handle (a publisher's instance write counted it);  the open fails
    * either way */
   if (r < 0 || !ret.held) {
-    presence_hint(dpp, false, true);
+    open_hint(dpp, false, true);
     inst_hinted = false;
   }
   return r < 0 ? r : -ENOENT;
@@ -493,7 +493,7 @@ int RadosFSIOObject::ocnt_remove(const DoutPrefixProvider* dpp)
     }
   }
   if (inst_hinted) {
-    presence_hint(dpp, false, true);
+    open_hint(dpp, false, true);
     inst_hinted = false;
   }
   return 0;
@@ -2019,7 +2019,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   /* §4.3:  the hint first, so the expirer can always reach the state the
    * join records */
   if (!hinted) {
-    if (int r = presence_hint(dpp, true, false); r < 0) {
+    if (int r = open_hint(dpp, true, false); r < 0) {
       return r;
     }
     hinted = true;
@@ -2033,7 +2033,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   if (int r = join(dpp, writer, &src, &g, &ret); r < 0) {
     if (!reading && !writing) {
       ocnt_remove(dpp);
-      presence_hint(dpp, false, false);
+      open_hint(dpp, false, false);
       hinted = false;
     }
     return r;
@@ -2355,7 +2355,7 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
 		wcs.to_str(), head_oid);
   if (!reading) {
     ocnt_remove(dpp);
-    presence_hint(dpp, false, false);
+    open_hint(dpp, false, false);
     hinted = false;
   }
   return -EAGAIN;
@@ -4653,28 +4653,28 @@ int RadosFSIOObject::resolve_publish_hint(const DoutPrefixProvider* dpp,
   } else if (!target_graced) {
     return 0;				// 4, before grace
   } else {
-    /* 4:  aborted:  the presence hints the publisher wrote for its readers
+    /* 4:  aborted:  the open hints the publisher wrote for its readers
      * on this instance head go first (H3d, H3e) */
     cls_rgw_fsio_hint_list_op lop;
     const auto shard = hint_shard(dpp, ioid);
     cls_rgw_fsio_hint_list_ret lret;
     neorados::ReadOp lrop;
-    lrop.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &lret));
+    lrop.exec(neorados::cls::rgw_fsio::state_index_list(lop, &lret));
     sys::error_code lec;
     store->get_neorados().execute(neorados::Object{shard},
-				  store->getRados()->fsio_hint_ioc(),
+				  store->getRados()->fsio_state_index_ioc(),
 				  std::move(lrop), nullptr,
 				  ceph::async::use_blocked[lec]);
     for (const auto& x : lret.hints) {
-      if (x.kind == cls_rgw_fsio_hint_kind::PRESENCE &&
+      if (x.kind == cls_rgw_fsio_hint_kind::OPEN &&
 	  x.target == cls_rgw_fsio_hint_target::INSTANCE_HEAD &&
 	  x.key == hint.key) {
 	cls_rgw_fsio_hint_op rin;
 	rin.hint = x;
 	rin.oid = ioid;
 	neorados::WriteOp rop;
-	rop.exec(neorados::cls::rgw_fsio::open_hint_remove(rin));
-	exec(shard, store->getRados()->fsio_hint_ioc(), std::move(rop));
+	rop.exec(neorados::cls::rgw_fsio::state_index_remove(rin));
+	exec(shard, store->getRados()->fsio_state_index_ioc(), std::move(rop));
       }
     }
   }
@@ -5238,7 +5238,7 @@ int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
     return end_kept(dpp) < 0 ? -EIO : uncompleted;	// the hint with it
   }
   hinted = false;
-  if (int p = presence_hint(dpp, false, false); p < 0) {
+  if (int p = open_hint(dpp, false, false); p < 0) {
     return p;
   }
   return uncompleted;
@@ -5310,7 +5310,7 @@ int RadosFSIOObject::end_kept(const DoutPrefixProvider* dpp)
     return 0;			// it holds more
   }
   hinted = false;
-  return presence_hint(dpp, false, false);
+  return open_hint(dpp, false, false);
 }
 
 int RadosFSIOObject::publish_hint(const DoutPrefixProvider* dpp, bool add,
@@ -5320,12 +5320,12 @@ int RadosFSIOObject::publish_hint(const DoutPrefixProvider* dpp, bool add,
   const auto in = publish_op(r);
   neorados::WriteOp op;
   if (add) {
-    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
+    op.exec(neorados::cls::rgw_fsio::state_index_add(in));
   } else {
-    op.exec(neorados::cls::rgw_fsio::open_hint_remove(in));
+    op.exec(neorados::cls::rgw_fsio::state_index_remove(in));
   }
   ++n_hint_ops;
-  int e = exec(hint_shard(dpp, in.oid), store->getRados()->fsio_hint_ioc(),
+  int e = exec(hint_shard(dpp, in.oid), store->getRados()->fsio_state_index_ioc(),
 	       std::move(op));
   if (e < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  {} the publish hint for {} on {}:  {}",
@@ -6205,7 +6205,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
     drain(dpp, *ret.drained);
     publish_hint(dpp, false, r);
   } else {
-    unhint = r;			// §4.3:  with the presence hint, if it goes next
+    unhint = r;			// §4.3:  with the open hint, if it goes next
   }
   return 0;
 }
@@ -6244,16 +6244,16 @@ int RadosFSIOObject::instance_hint(const DoutPrefixProvider* dpp, bool add,
     return r;
   }
   const auto shards = static_cast<uint32_t>(
-    dpp->get_cct()->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    dpp->get_cct()->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   neorados::WriteOp op;
   if (add) {
-    op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
+    op.exec(neorados::cls::rgw_fsio::state_index_add(in));
   } else {
-    op.exec(neorados::cls::rgw_fsio::open_hint_remove(in));
+    op.exec(neorados::cls::rgw_fsio::state_index_remove(in));
   }
-  int r = exec(rgw::fsio::open_hint_shard_oid(
-		 rgw::fsio::open_hint_shard(in.oid, shards)),
-	       store->getRados()->fsio_hint_ioc(), std::move(op));
+  int r = exec(rgw::fsio::state_index_shard_oid(
+		 rgw::fsio::state_index_shard(in.oid, shards)),
+	       store->getRados()->fsio_state_index_ioc(), std::move(op));
   if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  {} a hint of {}.{} on {}:  {}",
 		  (add ? "adding" : "removing"), who.incarnation, who.handle,
@@ -6377,7 +6377,7 @@ void RadosFSIOObject::cleanup_versioned(const DoutPrefixProvider* dpp,
     }
   }
   for (const auto& r : readers) {		// H3f:  first its readers' hints
-    instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PRESENCE,
+    instance_hint(dpp, false, cls_rgw_fsio_hint_kind::OPEN,
 		  intent.instance, r);
   }
   unplace(dpp, intent, "aborted");
@@ -6428,7 +6428,7 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
   std::set<cls_rgw_fsio_handle> readers;
   int e = shadow_readers(dpp, wcs, &readers);
   for (auto i = readers.begin(); e == 0 && i != readers.end(); ++i) {
-    e = instance_hint(dpp, true, cls_rgw_fsio_hint_kind::PRESENCE,
+    e = instance_hint(dpp, true, cls_rgw_fsio_hint_kind::OPEN,
 		      intent.instance, *i);
   }
   Prepared p;
@@ -7119,7 +7119,7 @@ void RadosFSIOObject::publish_taken_over(const DoutPrefixProvider* dpp,
   if (!reading) {
     ocnt_remove(dpp);
     hinted = false;
-    presence_hint(dpp, false, false);
+    open_hint(dpp, false, false);
   }
 }
 
@@ -7137,12 +7137,12 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
   in.hint.r = wcs;
   in.oid = head_oid;
   const auto shards = static_cast<uint32_t>(
-    dpp->get_cct()->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    dpp->get_cct()->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::open_hint_add(in));
-  if (int r = exec(rgw::fsio::open_hint_shard_oid(
-		     rgw::fsio::open_hint_shard(in.oid, shards)),
-		   store->getRados()->fsio_hint_ioc(), std::move(op)); r < 0) {
+  op.exec(neorados::cls::rgw_fsio::state_index_add(in));
+  if (int r = exec(rgw::fsio::state_index_shard_oid(
+		     rgw::fsio::state_index_shard(in.oid, shards)),
+		   store->getRados()->fsio_state_index_ioc(), std::move(op)); r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the uncompleted-publish hint for {} "
 		  "on {}:  {}", wcs.to_str(), head_oid, cpp_strerror(-r));
     return r;
@@ -7169,7 +7169,7 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
   if (!reading) {
     ocnt_remove(dpp);
     hinted = false;
-    return presence_hint(dpp, false, false);
+    return open_hint(dpp, false, false);
   }
   return 0;
 }
@@ -7222,7 +7222,7 @@ int RadosFSIOObject::leave_count(const DoutPrefixProvider* dpp,
     return r;
   }
   /* its hint goes once it is off the count (§4.3) */
-  return instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PRESENCE, instance,
+  return instance_hint(dpp, false, cls_rgw_fsio_hint_kind::OPEN, instance,
 		       h);
 }
 
@@ -7238,7 +7238,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     publish_session();
     overlay_end();
     /* §4.3:  a publish hint not yet removed goes before a drain, and with
-     * the presence hint when the handle then holds nothing */
+     * the open hint when the handle then holds nothing */
     auto pending = std::exchange(unhint, std::nullopt);
     if (drained) {
       if (pending) {
@@ -7253,12 +7253,12 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       ocnt_remove(dpp);
       hinted = false;
       const int r = pending ? unhint_both(dpp, *pending)
-			    : presence_hint(dpp, false, false);
+			    : open_hint(dpp, false, false);
       log_phases(dpp);
       return r;
     }
     if (!reading) {
-      ocnt_remove(dpp);		// §4.3:  the kept count keeps the presence hint
+      ocnt_remove(dpp);		// §4.3:  the kept count keeps the open hint
     }
     if (pending) {
       publish_hint(dpp, false, *pending);
@@ -7587,7 +7587,7 @@ int RadosStore::fsio_barrier(const DoutPrefixProvider* dpp)
  * OLH in a versioned bucket), for tests.  out["shadow"] is the current
  * shadow's state, "none", "constructing", "ready" or "publishing";
  * out["held"] is "1" while an open record counts an open on the head or
- * an open hint names the name in the head's hint shard, else "0".  An
+ * a hint in the state index names the name in the head's index shard, else "0".  An
  * instance head's own counts and hints are not shown.  -ENOTSUP where the
  * bucket's gate declines:  it has no FSIO state to show */
 int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
@@ -7787,16 +7787,16 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
   }
   if (!held) {
     const auto shards = static_cast<uint32_t>(
-      ctx()->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+      ctx()->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
     cls_rgw_fsio_hint_list_op in;
     in.bucket = info.bucket;
     cls_rgw_fsio_hint_list_ret ret;
     neorados::ReadOp op;
-    op.exec(neorados::cls::rgw_fsio::open_hint_list(in, &ret));
+    op.exec(neorados::cls::rgw_fsio::state_index_list(in, &ret));
     neorados.execute(
-      neorados::Object{rgw::fsio::open_hint_shard_oid(
-	  rgw::fsio::open_hint_shard(raw.oid, shards))},
-      rados->fsio_hint_ioc(), std::move(op), nullptr,
+      neorados::Object{rgw::fsio::state_index_shard_oid(
+	  rgw::fsio::state_index_shard(raw.oid, shards))},
+      rados->fsio_state_index_ioc(), std::move(op), nullptr,
       ceph::async::use_blocked[ec]);
     if (ec && ec != sys::errc::no_such_file_or_directory) {
       return ceph::from_error_code(ec);

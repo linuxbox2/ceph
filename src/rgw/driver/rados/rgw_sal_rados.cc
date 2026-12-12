@@ -410,7 +410,7 @@ int RadosBucket::remove(const DoutPrefixProvider* dpp,
 
   const bool own_bucket = store->get_zone()->get_zonegroup().get_id() == info.zonegroup;
 
-  /* a purge skips check_bucket_empty:  the FSIO open hints first, before
+  /* a purge skips check_bucket_empty:  the FSIO state index first, before
    * anything is deleted (FSIO_RADOS_DESIGN.md §6.5) */
   if (delete_children && own_bucket) {
     ret = store->getRados()->fsio_check_no_hints(dpp, info, y);
@@ -546,7 +546,7 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
   if (ret < 0)
     return ret;
 
-  /* the FSIO open hints first, before anything is deleted (§6.5) */
+  /* the FSIO state index first, before anything is deleted (§6.5) */
   ret = store->getRados()->fsio_check_no_hints(dpp, info, y);
   if (ret < 0) {
     return ret;

@@ -2208,7 +2208,7 @@ namespace rgw {
     void gc();
 
     /* §9 (R3, provisional):  the heads this gateway's predecessors held
-     * state on (their presence hints), looked up at mount so a client's
+     * state on (their open hints), looked up at mount so a client's
      * reclaim by filehandle finds them, and held until grace ends:  a
      * handle's key is a deterministic hash of its bucket and name */
     bool root_is_slash = false;

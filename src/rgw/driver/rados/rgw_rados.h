@@ -503,7 +503,7 @@ protected:
   librados::IoCtx lc_pool_ctx;        // .rgw.lc
   librados::IoCtx restore_pool_ctx;        // .rgw.restore
   neorados::IOContext restore_pool_neo_ctx;        // .rgw.restore 
-  neorados::IOContext log_pool_neo_ctx;            // the FSIO open hints
+  neorados::IOContext log_pool_neo_ctx;            // the FSIO state index
   librados::IoCtx objexp_pool_ctx;
   librados::IoCtx reshard_pool_ctx;
   librados::IoCtx notif_pool_ctx;     // .rgw.notif
@@ -668,7 +668,7 @@ public:
    * release floor;  a test may stand in for it, as for gc-manifest */
   bool fsio_zone_enabled(const DoutPrefixProvider *dpp);
   void fsio_override(std::optional<bool> on) { fsio_for_test = on; }
-  /* FSIO_RADOS_DESIGN.md §6.5:  -ENOTEMPTY while an FSIO open hint names
+  /* FSIO_RADOS_DESIGN.md §6.5:  -ENOTEMPTY while a hint in the FSIO state index names
    * the bucket, in a bucket that serves FSIO */
   int fsio_check_no_hints(const DoutPrefixProvider *dpp,
                           const RGWBucketInfo& info, optional_yield y);
@@ -2022,7 +2022,7 @@ public:
    * gateway's for step 10's expirer;  `live`, an uncompleted-publish hint
    * a live gateway left (§4.3, 8j);  `graced`, the incarnation's grace
    * has elapsed:  before it, the steps that wait for it are left, and a
-   * presence hint stays (§4.3 rule 3, H2) */
+   * open hint stays (§4.3 rule 3, H2) */
   int fsio_expire_hint(const DoutPrefixProvider* dpp,
 		       const std::string& shard, const cls_rgw_fsio_hint& hint,
 		       const cls_rgw_fsio_handle& caller, bool live = false,
@@ -2030,7 +2030,7 @@ public:
   /* a hint removed from its shard;  `oid` the target that keys it */
   int fsio_drop_hint(const DoutPrefixProvider* dpp, const std::string& shard,
 		     const cls_rgw_fsio_hint& hint, const std::string& oid);
-  /* step 10 (design §4.3):  the FSIO expirer's pass over the hint shards
+  /* step 10 (design §4.3):  the FSIO expirer's pass over the index shards
    * that fall to this gateway among the live (a hash split over the
    * watcher listing, DECISIONS 2026-12-11), for the incarnations presumed
    * dead whose grace has passed.  `every_shard`:  every shard, whatever
@@ -2072,13 +2072,13 @@ public:
    * watchers show dead has its unreclaimed lock rows dropped, on the
    * heads its hints list, and is swept;  one alive is kept */
   int fsio_grace_ended(const DoutPrefixProvider* dpp);
-  /* §9 (R3, provisional):  the heads the predecessors' presence hints
+  /* §9 (R3, provisional):  the heads the predecessors' open hints
    * list */
   int fsio_predecessor_heads(
     const DoutPrefixProvider* dpp,
     std::vector<std::pair<rgw_bucket, std::string>>* heads);
-  /* `incarnation`'s presence hints on heads, every shard's */
-  int fsio_presence_heads(
+  /* `incarnation`'s open hints on heads, every shard's */
+  int fsio_open_hint_heads(
     const DoutPrefixProvider* dpp, uint64_t incarnation,
     fu2::function_view<void(const cls_rgw_fsio_hint&)> f);
 private:
@@ -2172,8 +2172,8 @@ public:
   /* fsio_enabled():  each zone placement target's pools, decided at
    * bring-up and not changed after (fsio_decide_placements()) */
   std::map<std::string, bool> fsio_placements;
-  /* §2.7:  the FSIO open hints' shards, in the log pool */
-  neorados::IOContext& fsio_hint_ioc() { return log_pool_neo_ctx; }
+  /* §2.7:  the FSIO state index's shards, in the log pool */
+  neorados::IOContext& fsio_state_index_ioc() { return log_pool_neo_ctx; }
 
   librados::Rados* get_rados_handle();
 

@@ -4,7 +4,7 @@
 /* FSIO's head methods on an OSD (FSIO_RADOS_DESIGN.md §2.2, §2.7, §8):
  * the records each writes and removes, its reply, and the clone it
  * makes;  the transitions themselves are unittest_cls_rgw_fsio's.  And
- * the FSIO open hints on a hint shard (§2.7):  the key each is stored
+ * the FSIO state index on a index shard (§2.7):  the key each is stored
  * under, listing in pages and by filter, removal.  And the shadow's size
  * hint and truncate (§3.3):  their replies and the stored record. */
 
@@ -253,9 +253,9 @@ CORO_TEST_F(NeoRadosClsRgwFsio, WrongMarkerIsEinval, FsioTest) {
 
 namespace {
 
-constexpr auto shard = "fsio_open_hint.0000000000"sv;
+constexpr auto shard = "fsio_state_index.0000000000"sv;
 
-/* hint shards are omap, in the bucket's index pool, never a data pool:
+/* index shards are omap, in the bucket's index pool, never a data pool:
  * these tests keep a replicated pool of their own whatever FSIO_TEST_POOL
  * names */
 class FsioHintTest : public FsioTest {
@@ -277,7 +277,7 @@ cls_rgw_fsio_hint_op hint_op(uint64_t incarnation, uint64_t handle,
                              const std::string& name)
 {
   cls_rgw_fsio_hint_op op;
-  op.hint.kind = cls_rgw_fsio_hint_kind::PRESENCE;
+  op.hint.kind = cls_rgw_fsio_hint_kind::OPEN;
   op.hint.target = cls_rgw_fsio_hint_target::HEAD;
   op.hint.bucket = bucket_named(bucket);
   op.hint.key = rgw_obj_key(name);
@@ -296,8 +296,8 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintKey, FsioHintTest) {
   auto publish = hint_op(0xa1, 2, "b1", "k1");
   publish.hint.kind = cls_rgw_fsio_hint_kind::PUBLISH;
   publish.hint.r = cls_rgw_fsio_id{5, 6};
-  co_await execute(shard, WriteOp{}.exec(f::open_hint_add(presence)));
-  co_await execute(shard, WriteOp{}.exec(f::open_hint_add(publish)));
+  co_await execute(shard, WriteOp{}.exec(f::state_index_add(presence)));
+  co_await execute(shard, WriteOp{}.exec(f::state_index_add(publish)));
   boost::container::flat_set<std::string> keys;
   bool truncated = true;
   co_await execute(shard, ReadOp{}.get_omap_keys(std::nullopt, 100, &keys,
@@ -317,14 +317,14 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintKey, FsioHintTest) {
 CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintAddListRemove, FsioHintTest) {
   for (uint64_t h = 1; h <= 3; ++h) {
     co_await execute(shard, WriteOp{}.exec(
-                       f::open_hint_add(hint_op(0xa1, h, "b1", "k1"))));
+                       f::state_index_add(hint_op(0xa1, h, "b1", "k1"))));
   }
   std::vector<cls_rgw_fsio_hint> all;
   cls_rgw_fsio_hint_list_op lop;
   lop.max = 2;
   for (;;) {
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     all.insert(all.end(), ret.hints.begin(), ret.hints.end());
     if (!ret.truncated) {
       break;
@@ -340,19 +340,19 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintAddListRemove, FsioHintTest) {
     const auto& x = all[h - 1];
     EXPECT_EQ(h, x.handle);
     EXPECT_EQ(0xa1u, x.incarnation);
-    EXPECT_EQ(cls_rgw_fsio_hint_kind::PRESENCE, x.kind);
+    EXPECT_EQ(cls_rgw_fsio_hint_kind::OPEN, x.kind);
     EXPECT_EQ(cls_rgw_fsio_hint_target::HEAD, x.target);
     EXPECT_EQ(bucket_named("b1"), x.bucket);
     EXPECT_EQ(rgw_obj_key("k1"), x.key);
     EXPECT_FALSE(x.r);
   }
   co_await execute(shard, WriteOp{}.exec(
-                     f::open_hint_remove(hint_op(0xa1, 2, "b1", "k1"))));
+                     f::state_index_remove(hint_op(0xa1, 2, "b1", "k1"))));
   co_await execute(shard, WriteOp{}.exec(
-                     f::open_hint_remove(hint_op(0xa1, 2, "b1", "k1"))));
+                     f::state_index_remove(hint_op(0xa1, 2, "b1", "k1"))));
   cls_rgw_fsio_hint_list_ret ret;
   co_await execute(shard, ReadOp{}.exec(
-                     f::open_hint_list(cls_rgw_fsio_hint_list_op{}, &ret)));
+                     f::state_index_list(cls_rgw_fsio_hint_list_op{}, &ret)));
   EXPECT_EQ(2u, ret.hints.size());
   if (ret.hints.size() != 2u) {
     co_return;
@@ -366,16 +366,16 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintAddListRemove, FsioHintTest) {
  * bucket:  only the hints naming it */
 CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioHintTest) {
   co_await execute(shard, WriteOp{}.exec(
-                     f::open_hint_add(hint_op(0xa1, 1, "b1", "k1"))));
+                     f::state_index_add(hint_op(0xa1, 1, "b1", "k1"))));
   co_await execute(shard, WriteOp{}.exec(
-                     f::open_hint_add(hint_op(0xa2, 1, "b2", "k2"))));
+                     f::state_index_add(hint_op(0xa2, 1, "b2", "k2"))));
   co_await execute(shard, WriteOp{}.exec(
-                     f::open_hint_add(hint_op(0xa3, 1, "b1", "k3"))));
+                     f::state_index_add(hint_op(0xa3, 1, "b1", "k3"))));
   {
     cls_rgw_fsio_hint_list_op lop;
     lop.incarnation = 0xa2;
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     EXPECT_EQ(1u, ret.hints.size());
     if (ret.hints.size() != 1u) {
       co_return;
@@ -387,7 +387,7 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioHintTest) {
     cls_rgw_fsio_hint_list_op lop;
     lop.bucket = bucket_named("b1");
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     EXPECT_EQ(2u, ret.hints.size());
     if (ret.hints.size() != 2u) {
       co_return;
@@ -399,7 +399,7 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioHintTest) {
     cls_rgw_fsio_hint_list_op lop;
     lop.bucket = bucket_named("b3");
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     EXPECT_TRUE(ret.hints.empty());
     EXPECT_FALSE(ret.truncated);
   }
@@ -411,16 +411,16 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioHintTest) {
  * bucket's with the rest */
 CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListUncompleted, FsioHintTest) {
   co_await execute(shard, WriteOp{}.exec(
-                     f::open_hint_add(hint_op(0xa1, 1, "b1", "k1"))));
+                     f::state_index_add(hint_op(0xa1, 1, "b1", "k1"))));
   auto u = hint_op(0xa1, 1, "b1", "k2");
   u.hint.kind = cls_rgw_fsio_hint_kind::UNCOMPLETED_PUBLISH;
   u.hint.r = cls_rgw_fsio_id{9, 7};
-  co_await execute(shard, WriteOp{}.exec(f::open_hint_add(u)));
+  co_await execute(shard, WriteOp{}.exec(f::state_index_add(u)));
   {
     cls_rgw_fsio_hint_list_op lop;
     lop.uncompleted = true;
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     EXPECT_EQ(1u, ret.hints.size());
     if (ret.hints.size() != 1u) {
       co_return;
@@ -432,14 +432,14 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListUncompleted, FsioHintTest) {
     cls_rgw_fsio_hint_list_op lop;
     lop.incarnation = 0xa1;
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     EXPECT_EQ(1u, ret.hints.size());
   }
   {
     cls_rgw_fsio_hint_list_op lop;
     lop.bucket = bucket_named("b1");
     cls_rgw_fsio_hint_list_ret ret;
-    co_await execute(shard, ReadOp{}.exec(f::open_hint_list(lop, &ret)));
+    co_await execute(shard, ReadOp{}.exec(f::state_index_list(lop, &ret)));
     EXPECT_EQ(2u, ret.hints.size());
   }
   co_return;

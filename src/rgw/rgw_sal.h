@@ -800,7 +800,7 @@ class Driver {
      *  is dropped (rgw_grace_ended()) */
     virtual int fsio_grace_ended(const DoutPrefixProvider* dpp) { return 0; }
     /** §9 (R3, provisional):  the heads this gateway's predecessors held
-     *  state on, by bucket and key name, as their presence hints list
+     *  state on, by bucket and key name, as their open hints list
      *  them:  a restarted gateway looks them up before its grace, so the
      *  handles its clients reclaim by are found */
     virtual int fsio_predecessor_heads(

@@ -1420,7 +1420,7 @@ struct cls_rgw_fsio_replace_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_replace_ret)
 
-/* fsio_open_hint_add, fsio_open_hint_remove:  the hint and its target's
+/* fsio_state_index_add, fsio_state_index_remove:  the hint and its target's
  * oid;  the class builds the omap key from both,
  * {incarnation:016x}_{handle:016x}_{kind}_{target oid}[_{r}] (§2.7) */
 struct cls_rgw_fsio_hint_op {
@@ -1444,7 +1444,7 @@ struct cls_rgw_fsio_hint_op {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_op)
 
-/* fsio_open_hint_list:  a shard's hints after `marker`, at most `max`,
+/* fsio_state_index_list:  a shard's hints after `marker`, at most `max`,
  * those naming `bucket` or held by `incarnation` when given */
 struct cls_rgw_fsio_hint_list_op {
   std::string marker;
@@ -1756,12 +1756,12 @@ constexpr auto fsio_remove_version =
   ClsMethod<RdWrTag, ClassId>("fsio_remove_version");
 constexpr auto fsio_replace_head =
   ClsMethod<RdWrTag, ClassId>("fsio_replace_head");
-constexpr auto fsio_open_hint_add =
-  ClsMethod<RdWrTag, ClassId>("fsio_open_hint_add");
-constexpr auto fsio_open_hint_remove =
-  ClsMethod<RdWrTag, ClassId>("fsio_open_hint_remove");
-constexpr auto fsio_open_hint_list =
-  ClsMethod<RdTag, ClassId>("fsio_open_hint_list");
+constexpr auto fsio_state_index_add =
+  ClsMethod<RdWrTag, ClassId>("fsio_state_index_add");
+constexpr auto fsio_state_index_remove =
+  ClsMethod<RdWrTag, ClassId>("fsio_state_index_remove");
+constexpr auto fsio_state_index_list =
+  ClsMethod<RdTag, ClassId>("fsio_state_index_list");
 constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
 constexpr auto fsio_lockf = ClsMethod<RdWrTag, ClassId>("fsio_lockf");
 constexpr auto fsio_olh_clear = ClsMethod<RdWrTag, ClassId>("fsio_olh_clear");

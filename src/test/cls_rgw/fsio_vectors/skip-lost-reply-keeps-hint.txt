@@ -2,7 +2,7 @@
 # gw1's last close applies and its reply is lost;  gw1 is presumed dead,
 # and the expirer's fenced finalize takes over its publish, removing its
 # writer;  gw1, still running, resends:  the resend reads EINVAL as done,
-# and removing its presence hint dropped the only hint leading to the
+# and removing its open hint dropped the only hint leading to the
 # finalize, which an expirer crash then left unfinished.  With the
 # check, the hint stays while the head still counts opens of the
 # handle's that it no longer holds, or keeps its last sequence number
@@ -16,4 +16,4 @@ gw1 open-write (reply lost)
 gw1 partition
 expirer expire
 gw1 resend fsio_join (reply lost)
-# => the head holds 1.1's state with no presence hint
+# => the head holds 1.1's state with no open hint

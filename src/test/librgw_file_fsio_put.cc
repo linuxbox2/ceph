@@ -9,7 +9,7 @@
  * today.  In a versioned bucket, a version's removal under an open
  * count resets its instance head and keeps its tail (§2.5);  the null
  * version's removal under a reader retires it with a leaf clone and
- * keeps the plain head as the OLH (§2.5a).  An FSIO open hint naming a
+ * keeps the plain head as the OLH (§2.5a).  A hint in the FSIO state index naming a
  * bucket blocks its deletion, and both purges before they delete
  * anything;  --purge-fsio collects what FSIO kept and strips its state,
  * and the purge then goes (§6.5).  With
@@ -66,7 +66,7 @@ std::string data_pool = "default.rgw.buckets.data";
 std::string gc_pool = "default.rgw.log";
 std::string gc_ns = "gc";
 int gc_shards = 32;
-int hint_shards = 127;               // rgw_fsio_open_hints_num_shards
+int hint_shards = 127;               // rgw_fsio_state_index_num_shards
 bool fsio_off = false;
 bool ready = false;                  // INIT succeeded
 
@@ -1375,7 +1375,7 @@ TEST(FsioPut, RemoveNullVersionWithNoReader) {
 
 namespace {
 
-/* an FSIO open hint naming `bucket`, in the last shard of the zone's log
+/* a hint in the FSIO state index naming `bucket`, in the last shard of the zone's log
  * pool (gc_pool's), so the check reads every shard */
 void hint(const std::string& bucket, const std::string& bucket_id,
 	  const std::string& name, const std::string& head, bool add,
@@ -1396,9 +1396,9 @@ void hint(const std::string& bucket, const std::string& bucket_id,
   buffer::list in, out;
   encode(op, in);
   ObjectWriteOperation w;
-  w.exec(add ? cls::rgw::method::fsio_open_hint_add :
-	 cls::rgw::method::fsio_open_hint_remove, in, &out, nullptr);
-  ASSERT_EQ(0, log.operate(fmt::format("fsio_open_hint.{:010d}", hint_shards - 1),
+  w.exec(add ? cls::rgw::method::fsio_state_index_add :
+	 cls::rgw::method::fsio_state_index_remove, in, &out, nullptr);
+  ASSERT_EQ(0, log.operate(fmt::format("fsio_state_index.{:010d}", hint_shards - 1),
 			   &w));
 }
 
@@ -1503,7 +1503,7 @@ TEST(FsioPut, HintBlocksPurge) {
 
 namespace {
 
-/* the hint shard's keys naming `oid` */
+/* the index shard's keys naming `oid` */
 size_t hints_on(const std::string& oid)
 {
   IoCtx log;
@@ -1512,7 +1512,7 @@ size_t hints_on(const std::string& oid)
   }
   std::set<std::string> keys;
   bool more = false;
-  log.omap_get_keys2(fmt::format("fsio_open_hint.{:010d}", hint_shards - 1),
+  log.omap_get_keys2(fmt::format("fsio_state_index.{:010d}", hint_shards - 1),
 		     "", 1000, &keys, &more);
   size_t n = 0;
   for (const auto& k : keys) {

@@ -3,10 +3,10 @@
 
 #pragma once
 
-/* where the FSIO open hints live (FSIO_RADOS_DESIGN.md §2.7, §4.3):
- * shard objects fsio_open_hint.NNNNNNNNNN in the zone's log pool, a
+/* where the FSIO state index live (FSIO_RADOS_DESIGN.md §2.7, §4.3):
+ * shard objects fsio_state_index.NNNNNNNNNN in the zone's log pool, a
  * target's shard chosen by the hash of its oid, as the object expirer's
- * obj_delete_at_hint shards are */
+ * obj_delete_at_index shards are */
 
 #include <string>
 
@@ -16,12 +16,12 @@
 
 namespace rgw::fsio {
 
-inline std::string open_hint_shard_oid(uint32_t shard)
+inline std::string state_index_shard_oid(uint32_t shard)
 {
-  return fmt::format("fsio_open_hint.{:010d}", shard);
+  return fmt::format("fsio_state_index.{:010d}", shard);
 }
 
-inline uint32_t open_hint_shard(const std::string& target_oid,
+inline uint32_t state_index_shard(const std::string& target_oid,
 				uint32_t num_shards)
 {
   return RGWSI_BucketIndex_RADOS::bucket_shard_index(target_oid, num_shards);

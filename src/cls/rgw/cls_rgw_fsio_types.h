@@ -2,7 +2,7 @@
 // vim: ts=8 sw=2 smarttab
 
 /* FSIO on RADOS:  the records the fsio_* methods keep on a head, on its
- * clones and instance heads, and in the FSIO open hints
+ * clones and instance heads, and in the FSIO state index
  * (FSIO_RADOS_DESIGN.md §2.7).  Included by cls_rgw_types.h. */
 
 #pragma once
@@ -648,11 +648,11 @@ struct cls_rgw_fsio_ocnt {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_ocnt)
 
-/* the FSIO open hints (FSIO_RADOS_DESIGN.md §2.7, §4.3):  omap items of
- * the shard objects fsio_open_hint.NNNNNNNNNN in the zone's log pool,
+/* the FSIO state index (FSIO_RADOS_DESIGN.md §2.7, §4.3):  omap items of
+ * the shard objects fsio_state_index.NNNNNNNNNN in the zone's log pool,
  * the shard chosen by the hash of the target's oid */
 enum class cls_rgw_fsio_hint_kind : uint8_t {
-  PRESENCE = 1,   // the incarnation holds FSIO state on the target
+  OPEN = 1,       // the handle has opens recorded on the target;  or a rename hold
   PUBLISH  = 2,   // one publish's leftovers on the target
   UNCOMPLETED_PUBLISH = 3,  // a publish handed off, nobody holding it (§4.3, 8j)
 };
@@ -663,7 +663,7 @@ enum class cls_rgw_fsio_hint_target : uint8_t {
 };
 
 struct cls_rgw_fsio_hint {
-  cls_rgw_fsio_hint_kind kind = cls_rgw_fsio_hint_kind::PRESENCE;
+  cls_rgw_fsio_hint_kind kind = cls_rgw_fsio_hint_kind::OPEN;
   cls_rgw_fsio_hint_target target = cls_rgw_fsio_hint_target::HEAD;
   rgw_bucket bucket;              // to reach the bucket index and the OLH
   rgw_obj_key key;                // the name;  with its instance, for INSTANCE_HEAD

@@ -64,7 +64,7 @@
 #include "rgw_fsio_inbox.h"
 #include "rgw_fsio_lock.h"
 #include "rgw_fh_key.h"
-#include "rgw_fsio_hints.h"
+#include "rgw_fsio_state_index.h"
 #include "rgw_fsio_object.h"
 
 #include "rgw_tools.h"
@@ -6810,7 +6810,7 @@ void fsio_split_attrs(std::map<std::string, buffer::list>& attrs,
   }
 }
 
-/* a hint shard's hints naming the bucket, by shard */
+/* a index shard's hints naming the bucket, by shard */
 struct fsio_listed_hint {
   uint32_t shard;
   cls_rgw_fsio_hint hint;
@@ -6884,15 +6884,15 @@ int RGWRados::fsio_purge(const DoutPrefixProvider *dpp,
   std::map<std::pair<cls_rgw_fsio_hint_target, rgw_obj_key>,
            std::vector<fsio_listed_hint>> targets;
   const auto shards = static_cast<uint32_t>(
-    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   for (uint32_t i = 0; i < shards; ++i) {
-    const auto oid = rgw::fsio::open_hint_shard_oid(i);
+    const auto oid = rgw::fsio::state_index_shard_oid(i);
     cls_rgw_fsio_hint_list_op lop;
     lop.bucket = info.bucket;
     for (;;) {
       cls_rgw_fsio_hint_list_ret ret;
       neorados::ReadOp op;
-      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
       auto ec = run(oid, std::move(op));
       if (ec == boost::system::errc::no_such_file_or_directory) {
         break;
@@ -7040,8 +7040,8 @@ int RGWRados::fsio_purge(const DoutPrefixProvider *dpp,
       hop.hint = lh.hint;
       hop.oid = ref.obj.oid;
       neorados::WriteOp op;
-      op.exec(neorados::cls::rgw_fsio::open_hint_remove(hop));
-      if (auto ec = run(rgw::fsio::open_hint_shard_oid(lh.shard), std::move(op));
+      op.exec(neorados::cls::rgw_fsio::state_index_remove(hop));
+      if (auto ec = run(rgw::fsio::state_index_shard_oid(lh.shard), std::move(op));
           ec && ec != boost::system::errc::no_such_file_or_directory) {
         ldpp_dout_fmt(dpp, 0, "ERROR: FSIO: purge:  dropping a hint on {} "
 		      "returned {}", ref.obj.oid, ec.message());
@@ -7060,16 +7060,16 @@ int RGWRados::fsio_check_no_hints(const DoutPrefixProvider *dpp,
   }
   auto& neo = driver->get_neorados();
   const auto shards = static_cast<uint32_t>(
-    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   for (uint32_t i = 0; i < shards; ++i) {
-    const auto oid = rgw::fsio::open_hint_shard_oid(i);
+    const auto oid = rgw::fsio::state_index_shard_oid(i);
     cls_rgw_fsio_hint_list_op lop;
     lop.max = 1;
     lop.bucket = info.bucket;
     for (;;) {
       cls_rgw_fsio_hint_list_ret ret;
       neorados::ReadOp op;
-      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
       boost::system::error_code ec;
       if (y) {
         neo.execute(oid, log_pool_neo_ctx, std::move(op), nullptr,
@@ -14413,7 +14413,7 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
     /* its rows, on the heads its hints list:  the hint stays while they
      * do (step 10), and the FSIO expirer drops it once they are gone */
     int failed = 0;
-    const int lr = fsio_presence_heads(dpp, p, [&](const cls_rgw_fsio_hint& hint) {
+    const int lr = fsio_open_hint_heads(dpp, p, [&](const cls_rgw_fsio_hint& hint) {
       std::unique_ptr<rgw::sal::Bucket> bucket;
       if (int r = driver->load_bucket(dpp, hint.bucket, &bucket, null_yield);
 	  r == -ENOENT) {
@@ -14467,23 +14467,23 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
   return first;
 }
 
-int RGWRados::fsio_presence_heads(
+int RGWRados::fsio_open_hint_heads(
   const DoutPrefixProvider* dpp, uint64_t incarnation,
   fu2::function_view<void(const cls_rgw_fsio_hint&)> f)
 {
   auto& neo = driver->get_neorados();
   const auto shards = static_cast<uint32_t>(
-    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   for (uint32_t i = 0; i < shards; ++i) {
-    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    const auto shard = rgw::fsio::state_index_shard_oid(i);
     cls_rgw_fsio_hint_list_op lop;
     lop.incarnation = incarnation;
     for (;;) {
       cls_rgw_fsio_hint_list_ret ret;
       neorados::ReadOp op;
-      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
       sys::error_code ec;
-      neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+      neo.execute(neorados::Object{shard}, fsio_state_index_ioc(), std::move(op),
 		  nullptr, ceph::async::use_blocked[ec]);
       if (ec == sys::errc::no_such_file_or_directory) {
 	break;
@@ -14493,7 +14493,7 @@ int RGWRados::fsio_presence_heads(
       }
       for (const auto& hint : ret.hints) {
 	if (hint.incarnation == incarnation &&
-	    hint.kind == cls_rgw_fsio_hint_kind::PRESENCE &&
+	    hint.kind == cls_rgw_fsio_hint_kind::OPEN &&
 	    hint.target == cls_rgw_fsio_hint_target::HEAD) {
 	  f(hint);
 	}
@@ -14512,7 +14512,7 @@ int RGWRados::fsio_predecessor_heads(
   std::vector<std::pair<rgw_bucket, std::string>>* heads)
 {
   for (const auto p : fsio_preds()) {
-    if (int r = fsio_presence_heads(dpp, p, [&](const cls_rgw_fsio_hint& h) {
+    if (int r = fsio_open_hint_heads(dpp, p, [&](const cls_rgw_fsio_hint& h) {
 	  heads->emplace_back(h.bucket, h.key.name);
 	}); r < 0) {
       return r;
@@ -14597,7 +14597,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_op_timeout");
   ldpp_dout_fmt(dpp, 20, "FSIO:  the expirer's pass, as {}", self);
   const auto shards = static_cast<uint32_t>(
-    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   const int n = cct->_conf->rgw_num_control_oids;
   auto& neo = driver->get_neorados();
   auto listing = [&](std::set<uint64_t>* live) {
@@ -14624,18 +14624,18 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     if (!every_shard && i % count != pos) {
       continue;
     }
-    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    const auto shard = rgw::fsio::state_index_shard_oid(i);
     /* its hints, then a listing taken after them (X29) */
-    std::vector<cls_rgw_fsio_hint> presence, publishes, uncompleted;
+    std::vector<cls_rgw_fsio_hint> opens, publishes, uncompleted;
     for (bool unc : {false, true}) {
       cls_rgw_fsio_hint_list_op lop;
       lop.uncompleted = unc;
       for (;;) {
 	cls_rgw_fsio_hint_list_ret ret;
 	neorados::ReadOp op;
-	op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+	op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
 	sys::error_code ec;
-	neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+	neo.execute(neorados::Object{shard}, fsio_state_index_ioc(), std::move(op),
 		    nullptr, ceph::async::use_blocked[ec]);
 	if (ec == sys::errc::no_such_file_or_directory) {
 	  break;
@@ -14648,8 +14648,8 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	for (const auto& hint : ret.hints) {
 	  if (unc) {
 	    uncompleted.push_back(hint);
-	  } else if (hint.kind == cls_rgw_fsio_hint_kind::PRESENCE) {
-	    presence.push_back(hint);
+	  } else if (hint.kind == cls_rgw_fsio_hint_kind::OPEN) {
+	    opens.push_back(hint);
 	  } else if (hint.kind == cls_rgw_fsio_hint_kind::PUBLISH) {
 	    publishes.push_back(hint);
 	  }
@@ -14660,7 +14660,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	lop.marker = ret.marker;
       }
     }
-    if (presence.empty() && publishes.empty() && uncompleted.empty()) {
+    if (opens.empty() && publishes.empty() && uncompleted.empty()) {
       continue;
     }
     std::set<uint64_t> after;
@@ -14671,7 +14671,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
      * its hints handled at presumption, the steps a late op would race
      * waiting for its grace, from the first presumption (§4.3 rule 3) */
     const auto now = ceph::mono_clock::now();
-    for (const auto* v : {&presence, &publishes, &uncompleted}) {
+    for (const auto* v : {&opens, &publishes, &uncompleted}) {
       for (const auto& hint : *v) {
 	/* an uncompleted publish a live gateway handed off is the
 	 * expirer's at once (8j) */
@@ -14710,27 +14710,27 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 {
   /* the FSIO expirer's pass over this incarnation (design §4.3;  plan
-   * inflight/fsio-lease-and-self-expiry-plan.md):  its presence hints
+   * inflight/fsio-lease-and-self-expiry-plan.md):  its open hints
    * (increment 2), their heads' shadows finalized, completed or abandoned
    * (3, 4), then its publish hints (3b) and the uncompleted-publish hints
    * it left (4, 8j).  Each hint is handled through a handle of the
    * incarnation's own, handle 0, then removed when its rule allows */
   const uint64_t inc = fsio_incarnation();
   const auto shards = static_cast<uint32_t>(
-    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+    cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   auto& neo = driver->get_neorados();
   size_t done = 0;
   std::vector<std::pair<std::string, cls_rgw_fsio_hint>> publishes;
   for (uint32_t i = 0; i < shards; ++i) {
-    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    const auto shard = rgw::fsio::state_index_shard_oid(i);
     cls_rgw_fsio_hint_list_op lop;
     lop.incarnation = inc;
     for (;;) {
       cls_rgw_fsio_hint_list_ret ret;
       neorados::ReadOp op;
-      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
       sys::error_code ec;
-      neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+      neo.execute(neorados::Object{shard}, fsio_state_index_ioc(), std::move(op),
 		  nullptr, ceph::async::use_blocked[ec]);
       if (ec == sys::errc::no_such_file_or_directory) {
 	break;
@@ -14748,7 +14748,7 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 	  publishes.emplace_back(shard, hint);
 	  continue;
 	}
-	if (hint.kind != cls_rgw_fsio_hint_kind::PRESENCE) {
+	if (hint.kind != cls_rgw_fsio_hint_kind::OPEN) {
 	  continue;
 	}
 	if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
@@ -14771,16 +14771,16 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
    * shadow, any incarnation's);  those it left */
   size_t uncompleted = 0;
   for (uint32_t i = 0; i < shards; ++i) {
-    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    const auto shard = rgw::fsio::state_index_shard_oid(i);
     cls_rgw_fsio_hint_list_op lop;
     lop.uncompleted = true;
     std::vector<cls_rgw_fsio_hint> mine;
     for (;;) {
       cls_rgw_fsio_hint_list_ret ret;
       neorados::ReadOp op;
-      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
       sys::error_code ec;
-      neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+      neo.execute(neorados::Object{shard}, fsio_state_index_ioc(), std::move(op),
 		  nullptr, ceph::async::use_blocked[ec]);
       if (ec == sys::errc::no_such_file_or_directory) {
 	break;
@@ -14805,7 +14805,7 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
       ++uncompleted;
     }
   }
-  ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  {} presence "
+  ldpp_dout_fmt(dpp, 1, "FSIO:  the pass over incarnation {}:  {} open "
 		"hints, {} publish hints, {} uncompleted publishes", inc, done,
 		publishes.size(), uncompleted);
   return 0;
@@ -14855,7 +14855,7 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
     if (e < 0) {
       return e;			// the hint stays:  the pass is redone
     }
-    if (!graced && hint.kind == cls_rgw_fsio_hint_kind::PRESENCE) {
+    if (!graced && hint.kind == cls_rgw_fsio_hint_kind::OPEN) {
       return 0;			// a late call may still land (H2)
     }
     if (!cleared) {
@@ -14867,7 +14867,7 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
   } else if (r != -ENOENT) {
     return r;
   } else {
-    ldpp_dout_fmt(dpp, 1, "FSIO:  the bucket of a presence hint on {} is "
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the bucket of a open hint on {} is "
 		  "gone:  the hint dropped", hint.key.name);
     return fsio_drop_hint(dpp, shard, hint, {});
   }
@@ -14883,9 +14883,9 @@ int RGWRados::fsio_drop_hint(const DoutPrefixProvider* dpp,
   in.hint = hint;
   in.oid = oid;
   neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::open_hint_remove(in));
+  op.exec(neorados::cls::rgw_fsio::state_index_remove(in));
   sys::error_code ec;
-  driver->get_neorados().execute(neorados::Object{shard}, fsio_hint_ioc(),
+  driver->get_neorados().execute(neorados::Object{shard}, fsio_state_index_ioc(),
 				 std::move(op), ceph::async::use_blocked[ec]);
   if (ec && ec != sys::errc::no_such_file_or_directory) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  dropping a hint from {}:  {}",

@@ -1617,7 +1617,7 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
-/* the FSIO open hints (§2.7):  the key leads with the incarnation, so
+/* the FSIO state index (§2.7):  the key leads with the incarnation, so
  * the expirer range-lists a dead incarnation's hints */
 std::string incarnation_prefix(uint64_t incarnation)
 {
@@ -1642,7 +1642,7 @@ std::string hint_key(const cls_rgw_fsio_hint& h, const std::string& oid)
   return k;
 }
 
-int rgw_fsio_open_hint_add(cls_method_context_t hctx, ceph::buffer::list* in,
+int rgw_fsio_state_index_add(cls_method_context_t hctx, ceph::buffer::list* in,
 			   ceph::buffer::list* out)
 {
   cls_rgw_fsio_hint_op op;
@@ -1658,7 +1658,7 @@ int rgw_fsio_open_hint_add(cls_method_context_t hctx, ceph::buffer::list* in,
 }
 
 /* removing an absent hint succeeds:  a release after a resend */
-int rgw_fsio_open_hint_remove(cls_method_context_t hctx, ceph::buffer::list* in,
+int rgw_fsio_state_index_remove(cls_method_context_t hctx, ceph::buffer::list* in,
 			      ceph::buffer::list* out)
 {
   cls_rgw_fsio_hint_op op;
@@ -1675,7 +1675,7 @@ int rgw_fsio_open_hint_remove(cls_method_context_t hctx, ceph::buffer::list* in,
 /* the most keys one call reads, filtered or not */
 constexpr uint32_t HINT_LIST_READ_MAX = 1000;
 
-int rgw_fsio_open_hint_list(cls_method_context_t hctx, ceph::buffer::list* in,
+int rgw_fsio_state_index_list(cls_method_context_t hctx, ceph::buffer::list* in,
 			    ceph::buffer::list* out)
 {
   cls_rgw_fsio_hint_list_op op;
@@ -1909,10 +1909,10 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_ocnt_forget, rgw_fsio_ocnt_forget, &h[13]);
   cls.register_cxx_method(fsio_remove_version, rgw_fsio_remove_version, &h[14]);
   cls.register_cxx_method(fsio_replace_head, rgw_fsio_replace_head, &h[15]);
-  cls.register_cxx_method(fsio_open_hint_add, rgw_fsio_open_hint_add, &h[16]);
-  cls.register_cxx_method(fsio_open_hint_remove, rgw_fsio_open_hint_remove,
+  cls.register_cxx_method(fsio_state_index_add, rgw_fsio_state_index_add, &h[16]);
+  cls.register_cxx_method(fsio_state_index_remove, rgw_fsio_state_index_remove,
 			  &h[17]);
-  cls.register_cxx_method(fsio_open_hint_list, rgw_fsio_open_hint_list, &h[18]);
+  cls.register_cxx_method(fsio_state_index_list, rgw_fsio_state_index_list, &h[18]);
   cls.register_cxx_method(fsio_hint, rgw_fsio_hint, &h[19]);
   cls.register_cxx_method(fsio_truncate, rgw_fsio_truncate, &h[20]);
   cls.register_cxx_method(fsio_writer_identity, rgw_fsio_writer_identity,

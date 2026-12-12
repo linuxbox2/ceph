@@ -11,7 +11,7 @@
  *   - no shadow is published twice;
  *   - a shadow's manifest can be found when it is needed;
  *   - at the end:  nothing leaks, no FSIO state is left, and every
- *     acknowledged write was published;  no FSIO open hint is left.
+ *     acknowledged write was published;  no hint in the FSIO state index is left.
  * Storage is abstract:  a published object's tail is one object "C<n>", a
  * shadow's chunks one object "S<counter>", a record clone "R<counter>".
  * Each gateway hints what it holds state on, and the FSIO expirer
@@ -272,7 +272,7 @@ struct LOpen {
 
 /* a hint (§2.7):  cls_rgw_fsio_hint, its target by name rather than by
  * bucket and key;  one shard, since each hint is handled on its own */
-enum class HintKind : uint8_t { PRESENCE = 1, PUBLISH = 2,
+enum class HintKind : uint8_t { OPEN = 1, PUBLISH = 2,
   UNCOMPLETED = 3 };		// an uncompleted publish (§4.3, 8j)
 enum class HintTarget : uint8_t { HEAD = 1, INSTANCE_HEAD = 2 };
 struct Hint {
@@ -292,11 +292,11 @@ struct Hint {
 };
 Hint presence_head(const cls_rgw_fsio_handle& c)
 {
-  return Hint{HintKind::PRESENCE, HintTarget::HEAD, {}, c.incarnation, c.handle};
+  return Hint{HintKind::OPEN, HintTarget::HEAD, {}, c.incarnation, c.handle};
 }
 Hint presence_ih(const std::string& inst, const cls_rgw_fsio_handle& c)
 {
-  return Hint{HintKind::PRESENCE, HintTarget::INSTANCE_HEAD, inst,
+  return Hint{HintKind::OPEN, HintTarget::INSTANCE_HEAD, inst,
 	      c.incarnation, c.handle};
 }
 Hint publish_head(const cls_rgw_fsio_handle& c, const fid_t& r)
@@ -528,9 +528,9 @@ struct Gw {
   /* stage 3 (vattrs):  its rgw_file change made on the instance head, the
    * OLH head's call still to send (§3.9) */
   std::optional<cls_rgw_fsio_setattrs_op> polh;
-  uint8_t owe_head_hint = 0;     // PRESENCE_HINT_BEFORE_JOIN skipped:  to add
+  uint8_t owe_head_hint = 0;     // OPEN_HINT_BEFORE_JOIN skipped:  to add
   uint8_t release_failed = 0;    // a release call failed:  keeps its hint (H1)
-  std::string owe_ih_hint;       // PRESENCE_HINT_BEFORE_OCNT skipped:  to add
+  std::string owe_ih_hint;       // OPEN_HINT_BEFORE_OCNT skipped:  to add
   /* §3.3, FSIO_MODEL_SIZES:  a writer's local high-water mark, the
    * truncate epoch it has seen, whether it owes a report */
   uint64_t hwm = 0, hwm_epoch = 0;
@@ -1823,7 +1823,7 @@ struct World {
   std::string olh_cur;                           // "" a delete marker
   std::string ex_inst, ex_token;                 // a versioned finalize's `to`
   std::string ex_aborted;                        // the claim it aborted (V1)
-  std::set<Hint> hints;                          // the FSIO open hints (§2.7)
+  std::set<Hint> hints;                          // the FSIO state index (§2.7)
   std::set<uint64_t> graced;                     // incarnations past their grace (§4.3)
   std::set<std::string> creates;                 // shadows a create made (Z24)
   bool suspended = false;                        // versioning suspended (§2.5a)
@@ -2050,12 +2050,12 @@ struct Action {
 
 bool kept_count_published(const cls_rgw_fsio_head& h, const fid_t& cs);
 
-/* §4.3:  what a gateway holds on the head, which its presence hint
+/* §4.3:  what a gateway holds on the head, which its open hint
  * covers:  opens, and a step under way (a publish, a drain) until the
  * call that releases it */
 bool holds_head(const Gw& g)
 {
-  if (FSIO_SKIP_CHECK(PRESENCE_HINT_HELD_UNTIL_RELEASED)) {
+  if (FSIO_SKIP_CHECK(OPEN_HINT_HELD_UNTIL_RELEASED)) {
     return !g.opens.empty();
   }
   /* §4.1, C8 (b):  and a closed writer's kept reader count */
@@ -3276,7 +3276,7 @@ void discarded(World& w, const fid_t& cs)
 
 /* §3.4:  a reader close's EINVAL read as a lost reply's (§3, Z22), as
  * RadosFSIOObject::close() does:  every drained chunk set the header
- * shows is sent, then presence_hints() decides the hint */
+ * shows is sent, then open_hints() decides the hint */
 void reread_after_einval(World& w, Gw& g)
 {
   for (const auto& id : drained_ids(w.head)) {
@@ -3589,7 +3589,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    /* §3, Z22:  after the work it hands back, the hint stays while
 	     * the head counts opens of the handle's it no longer holds, or
-	     * keeps its last sequence number (presence_hints()) */
+	     * keeps its last sequence number (open_hints()) */
 	    g.lost_check = 1;
 	    /* §3, Z22:  the reply rebuilt:  the binding from its own record,
 	     * where its handle's count exceeds what its opens account for;
@@ -3686,7 +3686,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      w.head = save;
 	    }
 	    /* §3, Z22:  the hint after the work handed back
-	     * (presence_hints()) */
+	     * (open_hints()) */
 	    g.lost_check = 1;
 	    /* §3, Z22:  the reply rebuilt from its record:  its reader moved
 	     * if its handle counts more readers on `to` than its opens there */
@@ -3743,7 +3743,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		g.hwm_epoch = e->shadow->trunc_epoch;
 	      }
 	    }
-	    g.lost_check = 1;         // the hint (presence_hints())
+	    g.lost_check = 1;         // the hint (open_hints())
 	    return std::nullopt;
 	  }});
       break;
@@ -3788,7 +3788,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	    }
 	    /* §3, Z22:  the handle does any work the re-read hands back;
-	     * once it is done, presence_hints() decides the hint */
+	     * once it is done, open_hints() decides the hint */
 	    g.lost_check = 1;
 	    /* §3, Z22:  the reply rebuilt from the head:  its publish to run,
 	     * or a drained chunk set to send */
@@ -5383,13 +5383,13 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       acts.push_back({fmt::format("gw{} ocnt-add {}", glabel(g), g.pending),
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
-	    /* §4.3:  the presence hint on the instance head comes first,
+	    /* §4.3:  the open hint on the instance head comes first,
 	     * before every ocnt_add, kept if it fails:  whether a publisher
 	     * counted this handle and hinted it is not knowable here */
 	    const bool every = !FSIO_SKIP_CHECK(HINT_BEFORE_EVERY_OCNT_ADD);
 	    const bool had = !every && g.counted.count(g.pending);
 	    if (!had) {
-	      if (FSIO_SKIP_CHECK(PRESENCE_HINT_BEFORE_OCNT)) {
+	      if (FSIO_SKIP_CHECK(OPEN_HINT_BEFORE_OCNT)) {
 		g.owe_ih_hint = g.pending;   // in a step of its own, after
 	      } else {
 		w.hints.insert(presence_ih(g.pending, hd(g)));
@@ -5690,7 +5690,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 		}
 	      }
 	    }
-	    /* §4.2 step 3:  a presence hint on the new instance head for
+	    /* §4.2 step 3:  a open hint on the new instance head for
 	     * each, keyed by its incarnation (H3) */
 	    if (!FSIO_SKIP_CHECK(H3_PUBLISHER_HINTS_READERS)) {
 	      for (auto i : g.pub_incs) {
@@ -6049,7 +6049,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	     * fsio_leave returns the version its publish creates, but no
 	     * publish counts the writer:  it is not a
 	     * version this handle is in, and taking it for one skipped the
-	     * presence hint on a later count of it (H1) */
+	     * open hint on a later count of it (H1) */
 	    if (!out.instance.empty() &&
 		FSIO_SKIP_CHECK(I4_PUBLISHER_NOT_COUNTED)) {
 	      g.counted.insert(out.instance);
@@ -6160,7 +6160,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 				    g.pub_instance),
 	    [gi](World& w) -> std::optional<std::string> {
 	      auto& g = w.gws[gi];
-	      /* first the presence hints it wrote for its readers (H3f) */
+	      /* first the open hints it wrote for its readers (H3f) */
 	      if (!FSIO_SKIP_CHECK(H3_PUBLISHER_CLEANUP_REMOVES_READER_HINTS)) {
 		for (auto i : g.pub_incs) {
 		  w.hints.erase(presence_ih(g.pub_instance, i));
@@ -7760,11 +7760,11 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
   if (w0.ex != EX_IDLE) {
     return;
   }
-  /* a dead incarnation's presence hints on instance heads (§4.3):
+  /* a dead incarnation's open hints on instance heads (§4.3):
    * ocnt_expire, the drain's send, and the hint dropped once the open
    * count no longer holds the incarnation */
   for (const auto& h : w0.hints) {
-    if (h.kind != HintKind::PRESENCE ||
+    if (h.kind != HintKind::OPEN ||
 	h.target != HintTarget::INSTANCE_HEAD || !dead.count(h.incarnation)) {
       continue;
     }
@@ -7817,14 +7817,14 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     }
     const bool graced = w.graced.count(owner) ||
       FSIO_SKIP_CHECK(V4_HINT_WAITS_FOR_GRACE);
-    /* 4., 5.:  the presence hints the publisher wrote for its readers
+    /* 4., 5.:  the open hints the publisher wrote for its readers
      * (§4.2 step 3) cover nothing once the claim is aborted (H3d, H3e) */
     auto drop_presence = [&inst](World& w) {
       if (FSIO_SKIP_CHECK(H3_PUBLISH_HINT_REMOVES_READER_HINTS)) {
 	return;
       }
       std::erase_if(w.hints, [&inst](const Hint& p) {
-	return p.kind == HintKind::PRESENCE &&
+	return p.kind == HintKind::OPEN &&
 	  p.target == HintTarget::INSTANCE_HEAD && p.instance == inst;
       });
     };
@@ -8282,12 +8282,12 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       }});
 }
 
-/* §4.3:  a gateway's presence hint on the head, added before the call
+/* §4.3:  a gateway's open hint on the head, added before the call
  * that creates its first state there and removed after the call that
  * releases its last;  folded into those actions.  With
- * PRESENCE_HINT_BEFORE_JOIN skipped, it is added in a step of its own
+ * OPEN_HINT_BEFORE_JOIN skipped, it is added in a step of its own
  * after the call */
-void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
+void open_hints(const World& w0, size_t gi, std::vector<Action>& acts,
 		    size_t first)
 {
   for (auto i = first; i < acts.size(); ++i) {
@@ -8298,7 +8298,7 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
     acts[i].run = [gi, inner](World& w) -> std::optional<std::string> {
       const auto h = presence_head(hd(w.gws[gi]));
       const bool before = holds_head(w.gws[gi]);
-      if (!before && !FSIO_SKIP_CHECK(PRESENCE_HINT_BEFORE_JOIN)) {
+      if (!before && !FSIO_SKIP_CHECK(OPEN_HINT_BEFORE_JOIN)) {
 	w.hints.insert(h);
       }
       auto v = inner(w);
@@ -8346,7 +8346,7 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
 	  !(g.release_failed && !FSIO_SKIP_CHECK(H1_FAILED_RELEASE_KEEPS_HINT))) {
 	w.hints.erase(h);
 	g.owe_head_hint = 0;
-      } else if (!before && FSIO_SKIP_CHECK(PRESENCE_HINT_BEFORE_JOIN)) {
+      } else if (!before && FSIO_SKIP_CHECK(OPEN_HINT_BEFORE_JOIN)) {
 	g.owe_head_hint = 1;
       }
       return v;
@@ -8357,7 +8357,7 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
     return;
   }
   if (g.owe_head_hint) {
-    acts.push_back({fmt::format("gw{} presence-hint", glabel(g)),
+    acts.push_back({fmt::format("gw{} open-hint", glabel(g)),
 	[gi](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  w.hints.insert(presence_head(hd(g)));
@@ -8366,7 +8366,7 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
 	}});
   }
   if (!g.owe_ih_hint.empty()) {
-    acts.push_back({fmt::format("gw{} presence-hint {}", glabel(g), g.owe_ih_hint),
+    acts.push_back({fmt::format("gw{} open-hint {}", glabel(g), g.owe_ih_hint),
 	[gi](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  if (g.counted.count(g.owe_ih_hint)) {
@@ -8378,10 +8378,10 @@ void presence_hints(const World& w0, size_t gi, std::vector<Action>& acts,
   }
 }
 
-/* §4.3 step 6:  the pass done, a dead incarnation's presence hint on the
+/* §4.3 step 6:  the pass done, a dead incarnation's open hint on the
  * head is dropped:  no pass work is left, and the head holds no opens of
  * that incarnation */
-void drop_presence_hints(const World& w0, std::vector<Action>& acts)
+void drop_open_hints(const World& w0, std::vector<Action>& acts)
 {
   if (w0.ex != EX_IDLE) {
     return;
@@ -8393,7 +8393,7 @@ void drop_presence_hints(const World& w0, std::vector<Action>& acts)
   }
   const auto dead = w0.dead();
   for (const auto& h : w0.hints) {
-    if (h.kind != HintKind::PRESENCE || h.target != HintTarget::HEAD ||
+    if (h.kind != HintKind::OPEN || h.target != HintTarget::HEAD ||
 	!dead.count(h.incarnation)) {
       continue;
     }
@@ -10301,9 +10301,9 @@ std::optional<std::string> check_state(const World& w)
   if (w.head_real() && !w.storage.count(w.head_tok())) {
     return fmt::format("published content {} collected", w.head_tok());
   }
-  /* §4.3, the presence hint over-approximates, on the head too:  every
+  /* §4.3, the open hint over-approximates, on the head too:  every
    * handle with FSIO state there, an open counted or its last sequence
-   * number kept, has its presence hint on the head */
+   * number kept, has its open hint on the head */
   for (const auto& [inc, rec] : w.head.opens) {
     std::set<uint64_t> handles;
     for (const auto& [k, ho] : rec.handles) {
@@ -10314,7 +10314,7 @@ std::optional<std::string> check_state(const World& w)
     }
     for (auto k : handles) {
       if (!w.hints.count(presence_head(cls_rgw_fsio_handle{inc, k}))) {
-	return fmt::format("the head holds {}.{}'s state with no presence "
+	return fmt::format("the head holds {}.{}'s state with no open "
 			   "hint", inc, k);
       }
     }
@@ -10432,15 +10432,15 @@ std::optional<std::string> check_state(const World& w)
     if (v.ih.exists && !v.ih.id_tag.empty() && !w.storage.count(v.tail)) {
       return fmt::format("live version {}'s tail {} collected", i, v.tail);
     }
-    /* §4.3, the presence hint over-approximates:  every handle in a
-     * version's open count has its presence hint on that instance head,
+    /* §4.3, the open hint over-approximates:  every handle in a
+     * version's open count has its open hint on that instance head,
      * in every state, since the hint is added before the count (the
      * handle's own ocnt_add, or a publisher's instance write) and removed
      * only after the handle leaves it */
     if (v.ih.ocnt) {
       for (const auto& c : v.ih.ocnt->holders) {
 	if (!w.hints.count(presence_ih(i, c))) {
-	  return fmt::format("{}'s open count holds {}.{} with no presence "
+	  return fmt::format("{}'s open count holds {}.{} with no open "
 			     "hint", i, c.incarnation, c.handle);
 	}
       }
@@ -10511,7 +10511,7 @@ std::optional<std::string> check_end(const World& w)
    * 2026-12-06), so no end check holds them to their publish */
   for (const auto& h : w.hints) {
     return fmt::format("hint left at the end:  {} on {} of {}",
-		       h.kind == HintKind::PRESENCE ? "presence" : "publish",
+		       h.kind == HintKind::OPEN ? "open" : "publish",
 		       h.target == HintTarget::HEAD ? "the head" : h.instance,
 		       h.incarnation);
   }
@@ -10663,7 +10663,7 @@ struct Explorer {
 	gw_actions(w, gi, acts);
       }
       kept_actions(w, gi, acts);
-      presence_hints(w, gi, acts, first);
+      open_hints(w, gi, acts, first);
       resend_actions(w, gi, acts);
     }
     if (cfg.versioned) {
@@ -10673,7 +10673,7 @@ struct Explorer {
       s3_actions(w, acts);
       expirer_actions(w, acts);
     }
-    drop_presence_hints(w, acts);
+    drop_open_hints(w, acts);
     gc_actions(w, acts);
     return acts;
   }
@@ -10933,7 +10933,7 @@ struct Explorer {
     }
     s += "\n  hints:";
     for (const auto& h : w.hints) {
-      s += fmt::format(" {}{}{}/{}.{}", h.kind == HintKind::PRESENCE ? "P" : "U",
+      s += fmt::format(" {}{}{}/{}.{}", h.kind == HintKind::OPEN ? "O" : "U",
 		       h.target == HintTarget::HEAD ? "H" : "I", h.instance,
 		       h.incarnation, h.handle);
     }
@@ -11273,10 +11273,10 @@ TEST(FSIOModel, Explore)
       {"NULL_IS_HEAD", cls_rgw_fsio_check::NULL_IS_HEAD},
       {"NULL_REMOVAL_RETIRES", cls_rgw_fsio_check::NULL_REMOVAL_RETIRES},
       {"PUBLISH_FOLLOWS_STATE", cls_rgw_fsio_check::PUBLISH_FOLLOWS_STATE},
-      {"PRESENCE_HINT_BEFORE_JOIN", cls_rgw_fsio_check::PRESENCE_HINT_BEFORE_JOIN},
-      {"PRESENCE_HINT_BEFORE_OCNT", cls_rgw_fsio_check::PRESENCE_HINT_BEFORE_OCNT},
-      {"PRESENCE_HINT_HELD_UNTIL_RELEASED",
-       cls_rgw_fsio_check::PRESENCE_HINT_HELD_UNTIL_RELEASED},
+      {"OPEN_HINT_BEFORE_JOIN", cls_rgw_fsio_check::OPEN_HINT_BEFORE_JOIN},
+      {"OPEN_HINT_BEFORE_OCNT", cls_rgw_fsio_check::OPEN_HINT_BEFORE_OCNT},
+      {"OPEN_HINT_HELD_UNTIL_RELEASED",
+       cls_rgw_fsio_check::OPEN_HINT_HELD_UNTIL_RELEASED},
       {"H1_FAILED_RELEASE_KEEPS_HINT",
        cls_rgw_fsio_check::H1_FAILED_RELEASE_KEEPS_HINT},
       {"H2_HINT_DROPPED_AFTER_GRACE",

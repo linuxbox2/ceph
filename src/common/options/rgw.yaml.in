@@ -2871,14 +2871,14 @@ options:
   services:
   - rgw
   with_legacy: true
-- name: rgw_fsio_open_hints_num_shards
+- name: rgw_fsio_state_index_num_shards
   type: uint
   level: advanced
-  desc: Number of FSIO open hint shards
-  long_desc: The number of shards, in the zone's log pool, that hold the FSIO
-    open hints, the records of heads with FSIO state that the FSIO expirer
-    and a bucket's deletion read.  Fixed once FSIO has been enabled in the
-    zone.
+  desc: Number of FSIO state index shards
+  long_desc: The number of shards, in the zone's log pool, of the FSIO state
+    index, which names every head each gateway incarnation holds FSIO state
+    on, read by the FSIO expirer, lock recovery and a bucket's deletion.
+    Fixed once FSIO has been enabled in the zone.
   default: 127
   services:
   - rgw
@@ -2911,9 +2911,9 @@ options:
 - name: rgw_fsio_expirer_interval
   type: secs
   level: advanced
-  desc: How often an FSIO gateway's expirer passes its share of the hint shards
+  desc: How often an FSIO gateway's expirer passes its share of the index shards
   long_desc: Every FSIO gateway runs the FSIO expirer on this timer, over
-    the shards of the FSIO open hints that fall to it among the live
+    the shards of the FSIO state index that fall to it among the live
     gateways (a hash split over the liveness objects' watchers), taking
     over the state of incarnations presumed dead once their grace has
     passed (FSIO design 4.3).

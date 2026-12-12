@@ -9,7 +9,7 @@
 ///
 /// The calls a gateway makes on its own (fsio_join, fsio_leave,
 /// fsio_rebind, ...), and
-/// the FSIO open hints' add, remove and list on a hint shard.  The
+/// the FSIO state index's add, remove and list on a index shard.  The
 /// calls that ride in RGW's head writes (the head replacement, the
 /// publish) stay on librados beside RGW's own ops
 /// (FSIO_RADOS_DESIGN.md §3).  Each sets RETURNVEC, so a write op
@@ -256,7 +256,7 @@ namespace m = ::cls::rgw::method;
 }
 
 /* §2.5:  gone, and held when gone, are what a gateway needs to settle
- * its presence hint (§4.3) */
+ * its open hint (§4.3) */
 [[nodiscard]] inline auto ocnt_add(const cls_rgw_fsio_ocnt_op& in,
                                    cls_rgw_fsio_ocnt_add_ret* ret = nullptr,
                                    boost::system::error_code* ec = nullptr)
@@ -290,25 +290,25 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_remove_version, in, ret, ec);
 }
 
-/* the FSIO open hints, on a hint shard (§2.7) */
-[[nodiscard]] inline auto open_hint_add(const cls_rgw_fsio_hint_op& in)
+/* the FSIO state index, on a index shard (§2.7) */
+[[nodiscard]] inline auto state_index_add(const cls_rgw_fsio_hint_op& in)
 {
-  return detail::call(m::fsio_open_hint_add, in);
+  return detail::call(m::fsio_state_index_add, in);
 }
 
-[[nodiscard]] inline auto open_hint_remove(const cls_rgw_fsio_hint_op& in)
+[[nodiscard]] inline auto state_index_remove(const cls_rgw_fsio_hint_op& in)
 {
-  return detail::call(m::fsio_open_hint_remove, in);
+  return detail::call(m::fsio_state_index_remove, in);
 }
 
-[[nodiscard]] inline auto open_hint_list(const cls_rgw_fsio_hint_list_op& in,
+[[nodiscard]] inline auto state_index_list(const cls_rgw_fsio_hint_list_op& in,
                                          cls_rgw_fsio_hint_list_ret* ret,
                                          boost::system::error_code* ec = nullptr)
 {
   buffer::list bl;
   encode(in, bl);
   return ClsReadOp{[bl = std::move(bl), ret, ec](ReadOp& op) {
-    op.exec(m::fsio_open_hint_list, bl,
+    op.exec(m::fsio_state_index_list, bl,
             [ret, ec](boost::system::error_code e, const buffer::list& out) {
               if (!e && ret) {
                 try {

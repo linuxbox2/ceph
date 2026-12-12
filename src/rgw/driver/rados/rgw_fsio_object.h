@@ -80,7 +80,7 @@ public:
       head_oid(std::move(head_oid)), head_ioc(std::move(head_ioc)), h(h) {}
   ~RadosFSIOObject() override;
 
-  /* §3.1, §4.1, §4.3:  the presence hints, the instance's open count in a
+  /* §3.1, §4.1, §4.3:  the open hints, the instance's open count in a
    * versioned bucket, then fsio_join as a reader or a writer;  a writer is
    * bound to the generation it joined, its shadow built at its first data
    * write (ensure_constructed()), a create's at once */
@@ -137,7 +137,7 @@ public:
    * writer's freezes the shadow, which the publish (plan, driver step 8)
    * completes;  until it lands the freeze is released and -ENOTSUP */
   int end_write(const DoutPrefixProvider* dpp, uint32_t flags) override;
-  /* §3.4:  fsio_leave, the instance's count, then the presence hints go;
+  /* §3.4:  fsio_leave, the instance's count, then the open hints go;
    * the lost-reply rule and the drain's GC chain are the close's step
    * (plan, driver step 7) */
   int close(const DoutPrefixProvider* dpp, uint32_t flags) override;
@@ -264,7 +264,7 @@ public:
    * `graced`:  its grace has elapsed (§4.3 rule 3);  before it, the steps
    * a late op of a zombie would race wait, and its hints stay */
   void set_expiring(uint64_t target, bool live = false, bool graced = true);
-  /* a presence hint on the head:  fsio_expire for the incarnation (its
+  /* a open hint on the head:  fsio_expire for the incarnation (its
    * opens expired, its publishes in flight taken over), every drained
    * chunk set sent and forgotten, then its kept sequence numbers dropped
    * (steps 1, 5, 6;  grace has passed, the rearm waited it).  `cleared`:
@@ -283,7 +283,7 @@ public:
    * removed */
   int reclaim_denies(const DoutPrefixProvider* dpp, const LockClient& client,
 		     const std::set<uint64_t>& preds);
-  /* a presence hint on an instance head:  fsio_ocnt_expire for the
+  /* a open hint on an instance head:  fsio_ocnt_expire for the
    * incarnation, and what drained sent and forgotten (H2) */
   int expire_own_instance(const DoutPrefixProvider* dpp,
 			  const std::string& instance);
@@ -374,7 +374,7 @@ public:
   };
   /* nullopt when built without the option */
   std::optional<Phases> phases() const;
-  /* test only:  ops sent to the hint shard (§4.3) */
+  /* test only:  ops sent to the index shard (§4.3) */
   uint64_t hint_ops() const { return n_hint_ops; }
   /* test only:  reads of the attribute clone (plan 9g) */
   uint64_t clone_reads() const { return n_clone_reads; }
@@ -423,7 +423,7 @@ private:
   /* 0 and the OLH, `removed` for a delete marker;  -ENOENT when the head
    * is no OLH */
   int read_olh(const DoutPrefixProvider* dpp, Olh* olh);
-  /* §2.5, §4.3:  the presence hint on the instance head, then ocnt_add;
+  /* §2.5, §4.3:  the open hint on the instance head, then ocnt_add;
    * and the reverse */
   int ocnt_add(const DoutPrefixProvider* dpp);
   int ocnt_remove(const DoutPrefixProvider* dpp);
@@ -568,7 +568,7 @@ private:
    * while its shadow is unpublished;  else ended (end_kept()) */
   int check_kept(const DoutPrefixProvider* dpp, bool* live);
   /* its kept-leave:  the count given up, or the sequence number its
-   * publish left;  the presence hint then goes if the handle holds
+   * publish left;  the open hint then goes if the handle holds
    * nothing else */
   int end_kept(const DoutPrefixProvider* dpp);
   /* after a writer leave's lost reply:  the kept binding from the record */
@@ -669,14 +669,14 @@ private:
   int find_moved_segment(const DoutPrefixProvider* dpp,
 			 Content* held = nullptr);
 
-  /* §2.7:  this handle's presence hint on the head or the instance head */
-  int presence_hint(const DoutPrefixProvider* dpp, bool add, bool on_instance);
-  /* the hint ops, and their shard:  the presence hint, a publish hint */
-  cls_rgw_fsio_hint_op presence_op(bool on_instance) const;
+  /* §2.7:  this handle's open hint on the head or the instance head */
+  int open_hint(const DoutPrefixProvider* dpp, bool add, bool on_instance);
+  /* the hint ops, and their shard:  the open hint, a publish hint */
+  cls_rgw_fsio_hint_op open_op(bool on_instance) const;
   cls_rgw_fsio_hint_op publish_op(const cls_rgw_fsio_id& r) const;
   std::string hint_shard(const DoutPrefixProvider* dpp,
 			 const std::string& oid) const;
-  /* §4.3:  a publish's hint and the head's presence hint, removed in one
+  /* §4.3:  a publish's hint and the head's open hint, removed in one
    * op when nothing comes between them */
   int unhint_both(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& r);
   /* a write op, synchronously;  0 or its error */
@@ -947,7 +947,7 @@ private:
   /* plan 9g:  the writer's attribute clone's role, 'd' or 'a', once its
    * construction or a probe found it;  0 unknown */
   std::atomic<char> attr_role{0};
-  /* §4.3:  a publish hint still to remove, with the presence hint */
+  /* §4.3:  a publish hint still to remove, with the open hint */
   std::optional<cls_rgw_fsio_id> unhint;
   std::atomic<uint64_t> n_hint_ops{0};
   std::atomic<uint64_t> n_clone_reads{0};
