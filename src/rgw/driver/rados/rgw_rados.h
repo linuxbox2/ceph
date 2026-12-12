@@ -2046,6 +2046,11 @@ private:
    * a time, under fsio_expirer_mtx */
   std::mutex fsio_expirer_mtx;
   std::map<uint64_t, ceph::mono_time> fsio_presumed;
+  /* step 10, by departures:  the live set of the last pass, and whether
+   * one has run;  a change, or the first, reads this gateway's whole
+   * share */
+  std::set<uint64_t> fsio_expirer_last_live;
+  bool fsio_expirer_listed = false;
 public:
   /* the expirer's lock writes' numbers where no coordinator numbers them
    * (a sequenced call, §4.2) */

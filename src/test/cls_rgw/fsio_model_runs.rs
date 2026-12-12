@@ -233,6 +233,16 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-ww-handoff", &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0"),
                                      ("FSIO_MODEL_HANDOFF", "1"), ("FSIO_MODEL_RESENDS", "0"),
                                      ("FSIO_MODEL_ZOMBIES", "0")]));
+    /* DECISIONS 2026-12-12:  recovery overlap-tolerant:  two expirers act
+     * on one head concurrently, each with its own incarnations */
+    v.push(run("quick-wr-expirers2", &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0"),
+                                       ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2")]));
+    v.push(run("quick-w-handoff-expirers2", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"),
+                                              ("FSIO_MODEL_HANDOFF", "1"), ("FSIO_MODEL_RESENDS", "0"),
+                                              ("FSIO_MODEL_EXPIRERS", "2")]));
+    v.push(run("quick-v-w-expirers2", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "w"),
+                                        ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_RESENDS", "0"),
+                                        ("FSIO_MODEL_EXPIRERS", "2")]));
     /* §3.1 step 0, 8i:  versioned creates:  of a name with no OLH, a PUT
      * or DELETE racing it;  over a delete marker;  a writer of the deleted
      * version still open (FSIO_MODEL_CREATE with FSIO_MODEL_VERSIONED) */
@@ -380,6 +390,8 @@ fn quick_locks() -> Vec<Run> {
     const RESTART: Env = &[("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const NO_RESTART: Env = &[("FSIO_MODEL_LOCK_RESTART", "0")];
     const DENIES: Env = &[("FSIO_MODEL_LOCK_DENIES", "1")];
+    /* two expirers, two lock recoverers (DECISIONS 2026-12-12) */
+    const EXPIRERS2: Env = &[("FSIO_MODEL_EXPIRERS", "2")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -400,6 +412,8 @@ fn quick_locks() -> Vec<Run> {
          * zombie, whose takeover expires its opens */
         ("quick-locks-11-denies", "11", "1", &[QUIET, DENIES]),
         ("quick-locks-11-restart-denies", "11", "1", &[RESTART, DENIES]),
+        ("quick-locks-11-restart-expirers2", "11", "1", &[RESTART, EXPIRERS2]),
+        ("quick-locks-11-restart-denies-expirers2", "11", "1", &[RESTART, DENIES, EXPIRERS2]),
         ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
@@ -418,7 +432,13 @@ fn quick_locks() -> Vec<Run> {
             let mut env = vec![("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", *clients),
                                ("FSIO_MODEL_LOCK_OPS", *ops)];
             env.extend(more.iter().flat_map(|e| e.iter().copied()));
-            run(name, &env)
+            let mut r = run(name, &env);
+            /* two recoverers:  a window's end decided before the node's
+             * successor started is written after its reclaims, until R6's
+             * window record arbitrates (2026-12-12;  the vector
+             * r6-window-end-after-successor):  expected */
+            r.expect_violation = name.ends_with("-expirers2");
+            r
         })
         .collect()
 }
@@ -482,6 +502,9 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-restart-denies", "quick-locks-11-zombie-denies",
     /* the takeover expiring opens (R1 increment 2):  past a minute */
     "quick-locks-11-restart", "quick-locks-11-restart-deleg",
+    /* two expirers (2026-12-12):  walked until measured */
+    "quick-wr-expirers2", "quick-w-handoff-expirers2", "quick-v-w-expirers2",
+    "quick-locks-11-restart-expirers2", "quick-locks-11-restart-denies-expirers2",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -582,6 +605,8 @@ struct Vector {
     env: Vec<(String, String)>,
     walk: bool,
     search: bool,
+    /* "# expect-violation: <until>":  expected to fail until that step */
+    expect: bool,
 }
 
 fn read_vectors(src: &Path) -> Vec<Vector> {
@@ -599,7 +624,7 @@ fn read_vectors_in(dir: &Path) -> Vec<Vector> {
         .map(|p| {
             let text = std::fs::read_to_string(&p).unwrap_or_default();
             let mut v = Vector { path: p, skip: None, env: Vec::new(), walk: false,
-                                 search: false };
+                                 search: false, expect: false };
             for l in text.lines() {
                 if l.trim() == "# replay: walk" {
                     v.walk = true;
@@ -607,6 +632,8 @@ fn read_vectors_in(dir: &Path) -> Vec<Vector> {
                     v.search = true;
                 } else if let Some(c) = l.strip_prefix("# skip: ") {
                     v.skip = Some(c.trim().to_string());
+                } else if l.starts_with("# expect-violation: ") {
+                    v.expect = true;
                 } else if let Some(e) = l.strip_prefix("# env: ") {
                     for kv in e.split_whitespace() {
                         if let Some((k, val)) = kv.split_once('=') {
@@ -633,6 +660,10 @@ fn vector_run(v: &Vector) -> Run {
         if !v.walk && !v.search {
             r.env.push(("FSIO_MODEL_PREFIX_ONLY".into(), "1".into()));
         }
+        r.env.push(("FSIO_MODEL_STOP_AT_FIRST".into(), "1".into()));
+        r.expect_violation = true;
+    } else if v.expect {
+        r.env.push(("FSIO_MODEL_PREFIX_ONLY".into(), "1".into()));
         r.env.push(("FSIO_MODEL_STOP_AT_FIRST".into(), "1".into()));
         r.expect_violation = true;
     }

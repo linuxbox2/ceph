@@ -4979,6 +4979,15 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
       unplace(dpp, *placed_intent, placed_intent->token);
     }
     return 0;
+  } else if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+    /* a live finalizer under way, another gateway's expirer (§3.7:  the
+     * takeover rule):  its to finish (DECISIONS 2026-12-12, overlap) */
+    if (placed_intent) {
+      unplace(dpp, *placed_intent, placed_intent->token);
+    }
+    ldpp_dout_fmt(dpp, 1, "FSIO:  finalizing {} on {}:  a live finalizer is "
+		  "under way", from.to_str(), head_oid);
+    return 0;
   } else if (r < 0) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_fenced_finalize of {} on {}:  "
 		  "{}", from.to_str(), head_oid, cpp_strerror(-r));

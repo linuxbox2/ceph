@@ -29,6 +29,11 @@
  * reader FSIOObject;  FSIO state is keyed by handle, design §2.7, Z4);
  * FSIO_MODEL_S3_OPS;  and switches, each 1 by default:
  * FSIO_MODEL_CRASHES, FSIO_MODEL_ZOMBIES, FSIO_MODEL_EXPIRER_CRASHES.
+ * FSIO_MODEL_EXPIRERS=2 runs two FSIO expirers at once, the second's
+ * actions "expirer2", and the lock recovery as two recoverers, each a
+ * decision from a read then the write of what it planned
+ * ("recoverer1 decides gw5 taken over", "recoverer1: gw5 taken over"):
+ * recovery is overlap-tolerant (DECISIONS 2026-12-12).
  * FSIO_MODEL_CREATE=1 starts with no head:  every write open is a
  * create, unchecked or exclusive, and checks what each returns, that a
  * read of a created name before its publish binds its ready shadow
@@ -652,6 +657,7 @@ struct Config {
   int crashes = 1;
   int zombies = 1;
   int expirer_crashes = 1;
+  int expirers = 1;              // FSIO_MODEL_EXPIRERS:  concurrent expirers
   int versioned = 0;
   bool vstart_null = false;      // FSIO_MODEL_VSTART=null
   bool vstart_none = false;      // FSIO_MODEL_VSTART=none:  no head, no OLH (8i)
@@ -1767,6 +1773,51 @@ enum ExPhase : uint8_t { EX_IDLE, EX_FF_PUBLISH, EX_FF_RECLONE, EX_FF_DECIDED,
   /* versioned:  the fenced finalize as §4.2's sequence for `to` */
   VF_DECIDED, VF_CALL, VF_RECLONE, VF_WRITE, VF_LINK, VF_PUBLISH, VF_PLACE };
 
+/* one FSIO expirer (§4.3).  Several run at once (FSIO_MODEL_EXPIRERS,
+ * DECISIONS 2026-12-12:  recovery is overlap-tolerant), each its own
+ * incarnations from base(e), a crash its next */
+struct Expirer {
+  ExPhase ex = EX_IDLE;
+  fid_t to, from;
+  uint64_t inc = EXPIRER;        // its incarnation;  each crash a new one
+  int crashes = 1;               // crashes allowed
+  std::string tags;              // EX_FF_TAGS:  the tags it evaluated
+  std::string inst, token;       // a versioned finalize's `to`
+  std::string aborted;           // the claim it aborted (V1)
+  oa::Time now = 0;              // a versioned finalize's attributes' time
+
+  static uint64_t base(size_t e) { return EXPIRER + 50 * e; }
+  void encode(ceph::buffer::list& bl) const {
+    using ceph::encode;
+    encode(static_cast<uint8_t>(ex), bl); encode(to, bl); encode(from, bl);
+    encode(inc, bl); encode(crashes, bl); encode(tags, bl);
+    encode(inst, bl); encode(token, bl); encode(aborted, bl);
+    encode(now, bl);
+  }
+};
+
+/* §9 (R1):  the stand-in actor whose writes end a dead gateway's lock
+ * state (see lk_drop) */
+constexpr uint64_t RECOVERER = 200;
+
+/* with two expirers, the lock recoverers (DECISIONS 2026-12-12):  each
+ * decides a takeover or a window's end from a read, then writes what it
+ * planned, the other free to act between;  incarnations from base(r) */
+struct Recov {
+  uint64_t inc = RECOVERER;
+  uint64_t seq = 0;              // its lock writes' sequence
+  uint64_t dead = 0;             // the gateway whose rows it decided on
+  uint8_t kind = 0;              // 1 a takeover, 2 a window's end
+  cls_rgw_fsio_lockf_delta plan; // the removals it planned
+
+  static uint64_t base(size_t r) { return RECOVERER + 50 * r; }
+  void encode(ceph::buffer::list& bl) const {
+    using ceph::encode;
+    encode(inc, bl); encode(seq, bl); encode(dead, bl); encode(kind, bl);
+    plan.encode(bl);
+  }
+};
+
 struct World {
   cls_rgw_fsio_head head;
   std::set<std::string> storage;
@@ -1785,10 +1836,8 @@ struct World {
   /* ghost:  an NFS unlink removed the name, which nothing has made again
    * (an S3 write, a publish, or the head gone) */
   uint8_t unlinked = 0;
-  ExPhase ex = EX_IDLE;
-  fid_t ex_to, ex_from;
-  uint64_t ex_inc = EXPIRER;     // the expirer's incarnation;  each crash a new one
-  int ex_crashes = 1;            // expirer crashes allowed
+  std::vector<Expirer> xs{1};    // the FSIO expirers
+  std::vector<Recov> recovs;     // two expirers:  the lock recoverers
   std::map<std::string, int> acked;              // shadow -> writes acked
   /* D6:  the shadows with an acknowledged data write (acked counts a
    * create's acknowledgement too) */
@@ -1816,13 +1865,10 @@ struct World {
   std::map<std::string, std::string> content_tags;
   std::map<std::string, std::string> parent_content;
   std::map<std::string, std::string> rcontent;
-  std::string ex_tags;                           // EX_FF_TAGS:  the tags it evaluated
   uint64_t next_c = 1, next_r = 1000, next_tag = 1, next_nonce = 1;
   /* versioned */
   std::map<std::string, Version> versions;       // "I<n>"
   std::string olh_cur;                           // "" a delete marker
-  std::string ex_inst, ex_token;                 // a versioned finalize's `to`
-  std::string ex_aborted;                        // the claim it aborted (V1)
   std::set<Hint> hints;                          // the FSIO state index (§2.7)
   std::set<uint64_t> graced;                     // incarnations past their grace (§4.3)
   std::set<std::string> creates;                 // shadows a create made (Z24)
@@ -1848,7 +1894,6 @@ struct World {
   std::map<std::string, oa::VersionId> oversion;
   std::map<std::string, cls_rgw_fsio_attrs> sibs;
   bool ooff = false;
-  oa::Time ex_now = 0;          // a versioned finalize's attributes' time
   /* the newest delete marker's epoch:  current when no version is newer */
   uint64_t marker_epoch = 0;
   /* ghost:  drained chunk set -> the action that set its drained, which
@@ -1928,15 +1973,15 @@ struct World {
     encode(s3_budget, bl); encode(del_phase, bl); encode(del_tag, bl);
     encode(del_tok, bl); encode(unlinked, bl);
     encode(tag_phase, bl); encode(tag_read, bl);
-    encode(static_cast<uint8_t>(ex), bl); encode(ex_to, bl);
-    encode(ex_from, bl); encode(ex_inc, bl); encode(ex_crashes, bl);
+    for (const auto& x : xs) x.encode(bl);
+    for (const auto& r : recovs) r.encode(bl);
     encode(acked, bl); encode(data_acked, bl); encode(base, bl);
     encode(recloned, bl);
     encode(same_data, bl);
     encode(trunc_size, bl); encode(ep_writes, bl);
     encode(published, bl);
     encode(content_tags, bl); encode(parent_content, bl);
-    encode(rcontent, bl); encode(ex_tags, bl);
+    encode(rcontent, bl);
     encode(next_c, bl); encode(next_r, bl); encode(next_tag, bl);
     encode(next_nonce, bl);
     encode(static_cast<uint32_t>(versions.size()), bl);
@@ -1945,7 +1990,6 @@ struct World {
       v.encode(bl);
     }
     encode(olh_cur, bl); encode(olh_epoch, bl); encode(next_i, bl);
-    encode(ex_inst, bl); encode(ex_token, bl); encode(ex_aborted, bl);
     encode(static_cast<uint32_t>(hints.size()), bl);
     for (const auto& h : hints) h.encode(bl);
     encode(graced, bl); encode(suspended, bl); encode(creates, bl);
@@ -1954,7 +1998,6 @@ struct World {
     if (cfg.vattrs) {
       encode(nt_held, bl);
       encode(oversion, bl); encode(sibs, bl); encode(ooff, bl);
-      encode(ex_now, bl);
       encode(oattrs.next_version, bl); encode(oattrs.next_lineage, bl);
       encode(static_cast<uint32_t>(oattrs.versions.size()), bl);
       for (const auto& v : oattrs.versions) {
@@ -2023,8 +2066,10 @@ struct World {
 	d.insert(g.lk->preds.begin(), g.lk->preds.end());
       }
     }
-    for (auto i = EXPIRER; i < ex_inc; ++i) {
-      d.insert(i);
+    for (size_t e = 0; e < xs.size(); ++e) {
+      for (auto i = Expirer::base(e); i < xs[e].inc; ++i) {
+	d.insert(i);
+      }
     }
     return d;
   }
@@ -4628,8 +4673,10 @@ cls_rgw_fsio_instance_head* version_ih(World& w, const std::string& inst)
 void give_back_draws(World& w, Gw& g)
 {
   const auto& inst = g.pub_instance;
-  if (w.versions.count(inst) || w.olh_cur == inst || w.ex_inst == inst ||
-      w.ex_aborted == inst || w.oversion.count(inst)) {
+  if (w.versions.count(inst) || w.olh_cur == inst ||
+      std::ranges::any_of(w.xs, [&](const Expirer& x) {
+	return x.inst == inst || x.aborted == inst;
+      }) || w.oversion.count(inst)) {
     return;
   }
   for (const auto& h : w.hints) {
@@ -6817,27 +6864,28 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 }
 
 /* §3.7 step 1:  records the finalize, or takes a recorded one over */
-std::optional<std::string> start_finalize(World& w, const fid_t& from,
+std::optional<std::string> start_finalize(World& w, size_t xi,
+					  const fid_t& from,
 					  const fsio::expired_t& dead)
 {
   fid_t to;
-  if (m_fenced_finalize(w.head, xh(w.ex_inc), from, dead, to) < 0) {
-    w.ex = EX_IDLE;              // drop the decision, re-read next pass
+  if (m_fenced_finalize(w.head, xh(w.xs[xi].inc), from, dead, to) < 0) {
+    w.xs[xi].ex = EX_IDLE;              // drop the decision, re-read next pass
     return std::nullopt;
   }
-  w.ex = EX_FF_RECLONE;
-  w.ex_from = from;
-  w.ex_to = to;
+  w.xs[xi].ex = EX_FF_RECLONE;
+  w.xs[xi].from = from;
+  w.xs[xi].to = to;
   return std::nullopt;
 }
 
-void expirer_actions(const World& w0, std::vector<Action>& acts)
+void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
 {
   /* §4.3, 8j:  an uncompleted publish, whatever its gateway's liveness:
    * taken and published;  its hint dropped once the shadow is published
    * or gone, and kept while a writer is bound, whose close publishes or
    * hands off again */
-  if (cfg.handoff && w0.ex == EX_IDLE) {
+  if (cfg.handoff && w0.xs[xi].ex == EX_IDLE) {
     for (const auto& hnt : w0.hints) {
       if (hnt.kind != HintKind::UNCOMPLETED || !hnt.r) {
 	continue;
@@ -6846,7 +6894,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
       const auto* e = w0.head.hdr ? w0.head.hdr->find(cs) : nullptr;
       if (!e || e->state == state::PUBLISHED) {
 	acts.push_back({fmt::format("expirer uncompleted-drop {}", sname(cs)),
-	    [cs](World& w) -> std::optional<std::string> {
+	    [cs, xi](World& w) -> std::optional<std::string> {
 	      w.hints.erase(uncompleted_hint(cs));
 	      return std::nullopt;
 	    }});
@@ -6854,7 +6902,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	/* retired by a fenced finalize:  its drain, as the pass's step 5;
 	 * readers still bound drain it themselves */
 	acts.push_back({fmt::format("expirer uncompleted-drain {}", sname(cs)),
-	    [cs](World& w) -> std::optional<std::string> {
+	    [cs, xi](World& w) -> std::optional<std::string> {
 	      const auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
 	      if (e) {
 		w.gcq.push_back(drain_objects(w, *e));
@@ -6872,57 +6920,57 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	 * publishing:  a fenced finalize, as for any dead publisher (§3.7) */
 	acts.push_back({fmt::format("expirer decide-finalize-uncompleted {}",
 				    sname(cs)),
-	    [cs](World& w) -> std::optional<std::string> {
-	      w.ex_from = cs;
-	      w.ex = EX_FF_DECIDED;
+	    [cs, xi](World& w) -> std::optional<std::string> {
+	      w.xs[xi].from = cs;
+	      w.xs[xi].ex = EX_FF_DECIDED;
 	      return std::nullopt;
 	    }});
       } else if (e->state == state::READY && e->uncompleted_publish &&
 		 !w0.head.bound(cs).writers) {
 	acts.push_back({fmt::format("expirer take-uncompleted {}", sname(cs)),
-	    [cs](World& w) -> std::optional<std::string> {
+	    [cs, xi](World& w) -> std::optional<std::string> {
 	      cls_rgw_fsio_effects fx;
 	      auto save = w.head;
-	      if (m_take(w.head, xh(w.ex_inc), cs, fx) < 0) {
+	      if (m_take(w.head, xh(w.xs[xi].inc), cs, fx) < 0) {
 		w.head = save;
 		return fmt::format("the expirer could not take the uncompleted "
 				   "publish of {}", sname(cs));
 	      }
-	      w.ex_to = cs;
-	      w.ex = cfg.tags ? EX_FF_TAGS : EX_FF_PUBLISH;
+	      w.xs[xi].to = cs;
+	      w.xs[xi].ex = cfg.tags ? EX_FF_TAGS : EX_FF_PUBLISH;
 	      return std::nullopt;
 	    }});
       }
     }
   }
   auto dead = w0.dead();
-  if (dead.empty() && w0.ex == EX_IDLE) {
+  if (dead.empty() && w0.xs[xi].ex == EX_IDLE) {
     return;
   }
-  if (w0.ex != EX_IDLE && w0.ex_crashes > 0) {
+  if (w0.xs[xi].ex != EX_IDLE && w0.xs[xi].crashes > 0) {
     acts.push_back({"expirer crash",
-	[](World& w) -> std::optional<std::string> {
-	  ++w.ex_inc;
-	  --w.ex_crashes;
-	  w.ex = EX_IDLE;
+	[xi](World& w) -> std::optional<std::string> {
+	  ++w.xs[xi].inc;
+	  --w.xs[xi].crashes;
+	  w.xs[xi].ex = EX_IDLE;
 	  return std::nullopt;
 	}, true});
   }
-  if (w0.ex == EX_FF_DECIDED) {
-    acts.push_back({fmt::format("expirer fenced-finalize {}", sname(w0.ex_from)),
-	[](World& w) -> std::optional<std::string> {
-	  return start_finalize(w, w.ex_from, w.dead());
+  if (w0.xs[xi].ex == EX_FF_DECIDED) {
+    acts.push_back({fmt::format("expirer fenced-finalize {}", sname(w0.xs[xi].from)),
+	[xi](World& w) -> std::optional<std::string> {
+	  return start_finalize(w, xi, w.xs[xi].from, w.dead());
 	}});
     return;
   }
-  if (w0.ex == EX_FF_RECLONE) {
-    acts.push_back({fmt::format("expirer reclone {}", sname(w0.ex_to)),
-	[](World& w) -> std::optional<std::string> {
-	  auto from = w.ex_from;
+  if (w0.xs[xi].ex == EX_FF_RECLONE) {
+    acts.push_back({fmt::format("expirer reclone {}", sname(w0.xs[xi].to)),
+	[xi](World& w) -> std::optional<std::string> {
+	  auto from = w.xs[xi].from;
 	  if (auto v = check_manifest(w, from, "fenced finalize")) {
 	    return v;
 	  }
-	  auto fs = sname(from), ts = sname(w.ex_to);
+	  auto fs = sname(from), ts = sname(w.xs[xi].to);
 	  if (!w.storage.count(fs)) {
 	    return fmt::format("fenced finalize:  {} already collected", fs);
 	  }
@@ -6941,55 +6989,55 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	    w.parent_content[ts] = p->second;	// the session continues
 	  }
 	  w.recloned[ts] = fs;
-	  attr_finalize(w, from, w.ex_to);
-	  w.ex = cfg.tags ? EX_FF_TAGS : EX_FF_PUBLISH;
+	  attr_finalize(w, from, w.xs[xi].to);
+	  w.xs[xi].ex = cfg.tags ? EX_FF_TAGS : EX_FF_PUBLISH;
 	  return std::nullopt;
 	}});
     return;
   }
-  if (w0.ex == EX_FF_TAGS) {
+  if (w0.xs[xi].ex == EX_FF_TAGS) {
     /* §3.5, C1:  the tags the publish will keep, read for its policy */
-    acts.push_back({fmt::format("expirer publish-read {}", sname(w0.ex_to)),
-	[](World& w) -> std::optional<std::string> {
-	  w.ex_tags = read_publish_tags(w, w.ex_to);
-	  w.ex = EX_FF_PUBLISH;
+    acts.push_back({fmt::format("expirer publish-read {}", sname(w0.xs[xi].to)),
+	[xi](World& w) -> std::optional<std::string> {
+	  w.xs[xi].tags = read_publish_tags(w, w.xs[xi].to);
+	  w.xs[xi].ex = EX_FF_PUBLISH;
 	  return std::nullopt;
 	}});
     return;
   }
-  if (w0.ex == EX_FF_PUBLISH) {
-    acts.push_back({fmt::format("expirer publish {}", sname(w0.ex_to)),
-	[](World& w) -> std::optional<std::string> {
+  if (w0.xs[xi].ex == EX_FF_PUBLISH) {
+    acts.push_back({fmt::format("expirer publish {}", sname(w0.xs[xi].to)),
+	[xi](World& w) -> std::optional<std::string> {
 	  fsio::replace_in in;
 	  in.mode = fsio::replace_mode::PUBLISH;
 	  in.r = fid_t{w.next_r++, 0};
-	  in.caller = xh(w.ex_inc);
-	  in.shadow = w.ex_to;
+	  in.caller = xh(w.xs[xi].inc);
+	  in.shadow = w.xs[xi].to;
 	  if (cfg.tags) {
-	    in.expected_tags = tags_bl(w.ex_tags);
+	    in.expected_tags = tags_bl(w.xs[xi].tags);
 	  }
 	  const oa::Time pnow = cfg.attrs ? tick(w) : 0;
 	  in.owner = "nfs";
 	  in.now = fsio_attr::rt(pnow);
-	  const auto want_tags = design_tags(w, sname(w.ex_to));
+	  const auto want_tags = design_tags(w, sname(w.xs[xi].to));
 	  fsio::replace_out out;
 	  cls_rgw_fsio_effects fx;
 	  auto save = w.head;
-	  if (auto v = check_manifest(w, w.ex_to, "fenced finalize publish")) {
+	  if (auto v = check_manifest(w, w.xs[xi].to, "fenced finalize publish")) {
 	    return v;
 	  }
 	  auto old = w.head_tok();
 	  if (int r = m_replace_head(w.head, in, out, fx); r == -ECANCELED) {
 	    w.head = save;
-	    w.ex = EX_FF_TAGS;               // a tag write since:  read again
+	    w.xs[xi].ex = EX_FF_TAGS;               // a tag write since:  read again
 	    return std::nullopt;
 	  } else if (r < 0) {
 	    w.head = save;
 	    return fmt::format("fenced finalize cannot publish {}:  {}",
-			       sname(w.ex_to), r);
+			       sname(w.xs[xi].to), r);
 	  }
 	  apply_clones(w, fx, old);
-	  auto s = sname(w.ex_to);
+	  auto s = sname(w.xs[xi].to);
 	  w.head.exists = true;
 	  w.head.manifest = tok_bl(s);
 	  w.head.id_tag = fmt::format("t{}", w.next_tag++);
@@ -7008,20 +7056,20 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	  if (out.drained) {
 	    send_drains(w, {*out.drained});	// its `from`, §3.4
 	  }
-	  w.ex = EX_IDLE;
+	  w.xs[xi].ex = EX_IDLE;
 	  if (++w.published[s] > 1) {
 	    return fmt::format("{} published twice", s);
 	  }
-	  if (tok(w.head.tags) != w.ex_tags) {
+	  if (tok(w.head.tags) != w.xs[xi].tags) {
 	    return fmt::format("{} published with tags '{}', its policy "
 			       "evaluated with '{}'", s, tok(w.head.tags),
-			       w.ex_tags);
+			       w.xs[xi].tags);
 	  }
 	  if (tok(w.head.tags) != want_tags) {
 	    return fmt::format("{} published with tags '{}', not '{}'", s,
 			       tok(w.head.tags), want_tags);
 	  }
-	  return attr_publish(w, w.ex_to, pnow);
+	  return attr_publish(w, w.xs[xi].to, pnow);
 	}});
     return;
   }
@@ -7030,7 +7078,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
   for (auto inc : dead) {
     if (w0.graced.count(inc)) continue;
     acts.push_back({fmt::format("expirer grace {}", inc),
-	[inc](World& w) -> std::optional<std::string> {
+	[inc, xi](World& w) -> std::optional<std::string> {
 	  w.graced.insert(inc);
 	  return std::nullopt;
 	}});
@@ -7061,10 +7109,10 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
   }
   if (has_dead_opens || has_drained) {
     acts.push_back({"expirer expire",
-	[dead](World& w) -> std::optional<std::string> {
+	[dead, xi](World& w) -> std::optional<std::string> {
 	  fsio::expire_out out;
 	  cls_rgw_fsio_effects fx;
-	  m_expire(w.head, xh(w.ex_inc), expirable(w, dead), std::nullopt, out,
+	  m_expire(w.head, xh(w.xs[xi].inc), expirable(w, dead), std::nullopt, out,
 		 fx);
 	  std::vector<fid_t> all = out.drained;
 	  if (w.head.hdr) {
@@ -7106,14 +7154,14 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
     {
       auto r = *h.r;
       acts.push_back({fmt::format("expirer hint {}", rname(r)),
-	  [h, r, dead](World& w) -> std::optional<std::string> {
+	  [h, r, dead, xi](World& w) -> std::optional<std::string> {
 	    /* §4.3 step 1:  fsio_expire first, taking over the dead
 	     * incarnation's publishes in flight, then the head, then the
 	     * hint */
 	    {
 	      fsio::expire_out out;
 	      cls_rgw_fsio_effects fx;
-	      m_expire(w.head, xh(w.ex_inc), expirable(w, dead), std::nullopt, out,
+	      m_expire(w.head, xh(w.xs[xi].inc), expirable(w, dead), std::nullopt, out,
 		 fx);
 	      apply_remove_head(w, fx);
 	    }
@@ -7157,12 +7205,12 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
 	 FSIO_SKIP_CHECK(Z22_ABANDON_WAITS_FOR_GRACE))) {
       auto id = e.id;
       acts.push_back({fmt::format("expirer abandon {}", sname(id)),
-	  [id, dead](World& w) -> std::optional<std::string> {
+	  [id, dead, xi](World& w) -> std::optional<std::string> {
 	    w.gcq.push_back({sname(id)});
 	    fsio::expire_out out;
 	    cls_rgw_fsio_effects fx;
 	    const auto before = w.head;
-	    m_expire(w.head, xh(w.ex_inc), expirable(w, dead), id, out, fx);
+	    m_expire(w.head, xh(w.xs[xi].inc), expirable(w, dead), id, out, fx);
 	    attr_abandon(w, before, id);
 	    /* a deferred shadow's parent, nothing else holding it */
 	    for (size_t k = 0; k < out.drained.size(); ++k) {
@@ -7188,13 +7236,13 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
     bool ff = (e.state == state::READY && b.writers && !live_writer) ||
       (e.state == state::PUBLISHING && e.publishing &&
        (dead.count(e.publishing->publisher.incarnation) ||
-	e.publishing->publisher.incarnation == w0.ex_inc));
+	e.publishing->publisher.incarnation == w0.xs[xi].inc));
     if (ff && !w0.head.hdr->fenced_finalizes.size() && !cfg.versioned) {
       auto from = e.id;
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	  [from](World& w) -> std::optional<std::string> {
-	    w.ex = EX_FF_DECIDED;
-	    w.ex_from = from;
+	  [from, xi](World& w) -> std::optional<std::string> {
+	    w.xs[xi].ex = EX_FF_DECIDED;
+	    w.xs[xi].from = from;
 	    return std::nullopt;
 	  }});
     }
@@ -7207,8 +7255,8 @@ void expirer_actions(const World& w0, std::vector<Action>& acts)
     }
     auto from = ff.from;
     acts.push_back({fmt::format("expirer resume-finalize {}", sname(from)),
-	[from, dead](World& w) -> std::optional<std::string> {
-	  return start_finalize(w, from, dead);
+	[from, dead, xi](World& w) -> std::optional<std::string> {
+	  return start_finalize(w, xi, from, dead);
 	}});
   }
 }
@@ -7511,14 +7559,14 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 }
 
 /* versioned fenced finalize, after the call:  adopt `to`'s recorded claim */
-void adopt_to(World& w, const fid_t& to)
+void adopt_to(World& w, size_t xi, const fid_t& to)
 {
   const auto* t = w.head.hdr->find(to);
-  attr_finalize(w, w.ex_from, to);	// `to` continues `from`'s session
-  w.ex_to = to;
-  w.ex_inst = t->publishing->instance;
-  w.ex_token = t->publishing->token;
-  w.ex = VF_RECLONE;
+  attr_finalize(w, w.xs[xi].from, to);	// `to` continues `from`'s session
+  w.xs[xi].to = to;
+  w.xs[xi].inst = t->publishing->instance;
+  w.xs[xi].token = t->publishing->token;
+  w.xs[xi].ex = VF_RECLONE;
 }
 
 /* the expirer in a versioned bucket:  the OLH as unversioned (reader
@@ -7527,58 +7575,59 @@ void adopt_to(World& w, const fid_t& to)
  * finalize run as §4.2's sequence for `to` (§3.7), and §4.3's rule for
  * a dead gateway's publish hints, applied to instance-head hints as
  * written (W9) */
-void expirer_actions_v(const World& w0, std::vector<Action>& acts)
+void expirer_actions_v(const World& w0, std::vector<Action>& acts,
+		       size_t xi)
 {
   auto dead = w0.dead();
   if (dead.empty()) {
     return;
   }
-  if (w0.ex >= VF_DECIDED) {
-    if (w0.ex_crashes > 0) {
+  if (w0.xs[xi].ex >= VF_DECIDED) {
+    if (w0.xs[xi].crashes > 0) {
       acts.push_back({"expirer crash",
-	  [](World& w) -> std::optional<std::string> {
-	    ++w.ex_inc;
-	    --w.ex_crashes;
-	    w.ex = EX_IDLE;
+	  [xi](World& w) -> std::optional<std::string> {
+	    ++w.xs[xi].inc;
+	    --w.xs[xi].crashes;
+	    w.xs[xi].ex = EX_IDLE;
 	    return std::nullopt;
 	  }, true});
     }
-    switch (w0.ex) {
+    switch (w0.xs[xi].ex) {
     case VF_DECIDED:
       /* §3.7 step 1, versioned:  a publish hint on the instance head under
        * the finalizer's own incarnation, then the claim (V3) */
       acts.push_back({fmt::format("expirer publish-hint for {}",
-				  sname(w0.ex_from)),
-	  [](World& w) -> std::optional<std::string> {
-	    w.ex_inst = fmt::format("I{}", w.next_i++);
-	    w.ex_token = fmt::format("k{}", w.next_tag++);
+				  sname(w0.xs[xi].from)),
+	  [xi](World& w) -> std::optional<std::string> {
+	    w.xs[xi].inst = fmt::format("I{}", w.next_i++);
+	    w.xs[xi].token = fmt::format("k{}", w.next_tag++);
 	    if (!FSIO_SKIP_CHECK(V3_FINALIZER_HINTS_PLACEHOLDER)) {
-	      w.hints.insert(publish_ih(w.ex_inst, xh(w.ex_inc)));
+	      w.hints.insert(publish_ih(w.xs[xi].inst, xh(w.xs[xi].inc)));
 	    }
-	    w.ex = VF_PLACE;
+	    w.xs[xi].ex = VF_PLACE;
 	    return std::nullopt;
 	  }});
       break;
     case VF_PLACE:
-      acts.push_back({fmt::format("expirer placeholder {}", w0.ex_inst),
-	  [](World& w) -> std::optional<std::string> {
+      acts.push_back({fmt::format("expirer placeholder {}", w0.xs[xi].inst),
+	  [xi](World& w) -> std::optional<std::string> {
 	    Version v;
 	    v.ih.exists = true;
-	    v.claim = w.ex_token;
-	    w.versions.emplace(w.ex_inst, v);
-	    w.ex = VF_CALL;
+	    v.claim = w.xs[xi].token;
+	    w.versions.emplace(w.xs[xi].inst, v);
+	    w.xs[xi].ex = VF_CALL;
 	    return std::nullopt;
 	  }});
       break;
     case VF_CALL:
       acts.push_back({fmt::format("expirer fenced-finalize {}",
-				  sname(w0.ex_from)),
-	  [](World& w) -> std::optional<std::string> {
+				  sname(w0.xs[xi].from)),
+	  [xi](World& w) -> std::optional<std::string> {
 	    fid_t to;
 	    /* stage 3:  the publisher's tag, which its publishing fields name
 	     * until the finalize replaces them;  read before the call */
 	    std::optional<std::pair<std::string, std::string>> tag;
-	    if (const auto* e = w.head.hdr ? w.head.hdr->find(w.ex_from) : nullptr;
+	    if (const auto* e = w.head.hdr ? w.head.hdr->find(w.xs[xi].from) : nullptr;
 		cfg.vattrs && e && e->publishing) {
 	      tag.emplace(e->publishing->displaced.value_or(""),
 			  e->publishing->token);
@@ -7587,15 +7636,15 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	      undisplace(w, tag->first, tag->second);
 	      tag.reset();
 	    }
-	    fsio::publish_intent intent{w.ex_inst, w.ex_token, w.next_epoch};
-	    if (m_fenced_finalize(w.head, xh(w.ex_inc), w.ex_from, w.dead(), to,
-				      &intent, w.ex_aborted) < 0) {
-	      auto vi = w.versions.find(w.ex_inst);
-	      if (vi != w.versions.end() && vi->second.claim == w.ex_token) {
+	    fsio::publish_intent intent{w.xs[xi].inst, w.xs[xi].token, w.next_epoch};
+	    if (m_fenced_finalize(w.head, xh(w.xs[xi].inc), w.xs[xi].from, w.dead(), to,
+				      &intent, w.xs[xi].aborted) < 0) {
+	      auto vi = w.versions.find(w.xs[xi].inst);
+	      if (vi != w.versions.end() && vi->second.claim == w.xs[xi].token) {
 		w.versions.erase(vi);        // its own placeholder
 	      }
-	      w.hints.erase(publish_ih(w.ex_inst, xh(w.ex_inc)));
-	      w.ex = EX_IDLE;
+	      w.hints.erase(publish_ih(w.xs[xi].inst, xh(w.xs[xi].inc)));
+	      w.xs[xi].ex = EX_IDLE;
 	      return std::nullopt;
 	    }
 	    /* the finalize replaced the fields, its claim aborted first (V1):
@@ -7608,28 +7657,28 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	      undisplace(w, tag->first, tag->second);
 	    }
 	    ++w.next_epoch;
-	    adopt_to(w, to);
+	    adopt_to(w, xi, to);
 	    return std::nullopt;
 	  }});
       break;
     case VF_RECLONE:
-      acts.push_back({fmt::format("expirer reclone {}", sname(w0.ex_to)),
-	  [](World& w) -> std::optional<std::string> {
+      acts.push_back({fmt::format("expirer reclone {}", sname(w0.xs[xi].to)),
+	  [xi](World& w) -> std::optional<std::string> {
 	    auto from = w.head.hdr ? [&]() -> std::optional<fid_t> {
 	      for (const auto& ff : w.head.hdr->fenced_finalizes) {
-		if (ff.to == w.ex_to) return ff.from;
+		if (ff.to == w.xs[xi].to) return ff.from;
 	      }
 	      return std::nullopt;
 	    }() : std::nullopt;
 	    if (!from) {
-	      w.ex = EX_IDLE;
+	      w.xs[xi].ex = EX_IDLE;
 	      return std::nullopt;
 	    }
-	    w.ex_from = *from;
+	    w.xs[xi].from = *from;
 	    if (auto v = check_manifest(w, *from, "fenced finalize")) {
 	      return v;
 	    }
-	    auto fs = sname(*from), ts = sname(w.ex_to);
+	    auto fs = sname(*from), ts = sname(w.xs[xi].to);
 	    if (!w.storage.count(fs)) {
 	      return fmt::format("fenced finalize:  {} already collected", fs);
 	    }
@@ -7645,20 +7694,20 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    w.base[ts] = w.base[fs];
 	    w.pms[ts] = w.pms[fs];
 	    w.recloned[ts] = fs;
-	    w.ex = VF_WRITE;
+	    w.xs[xi].ex = VF_WRITE;
 	    return std::nullopt;
 	  }});
       break;
     case VF_WRITE:
-      acts.push_back({fmt::format("expirer instance-write {}", w0.ex_inst),
-	  [](World& w) -> std::optional<std::string> {
-	    auto vi = w.versions.find(w.ex_inst);
-	    if (vi == w.versions.end() || vi->second.claim != w.ex_token) {
-	      w.ex = EX_IDLE;
+      acts.push_back({fmt::format("expirer instance-write {}", w0.xs[xi].inst),
+	  [xi](World& w) -> std::optional<std::string> {
+	    auto vi = w.versions.find(w.xs[xi].inst);
+	    if (vi == w.versions.end() || vi->second.claim != w.xs[xi].token) {
+	      w.xs[xi].ex = EX_IDLE;
 	      return std::nullopt;
 	    }
-	    const auto* t = w.head.hdr ? w.head.hdr->find(w.ex_to) : nullptr;
-	    auto ts = sname(w.ex_to);
+	    const auto* t = w.head.hdr ? w.head.hdr->find(w.xs[xi].to) : nullptr;
+	    auto ts = sname(w.xs[xi].to);
 	    Version v;
 	    v.ih.exists = true;
 	    v.ih.id_tag = fmt::format("i{}", w.next_tag++);
@@ -7669,41 +7718,41 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    if (cfg.vattrs) {
 	      /* §3.7:  the finalize publishes with step 3a's computation,
 	       * untagged:  the dead publisher's tag the expirer's to clear */
-	      w.ex_now = tick(w);
+	      w.xs[xi].now = tick(w);
 	      const auto d = displaced_now(w);
-	      v.ih.attrs = publish_attrs(w, w.ex_to, d, olh_expect(w), w.ex_now);
-	      attr_publish_attrs_v(w, w.ex_to, d, olh_expect(w), w.ex_now);
+	      v.ih.attrs = publish_attrs(w, w.xs[xi].to, d, olh_expect(w), w.xs[xi].now);
+	      attr_publish_attrs_v(w, w.xs[xi].to, d, olh_expect(w), w.xs[xi].now);
 	    }
 	    v.unlinked = true;
 	    vi->second = v;
 	    if (FSIO_SKIP_CHECK(Z6_INSTANCE_WRITE_DROPS_CLAIM)) {
-	      vi->second.claim = w.ex_token;     // written back (§3, Z6)
+	      vi->second.claim = w.xs[xi].token;     // written back (§3, Z6)
 	    }
 	    if (++w.published[ts] > 1) {
 	      return fmt::format("{} linked as a version twice", ts);
 	    }
-	    w.ex = VF_LINK;
+	    w.xs[xi].ex = VF_LINK;
 	    return std::nullopt;
 	  }});
       break;
     case VF_LINK:
-      acts.push_back({fmt::format("expirer link {}", w0.ex_inst),
-	  [](World& w) -> std::optional<std::string> {
+      acts.push_back({fmt::format("expirer link {}", w0.xs[xi].inst),
+	  [xi](World& w) -> std::optional<std::string> {
 	    /* set_olh() of a version removed since its write fails;  the
 	     * publish goes on */
-	    auto vi = w.versions.find(w.ex_inst);
+	    auto vi = w.versions.find(w.xs[xi].inst);
 	    const uint64_t epoch = vi != w.versions.end() ? vi->second.epoch : 0;
 	    /* stage 3:  going current, its attributes against the version
 	     * current at its link, as a retarget computes them (DECISIONS
 	     * 2026-12-06) */
 	    if (cfg.vattrs && vi != w.versions.end() &&
 		!vi->second.ih.id_tag.empty() && epoch > w.olh_epoch &&
-		w.oattrs.sessions.count(osid(w, w.ex_to)) &&
+		w.oattrs.sessions.count(osid(w, w.xs[xi].to)) &&
 		!FSIO_SKIP_CHECK(V_EXPIRER_COMPLETES_RETARGET)) {
 	      const auto d = displaced_now(w);
-	      vi->second.ih.attrs = publish_attrs(w, w.ex_to, d, olh_expect(w),
-						  w.ex_now);
-	      attr_publish_attrs_v(w, w.ex_to, d, olh_expect(w), w.ex_now);
+	      vi->second.ih.attrs = publish_attrs(w, w.xs[xi].to, d, olh_expect(w),
+						  w.xs[xi].now);
+	      attr_publish_attrs_v(w, w.xs[xi].to, d, olh_expect(w), w.xs[xi].now);
 	    }
 	    if (vi != w.versions.end()) {
 	      vi->second.unlinked = false;
@@ -7711,43 +7760,43 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	    bool current = false;
 	    if (vi != w.versions.end() && !vi->second.ih.id_tag.empty() &&
 		vi->second.epoch > w.olh_epoch && begin_olh(w)) {
-	      w.olh_cur = w.ex_inst;
+	      w.olh_cur = w.xs[xi].inst;
 	      w.olh_epoch = vi->second.epoch;
 	      current = true;
 	    }
-	    w.ex = VF_PUBLISH;
+	    w.xs[xi].ex = VF_PUBLISH;
 	    /* a resumed finalize links again what it linked before its
 	     * crash:  published once */
 	    if (cfg.vattrs && vi != w.versions.end() &&
-		w.oattrs.sessions.count(osid(w, w.ex_to))) {
-	      return attr_publish_v(w, w.ex_to, w.ex_inst, epoch, w.ex_now,
+		w.oattrs.sessions.count(osid(w, w.xs[xi].to))) {
+	      return attr_publish_v(w, w.xs[xi].to, w.xs[xi].inst, epoch, w.xs[xi].now,
 				    "the expirer's finalize", current);
 	    }
 	    return std::nullopt;
 	  }});
       break;
     case VF_PUBLISH:
-      acts.push_back({fmt::format("expirer publish {}", sname(w0.ex_to)),
-	  [](World& w) -> std::optional<std::string> {
+      acts.push_back({fmt::format("expirer publish {}", sname(w0.xs[xi].to)),
+	  [xi](World& w) -> std::optional<std::string> {
 	    fsio::replace_in in;
 	    in.mode = fsio::replace_mode::PUBLISH;
 	    in.versioned = true;
-	    in.caller = xh(w.ex_inc);
-	    in.shadow = w.ex_to;
+	    in.caller = xh(w.xs[xi].inc);
+	    in.shadow = w.xs[xi].to;
 	    fsio::replace_out out;
 	    cls_rgw_fsio_effects fx;
 	    auto save = w.head;
 	    if (int r = m_replace_head(w.head, in, out, fx); r < 0) {
 	      w.head = save;
 	      return fmt::format("fenced finalize cannot publish {}:  {}",
-				 sname(w.ex_to), r);
+				 sname(w.xs[xi].to), r);
 	    }
 	    apply_remove_head(w, fx);
 	    if (out.drained) {
 	      send_drains(w, {*out.drained});	// its `from`, §3.4
 	    }
-	    w.hints.erase(publish_ih(w.ex_inst, xh(w.ex_inc)));   // its own (V3)
-	    w.ex = EX_IDLE;
+	    w.hints.erase(publish_ih(w.xs[xi].inst, xh(w.xs[xi].inc)));   // its own (V3)
+	    w.xs[xi].ex = EX_IDLE;
 	    return std::nullopt;
 	  }});
       break;
@@ -7756,8 +7805,8 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     }
     return;
   }
-  expirer_actions(w0, acts);
-  if (w0.ex != EX_IDLE) {
+  expirer_actions(w0, acts, xi);
+  if (w0.xs[xi].ex != EX_IDLE) {
     return;
   }
   /* a dead incarnation's open hints on instance heads (§4.3):
@@ -7770,7 +7819,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     }
     acts.push_back({fmt::format("expirer ocnt {} for {}", h.instance,
 				h.incarnation),
-	[h, dead](World& w) -> std::optional<std::string> {
+	[h, dead, xi](World& w) -> std::optional<std::string> {
 	  auto vi = w.versions.find(h.instance);
 	  if (vi != w.versions.end() && vi->second.ih.ocnt) {
 	    fsio::ocnt_drain d;
@@ -7798,12 +7847,12 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
    * written version;  delete a placeholder once its incarnation holds no
    * writer open.  `drop` removes the hint from wherever it is kept:  a
    * gateway's, or a finalizer's own (V3) */
-  auto hint_rule = [dead](World& w, const std::string& inst, uint64_t owner,
+  auto hint_rule = [dead, xi](World& w, const std::string& inst, uint64_t owner,
 			  const std::function<void(World&)>& drop) {
     {
       fsio::expire_out out;
       cls_rgw_fsio_effects fx;
-      m_expire(w.head, xh(w.ex_inc), expirable(w, dead), std::nullopt, out,
+      m_expire(w.head, xh(w.xs[xi].inc), expirable(w, dead), std::nullopt, out,
 		 fx);
       apply_remove_head(w, fx);
     }
@@ -7819,7 +7868,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
       FSIO_SKIP_CHECK(V4_HINT_WAITS_FOR_GRACE);
     /* 4., 5.:  the open hints the publisher wrote for its readers
      * (§4.2 step 3) cover nothing once the claim is aborted (H3d, H3e) */
-    auto drop_presence = [&inst](World& w) {
+    auto drop_presence = [&inst, xi](World& w) {
       if (FSIO_SKIP_CHECK(H3_PUBLISH_HINT_REMOVES_READER_HINTS)) {
 	return;
       }
@@ -7871,9 +7920,9 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     }
     acts.push_back({fmt::format("expirer hint {} for {}", h.instance,
 				h.incarnation),
-	[h, hint_rule](World& w) -> std::optional<std::string> {
+	[h, hint_rule, xi](World& w) -> std::optional<std::string> {
 	  hint_rule(w, h.instance, h.incarnation,
-		    [h](World& w) { w.hints.erase(h); });
+		    [h, xi](World& w) { w.hints.erase(h); });
 	  return std::nullopt;
 	}});
   }
@@ -7916,7 +7965,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
       continue;
     }
     acts.push_back({fmt::format("expirer undisplace {}", inst),
-	[inst, token](World& w) -> std::optional<std::string> {
+	[inst, token, xi](World& w) -> std::optional<std::string> {
 	  undisplace(w, inst, token);
 	  return std::nullopt;
 	}});
@@ -7925,6 +7974,16 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
   for (const auto& ff : w0.head.hdr->fenced_finalizes) {
     auto from = ff.from;
     const auto* t = w0.head.hdr->find(ff.to);
+    /* its finalizer is `to`'s publisher (§3.7 step 1):  a live one's,
+     * another expirer's, is left to it, as the call's takeover rule
+     * (ERR_FSIO_BUSY) and the driver's resolve_own (passes()) leave it --
+     * not its claim aborted first (DECISIONS 2026-12-12, two expirers) */
+    const uint64_t finalizer = t && t->publishing ?
+      t->publishing->publisher.incarnation : 0;
+    if (finalizer && !dead.count(finalizer) &&
+	finalizer != w0.xs[xi].inc) {
+      continue;
+    }
     const bool versioned = t && t->publishing &&
       !t->publishing->instance.empty();
     /* §3.7 step 4:  `to` never written:  its placeholder's claim aborted,
@@ -7938,17 +7997,17 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	if (*vi->second.claim == token) {
 	  const auto displaced = t->publishing->displaced.value_or("");
 	  acts.push_back({fmt::format("expirer abort {}", inst),
-	      [inst, displaced, token](World& w) -> std::optional<std::string> {
+	      [inst, displaced, token, xi](World& w) -> std::optional<std::string> {
 		w.versions.at(inst).claim = "aborted";
 		undisplace(w, displaced, token);	// the dead publisher's tag
 		return std::nullopt;
 	      }});
 	} else {
 	  acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	      [from, inst](World& w) -> std::optional<std::string> {
-		w.ex = VF_DECIDED;
-		w.ex_from = from;
-		w.ex_aborted = inst;       // `to`'s claim, aborted
+	      [from, inst, xi](World& w) -> std::optional<std::string> {
+		w.xs[xi].ex = VF_DECIDED;
+		w.xs[xi].from = from;
+		w.xs[xi].aborted = inst;       // `to`'s claim, aborted
 		return std::nullopt;
 	      }});
 	}
@@ -7956,29 +8015,29 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
       }
     }
     acts.push_back({fmt::format("expirer resume-finalize {}", sname(from)),
-	[from, dead, versioned](World& w) -> std::optional<std::string> {
+	[from, dead, versioned, xi](World& w) -> std::optional<std::string> {
 	  if (!versioned) {
-	    return start_finalize(w, from, dead);   // a suspended bucket's
+	    return start_finalize(w, xi, from, dead);   // a suspended bucket's
 	  }
 	  fid_t to;
-	  if (m_fenced_finalize(w.head, xh(w.ex_inc), from, dead, to) < 0) {
+	  if (m_fenced_finalize(w.head, xh(w.xs[xi].inc), from, dead, to) < 0) {
 	    return std::nullopt;
 	  }
-	  w.ex_from = from;
-	  adopt_to(w, to);
+	  w.xs[xi].from = from;
+	  adopt_to(w, xi, to);
 	  /* §3.7 step 4:  `to`'s claim resolved as §4.2 does before the
 	   * finalize goes on:  written, it completes through set_olh();
 	   * written then removed, it publishes */
-	  auto vi = w.versions.find(w.ex_inst);
+	  auto vi = w.versions.find(w.xs[xi].inst);
 	  if (FSIO_SKIP_CHECK(RESUME_RESOLVES_CLAIM)) {
 	    return std::nullopt;
 	  }
 	  if (vi != w.versions.end() && !vi->second.ih.id_tag.empty() &&
 	      !decided_by_claim(vi->second)) {
-	    w.ex = VF_LINK;                  // the ID tag first (Z6)
+	    w.xs[xi].ex = VF_LINK;                  // the ID tag first (Z6)
 	  } else if (vi == w.versions.end() ||
 		     (!vi->second.claim && vi->second.ih.id_tag.empty())) {
-	    w.ex = VF_PUBLISH;
+	    w.xs[xi].ex = VF_PUBLISH;
 	  }
 	  return std::nullopt;
 	}});
@@ -8001,11 +8060,11 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     auto from = e.id;
     /* a suspended bucket's shadow publishes over the null version:  the
      * unversioned fenced finalize (§2.5a) */
-    auto decide_unversioned = [&acts, from]() {
+    auto decide_unversioned = [&acts, from, xi]() {
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	  [from](World& w) -> std::optional<std::string> {
-	    w.ex = EX_FF_DECIDED;
-	    w.ex_from = from;
+	  [from, xi](World& w) -> std::optional<std::string> {
+	    w.xs[xi].ex = EX_FF_DECIDED;
+	    w.xs[xi].from = from;
 	    return std::nullopt;
 	  }});
     };
@@ -8015,17 +8074,17 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
 	continue;
       }
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	  [from](World& w) -> std::optional<std::string> {
-	    w.ex = VF_DECIDED;
-	    w.ex_from = from;
-	    w.ex_aborted.clear();            // no claim:  ready
+	  [from, xi](World& w) -> std::optional<std::string> {
+	    w.xs[xi].ex = VF_DECIDED;
+	    w.xs[xi].from = from;
+	    w.xs[xi].aborted.clear();            // no claim:  ready
 	    return std::nullopt;
 	  }});
       continue;
     }
     if (e.state != state::PUBLISHING || !e.publishing ||
 	!(dead.count(e.publishing->publisher.incarnation) ||
-	  e.publishing->publisher.incarnation == w0.ex_inc)) {
+	  e.publishing->publisher.incarnation == w0.xs[xi].inc)) {
       continue;
     }
     if (e.publishing->instance.empty()) {
@@ -8035,7 +8094,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     const auto inst = e.publishing->instance;
     const auto token = e.publishing->token;
     auto vi = w0.versions.find(inst);
-    auto complete = [from, dead](World& w, bool link)
+    auto complete = [from, dead, xi](World& w, bool link)
       -> std::optional<std::string> {
       const auto* e = w.head.hdr->find(from);
       const auto inst = e->publishing->instance;
@@ -8083,10 +8142,10 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
       in.mode = fsio::replace_mode::PUBLISH;
       in.versioned = true;
       in.complete = true;
-      in.caller = xh(w.ex_inc);
+      in.caller = xh(w.xs[xi].inc);
       in.shadow = from;
       in.expired = dead;
-      in.expired.insert(w.ex_inc);           // a publish it took over
+      in.expired.insert(w.xs[xi].inc);           // a publish it took over
       fsio::replace_out out;
       cls_rgw_fsio_effects fx;
       auto save = w.head;
@@ -8100,27 +8159,27 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts)
     if (vi != w0.versions.end() && !vi->second.ih.id_tag.empty() &&
 	!decided_by_claim(vi->second)) {
       acts.push_back({fmt::format("expirer complete {}", inst),
-	  [complete](World& w) { return complete(w, true); }});
+	  [complete, xi](World& w) { return complete(w, true); }});
     } else if (vi == w0.versions.end() ||
 	(!vi->second.claim && vi->second.ih.id_tag.empty() &&
 	 !FSIO_SKIP_CHECK(H3_TRACKING_ONLY_IS_REMOVED))) {
       /* written, then removed (§4.2):  absent, or tracking-only (H3) */
       acts.push_back({fmt::format("expirer complete-removed {}", sname(from)),
-	  [complete](World& w) { return complete(w, false); }});
+	  [complete, xi](World& w) { return complete(w, false); }});
     } else if (decided_by_claim(vi->second) && *vi->second.claim == token) {
       const auto displaced = e.publishing->displaced.value_or("");
       acts.push_back({fmt::format("expirer abort {}", inst),
-	  [inst, displaced, token](World& w) -> std::optional<std::string> {
+	  [inst, displaced, token, xi](World& w) -> std::optional<std::string> {
 	    w.versions.at(inst).claim = "aborted";
 	    undisplace(w, displaced, token);	// the dead publisher's tag
 	    return std::nullopt;
 	  }});
     } else if (decided_by_claim(vi->second)) {
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	  [from, inst](World& w) -> std::optional<std::string> {
-	    w.ex = VF_DECIDED;
-	    w.ex_from = from;
-	    w.ex_aborted = inst;             // the claim it aborted (V1)
+	  [from, inst, xi](World& w) -> std::optional<std::string> {
+	    w.xs[xi].ex = VF_DECIDED;
+	    w.xs[xi].from = from;
+	    w.xs[xi].aborted = inst;             // the claim it aborted (V1)
 	    return std::nullopt;
 	  }});
     }
@@ -8383,7 +8442,9 @@ void open_hints(const World& w0, size_t gi, std::vector<Action>& acts,
  * that incarnation */
 void drop_open_hints(const World& w0, std::vector<Action>& acts)
 {
-  if (w0.ex != EX_IDLE) {
+  if (std::ranges::any_of(w0.xs, [](const Expirer& x) {
+	return x.ex != EX_IDLE;
+      })) {
     return;
   }
   for (const auto& a : acts) {
@@ -9369,7 +9430,7 @@ void confirm_actions(
 /* §9 (R1):  the gateway that takes a dead one over, or ends its window:
  * any live one, or none at all (the window runs on);  its identity does
  * not matter to the record, whose writes it only removes */
-constexpr uint64_t RECOVERER = 200;
+/* (RECOVERER:  defined with the expirers, before World) */
 
 /* the slots whose clients hold `dead`'s rows:  the dead gateway itself, or
  * the one that restarted from it, in grace */
@@ -9385,13 +9446,11 @@ void lk_holders_of(World& w, uint64_t dead, F&& f)
 
 /* §9 (R1):  `actor`'s write removing `dead`'s delegations, and with `all`
  * its every row, naming it dead;  a shrinking write wakes the waiting */
-std::optional<std::string> lk_drop(World& w, uint64_t actor, uint64_t seq,
-				   uint64_t dead, bool all)
+/* the removals of a dead incarnation's rows:  its delegations;  `all`,
+ * every row of its */
+cls_rgw_fsio_lockf_delta lk_drop_plan(const rgw::fsio::lock_table& t,
+				      uint64_t dead, bool all)
 {
-  if (!w.head.lockf) {
-    return std::nullopt;
-  }
-  const auto& t = w.head.lockf->table;
   cls_rgw_fsio_lockf_delta d;
   for (const auto& dg : t.delegs) {
     if (dg.row.incarnation == dead) {
@@ -9409,6 +9468,18 @@ std::optional<std::string> lk_drop(World& w, uint64_t actor, uint64_t seq,
 	d.remove_denies.push_back(n);
       }
     }
+  }
+  return d;
+}
+
+/* `d`, planned from a read that may be stale, written by `actor` naming
+ * `dead`:  a removal of what is gone changes nothing */
+std::optional<std::string> lk_drop_apply(World& w, uint64_t actor,
+					 uint64_t seq, uint64_t dead,
+					 const cls_rgw_fsio_lockf_delta& d)
+{
+  if (!w.head.lockf) {
+    return std::nullopt;
   }
   fsio::lockf_in in;
   in.incarnation = actor;
@@ -9431,6 +9502,16 @@ std::optional<std::string> lk_drop(World& w, uint64_t actor, uint64_t seq,
     }
   }
   return std::nullopt;
+}
+
+std::optional<std::string> lk_drop(World& w, uint64_t actor, uint64_t seq,
+				   uint64_t dead, bool all)
+{
+  if (!w.head.lockf) {
+    return std::nullopt;
+  }
+  return lk_drop_apply(w, actor, seq, dead,
+		       lk_drop_plan(w.head.lockf->table, dead, all));
 }
 
 /* whether `inc` still holds an open count on the head:  what the record's
@@ -9555,7 +9636,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   /* §9 (R1):  a dead gateway's takeover drops its delegations and its
    * waiting listing;  its window's end, every row of its left.  Neither
    * waits on a live gateway:  a stand-in actor writes */
-  if (gi == 0 && w0.head.lockf) {
+  if (gi == 0 && w0.head.lockf && w0.recovs.empty()) {
     const auto& l = *w0.head.lockf;
     for (const auto& s : w0.gws) {
       for (auto dead : {s.alive ? 0 : s.inc, s.lk->pred}) {
@@ -9623,6 +9704,85 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		});
 		return std::optional<std::string>{};
 	      }});
+	}
+      }
+    }
+  }
+  /* the same, by two recoverers, each a decision from a read, then the
+   * write of what it planned (DECISIONS 2026-12-12) */
+  if (gi == 0 && w0.head.lockf && !w0.recovs.empty()) {
+    const auto& l = *w0.head.lockf;
+    for (size_t r = 0; r < w0.recovs.size(); ++r) {
+      const auto& rc = w0.recovs[r];
+      const auto who = fmt::format("recoverer{}", r + 1);
+      if (rc.kind) {
+	acts.push_back({fmt::format("{}: gw{} {}", who, rc.dead,
+				    rc.kind == 1 ? "taken over" : "window ends"),
+	    [r](World& w) -> std::optional<std::string> {
+	      auto& c = w.recovs[r];
+	      const auto dead = c.dead;
+	      const bool all = c.kind == 2;
+	      if (auto e = lk_drop_apply(w, c.inc, ++c.seq, dead, c.plan)) {
+		return e;
+	      }
+	      if (!all && lk_holds_opens(w.head, dead)) {
+		fsio::expire_out eo;
+		cls_rgw_fsio_effects fx;
+		if (int e = fsio::expire(w.head, {c.inc, 1}, {dead},
+					 std::nullopt, eo, fx); e < 0) {
+		  return std::optional<std::string>{
+		    fmt::format("gw{}'s opens' expiry returned {}", dead, e)};
+		}
+		apply_remove_head(w, fx);
+	      }
+	      lk_holders_of(w, dead, [dead, all](Gw& g) {
+		for (auto& cl : g.lk->clients) {
+		  lk_lose(cl, all);
+		  if (!all && g.inc == dead && (cl.open == 1 || cl.open == 3)) {
+		    cl.open = 0;
+		  }
+		}
+	      });
+	      c.kind = 0;
+	      c.dead = 0;
+	      c.plan = {};
+	      return std::optional<std::string>{};
+	    }});
+	continue;
+      }
+      for (const auto& s : w0.gws) {
+	for (auto dead : {s.alive ? 0 : s.inc, s.lk->pred}) {
+	  if (!dead) {
+	    continue;
+	  }
+	  const bool delegs = std::any_of(
+	    l.table.delegs.begin(), l.table.delegs.end(),
+	    [dead](const auto& d) { return d.row.incarnation == dead; });
+	  if (delegs || l.waiting.contains(dead) ||
+	      lk_holds_opens(w0.head, dead)) {
+	    acts.push_back({fmt::format("{} decides gw{} taken over", who, dead),
+		[r, dead](World& w) {
+		  auto& c = w.recovs[r];
+		  c.kind = 1;
+		  c.dead = dead;
+		  c.plan = lk_drop_plan(w.head.lockf->table, dead, false);
+		  return std::optional<std::string>{};
+		}});
+	  }
+	  const bool rows = std::any_of(
+	    l.table.clients.begin(), l.table.clients.end(),
+	    [dead](const auto& c) { return c.first.incarnation == dead; });
+	  if (rows && !s.alive) {
+	    acts.push_back({fmt::format("{} decides gw{}'s window ends", who,
+					dead),
+		[r, dead](World& w) {
+		  auto& c = w.recovs[r];
+		  c.kind = 2;
+		  c.dead = dead;
+		  c.plan = lk_drop_plan(w.head.lockf->table, dead, true);
+		  return std::optional<std::string>{};
+		}});
+	  }
 	}
       }
     }
@@ -10668,10 +10828,24 @@ struct Explorer {
     }
     if (cfg.versioned) {
       s3_actions_v(w, acts);
-      expirer_actions_v(w, acts);
     } else {
       s3_actions(w, acts);
-      expirer_actions(w, acts);
+    }
+    /* each expirer's, the second's named "expirer2", so a vector's
+     * "expirer" stays the first's */
+    for (size_t e = 0; e < w.xs.size(); ++e) {
+      const auto first = acts.size();
+      if (cfg.versioned) {
+	expirer_actions_v(w, acts, e);
+      } else {
+	expirer_actions(w, acts, e);
+      }
+      for (auto i = first; e > 0 && i < acts.size(); ++i) {
+	if (acts[i].name.starts_with("expirer ")) {
+	  acts[i].name = fmt::format("expirer{} {}", e + 1,
+				     acts[i].name.substr(8));
+	}
+      }
     }
     drop_open_hints(w, acts);
     gc_actions(w, acts);
@@ -11190,7 +11364,17 @@ World initial(const std::string& roles, int s3_ops)
     w.gws.push_back(g);
   }
   w.s3_budget = s3_ops;
-  w.ex_crashes = cfg.expirer_crashes;
+  w.xs.resize(cfg.expirers);
+  for (size_t e = 0; e < w.xs.size(); ++e) {
+    w.xs[e].inc = Expirer::base(e);
+    w.xs[e].crashes = cfg.expirer_crashes;
+  }
+  if (cfg.expirers > 1) {
+    w.recovs.resize(cfg.expirers);
+    for (size_t r = 0; r < w.recovs.size(); ++r) {
+      w.recovs[r].inc = Recov::base(r);
+    }
+  }
   return w;
 }
 
@@ -11394,6 +11578,7 @@ TEST(FSIOModel, Explore)
   cfg.crashes = env_int("FSIO_MODEL_CRASHES", 1);
   cfg.zombies = env_int("FSIO_MODEL_ZOMBIES", 1);
   cfg.expirer_crashes = env_int("FSIO_MODEL_EXPIRER_CRASHES", 1);
+  cfg.expirers = std::clamp(env_int("FSIO_MODEL_EXPIRERS", 1), 1, 2);
   cfg.resends = env_int("FSIO_MODEL_RESENDS", 1);
   cfg.reopen = env_int("FSIO_MODEL_REOPEN", 0) != 0;
   cfg.keep_tail = env_int("FSIO_MODEL_KEEP_TAIL", 0) != 0;
@@ -11447,9 +11632,11 @@ TEST(FSIOModel, Explore)
     })) << "FSIO_MODEL_LOCKS takes a digit per gateway, its clients";
   }
   std::cout << fmt::format("roles {}, s3 ops {}, crashes {}, zombies {}, "
-			   "expirer crashes {}{}\n", roles,
+			   "expirer crashes {}{}{}\n", roles,
 			   env_int("FSIO_MODEL_S3_OPS", 2), cfg.crashes,
 			   cfg.zombies, cfg.expirer_crashes,
+			   cfg.expirers > 1 ?
+			   fmt::format(", expirers {}", cfg.expirers) : "",
 			   cfg.versioned ? ", versioned" : "");
   x.shortest = env_int("FSIO_MODEL_SHORTEST", 0);
   if (auto p = std::getenv("FSIO_MODEL_PREFIX")) {

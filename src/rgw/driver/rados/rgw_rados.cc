@@ -14619,49 +14619,59 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   const auto pos = static_cast<uint32_t>(
     std::distance(live.begin(), live.find(self)));
   const auto count = static_cast<uint32_t>(live.size());
+  /* step 10, by departures (FSIO_RADOS_WORK_PLAN.md, 2026-12-12):  the
+   * whole of this gateway's share is read only when the live set has
+   * changed since the last pass, or on its first:  an incarnation has
+   * departed (its hints are found), or one joined (the shares moved, and
+   * a departed incarnation's hints may sit in shards new to this one).
+   * Otherwise only what can still need action is read:  each presumed-
+   * dead incarnation's hints, by its key prefix, and the uncompleted
+   * publishes (8j), whose keys lead with no incarnation */
+  const bool full = every_shard || !fsio_expirer_listed ||
+    live != fsio_expirer_last_live;
+  fsio_expirer_last_live = live;
+  fsio_expirer_listed = true;
   size_t done = 0;
-  for (uint32_t i = 0; i < shards; ++i) {
-    if (!every_shard && i % count != pos) {
-      continue;
-    }
-    const auto shard = rgw::fsio::state_index_shard_oid(i);
-    /* its hints, then a listing taken after them (X29) */
+  std::set<uint64_t> seen;		// incarnations with hints, presumed dead
+  /* one shard's hints of a listing (`lop`), then a listing taken after
+   * them (X29), each acted on by its rule */
+  auto pass_shard = [&](const std::string& shard,
+			const cls_rgw_fsio_hint_list_op& first) -> int {
     std::vector<cls_rgw_fsio_hint> opens, publishes, uncompleted;
-    for (bool unc : {false, true}) {
-      cls_rgw_fsio_hint_list_op lop;
-      lop.uncompleted = unc;
-      for (;;) {
-	cls_rgw_fsio_hint_list_ret ret;
-	neorados::ReadOp op;
-	op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
-	sys::error_code ec;
-	neo.execute(neorados::Object{shard}, fsio_state_index_ioc(), std::move(op),
-		    nullptr, ceph::async::use_blocked[ec]);
-	if (ec == sys::errc::no_such_file_or_directory) {
-	  break;
-	}
-	if (ec) {
-	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  listing {}:  {}", shard,
-			ec.message());
-	  return ceph::from_error_code(ec);
-	}
-	for (const auto& hint : ret.hints) {
-	  if (unc) {
-	    uncompleted.push_back(hint);
-	  } else if (hint.kind == cls_rgw_fsio_hint_kind::OPEN) {
-	    opens.push_back(hint);
-	  } else if (hint.kind == cls_rgw_fsio_hint_kind::PUBLISH) {
-	    publishes.push_back(hint);
-	  }
-	}
-	if (!ret.truncated) {
-	  break;
-	}
-	lop.marker = ret.marker;
+    cls_rgw_fsio_hint_list_op lop = first;
+    for (;;) {
+      cls_rgw_fsio_hint_list_ret ret;
+      neorados::ReadOp op;
+      op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
+      sys::error_code ec;
+      neo.execute(neorados::Object{shard}, fsio_state_index_ioc(),
+		  std::move(op), nullptr, ceph::async::use_blocked[ec]);
+      if (ec == sys::errc::no_such_file_or_directory) {
+	break;
       }
+      if (ec) {
+	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  listing {}:  {}", shard,
+		      ec.message());
+	return ceph::from_error_code(ec);
+      }
+      for (const auto& hint : ret.hints) {
+	if (lop.uncompleted) {
+	  uncompleted.push_back(hint);
+	} else if (lop.incarnation && hint.incarnation != *lop.incarnation) {
+	  continue;
+	} else if (hint.kind == cls_rgw_fsio_hint_kind::OPEN) {
+	  opens.push_back(hint);
+	} else if (hint.kind == cls_rgw_fsio_hint_kind::PUBLISH) {
+	  publishes.push_back(hint);
+	}
+      }
+      if (!ret.truncated) {
+	break;
+      }
+      lop.marker = ret.marker;
     }
     if (opens.empty() && publishes.empty() && uncompleted.empty()) {
-      continue;
+      return 0;
     }
     std::set<uint64_t> after;
     if (int r = listing(&after); r < 0) {
@@ -14687,6 +14697,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	if (!live) {
 	  auto [it, added] = fsio_presumed.try_emplace(hint.incarnation, now);
 	  graced = now - it->second >= grace;
+	  seen.insert(hint.incarnation);
 	}
 	if (int r = fsio_expire_hint(dpp, shard, hint, {self, 0}, live,
 				     graced);
@@ -14699,7 +14710,56 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	++done;
       }
     }
+    return 0;
+  };
+  /* the incarnations to read by prefix:  those presumed dead before this
+   * pass;  a full read finds the rest */
+  std::vector<uint64_t> presumed;
+  for (const auto& [inc, t] : fsio_presumed) {
+    presumed.push_back(inc);
   }
+  size_t reads = 0;
+  for (uint32_t i = 0; i < shards; ++i) {
+    if (!every_shard && i % count != pos) {
+      continue;
+    }
+    const auto shard = rgw::fsio::state_index_shard_oid(i);
+    cls_rgw_fsio_hint_list_op unc;
+    unc.uncompleted = true;
+    if (int r = pass_shard(shard, unc); r < 0) {
+      return r;
+    }
+    ++reads;
+    if (full) {
+      if (int r = pass_shard(shard, {}); r < 0) {
+	return r;
+      }
+      ++reads;
+      continue;
+    }
+    for (const auto inc : presumed) {
+      cls_rgw_fsio_hint_list_op lop;
+      lop.incarnation = inc;
+      if (int r = pass_shard(shard, lop); r < 0) {
+	return r;
+      }
+      ++reads;
+    }
+  }
+  /* an incarnation with no hint left in this share, of any kind, is done
+   * here:  out of the map, so it neither grows nor is read again (until
+   * the shares move, when a full read finds whatever is left) */
+  for (auto it = fsio_presumed.begin(); it != fsio_presumed.end(); ) {
+    if (!seen.contains(it->first)) {
+      it = fsio_presumed.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  ldpp_dout_fmt(dpp, 20, "FSIO:  the expirer's pass:  {} read{}, {} shard "
+		"reads, {} presumed dead", full ? "full" : "by prefix",
+		full && !every_shard ? " (the live set changed)" : "", reads,
+		fsio_presumed.size());
   if (done) {
     ldpp_dout_fmt(dpp, 1, "FSIO:  the expirer's pass:  {} hints of presumed-"
 		  "dead incarnations handled", done);
