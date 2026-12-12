@@ -5693,6 +5693,54 @@ void lockf_removes_dead_rows()
 			   {I2})) << "no caller presumes itself dead";
 }
 
+/* §9 (R6, C2, DECISIONS 2026-12-12):  a reclaim rebinds one range of a
+ * dead owner:  an UNLOCK of it beside the reclaimer's LOCK, the dead
+ * incarnation named;  once the dead owner is gone (its window ended), the
+ * same write is stale, never a fresh grant */
+void lockf_rebind_finds_dead()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  const fsio::expired_t dead{I1};
+  auto first = owner_ops(1, 2, false,
+			 {{lock_op::UNLOCK, {I1, 2}, LW, {0, 5}},
+			  {lock_op::LOCK, {I2, 2}, LW, {0, 5}}}, I2);
+  EXPECT_EQ(-EPERM, lockf(h, I2, first)) << "I1 not presumed dead";
+  ASSERT_EQ(0, lockf(h, I2, first, nullptr, nullptr, 0, std::nullopt, 0,
+		     dead));
+  EXPECT_EQ(1u, owner_at(h, 2, I1).write.num_intervals())
+    << "the dead owner keeps what was not rebound";
+  EXPECT_EQ(1u, owner_at(h, 2, I2).write.num_intervals());
+  /* its window's end:  the dead rows dropped */
+  cls_rgw_fsio_lockf_delta drop;
+  drop.remove_clients = {{I1, 1}};
+  ASSERT_EQ(0, lockf(h, I2, drop, nullptr, nullptr, 0, std::nullopt, 0, dead));
+  cls_rgw_fsio_lockf_delta stale;
+  stale.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LW, {5, 5}},
+		    {lock_op::LOCK, {I2, 2}, LW, {5, 5}}};
+  EXPECT_EQ(-ESTALE, lockf(h, I2, stale, nullptr, nullptr, 0, std::nullopt,
+			   0, dead)) << "the dead owner gone";
+  EXPECT_EQ(1u, owner_at(h, 2, I2).write.num_intervals())
+    << "no fresh grant of the rest";
+  /* a deny's rebind likewise:  the dead deny gone, the same write stale */
+  auto d = head("C0");
+  cls_rgw_fsio_lockf_delta held;
+  held.add_clients[{I1, 1}] = nfs4_client(I1, 1);
+  held.add_denies.push_back({{I1, 1}, 7, deny::READ});
+  ASSERT_EQ(0, lockf(d, I1, held));
+  cls_rgw_fsio_lockf_delta rebind;
+  rebind.add_clients[{I2, 1}] = nfs4_client(I2, 1);
+  rebind.remove_denies.push_back({{I1, 1}, 7, deny::READ});
+  rebind.add_denies.push_back({{I2, 1}, 9, deny::READ});
+  cls_rgw_fsio_lockf_delta gone;
+  gone.remove_clients = {{I1, 1}};
+  ASSERT_EQ(0, lockf(d, I2, gone, nullptr, nullptr, 0, std::nullopt, 0, dead));
+  EXPECT_EQ(-ESTALE, lockf(d, I2, rebind, nullptr, nullptr, 0, std::nullopt,
+			   0, dead)) << "the dead deny gone";
+  EXPECT_FALSE(d.lockf) << "no fresh deny";
+}
+
 /* §7.5 (DECISIONS 2026-12-11):  a share deny is kept under its client's
  * row:  it needs one, keeps it, and goes with it;  a reclaim rebinds it
  * from a dead incarnation's client into the reclaimer's */
@@ -6025,6 +6073,7 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_QUEUE_BLOCKED, lockf_queue_blocked},
     {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_own_rows},
     {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_removes_dead_rows},
+    {cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD, lockf_rebind_finds_dead},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_sequenced},

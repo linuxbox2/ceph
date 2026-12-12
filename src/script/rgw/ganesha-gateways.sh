@@ -70,8 +70,11 @@
 #              is gone and reclaims nothing.  During A's grace both ranges
 #              are still in B's client's way;  once A's librgw logs its
 #              predecessor swept at grace's end, [20, 30) is free and
-#              [0, 10) still held.  The pynfs client's output goes to
-#              LOGDIR/restart-pynfs.out
+#              [0, 10) still held.  And a third client, registered before
+#              A died, reclaims its open in A's grace, sends a global
+#              RECLAIM_COMPLETE, then a LOCK reclaim:  NFS4ERR_NO_GRACE
+#              (RFC 8881 18.51.3).  The pynfs clients' output goes to
+#              LOGDIR/restart-pynfs.out and restart-recc.out
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -622,9 +625,39 @@ while True:
     s.compound([])
 ' "$BKT") > "$OUT/restart-pynfs.out" 2>&1 &
 	PYNFS_PID=$!
+	# the reclaimer (RFC 8881 18.51.3):  a v4.1 client registered with A,
+	# its lease renewed until A dies, so A's restart finds it in its
+	# recovery records and lets it reclaim
+	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
+import use_local
+import sys, time
+from nfs4client import NFS4Client
+from rpc.security import AuthSys
+from server41tests.environment import open_file, check
+from xdrdef.nfs4_const import *
+import nfs_ops
+op = nfs_ops.NFS4ops()
+bkt = sys.argv[1].encode()
+c = NFS4Client(b"localhost", 2049, minorversion=1)
+c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-recc"))
+s = c.new_client(b"fsio-recc-" + bkt).create_session()
+check(s.compound([op.reclaim_complete(FALSE)]))
+for _ in range(60):
+    res = open_file(s, b"ro", path=[bkt, b"f"], access=OPEN4_SHARE_ACCESS_BOTH)
+    if res.status != NFS4ERR_GRACE:
+        break
+    time.sleep(1)
+check(res)
+print("registered", flush=True)
+while True:
+    time.sleep(3)
+    s.compound([])
+' "$BKT") > "$OUT/restart-recc.out" 2>&1 &
+	RECC_PID=$!
 
 	for _ in $(seq 900); do
-		[[ -s "$SYNC/a.out" ]] && grep -aq '^locked' "$OUT/restart-pynfs.out" && break
+		[[ -s "$SYNC/a.out" ]] && grep -aq '^locked' "$OUT/restart-pynfs.out" &&
+			grep -aq '^registered' "$OUT/restart-recc.out" && break
 		sleep 0.1
 	done
 	check "A's kernel client holds [0, 10)" test -s "$SYNC/a.out"
@@ -642,12 +675,51 @@ while True:
 	[[ -n "$apid" ]] && kill -9 "$apid"
 	pkill -9 -P "$PYNFS_PID" 2>/dev/null
 	kill -9 "$PYNFS_PID" 2>/dev/null
+	pkill -9 -P "$RECC_PID" 2>/dev/null
+	kill -9 "$RECC_PID" 2>/dev/null
 	for _ in $(seq 50); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
 	rm -f "$BUILD_DIR/out/ganesha/ganesha.pid"
 	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --grace --daemon > /dev/null ||
 		{ echo "error: gateway A did not start again" >&2; exit 1; }
 	check "A's librgw looked up its predecessor's heads at mount" \
 		test "$(warmed)" -gt "$wbefore"
+	check "the reclaimer registered before A died" \
+		grep -aq '^registered' "$OUT/restart-recc.out"
+	# in A's grace:  the reclaimer reclaims its open, sends a global
+	# RECLAIM_COMPLETE, then tries a LOCK reclaim:  NFS4ERR_NO_GRACE
+	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
+import use_local
+import sys
+from nfs4client import NFS4Client
+from rpc.security import AuthSys
+from server41tests.environment import open_file, check
+from xdrdef.nfs4_const import *
+from xdrdef.nfs4_type import open_to_lock_owner4, lock_owner4, locker4
+import nfs_ops
+op = nfs_ops.NFS4ops()
+bkt = sys.argv[1].encode()
+c = NFS4Client(b"localhost", 2049, minorversion=1)
+c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-recc"))
+s = c.new_client(b"fsio-recc-" + bkt).create_session()
+res = s.compound([op.putrootfh(), op.lookup(bkt), op.lookup(b"f"), op.getfh()])
+check(res)
+fh = res.resarray[-1].object
+res = open_file(s, b"ro", path=fh, claim_type=CLAIM_PREVIOUS,
+                access=OPEN4_SHARE_ACCESS_BOTH, deny=OPEN4_SHARE_DENY_NONE,
+                deleg_type=OPEN_DELEGATE_NONE)
+print("open reclaim", nfsstat4[res.status], flush=True)
+check(res)
+stateid = res.resarray[-2].stateid
+check(s.compound([op.reclaim_complete(FALSE)]))
+lo = locker4(open_owner=open_to_lock_owner4(0, stateid, 0,
+                                            lock_owner4(0, b"rl")),
+             new_lock_owner=True)
+res = s.compound([op.putfh(fh), op.lock(WRITE_LT, True, 40, 10, lo)])
+print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
+' "$BKT") >> "$OUT/restart-recc.out" 2>&1
+	check "a LOCK reclaim after RECLAIM_COMPLETE:  NFS4ERR_NO_GRACE" \
+		grep -aq '^lock reclaim after RECLAIM_COMPLETE NFS4ERR_NO_GRACE' \
+		"$OUT/restart-recc.out"
 	got="$(try "$B/$BKT/f" 20 10)"
 	ingrace=$([[ "$(swept)" -eq "$before" ]] && echo yes || echo no)
 	check "during A's grace (still in it:  $ingrace), [20, 30) held (got $got)" \

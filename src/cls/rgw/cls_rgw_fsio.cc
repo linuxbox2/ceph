@@ -3147,7 +3147,9 @@ namespace {
  * clients, their owners and delegations, its denies -- a row's id names
  * its incarnation (DECISIONS 2026-12-10, rows numbered per incarnation).
  * §9 (R1, DECISIONS 2026-12-11):  a removal may also name a row of an
- * incarnation the caller presumes dead */
+ * incarnation the caller presumes dead;  (R6, DECISIONS 2026-12-12) so
+ * may an UNLOCK, a reclaim rebinding one range from a dead owner:
+ * undoing a dead incarnation's state, never adding to it */
 bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc,
 	      const expired_t& expired)
 {
@@ -3168,7 +3170,9 @@ bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc,
     }
   }
   for (const auto& op : d.lock_ops) {
-    if (!mine(op.owner)) {
+    if (!mine(op.owner) &&
+	!(op.op == rgw::fsio::lock_op::UNLOCK &&
+	  expired.contains(op.owner.incarnation))) {
       return false;
     }
   }
@@ -3280,6 +3284,32 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		       return r.incarnation != in.incarnation;
 		     })) {
       return -ESTALE;
+    }
+  }
+  /* §9 (R6, DECISIONS 2026-12-12):  a rebind -- an UNLOCK of a dead
+   * incarnation's owner, or a removal of its deny beside an added one --
+   * moves what that incarnation still holds;  gone, its reclaim window
+   * ended and its rows were dropped:  the write is stale, so the caller
+   * plans again and finds nothing to reclaim, never a fresh grant.  A
+   * removal alone stays idempotent (the window's end, the takeover) */
+  if (!FSIO_SKIP_CHECK(LOCKF_REBIND_FINDS_DEAD)) {
+    auto dead = [&](uint64_t i) {
+      return i != in.incarnation && in.expired.contains(i);
+    };
+    for (const auto& op : in.delta.lock_ops) {
+      if (op.op == rgw::fsio::lock_op::UNLOCK &&
+	  dead(op.owner.incarnation) && !l.table.owners().contains(op.owner)) {
+	return -ESTALE;
+      }
+    }
+    if (!in.delta.add_denies.empty()) {
+      for (const auto& n : in.delta.remove_denies) {
+	if (dead(n.incarnation()) &&
+	    std::find(l.table.denies.begin(), l.table.denies.end(), n) ==
+	    l.table.denies.end()) {
+	  return -ESTALE;
+	}
+      }
     }
   }
   l.version = {in.incarnation, in.seq};

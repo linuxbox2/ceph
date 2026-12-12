@@ -1,12 +1,11 @@
-# expect-violation: R6 (FSIO_LOCKING_WORK_PLAN.md:  the window record)
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_EXPIRERS=2
-# Two recoverers (DECISIONS 2026-12-12, recovery overlap-tolerant).
-# recoverer2 decides gw1's window ends while gw1 is dead;  gw1 restarts
-# as gw11, its client reclaims its deny and reopens;  then recoverer2's
-# write lands:  the client is told it lost its state, the reclaimed deny
-# rightly survives under gw11's row.  A window's end must fail once the
-# node's successor has taken the window over:  R6's durable window
-# record (review M9, M10).  Expected to fail until R6 builds it.
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1
+# R6 (DECISIONS 2026-12-12):  recoverer2 opens gw1's reclaim window and
+# decides its end while gw1 is dead;  gw1 restarts as gw11, taking the
+# window over (SUCCEEDED, the record's version changed), and its client
+# reclaims its deny and reopens;  recoverer2's end, asserting the version
+# it read, then fails and drops nothing.  Before R6's record the same
+# trace marked the reclaimed client lost (ceph e2491208e44, expected to
+# fail until R6).
 gw2 client1 open
 gw2 client1 lock W[0,eof) notify
 gw1 client1 open denying reads
@@ -21,6 +20,7 @@ recoverer2 decides gw1 taken over
 recoverer1 decides gw1 taken over
 recoverer2: gw1 taken over
 gw12's grace ends
+recoverer2 opens gw1's reclaim window
 recoverer2 decides gw1's window ends
 recoverer1: gw1 taken over
 gw1 restarts
@@ -28,4 +28,3 @@ gw11 client1 reclaims
 gw11 client1 reclaim:  fsio_lockf
 gw11 client1 open
 recoverer2: gw1 window ends
-=> told and recorded share denies differ:  gw11 client1 was told 0, the record has 1

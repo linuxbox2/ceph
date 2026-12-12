@@ -390,8 +390,11 @@ fn quick_locks() -> Vec<Run> {
     const RESTART: Env = &[("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const NO_RESTART: Env = &[("FSIO_MODEL_LOCK_RESTART", "0")];
     const DENIES: Env = &[("FSIO_MODEL_LOCK_DENIES", "1")];
-    /* two expirers, two lock recoverers (DECISIONS 2026-12-12) */
-    const EXPIRERS2: Env = &[("FSIO_MODEL_EXPIRERS", "2")];
+    /* two expirers, two lock recoverers running R6's reclaim windows
+     * (DECISIONS 2026-12-12) */
+    const EXPIRERS2: Env = &[("FSIO_MODEL_EXPIRERS", "2"),
+                             ("FSIO_MODEL_RECLAIM_WINDOWS", "1")];
+    const FAILOVER: Env = &[("FSIO_MODEL_LOCK_FAILOVER", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -414,6 +417,10 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-restart-denies", "11", "1", &[RESTART, DENIES]),
         ("quick-locks-11-restart-expirers2", "11", "1", &[RESTART, EXPIRERS2]),
         ("quick-locks-11-restart-denies-expirers2", "11", "1", &[RESTART, DENIES, EXPIRERS2]),
+        /* R6 (C2):  a dead gateway's client fails over and reclaims at a
+         * live one, a range a write */
+        ("quick-locks-11-failover", "11", "2", &[RESTART, EXPIRERS2, FAILOVER]),
+        ("quick-locks-11-failover-denies", "11", "1", &[RESTART, DENIES, EXPIRERS2, FAILOVER]),
         ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
@@ -432,13 +439,7 @@ fn quick_locks() -> Vec<Run> {
             let mut env = vec![("FSIO_MODEL_LOCKS", "1"), ("FSIO_MODEL_ROLES", *clients),
                                ("FSIO_MODEL_LOCK_OPS", *ops)];
             env.extend(more.iter().flat_map(|e| e.iter().copied()));
-            let mut r = run(name, &env);
-            /* two recoverers:  a window's end decided before the node's
-             * successor started is written after its reclaims, until R6's
-             * window record arbitrates (2026-12-12;  the vector
-             * r6-window-end-after-successor):  expected */
-            r.expect_violation = name.ends_with("-expirers2");
-            r
+            run(name, &env)
         })
         .collect()
 }
@@ -505,6 +506,7 @@ const QUICK_LONG: &[&str] = &[
     /* two expirers (2026-12-12):  walked until measured */
     "quick-wr-expirers2", "quick-w-handoff-expirers2", "quick-v-w-expirers2",
     "quick-locks-11-restart-expirers2", "quick-locks-11-restart-denies-expirers2",
+    "quick-locks-11-failover", "quick-locks-11-failover-denies",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1017,6 +1019,11 @@ fn skip_table() -> Vec<Check> {
         /* semantic writes:  a grant from a stale copy is refused by the
          * ranges' re-check alone (kept as a vector too) */
         ("LOCKF_RANGE_RECHECK", locks, LOCKS_QUIET, true),
+        /* R6 (C2):  a failed-over client's rebind after its window ended */
+        ("LOCKF_REBIND_FINDS_DEAD", locks,
+         &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
+           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+           ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1")], true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
