@@ -593,11 +593,14 @@ instance_core() {
 	EOF
 }
 
+# one Server_Scope for every gateway of the zone, each its own Server_Owner:
+# RFC 8881's condition for a client to reclaim at another server (the
+# locking design's §9, R6:  multi-gateway recovery, review M7)
 instance_v4() {
+	echo "Server_Scope = \"$(hostname)-fsio\";"
 	[[ "$INSTANCE" -ne 0 ]] || return 0
 	cat <<-EOF
 	Server_Owner = "$(hostname)-ganesha$SUFFIX";
-	Server_Scope = "$(hostname)-ganesha$SUFFIX";
 	RecoveryRoot = "$GDIR/recovery";
 	EOF
 }

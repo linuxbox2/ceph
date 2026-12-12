@@ -824,8 +824,10 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
  RGW_LOCK_RECLAIM, with LOCK (FSIO_LOCKING_DESIGN.md §9):  a lock the
  owner held through this gateway's predecessor (rgw_fsio_node_id), whose
  matching owner -- the client's long-form identity (reclaim) or NLM
- caller name, and the owner bytes -- is removed in the same write;  the
- grant is otherwise a lock's.  While the liveness watchers still list
+ caller name, and the owner bytes -- gives up the range in the same write
+ that grants it (one range a call;  its other ranges stay held until
+ reclaimed or its reclaim window ends).  No such owner holds the range,
+ -ESRCH:  nothing to reclaim.  While the liveness watchers still list
  that predecessor, -EBUSY:  reclaim again later, never a conflict
 */
 #define RGW_LOCK_OP_LOCK      1

@@ -2920,6 +2920,19 @@ options:
   default: 30
   services:
   - rgw
+- name: rgw_fsio_reclaim_window
+  type: secs
+  level: advanced
+  desc: How long a dead FSIO gateway's held lock state is kept for its clients to reclaim
+  long_desc: A dead incarnation's reclaim window (FSIO locking, R6) is run by a
+    live gateway, which measures it from when it opened or adopted the window
+    and then drops whatever no client reclaimed.  Never shorter than
+    rgw_fsio_lease.
+  default: 90
+  services:
+  - rgw
+  see_also:
+  - rgw_fsio_lease
 - name: rgw_fsio_node_id
   type: str
   level: advanced

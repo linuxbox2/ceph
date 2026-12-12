@@ -2077,6 +2077,18 @@ public:
    * watchers show dead has its unreclaimed lock rows dropped, on the
    * heads its hints list, and is swept;  one alive is kept */
   int fsio_grace_ended(const DoutPrefixProvider* dpp);
+  /* §9 (R3, R6):  every row `incarnation` holds, on the heads its open
+   * hints list */
+  int fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t incarnation);
+  /* R6:  the reclaim windows this gateway runs, from when it opened or
+   * adopted each (its own clock);  under fsio_expirer_mtx */
+  std::map<uint64_t, ceph::mono_time> fsio_running;
+  /* R6:  the reclaim windows' part of an expirer pass:  open one for each
+   * incarnation found dead with hints left, adopt a dead runner's, end
+   * those run here once their length has passed */
+  void fsio_reclaim_windows(const DoutPrefixProvider* dpp,
+			    const std::set<uint64_t>& dead,
+			    const std::set<uint64_t>& live);
   /* §9 (R3, provisional):  the heads the predecessors' open hints
    * list */
   int fsio_predecessor_heads(

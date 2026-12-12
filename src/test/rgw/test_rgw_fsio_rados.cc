@@ -41,6 +41,7 @@
 #include "neorados/cls/version.h"
 #include "rgw/driver/rados/rgw_fsio_state_index.h"
 #include "rgw/driver/rados/rgw_fsio_node.h"
+#include "rgw/driver/rados/rgw_fsio_reclaim_window.h"
 #include "rgw/driver/rados/rgw_fsio_object.h"
 #include "rgw/driver/rados/rgw_fsio_watch.h"
 #include "rgw/driver/rados/rgw_obj_manifest.h"
@@ -1609,6 +1610,54 @@ TEST_F(FSIORados, NodeRecordListsPredecessors)
     << "sweeping one absent";
   ASSERT_EQ(0, rgw::fsio::node_read(dpp, neo, control, node, &all));
   EXPECT_EQ((std::set<uint64_t>{102, 103}), all);
+}
+
+/* §9 (R6, DECISIONS 2026-12-12):  a dead incarnation's reclaim window:
+ * opened exclusively, taken over by its successor, ended by its runner
+ * only while nobody else changed it */
+TEST_F(FSIORados, ReclaimWindowLifecycle)
+{
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto& neo = store->get_neorados();
+  auto control = rgw::init_iocontext(
+    env->dpp.get(), neo, env->site.get_zone_params().control_pool,
+    rgw::create, ceph::async::use_blocked);
+  const auto* dpp = env->dpp.get();
+  const uint64_t dead = 900000 + (gen_rand_alphanumeric_lower(g_ceph_context,
+							     1)[0] % 50) * 100;
+  using rgw::fsio::rw_state;
+  rgw::fsio::reclaim_window w;
+  uint64_t ver = 0;
+  (void)rgw::fsio::window_remove(dpp, neo, control, dead);
+  EXPECT_EQ(-ENOENT, rgw::fsio::window_read(dpp, neo, control, dead, &w, &ver));
+  ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo, control, dead, 11));
+  EXPECT_EQ(-EEXIST, rgw::fsio::window_open(dpp, neo, control, dead, 12))
+    << "one window per dead incarnation";
+  ASSERT_EQ(0, rgw::fsio::window_read(dpp, neo, control, dead, &w, &ver));
+  EXPECT_EQ(rw_state::OPEN, w.state);
+  EXPECT_EQ(11u, w.runner);
+  const auto read_by_runner = ver;
+  /* its successor starts:  the runner's end, decided before, fails */
+  ASSERT_EQ(0, rgw::fsio::window_take_over(dpp, neo, control, dead, 21));
+  EXPECT_EQ(-ECANCELED, rgw::fsio::window_write(
+	      dpp, neo, control, dead, {rw_state::ENDED, 11}, read_by_runner))
+    << "an end after the takeover";
+  ASSERT_EQ(0, rgw::fsio::window_read(dpp, neo, control, dead, &w, &ver));
+  EXPECT_EQ(rw_state::SUCCEEDED, w.state);
+  EXPECT_EQ(21u, w.runner);
+  /* the successor died in its grace:  adopted, then ended by its adopter */
+  ASSERT_EQ(0, rgw::fsio::window_write(dpp, neo, control, dead,
+				       {rw_state::OPEN, 12}, ver));
+  ASSERT_EQ(0, rgw::fsio::window_read(dpp, neo, control, dead, &w, &ver));
+  ASSERT_EQ(0, rgw::fsio::window_write(dpp, neo, control, dead,
+				       {rw_state::ENDED, 12}, ver));
+  EXPECT_EQ(-ESTALE, rgw::fsio::window_take_over(dpp, neo, control, dead, 31))
+    << "a successor after the end:  nothing to reclaim";
+  ASSERT_EQ(0, rgw::fsio::window_remove(dpp, neo, control, dead));
+  /* absent:  a successor makes it taken over, so no open follows */
+  ASSERT_EQ(0, rgw::fsio::window_take_over(dpp, neo, control, dead, 41));
+  EXPECT_EQ(-EEXIST, rgw::fsio::window_open(dpp, neo, control, dead, 13));
+  ASSERT_EQ(0, rgw::fsio::window_remove(dpp, neo, control, dead));
 }
 
 /* rgw_sal.h:  a handle destroyed while still open is closed, which

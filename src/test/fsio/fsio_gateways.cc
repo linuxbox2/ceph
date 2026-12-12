@@ -72,7 +72,9 @@ std::vector<const char*> librgw_args(const char* argv0)
   /* the FSIO expirer's grace and interval short, for the crash case */
   std::vector<const char*> a{argv0, "--rgw-nfs-attr-revalidate-secs", "3600",
 			     "--rgw-fsio-op-timeout", "5",
-			     "--rgw-fsio-expirer-interval", "5"};
+			     "--rgw-fsio-expirer-interval", "5",
+			     /* R6:  its floor, the lease (20 s) */
+			     "--rgw-fsio-reclaim-window", "10"};
   return a;
 }
 
@@ -681,6 +683,30 @@ TEST(FSIOGateways, ARestartReclaimsItsLocks)
 	    rgw_open2(fs, dfh, &dfd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
   rgw_fh_rele(fs, dfh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §9 (R6, DECISIONS 2026-12-12):  the second gateway dies holding a lock
+ * and starts no successor:  this gateway's expirer opens its reclaim
+ * window, ends it after its length, and drops what no client reclaimed
+ * -- recovery by the gateways running then, with no successor.  Last:  it
+ * ends the second gateway */
+TEST(FSIOGateways, TheOthersLocksEndWithItsWindow)
+{
+  rgw_file_handle* fh = write_file("windowed", "locked");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup windowed"));
+  ASSERT_EQ("0", ask("openw windowed"));
+  ASSERT_EQ("0", ask("lock windowed o1 7"));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "the other's lock, held";
+  EXPECT_EQ("EOF", ask("crash"));
+  /* its watches lapse, its grace, the window opened, its length */
+  EXPECT_TRUE(eventually([&] { return parent_lock(fh, fd, 0) == 0; }, 180))
+    << "the dead gateway's lock not dropped at its window's end";
+  rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
 int main(int argc, char** argv)

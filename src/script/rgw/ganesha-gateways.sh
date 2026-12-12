@@ -627,7 +627,9 @@ while True:
 	PYNFS_PID=$!
 	# the reclaimer (RFC 8881 18.51.3):  a v4.1 client registered with A,
 	# its lease renewed until A dies, so A's restart finds it in its
-	# recovery records and lets it reclaim
+	# recovery records and lets it reclaim.  By one address both times:
+	# ganesha keys a recovery record by the client's address, and
+	# "localhost" may be ::1 one connection and 127.0.0.1 the next
 	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
 import use_local
 import sys, time
@@ -638,7 +640,7 @@ from xdrdef.nfs4_const import *
 import nfs_ops
 op = nfs_ops.NFS4ops()
 bkt = sys.argv[1].encode()
-c = NFS4Client(b"localhost", 2049, minorversion=1)
+c = NFS4Client(b"127.0.0.1", 2049, minorversion=1)
 c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-recc"))
 s = c.new_client(b"fsio-recc-" + bkt).create_session()
 check(s.compound([op.reclaim_complete(FALSE)]))
@@ -698,7 +700,7 @@ from xdrdef.nfs4_type import open_to_lock_owner4, lock_owner4, locker4
 import nfs_ops
 op = nfs_ops.NFS4ops()
 bkt = sys.argv[1].encode()
-c = NFS4Client(b"localhost", 2049, minorversion=1)
+c = NFS4Client(b"127.0.0.1", 2049, minorversion=1)
 c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-recc"))
 s = c.new_client(b"fsio-recc-" + bkt).create_session()
 res = s.compound([op.putrootfh(), op.lookup(bkt), op.lookup(b"f"), op.getfh()])

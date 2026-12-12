@@ -3733,10 +3733,13 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	return rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
 					 h.incarnation, &p);
       }
-      /* §9 (R3, DECISIONS 2026-12-11):  a reclaim:  the owner it held
-       * through a dead predecessor -- matched by the client's long-form
-       * identity or NLM caller name, and the owner -- removed whole in the
-       * granting write;  the grant planned without it */
+      /* §9 (R3, R6, DECISIONS 2026-12-12):  a reclaim rebinds one range:
+       * the owner it held through a dead predecessor -- matched by the
+       * client's long-form identity or NLM caller name, and the owner --
+       * gives up the reclaimed range, which the same write grants under
+       * the client's own (review C2);  its other ranges stay its, held
+       * until reclaimed or its window ends.  No such owner holds the
+       * range:  nothing to reclaim (-ESRCH), never a fresh grant */
       auto mine = src;
       std::vector<rgw::fsio::lock_row> dead;
       std::set<uint64_t> gone;
@@ -3768,16 +3771,35 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	}
       }
       matched = dead.size();
+      /* the matched owners holding the whole range */
+      const auto [first, last] = q.range.posix_interval();
+      std::vector<rgw::fsio::lock_row> holding;
       for (const auto& row : dead) {
-	(void)mine->table.remove_owner(row);
+	const auto& ol = src->table.owners().at(row);
+	auto held = ol.read;
+	held.union_of(ol.write);
+	if (held.contains(first, last - first)) {
+	  holding.push_back(row);
+	}
+      }
+      if (holding.empty()) {
+	p.result = -ESRCH;
+	return rgw::fsio::LockPlanned{};
+      }
+      for (const auto& row : holding) {
+	(void)mine->table.posix_unlock(row, q.range);
       }
       mine->table.drop_unused();
       auto lp = rgw::fsio::plan_lock_call(mine, co->waits_of(head_oid), q,
 					  h.incarnation, &p);
-      if (lp.delta && !dead.empty()) {
-	for (const auto& row : dead) {
-	  lp.delta->remove_owners.push_back(row);
+      if (lp.delta) {
+	std::vector<rgw::fsio::lock_op> unlocks;
+	for (const auto& row : holding) {
+	  unlocks.push_back({rgw::fsio::lock_op::UNLOCK, row,
+			     rgw::fsio::lock_type::READ, q.range});
 	}
+	lp.delta->lock_ops.insert(lp.delta->lock_ops.begin(), unlocks.begin(),
+				  unlocks.end());
 	lp.expired = gone;
       }
       return lp;
