@@ -526,6 +526,11 @@ log_components() {
 
 INIT_ARGS="--debug-rgw=$DEBUG_RGW --log-file=$RLOG"
 [[ -n "$CEPH_NAME" ]] && INIT_ARGS="--name=$CEPH_NAME $INIT_ARGS"
+# a further instance is a node of its own for FSIO's per-node record
+# (FSIO_LOCKING_DESIGN.md §9):  instance 0 takes ganesha's recovery node id,
+# the host's, which a second instance on the host would share
+[[ "$INSTANCE" -eq 0 ]] ||
+	INIT_ARGS="--rgw-fsio-node-id=$(hostname)-ganesha$SUFFIX $INIT_ARGS"
 
 DELEG_EXPORT=""
 DELEG_V4=""

@@ -180,9 +180,13 @@ public:
   uint64_t merged_writes() const { return merged_writes_; }
   uint64_t merged_calls() const { return merged_calls_; }
   uint64_t wakes_idle() const { return wakes_idle_; }
-  /* wake() for every file with a request waiting here:  the periodic
-   * re-check */
+  /* wake() for every file with a request waiting here, and each failed
+   * release retried:  the periodic re-check */
   void recheck(const DoutPrefixProvider* dpp);
+  /* for a test:  the failed releases kept, over every file */
+  size_t unreleased() const;
+  /* for a test:  the next lock write fails with this error, unsent */
+  std::atomic<int> inject_write_error{0};
 
   /* §5, §7.2:  a queued lock request's callback:  at its grant, or,
    * `notify`, when it could be granted (nothing taken) */
@@ -242,7 +246,16 @@ private:
     rgw::fsio::lock_waits waits;
     neorados::IOContext ioc;		// for a wake's write
     std::string marker;
+    /* §9 (R2, DECISIONS 2026-12-11):  the removals of releases whose
+     * write failed (applied or not, not known), retried by the periodic
+     * re-check until they apply;  a removal of what is gone changes
+     * nothing, so a retry is always safe.  In memory:  an abend leaves
+     * them to recovery, whose window's end drops the rows no client
+     * reclaims */
+    std::vector<cls_rgw_fsio_lockf_delta> unreleased;
   };
+  /* a failed release's removals, kept on its file */
+  static void keep_unreleased(File& f, const cls_rgw_fsio_lockf_delta& d);
 
   neorados::RADOS& rados;
   Live live;

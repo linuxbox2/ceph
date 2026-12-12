@@ -40,6 +40,7 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "neorados/cls/version.h"
 #include "rgw/driver/rados/rgw_fsio_hints.h"
+#include "rgw/driver/rados/rgw_fsio_node.h"
 #include "rgw/driver/rados/rgw_fsio_object.h"
 #include "rgw/driver/rados/rgw_fsio_watch.h"
 #include "rgw/driver/rados/rgw_obj_manifest.h"
@@ -1577,6 +1578,37 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   ASSERT_EQ(0, get("r", &back));
   EXPECT_TRUE(back == pattern(9 * MiB, 1));
   cluster.shutdown();
+}
+
+/* FSIO_LOCKING_DESIGN.md §9 (R2):  a node's record:  each joining
+ * incarnation finds those before it, its predecessors, and joins;  a swept
+ * one leaves;  joining again, or sweeping one absent, changes nothing */
+TEST_F(FSIORados, NodeRecordListsPredecessors)
+{
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto& neo = store->get_neorados();
+  auto control = rgw::init_iocontext(
+    env->dpp.get(), neo, env->site.get_zone_params().control_pool,
+    rgw::create, ceph::async::use_blocked);
+  const auto node = "test-node-" + gen_rand_alphanumeric_lower(g_ceph_context,
+							     8);
+  const auto* dpp = env->dpp.get();
+  std::set<uint64_t> preds, all;
+  ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 101, &preds));
+  EXPECT_TRUE(preds.empty()) << "a first incarnation has none";
+  ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 102, &preds));
+  EXPECT_EQ((std::set<uint64_t>{101}), preds);
+  ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 103, &preds));
+  EXPECT_EQ((std::set<uint64_t>{101, 102}), preds);
+  ASSERT_EQ(0, rgw::fsio::node_swept(dpp, neo, control, node, 101));
+  ASSERT_EQ(0, rgw::fsio::node_read(dpp, neo, control, node, &all));
+  EXPECT_EQ((std::set<uint64_t>{102, 103}), all);
+  ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 103, &preds));
+  EXPECT_EQ((std::set<uint64_t>{102}), preds) << "joining again";
+  ASSERT_EQ(0, rgw::fsio::node_swept(dpp, neo, control, node, 999))
+    << "sweeping one absent";
+  ASSERT_EQ(0, rgw::fsio::node_read(dpp, neo, control, node, &all));
+  EXPECT_EQ((std::set<uint64_t>{102, 103}), all);
 }
 
 /* rgw_sal.h:  a handle destroyed while still open is closed, which

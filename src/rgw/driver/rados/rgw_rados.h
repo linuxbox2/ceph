@@ -2050,6 +2050,14 @@ public:
   /* the expirer's lock writes' numbers where no coordinator numbers them
    * (a sequenced call, §4.2) */
   std::atomic<uint64_t> fsio_expirer_lockf_seq{0};
+  /* FSIO_LOCKING_DESIGN.md §9 (R2):  this gateway's node
+   * (rgw_fsio_node_id), and the incarnations its record listed before it
+   * joined:  its predecessors, whose held lock state its clients may
+   * reclaim;  none without a node id */
+  std::string fsio_node;
+  std::set<uint64_t> fsio_predecessors;
+  /* `incarnation` swept:  out of this node's record */
+  int fsio_node_swept(const DoutPrefixProvider* dpp, uint64_t incarnation);
 private:
   std::thread fsio_rearm_thread;
   std::mutex fsio_rearm_mtx;

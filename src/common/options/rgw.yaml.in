@@ -2920,6 +2920,19 @@ options:
   default: 30
   services:
   - rgw
+- name: rgw_fsio_node_id
+  type: str
+  level: advanced
+  desc: The FSIO gateway's node, which outlives its incarnations
+  long_desc: Names the node a gateway process runs as, across restarts;
+    its per-node record lists the node's incarnations whose lock state
+    is not yet swept, so a restarted gateway finds its predecessors and
+    its clients reclaim from them (FSIO locking design 9).  An NFS
+    gateway's FSAL passes its own node id here in librgw's arguments
+    (nfs-ganesha's recovery node id), unless it is set;  any other
+    caller passes its own.  Empty means no per-node record.
+  services:
+  - rgw
 - name: rgw_fsio_join_wait
   type: secs
   level: advanced

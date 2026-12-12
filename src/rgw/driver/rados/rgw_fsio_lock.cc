@@ -519,14 +519,24 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::lockf(in, &r));
   l.unlock();
-  rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
-		ceph::async::use_blocked[ec]);
+  if (int ie = inject_write_error.exchange(0); ie < 0) {
+    ec = sys::error_code(-ie, sys::system_category());	// a test's
+  } else {
+    rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
+		  ceph::async::use_blocked[ec]);
+  }
   l.lock();
   const int e = ceph::from_error_code(ec);
   if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ESTALE) {
-    /* applied or not, not known:  each call is answered so, as alone */
+    /* applied or not, not known:  each call is answered so, as alone;  a
+     * release's removals kept for the re-check */
     f.known = false;
     f.waits = saved_waits;
+    if (e != -ENOENT &&
+	std::any_of(batch.begin(), batch.end(),
+		    [](const Call* c) { return c->releases; })) {
+      keep_unreleased(f, in.delta);	// the head gone:  its state too
+    }
     for (auto* c : batch) {
       c->r = e;
       c->done(e);
@@ -683,8 +693,12 @@ int LockCoordinator::write(
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, &r));
     l.unlock();				// calls arriving meanwhile queue
-    rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
-		  ceph::async::use_blocked[ec]);
+    if (int ie = inject_write_error.exchange(0); ie < 0) {
+      ec = sys::error_code(-ie, sys::system_category());	// a test's
+    } else {
+      rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
+		    ceph::async::use_blocked[ec]);
+    }
     l.lock();
     int e = ceph::from_error_code(ec);
     if (e == 0 && r.refused) {
@@ -750,6 +764,9 @@ int LockCoordinator::write(
     }
     if (e != -ESTALE) {
       f.known = false;		// applied or not, not known
+      if (releases && e != -ENOENT) {
+	keep_unreleased(f, in.delta);	// the head gone:  its state too
+      }
       return e;
     }
     if (!releases && ++t == tries) {
@@ -827,20 +844,80 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
   return r;
 }
 
+void LockCoordinator::keep_unreleased(File& f,
+				      const cls_rgw_fsio_lockf_delta& d)
+{
+  cls_rgw_fsio_lockf_delta r;
+  r.remove_clients = d.remove_clients;
+  r.remove_delegs = d.remove_delegs;
+  r.remove_denies = d.remove_denies;
+  r.remove_owners = d.remove_owners;
+  for (const auto& op : d.lock_ops) {
+    if (op.op != rgw::fsio::lock_op::LOCK) {
+      r.lock_ops.push_back(op);		// an unlock or a retract
+    }
+  }
+  if (!r.remove_clients.empty() || !r.remove_delegs.empty() ||
+      !r.remove_denies.empty() || !r.remove_owners.empty() ||
+      !r.lock_ops.empty()) {
+    f.unreleased.push_back(std::move(r));
+  }
+}
+
+size_t LockCoordinator::unreleased() const
+{
+  /* a file's mutex is never taken under files_mtx */
+  std::vector<std::shared_ptr<File>> all;
+  {
+    std::lock_guard l{files_mtx};
+    for (const auto& [oid, f] : files) {
+      all.push_back(f);
+    }
+  }
+  size_t n = 0;
+  for (const auto& f : all) {
+    std::lock_guard fl{f->mtx};
+    n += f->unreleased.size();
+  }
+  return n;
+}
+
 void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
 {
   /* every file with a waiting request:  the copy kept here may be what is
-   * stale */
+   * stale;  and every file with a failed release, retried */
   std::vector<std::pair<std::string, std::shared_ptr<File>>> all;
   {
     std::lock_guard l{files_mtx};
     all.assign(files.begin(), files.end());
   }
   std::vector<std::string> oids;
+  struct Retry {
+    std::string oid;
+    neorados::IOContext ioc;
+    std::string marker;
+    std::vector<cls_rgw_fsio_lockf_delta> deltas;
+  };
+  std::vector<Retry> retries;
   for (const auto& [oid, f] : all) {
     std::lock_guard l{f->mtx};
     if (!f->waits.empty()) {
       oids.push_back(oid);
+    }
+    if (!f->unreleased.empty() && !f->writing) {
+      retries.push_back({oid, f->ioc, f->marker, std::move(f->unreleased)});
+      f->unreleased.clear();
+    }
+  }
+  for (auto& rt : retries) {
+    for (auto& d : rt.deltas) {
+      /* a release:  one failing again keeps its removals once more */
+      (void)update(dpp, rt.ioc, rt.oid, rt.marker,
+		   [&d](const std::optional<cls_rgw_fsio_lockf>&) {
+		     LockPlanned p;
+		     p.delta = d;
+		     return p;
+		   }, true);
     }
   }
   for (const auto& oid : oids) {

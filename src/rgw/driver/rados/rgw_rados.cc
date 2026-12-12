@@ -59,6 +59,8 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "rgw_fsio_geometry.h"
 #include "rgw_fsio_watch.h"
+#include "rgw_fsio_node.h"
+#include <fmt/ranges.h>
 #include "rgw_fsio_inbox.h"
 #include "rgw_fsio_lock.h"
 #include "rgw_fh_key.h"
@@ -14050,6 +14052,24 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
       return r;
     }
   }
+  /* FSIO_LOCKING_DESIGN.md §9 (R2):  this node's record joined, its
+   * predecessors found */
+  if (fsio_control_ioc) {
+    fsio_node = cct->_conf.get_val<std::string>("rgw_fsio_node_id");
+    if (!fsio_node.empty()) {
+      if (int r = rgw::fsio::node_join(dpp, driver->get_neorados(),
+				       *fsio_control_ioc, fsio_node,
+				       fsio_incarnation(), &fsio_predecessors);
+	  r < 0) {
+	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  joining node {}'s record:  {}",
+		      fsio_node, cpp_strerror(-r));
+	return r;
+      }
+      ldpp_dout_fmt(dpp, 1, "FSIO:  node {}, incarnation {}, predecessors "
+		    "{}", fsio_node, fsio_incarnation(),
+		    fmt::join(fsio_predecessors, ","));
+    }
+  }
   /* step 10:  the FSIO expirer, on every FSIO gateway (design §4.3) */
   if (fsio_watch && !fsio_expirer_thread.joinable()) {
     fsio_expirer_thread = std::thread([this] { fsio_expirer_run(); });
@@ -14364,6 +14384,16 @@ void RGWRados::fsio_rearm_shutdown()
   if (fsio_expirer_thread.joinable()) {
     fsio_expirer_thread.join();
   }
+}
+
+int RGWRados::fsio_node_swept(const DoutPrefixProvider* dpp,
+			      uint64_t incarnation)
+{
+  if (fsio_node.empty() || !fsio_control_ioc) {
+    return 0;
+  }
+  return rgw::fsio::node_swept(dpp, driver->get_neorados(), *fsio_control_ioc,
+			       fsio_node, incarnation);
 }
 
 void RGWRados::fsio_expirer_run()
