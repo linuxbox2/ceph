@@ -539,6 +539,11 @@ public:
     std::vector<std::pair<rgw_bucket, std::string>>* heads) override {
     return next->fsio_predecessor_heads(dpp, heads);
   }
+  int fsio_window_heads(
+    const DoutPrefixProvider* dpp,
+    std::vector<std::pair<rgw_bucket, std::string>>* heads) override {
+    return next->fsio_window_heads(dpp, heads);
+  }
   int fsio_barrier(const DoutPrefixProvider* dpp) override {
     return next->fsio_barrier(dpp);
   }

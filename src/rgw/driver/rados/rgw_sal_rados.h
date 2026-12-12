@@ -156,6 +156,11 @@ class RadosStore : public StoreDriver {
       std::vector<std::pair<rgw_bucket, std::string>>* heads) override {
       return rados->fsio_predecessor_heads(dpp, heads);
     }
+    int fsio_window_heads(
+      const DoutPrefixProvider* dpp,
+      std::vector<std::pair<rgw_bucket, std::string>>* heads) override {
+      return rados->fsio_window_heads(dpp, heads);
+    }
     virtual const std::string get_name() const override {
       return "rados";
     }

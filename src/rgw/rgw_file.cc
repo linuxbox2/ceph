@@ -1374,6 +1374,9 @@ namespace rgw {
     bool truncated{false};
 
     if ((mask & RGW_SETATTR_SIZE) && st && rgw_fh->is_file()) {
+      if (int r = rgw_fh->fsio_reclaim_hold(); r < 0) {
+	return r;			// §9 (R6, M2)
+      }
       /* a size change is a data operation--apply it to the shadow
        * before the attribute pass (which takes rgw_fh->mtx) */
       rc = rgw_fh->truncate(st->st_size);
@@ -2635,6 +2638,36 @@ namespace rgw {
     auto* fd = fs->fsio_driver(b.get());
     return fd ? fd->reclaim_share(&dp, rgw_obj_key(relative_object_name()),
 				  client) : 0;
+  }
+
+  int RGWFileHandle::fsio_reclaim_hold(const char* name)
+  {
+    if (is_root() || (name && is_root())) {
+      return 0;			// a bucket:  no lock state
+    }
+    CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+    const DoutPrefix dp(cct, dout_subsys, "rgw reclaim hold: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(fs->get_user()->user_id.tenant, bucket_name()), &b,
+	  null_yield) < 0) {
+      return 0;			// the operation's own errors answer it
+    }
+    auto* fd = fs->fsio_driver(b.get());
+    if (!fd) {
+      return 0;
+    }
+    std::string key;
+    if (name) {
+      key = is_bucket() ? std::string{} : full_object_name(true);
+      if (!key.empty()) {
+	key += "/";
+      }
+      key += name;
+    } else {
+      key = relative_object_name();
+    }
+    return fd->reclaim_hold(&dp, rgw_obj_key(key));
   }
 
   int RGWFileHandle::do_open(file::Open** out, uint32_t posix_flags,
@@ -5140,6 +5173,51 @@ void RGWLibFS::fsio_warm()
 		"held until grace's end", found, heads.size());
 }
 
+RGWFileHandle* RGWLibFS::fsio_resolve_handle(const rgw_fh_hk& want)
+{
+  if (!root_is_slash) {
+    return nullptr;
+  }
+  std::vector<std::pair<rgw_bucket, std::string>> heads;
+  if (g_rgwlib->get_driver()->fsio_window_heads(this, &heads) < 0 ||
+      heads.empty()) {
+    return nullptr;
+  }
+  const auto& tenant = get_user()->user_id.tenant;
+  for (const auto& [b, name] : heads) {
+    if (b.tenant != tenant) {
+      continue;
+    }
+    /* the key make_fhk() gives the head:  its bucket's, and its name's */
+    const auto bucket_hk = rgw::fh_hk_bucket(
+      rgw_bucket(tenant, b.name).get_namespaced_name());
+    if (bucket_hk.bucket != want.bucket ||
+	rgw::fh_key_hash(name) != want.object) {
+      continue;
+    }
+    rgw_file_handle* fh = nullptr;
+    if (rgw_lookup(get_fs(), get_fs()->root_fh, b.name.c_str(), &fh, nullptr,
+		   0, RGW_LOOKUP_FLAG_NONE) < 0) {
+      return nullptr;
+    }
+    for (const auto part : ceph::split(name, "/")) {
+      rgw_file_handle* next = nullptr;
+      const std::string c{part};
+      const int r = rgw_lookup(get_fs(), fh, c.c_str(), &next, nullptr, 0,
+			       RGW_LOOKUP_FLAG_NONE);
+      rgw_fh_rele(get_fs(), fh, RGW_FH_RELE_FLAG_NONE);
+      if (r < 0) {
+	return nullptr;
+      }
+      fh = next;
+    }
+    ldpp_dout_fmt(this, 10, "FSIO:  a missed handle found in a reclaim "
+		  "window:  {}/{}", b.name, name);
+    return get_rgwfh(fh);
+  }
+  return nullptr;
+}
+
 void RGWLibFS::fsio_unwarm()
 {
   std::vector<RGWFileHandle*> held;
@@ -5354,6 +5432,14 @@ int rgw_rename(struct rgw_fs *rgw_fs,
     return -EINVAL;
   }
 
+  /* §9 (R6, M2):  neither name while a dead incarnation's lock state
+   * there awaits its clients' reclaims */
+  if (int r = src_fh->fsio_reclaim_hold(src_name); r < 0) {
+    return r;
+  }
+  if (int r = dst_fh->fsio_reclaim_hold(dst_name); r < 0) {
+    return r;
+  }
   int rc = fs->rename(src_fh, dst_fh, src_name, dst_name, flags);
   if (rc == 0) {
     fs->fsio_entries_changed(src_fh);
@@ -5378,6 +5464,9 @@ int rgw_unlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
     return -EINVAL;
   }
 
+  if (int r = parent->fsio_reclaim_hold(name); r < 0) {
+    return r;			// §9 (R6, M2)
+  }
   int rc = fs->unlink(parent, name);
   if (rc == 0) {
     fs->fsio_entries_changed(parent);
@@ -5397,6 +5486,9 @@ int rgw_unlink2(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
     return -EINVAL;
   }
 
+  if (int r = parent->fsio_reclaim_hold(name); r < 0) {
+    return r;			// §9 (R6, M2)
+  }
   int rc = fs->unlink(parent, name, RGWFileHandle::FLAG_NONE, ctx);
   if (rc == 0) {
     fs->fsio_entries_changed(parent);
@@ -5584,6 +5676,11 @@ int rgw_lookup_handle(struct rgw_fs *rgw_fs, struct rgw_fh_hk *fh_hk,
 
   RGWFileHandle* rgw_fh = fs->lookup_handle(*fh_hk);
   if (! rgw_fh) {
+    /* §9 (R6):  a failed-over client's handle, a head a dead incarnation
+     * held state on, while its reclaim window is open */
+    rgw_fh = fs->fsio_resolve_handle(*fh_hk);
+  }
+  if (! rgw_fh) {
     /* not found */
     return -ENOENT;
   }
@@ -5677,6 +5774,9 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 
   if (! rgw_fh->is_file()) {
     return -EISDIR;
+  }
+  if (int r = rgw_fh->fsio_reclaim_hold(); r < 0) {
+    return r;			// §9 (R6, M2)
   }
 
   int rc = rgw_fh->truncate(size);
@@ -6087,6 +6187,9 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   rgw::fsio::lock_conflict c;
   const int ret = rgw_fh->lock(open, o, op, type, r, cookie, wait, notify,
 			       &c);
+  if (ret == -ESRCH && o.reclaim) {
+    return -RGW_ERR_NO_GRACE;	// librgw's interface code (§9, R6)
+  }
   if (ret == -EAGAIN && conflict) {
     conflict->type = static_cast<uint32_t>(c.type);
     conflict->offset = c.range.offset;

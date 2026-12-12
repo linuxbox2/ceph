@@ -43,6 +43,8 @@ public:
   void set_origin(uint64_t mount) override { origin = mount; }
   int reclaim_share(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		    const Object::FSIOObject::LockClient& client) override;
+  int reclaim_hold(const DoutPrefixProvider* dpp,
+		   const rgw_obj_key& key) override;
   Object::FSIOResult open(const DoutPrefixProvider* dpp,
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
@@ -279,10 +281,20 @@ public:
    * waiting listing removed, by a write naming it dead;  `all`, every row
    * of its (grace's end, R3) */
   int drop_dead_locks(const DoutPrefixProvider* dpp, bool all = false);
-  /* §9 (R3):  the denies `client` held through a dead one of `preds`,
-   * removed */
-  int reclaim_denies(const DoutPrefixProvider* dpp, const LockClient& client,
-		     const std::set<uint64_t>& preds);
+  /* §9 (R3, R6):  the denies `client` held through a dead incarnation it
+   * may reclaim from, removed */
+  int reclaim_denies(const DoutPrefixProvider* dpp, const LockClient& client);
+  /* R6 (M2):  -EBUSY while the head holds a row of a dead incarnation
+   * whose reclaim window has not ended (none yet included) */
+  int reclaim_hold(const DoutPrefixProvider* dpp);
+  /* §9 (R6, DECISIONS 2026-12-12):  of the incarnations `cands` names,
+   * those whose state a reclaim here may rebind:  this gateway's
+   * predecessors, and those with an OPEN reclaim window (or one this
+   * gateway took over).  One still listed, or dead with no window yet:
+   * -EBUSY, reclaimed again later.  Ended, or another's successor's:  left
+   * out */
+  int reclaim_authority(const DoutPrefixProvider* dpp,
+			const std::set<uint64_t>& cands, std::set<uint64_t>* auth);
   /* a open hint on an instance head:  fsio_ocnt_expire for the
    * incarnation, and what drained sent and forgotten (H2) */
   int expire_own_instance(const DoutPrefixProvider* dpp,

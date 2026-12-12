@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 smarttab
 
 #include "rgw_fsio_object.h"
+#include "rgw_fsio_reclaim_window.h"
 
 #include <future>
 #include <algorithm>
@@ -3691,32 +3692,33 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   cls_rgw_fsio_lockf_ret ret;
-  const auto preds = o.reclaim ? store->getRados()->fsio_preds() :
-    std::set<uint64_t>{};
-  /* a reclaim plans from the record as read:  the copy here holds only
-   * this gateway's own rows (absent for a file it holds nothing on), never
-   * the predecessor's */
+  /* §9 (R3, R6):  a reclaim plans from the record as read:  the copy
+   * here holds only this gateway's own rows (absent for a file it holds
+   * nothing on), never a dead incarnation's.  `preds`:  the dead
+   * incarnations it may reclaim from (reclaim_authority) */
+  std::set<uint64_t> preds;
   std::optional<cls_rgw_fsio_lockf> read;
-  if (!preds.empty()) {
+  if (o.reclaim) {
     if (int e = read_lockf(store, head_oid, head_ioc, &read); e < 0) {
       return e;
     }
-    /* §9 (R3):  the owner held through a predecessor the watchers still
-     * list, its watch not yet lapsed:  -EBUSY, reclaimed again later
-     * (DECISIONS 2026-12-12) -- never a conflict, which ends a client's
-     * reclaim */
+    std::set<uint64_t> cands;
     if (read) {
       for (const auto& [row, ol] : read->table.owners()) {
 	const auto c = read->table.clients.find(ol.key.row);
-	if (preds.contains(row.incarnation) &&
-	    c != read->table.clients.end() &&
-	    reclaims(c->second, ol.key, q.client, q.key) &&
-	    co->is_live(row.incarnation)) {
-	  ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  predecessor {} still "
-			"listed:  -EBUSY", head_oid, row.incarnation);
-	  return -EBUSY;
+	if (c != read->table.clients.end() &&
+	    reclaims(c->second, ol.key, q.client, q.key)) {
+	  cands.insert(row.incarnation);
 	}
       }
+    }
+    if (int e = reclaim_authority(dpp, cands, &preds); e < 0) {
+      return e;
+    }
+    if (preds.empty()) {
+      ldpp_dout_fmt(dpp, 10, "FSIO:  reclaim on {}:  nothing of its to "
+		    "reclaim:  -ESRCH", head_oid);
+      return -ESRCH;
     }
   }
   size_t pred_owners = 0, matched = 0;	// the reclaim's, for its log
@@ -3739,7 +3741,8 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * gives up the reclaimed range, which the same write grants under
        * the client's own (review C2);  its other ranges stay its, held
        * until reclaimed or its window ends.  No such owner holds the
-       * range:  nothing to reclaim (-ESRCH), never a fresh grant */
+       * range:  nothing to reclaim (-ESRCH, librgw's RGW_ERR_NO_GRACE),
+       * never a fresh grant */
       auto mine = src;
       std::vector<rgw::fsio::lock_row> dead;
       std::set<uint64_t> gone;
@@ -4301,9 +4304,84 @@ int RadosFSIOObject::lock_record(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+int RadosFSIOObject::reclaim_authority(const DoutPrefixProvider* dpp,
+				       const std::set<uint64_t>& cands,
+				       std::set<uint64_t>* auth)
+{
+  auto* rados = store->getRados();
+  const auto preds = rados->fsio_preds();
+  auto co = rados->fsio_lock_coordinator;
+  for (const auto inc : cands) {
+    if (inc == h.incarnation) {
+      continue;
+    }
+    /* its watch not yet lapsed:  reclaimed again later, never a conflict,
+     * which ends a client's reclaim (DECISIONS 2026-12-12) */
+    if (co && co->is_live(inc)) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  incarnation {} still "
+		    "listed:  -EBUSY", head_oid, inc);
+      return -EBUSY;
+    }
+    if (preds.contains(inc)) {
+      auth->insert(inc);		// this gateway's predecessor (R3)
+      continue;
+    }
+    rgw::fsio::reclaim_window w;
+    const int r = rados->fsio_window(dpp, inc, &w);
+    if (r == -ENOENT) {
+      /* its rows here, no window yet:  it opens once the incarnation's
+       * grace has passed (R6) */
+      ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  incarnation {}'s reclaim "
+		    "window not yet open:  -EBUSY", head_oid, inc);
+      return -EBUSY;
+    }
+    if (r < 0) {
+      return r;
+    }
+    if (w.state == rgw::fsio::rw_state::OPEN ||
+	(w.state == rgw::fsio::rw_state::SUCCEEDED &&
+	 w.runner == h.incarnation)) {
+      auth->insert(inc);
+    }
+    /* ENDED, or its successor's elsewhere:  nothing of it reclaimed here */
+  }
+  return 0;
+}
+
+int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp)
+{
+  std::optional<cls_rgw_fsio_lockf> rec;
+  if (int r = read_lockf(store, head_oid, head_ioc, &rec); r < 0) {
+    return r == -ENOENT ? 0 : r;
+  }
+  if (!rec) {
+    return 0;
+  }
+  auto* rados = store->getRados();
+  auto co = rados->fsio_lock_coordinator;
+  std::set<uint64_t> incs;
+  for (const auto& [row, c] : rec->table.clients) {
+    if (row.incarnation != h.incarnation) {
+      incs.insert(row.incarnation);
+    }
+  }
+  for (const auto inc : incs) {
+    if (!co || co->is_live(inc)) {
+      continue;			// a live gateway's:  as ever
+    }
+    rgw::fsio::reclaim_window w;
+    const int r = rados->fsio_window(dpp, inc, &w);
+    if (r == -ENOENT || (r == 0 && w.state != rgw::fsio::rw_state::ENDED)) {
+      ldpp_dout_fmt(dpp, 10, "FSIO:  {} holds incarnation {}'s lock state, "
+		    "its reclaim window not ended:  -EBUSY", head_oid, inc);
+      return -EBUSY;
+    }
+  }
+  return 0;
+}
+
 int RadosFSIOObject::reclaim_denies(const DoutPrefixProvider* dpp,
-				    const LockClient& client,
-				    const std::set<uint64_t>& preds)
+				    const LockClient& client)
 {
   auto co = store->getRados()->fsio_lock_coordinator;
   if (!co) {
@@ -4314,50 +4392,44 @@ int RadosFSIOObject::reclaim_denies(const DoutPrefixProvider* dpp,
   if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
     return r;
   }
-  if (read) {				// as lock()'s:  -EBUSY, again later
-    for (const auto& n : read->table.denies) {
-      const auto c = read->table.clients.find(n.row);
-      if (preds.contains(n.incarnation()) &&
-	  c != read->table.clients.end() &&
-	  reclaims(c->second, {}, want, {}) && co->is_live(n.incarnation())) {
-	ldpp_dout_fmt(dpp, 1, "FSIO:  reclaimed open's denies on {}:  "
-		      "predecessor {} still listed:  -EBUSY", head_oid,
-		      n.incarnation());
-	return -EBUSY;
-      }
+  if (!read) {
+    return 0;
+  }
+  std::set<uint64_t> cands, preds;
+  for (const auto& n : read->table.denies) {
+    const auto c = read->table.clients.find(n.row);
+    if (c != read->table.clients.end() && reclaims(c->second, {}, want, {})) {
+      cands.insert(n.incarnation());
     }
   }
-  /* the client's, whatever its open:  every open of its the predecessor
-   * held is the client's to reclaim, and while grace lasts nobody else's
-   * open comes between (DECISIONS 2026-12-11, C2 is R6's) */
+  if (int r = reclaim_authority(dpp, cands, &preds); r < 0) {
+    return r;
+  }
+  if (preds.empty()) {
+    return 0;
+  }
+  /* the client's, whatever its open:  every open of its the dead
+   * incarnation held is the client's to reclaim (DECISIONS 2026-12-11,
+   * 2026-12-12) */
   size_t removed = 0;
   const int r = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& copy) {
       rgw::fsio::LockPlanned p;
-      const auto& rec = read ? read : copy;	// as lock()'s reclaim
+      const auto& rec = read ? read : copy;
       if (!rec) {
 	return p;
       }
-      std::map<uint64_t, bool> live;
       cls_rgw_fsio_lockf_delta d;
       std::set<uint64_t> gone;
       for (const auto& n : rec->table.denies) {
-	const auto inc = n.incarnation();
-	if (!preds.contains(inc)) {
-	  continue;
-	}
-	auto [i, added] = live.try_emplace(inc, false);
-	if (added) {
-	  i->second = co->is_live(inc);
-	}
 	const auto c = rec->table.clients.find(n.row);
-	if (i->second || c == rec->table.clients.end() ||
+	if (!preds.contains(n.incarnation()) || c == rec->table.clients.end() ||
 	    !reclaims(c->second, {}, want, {})) {
 	  continue;
 	}
 	d.remove_denies.push_back(n);
-	gone.insert(inc);
+	gone.insert(n.incarnation());
       }
       removed = d.remove_denies.size();
       if (!d.remove_denies.empty()) {
@@ -4366,9 +4438,8 @@ int RadosFSIOObject::reclaim_denies(const DoutPrefixProvider* dpp,
       }
       return p;
     }, true);
-  ldpp_dout_fmt(dpp, 16, "FSIO:  reclaimed open's denies on {}:  predecessors "
-		"{}, record read {}, removed {}:  {}", head_oid,
-		fmt::join(preds, ","), read.has_value(), removed, r);
+  ldpp_dout_fmt(dpp, 16, "FSIO:  reclaimed open's denies on {}:  from {}, "
+		"removed {}:  {}", head_oid, fmt::join(preds, ","), removed, r);
   return r;
 }
 
@@ -7893,15 +7964,10 @@ Object::FSIOResult RadosFSIODriver::open(const DoutPrefixProvider* dpp,
   return res;
 }
 
-int RadosFSIODriver::reclaim_share(const DoutPrefixProvider* dpp,
-				   const rgw_obj_key& key,
-				   const Object::FSIOObject::LockClient& client)
+int RadosFSIODriver::reclaim_hold(const DoutPrefixProvider* dpp,
+				  const rgw_obj_key& key)
 {
   auto* rados = store->getRados();
-  const auto preds = rados->fsio_preds();
-  if (preds.empty()) {
-    return 0;
-  }
   const auto& info = bucket->get_info();
   rgw_raw_obj head;
   rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &head);
@@ -7914,7 +7980,27 @@ int RadosFSIODriver::reclaim_share(const DoutPrefixProvider* dpp,
   }
   RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
 		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
-  return o.reclaim_denies(dpp, client, preds);
+  return o.reclaim_hold(dpp);
+}
+
+int RadosFSIODriver::reclaim_share(const DoutPrefixProvider* dpp,
+				   const rgw_obj_key& key,
+				   const Object::FSIOObject::LockClient& client)
+{
+  auto* rados = store->getRados();
+  const auto& info = bucket->get_info();
+  rgw_raw_obj head;
+  rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &head);
+  neorados::IOContext ioc;
+  try {
+    ioc = rgw::init_iocontext(dpp, store->get_neorados(), head.pool,
+			      ceph::async::use_blocked);
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
+		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
+  return o.reclaim_denies(dpp, client);
 }
 
 int RadosFSIODriver::stat_view(const DoutPrefixProvider* dpp,

@@ -389,6 +389,17 @@ int parent_lock(rgw_file_handle* fh, rgw_open_fd fd, uint64_t offset)
 		  10, nullptr, nullptr, RGW_LOCK_FLAG_NONE);
 }
 
+/* §9 (R6):  a reclaim, through `fd`, of what client-A's `owner` held at
+ * `offset` (length 10) through a dead gateway:  this gateway as the one
+ * a failed-over client reaches */
+int reclaim_as_a(rgw_file_handle* fh, rgw_open_fd fd, const std::string& owner,
+		 uint64_t offset)
+{
+  const auto o = owner_a(RGW_STATE_OWNER_NFS4_LOCK, owner, 9);
+  return rgw_lock(fs, fh, fd, &o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, offset,
+		  10, nullptr, nullptr, RGW_LOCK_RECLAIM);
+}
+
 /* a file written and published by this gateway */
 rgw_file_handle* write_file(const std::string& name, const std::string& data)
 {
@@ -690,8 +701,55 @@ TEST(FSIOGateways, ARestartReclaimsItsLocks)
  * window, ends it after its length, and drops what no client reclaimed
  * -- recovery by the gateways running then, with no successor.  Last:  it
  * ends the second gateway */
+/* §9 (R6, DECISIONS 2026-12-12):  the second gateway dies holding two
+ * owners' locks for client-A, and no successor starts.  Client-A fails
+ * over to this gateway and reclaims one owner here:  -EBUSY while the dead
+ * gateway is still listed and while its reclaim window is pending, then
+ * rebound once the window is open.  While it is open the file is not
+ * removed (M2), the reclaimed range is the client's, the other still the
+ * dead gateway's;  after its end, the other is free */
+TEST(FSIOGateways, AFailedOverClientReclaimsHere)
+{
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("failover", "held");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup failover"));
+  ASSERT_EQ("0", ask("openw failover"));
+  ASSERT_EQ("0", ask("lock failover o1 1"));
+  ASSERT_EQ("0", ask("lock failover o2 1"));
+  EXPECT_EQ("EOF", ask("crash"));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EBUSY, reclaim_as_a(fh, fd, "o1", 0)) << "the dead still listed";
+  /* its watches lapse, its grace, its window opened by this gateway */
+  int r = -EBUSY;
+  EXPECT_TRUE(eventually([&] {
+    r = reclaim_as_a(fh, fd, "o1", 0);
+    return r != -EBUSY;
+  }, 180)) << "the reclaim never left -EBUSY";
+  ASSERT_EQ(0, r) << "the reclaim in the open window";
+  EXPECT_EQ(-EBUSY, rgw_unlink(fs, bfh, "failover", RGW_UNLINK_FLAG_NONE))
+    << "removed while the dead gateway's state awaits reclaim";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "o1:  reclaimed, client-A's";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 20)) << "o2:  still the dead's";
+  EXPECT_EQ(-RGW_ERR_NO_GRACE, reclaim_as_a(fh, fd, "o3", 40))
+    << "nothing of o3's";
+  /* the window's end:  o2 dropped, o1 the client's still */
+  EXPECT_TRUE(eventually([&] { return parent_lock(fh, fd, 20) == 0; }, 120))
+    << "o2 outlived the reclaim window";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "o1:  reclaimed, kept";
+  rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  EXPECT_EQ(0, rgw_unlink(fs, bfh, "failover", RGW_UNLINK_FLAG_NONE))
+    << "removed once the window ended";
+}
+
 TEST(FSIOGateways, TheOthersLocksEndWithItsWindow)
 {
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
   rgw_file_handle* fh = write_file("windowed", "locked");
   ASSERT_NE(nullptr, fh);
   ASSERT_EQ("0", ask("lookup windowed"));

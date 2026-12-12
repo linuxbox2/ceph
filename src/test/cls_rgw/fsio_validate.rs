@@ -284,7 +284,9 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         "cluster-tier" | "live" => 1200,
         "live-gateways" => 900,
         "bench" => 900,
-        "nsfs-librgw" | "write2-rados" | "gateways" => 300,
+        "nsfs-librgw" | "write2-rados" => 300,
+        /* four watch lapses and two reclaim windows (R6, 2026-12-12) */
+        "gateways" => 600,
         "ganesha" => 900,
         "s3-rados" => 900,
         "rados-stop" | "rados-chown" => 120,

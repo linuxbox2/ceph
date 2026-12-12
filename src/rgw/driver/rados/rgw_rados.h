@@ -324,7 +324,8 @@ struct BILogNopHandler {
   int flush() { return 0; }
 };
 
-namespace rgw::fsio { class Watch; class Inbox; class InboxSink; class LockCoordinator; }
+namespace rgw::fsio { class Watch; class Inbox; class InboxSink; class LockCoordinator;
+                     struct reclaim_window; }
 struct cls_rgw_fsio_lockf_delta;
 
 /* FSIO_RADOS_DESIGN.md §3.5:  an FSIO publish's head write:  the publisher
@@ -2080,6 +2081,17 @@ public:
   /* §9 (R3, R6):  every row `incarnation` holds, on the heads its open
    * hints list */
   int fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t incarnation);
+  /* R6:  the heads of the dead incarnations with an unended reclaim
+   * window (the control pool's fsio.reclaim_window.* objects listed),
+   * cached a few seconds:  read only on a handle miss */
+  int fsio_window_heads(const DoutPrefixProvider* dpp,
+			std::vector<std::pair<rgw_bucket, std::string>>* heads);
+  std::mutex fsio_wheads_mtx;
+  std::optional<ceph::mono_time> fsio_wheads_at;
+  std::vector<std::pair<rgw_bucket, std::string>> fsio_wheads;
+  /* R6:  `incarnation`'s reclaim-window record;  none, -ENOENT */
+  int fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
+		  rgw::fsio::reclaim_window* w);
   /* R6:  the reclaim windows this gateway runs, from when it opened or
    * adopted each (its own clock);  under fsio_expirer_mtx */
   std::map<uint64_t, ceph::mono_time> fsio_running;

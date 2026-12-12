@@ -806,6 +806,13 @@ class Driver {
     virtual int fsio_predecessor_heads(
       const DoutPrefixProvider* dpp,
       std::vector<std::pair<rgw_bucket, std::string>>* heads) { return 0; }
+    /** §9 (R6, DECISIONS 2026-12-12):  the heads the dead incarnations
+     *  with an unended reclaim window held state on, as their open hints
+     *  list them:  a handle a failed-over client presents is found among
+     *  them */
+    virtual int fsio_window_heads(
+      const DoutPrefixProvider* dpp,
+      std::vector<std::pair<rgw_bucket, std::string>>* heads) { return 0; }
 }; // class Driver
 
 
@@ -2048,6 +2055,15 @@ public:
   virtual int reclaim_share(const DoutPrefixProvider* dpp,
 			    const rgw_obj_key& key,
 			    const Object::FSIOObject::LockClient& client) {
+    return 0;
+  }
+
+  /** FSIO_LOCKING_DESIGN.md §9 (R6, review M2, DECISIONS 2026-12-12):
+   *  a REMOVE, RENAME or size change of `key` while it holds lock state of
+   *  a dead incarnation whose reclaim window has not ended:  -EBUSY, so
+   *  its clients' reclaims find the file as they left it */
+  virtual int reclaim_hold(const DoutPrefixProvider* dpp,
+			   const rgw_obj_key& key) {
     return 0;
   }
 

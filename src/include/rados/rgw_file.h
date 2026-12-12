@@ -323,7 +323,11 @@ int rgw_rename(struct rgw_fs *rgw_fs,
 	       uint32_t flags);
 
 /*
-  remove file or directory
+  remove file or directory.  rgw_unlink, rgw_unlink2, rgw_rename (either
+  name), rgw_truncate and rgw_setattr of the size (FSIO_LOCKING_DESIGN.md
+  §9, R6):  -EBUSY while the file holds lock state of a dead gateway whose
+  reclaim window has not ended, so its clients reclaim the file as they
+  left it:  retry later
 */
 #define RGW_UNLINK_FLAG_NONE      0x0000
 
@@ -553,6 +557,7 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 #define RGW_ERR_BASE          0x10000
 #define RGW_ERR_SHARE_DENIED  (RGW_ERR_BASE + 1)  /* a share deny refused it */
 #define RGW_ERR_LOCKED        (RGW_ERR_BASE + 2)  /* a mandatory lock conflicts with the i/o */
+#define RGW_ERR_NO_GRACE      (RGW_ERR_BASE + 3)  /* a reclaim with nothing to rebind */
 
 int rgw_open(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     uint32_t posix_flags, uint32_t flags);
@@ -827,7 +832,9 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
  caller name, and the owner bytes -- gives up the range in the same write
  that grants it (one range a call;  its other ranges stay held until
  reclaimed or its reclaim window ends).  No such owner holds the range,
- -ESRCH:  nothing to reclaim.  While the liveness watchers still list
+ -RGW_ERR_NO_GRACE:  nothing to reclaim (NFS's NO_GRACE:  its reclaim
+ window ended, or nothing of the owner's was held there).  While the
+ liveness watchers still list
  that predecessor, -EBUSY:  reclaim again later, never a conflict
 */
 #define RGW_LOCK_OP_LOCK      1

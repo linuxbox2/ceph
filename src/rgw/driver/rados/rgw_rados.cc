@@ -14456,6 +14456,72 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
   return first;
 }
 
+int RGWRados::fsio_window_heads(
+  const DoutPrefixProvider* dpp,
+  std::vector<std::pair<rgw_bucket, std::string>>* heads)
+{
+  std::lock_guard l{fsio_wheads_mtx};
+  const auto now = ceph::mono_clock::now();
+  if (fsio_wheads_at && now - *fsio_wheads_at < std::chrono::seconds(5)) {
+    *heads = fsio_wheads;
+    return 0;
+  }
+  librados::IoCtx ioctx;
+  if (int r = rgw_init_ioctx(dpp, get_rados_handle(),
+			     svc.zone->get_zone_params().control_pool, ioctx);
+      r < 0) {
+    return r;
+  }
+  static const std::string prefix = "fsio.reclaim_window.";
+  std::vector<std::pair<rgw_bucket, std::string>> found;
+  std::string marker;
+  for (bool more = true; more; ) {
+    std::vector<std::string> oids;
+    const int r = rgw_list_pool(dpp, ioctx, 1000,
+				rgw::AccessListFilterPrefix(prefix), marker,
+				&oids, &more);
+    if (r == -ENOENT) {
+      break;
+    }
+    if (r < 0) {
+      return r;
+    }
+    for (const auto& oid : oids) {
+      uint64_t inc = 0;
+      try {
+	inc = std::stoull(oid.substr(prefix.size()));
+      } catch (const std::exception&) {
+	continue;
+      }
+      rgw::fsio::reclaim_window w;
+      if (fsio_window(dpp, inc, &w) < 0 ||
+	  w.state == rgw::fsio::rw_state::ENDED) {
+	continue;
+      }
+      (void)fsio_open_hint_heads(dpp, inc, [&](const cls_rgw_fsio_hint& h) {
+	found.emplace_back(h.bucket, h.key.name);
+      });
+    }
+  }
+  std::sort(found.begin(), found.end());
+  found.erase(std::unique(found.begin(), found.end()), found.end());
+  fsio_wheads = found;
+  fsio_wheads_at = now;
+  *heads = std::move(found);
+  return 0;
+}
+
+int RGWRados::fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
+			  rgw::fsio::reclaim_window* w)
+{
+  if (!fsio_control_ioc) {
+    return -ENOENT;
+  }
+  uint64_t ver = 0;
+  return rgw::fsio::window_read(dpp, driver->get_neorados(), *fsio_control_ioc,
+				incarnation, w, &ver);
+}
+
 void RGWRados::fsio_reclaim_windows(const DoutPrefixProvider* dpp,
 				    const std::set<uint64_t>& dead,
 				    const std::set<uint64_t>& live)

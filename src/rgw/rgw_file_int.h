@@ -962,6 +962,10 @@ namespace rgw {
     /* §9 (R3):  a reclaimed open's denies, rebound before it joins */
     int fsio_reclaim_share(
       const rgw::sal::Object::FSIOObject::LockClient& client);
+    /* §9 (R6, M2):  this file, or `name` under this directory, removed,
+     * renamed or resized:  -EBUSY while it holds a dead incarnation's lock
+     * state under an unended reclaim window */
+    int fsio_reclaim_hold(const char* name = nullptr);
     int do_open(file::Open** /* out */, uint32_t posix_flags,
                 uint32_t rgw_openflags,
                 const struct rgw_open_args* args = nullptr,
@@ -2216,6 +2220,10 @@ namespace rgw {
     std::vector<RGWFileHandle*> fsio_warmed;
     void fsio_warm();
     void fsio_unwarm();
+    /* §9 (R6, DECISIONS 2026-12-12):  a handle missed in the cache, among
+     * the heads of the dead incarnations with an unended reclaim window:
+     * looked up and returned (a reference held), else nullptr */
+    RGWFileHandle* fsio_resolve_handle(const struct rgw_fh_hk& want);
   }; /* RGWLibFS */
 
 } /* namespace rgw */
