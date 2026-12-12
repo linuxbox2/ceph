@@ -148,6 +148,14 @@ class RadosStore : public StoreDriver {
     void set_fsio_lock_sink(rgw::fsio::InboxSink* s) override;
     /* §4.4:  the notifier's barrier */
     int fsio_barrier(const DoutPrefixProvider* dpp) override;
+    int fsio_grace_ended(const DoutPrefixProvider* dpp) override {
+      return rados->fsio_grace_ended(dpp);
+    }
+    int fsio_predecessor_heads(
+      const DoutPrefixProvider* dpp,
+      std::vector<std::pair<rgw_bucket, std::string>>* heads) override {
+      return rados->fsio_predecessor_heads(dpp, heads);
+    }
     virtual const std::string get_name() const override {
       return "rados";
     }

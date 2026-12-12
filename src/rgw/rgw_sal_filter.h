@@ -531,6 +531,14 @@ public:
   void set_fsio_receiver(rgw::fsio::Receiver* r) override {
     next->set_fsio_receiver(r);
   }
+  int fsio_grace_ended(const DoutPrefixProvider* dpp) override {
+    return next->fsio_grace_ended(dpp);
+  }
+  int fsio_predecessor_heads(
+    const DoutPrefixProvider* dpp,
+    std::vector<std::pair<rgw_bucket, std::string>>* heads) override {
+    return next->fsio_predecessor_heads(dpp, heads);
+  }
   int fsio_barrier(const DoutPrefixProvider* dpp) override {
     return next->fsio_barrier(dpp);
   }

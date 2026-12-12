@@ -795,6 +795,17 @@ class Driver {
      *  FSIO gateway;  a librgw call through a reliable export ends with
      *  it.  A driver with no notify has nothing to wait for */
     virtual int fsio_barrier(const DoutPrefixProvider* dpp) { return 0; }
+    /** FSIO_LOCKING_DESIGN.md §9:  the caller's grace period has ended:
+     *  the lock state of this gateway's predecessors no client reclaimed
+     *  is dropped (rgw_grace_ended()) */
+    virtual int fsio_grace_ended(const DoutPrefixProvider* dpp) { return 0; }
+    /** §9 (R3, provisional):  the heads this gateway's predecessors held
+     *  state on, by bucket and key name, as their presence hints list
+     *  them:  a restarted gateway looks them up before its grace, so the
+     *  handles its clients reclaim by are found */
+    virtual int fsio_predecessor_heads(
+      const DoutPrefixProvider* dpp,
+      std::vector<std::pair<rgw_bucket, std::string>>* heads) { return 0; }
 }; // class Driver
 
 
@@ -1440,6 +1451,9 @@ class Object {
 	std::string owner;		// lock_owner4/open_owner4;  SMB opaque
 	bool windows = false;
 	bool mandatory = false;		// its locks block I/O (§6.2)
+	/* §9 (R3):  a lock call reclaiming what the owner held through a
+	 * predecessor of this gateway's */
+	bool reclaim = false;
       };
       /* a queued lock granted:  called once, with no lock held */
       using LockGranted = fu2::unique_function<void()>;
@@ -2027,6 +2041,15 @@ public:
   /** the librgw mount these calls serve:  their changes' notifications,
    *  and the handles open() returns, carry it (DECISIONS 2026-12-07) */
   virtual void set_origin(uint64_t mount) {}
+
+  /** FSIO_LOCKING_DESIGN.md §9 (R3):  a reclaimed open's share denies:
+   *  those `client` held on `key` through a dead predecessor of this
+   *  gateway's (rgw_fsio_node_id) removed, before the open joins */
+  virtual int reclaim_share(const DoutPrefixProvider* dpp,
+			    const rgw_obj_key& key,
+			    const Object::FSIOObject::LockClient& client) {
+    return 0;
+  }
 
   /** an FSIO view on an object or object prototype */
   virtual Object::FSIOResult open(

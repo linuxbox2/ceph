@@ -57,6 +57,10 @@
 #   --delegations D     NFSv4 delegations:  NFSV4 Delegations = true and
 #                       the export's Delegations = D, R or RW (default:
 #                       none written, ganesha's none)
+#   --grace             A grace period after each start (NFSV4 Graceless =
+#                       false), short:  Lease_Lifetime 10, Grace_Period
+#                       45, past a dead gateway's watch timeout (30 s), as
+#                       ganesha's default 90 is (default:  graceless)
 #   --extra-export M    A second export of "/" (Export_Id 78, pseudo
 #                       /extra) with FSIO_Delivery M:  differing from the
 #                       first's, librgw's conflicting-exports rule fails it
@@ -102,6 +106,7 @@ FSIO=true
 FSIO_DELIVERY=""
 EXTRA_EXPORT=""
 DELEGATIONS=""
+GRACE=false
 INSTANCE=0
 DAEMON=false
 STOP=false
@@ -128,6 +133,7 @@ while [[ $# -gt 0 ]]; do
 		--fsio-delivery) FSIO_DELIVERY="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
 		--extra-export) EXTRA_EXPORT="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
 		--delegations) DELEGATIONS="$2"; GW_ARGS+=("$1" "$2"); shift 2 ;;
+		--grace) GRACE=true; GW_ARGS+=("$1"); shift ;;
 		--attach)     ATTACH=true; shift ;;
 		--ganesha)    GANESHAS="$2"; shift 2 ;;
 		--mount)      MOUNT=true; shift ;;
@@ -539,6 +545,11 @@ if [[ -n "$DELEGATIONS" ]]; then
 	DELEG_V4=$'\n''Delegations = true;'
 fi
 
+GRACE_V4=$'\n''Graceless = true;'
+if $GRACE; then
+	GRACE_V4=$'\n''Graceless = false;'$'\n''Lease_Lifetime = 10;'$'\n''Grace_Period = 45;'
+fi
+
 DELIVERY_LINE=""
 if [[ -n "$FSIO_DELIVERY" ]]; then
 	DELIVERY_LINE=$'\n''FSIO_Delivery = '"$FSIO_DELIVERY;"
@@ -628,8 +639,7 @@ generate_conf() {
 		Dir_Chunk = 256;
 	}
 
-	NFSV4 {
-		Graceless = true;
+	NFSV4 {$GRACE_V4
 		Allow_Numeric_Owners = true;
 		Only_Numeric_Owners = true;$DELEG_V4
 	$(instance_v4)

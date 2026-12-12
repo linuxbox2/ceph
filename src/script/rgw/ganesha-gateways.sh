@@ -11,6 +11,7 @@
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh xattr-access [LOGDIR]
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh access-restriction [LOGDIR]
 #   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh locks [LOGDIR]
+#   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh restart [LOGDIR]
 #
 #   reliable   both exports FSIO_Delivery = reliable:  each change shows on
 #              the other gateway once the call that made it returns
@@ -57,6 +58,20 @@
 #              and A's unlock wakes it -- A's librgw logs the WAKE to B,
 #              and B's client holds the lock within 10 s;  then A's client
 #              finds B's lock in its way
+#   restart    lock recovery across a gateway's restart (FSIO_LOCKING_DESIGN.md
+#              §9, R3):  A with a grace period (ganesha-vstart.sh --grace),
+#              Grace_Period 45;  B graceless, both reliable.  A's kernel client holds
+#              [0, 10);  a pynfs client (PYNFS, its v4.1 library) holds
+#              [20, 30) through A, renewing its lease;  B's client finds
+#              both in its way.  A is killed (-9) and started again, on its
+#              node, looking up its predecessor's heads at mount (R3,
+#              provisional) so the kernel client's reclaim by filehandle
+#              finds them:  the kernel client reclaims its lock, the pynfs client
+#              is gone and reclaims nothing.  During A's grace both ranges
+#              are still in B's client's way;  once A's librgw logs its
+#              predecessor swept at grace's end, [20, 30) is free and
+#              [0, 10) still held.  The pynfs client's output goes to
+#              LOGDIR/restart-pynfs.out
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -91,8 +106,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -485,6 +500,173 @@ os.close(fd)
 	for t in a b; do
 		[[ -s "$SYNC/$t.err" ]] && sed "s/^/      $t:  /" "$SYNC/$t.err"
 	done
+	rm -rf "$SYNC"
+	rm -f "$A/$BKT/f"
+	rmdir "$A/$BKT" 2>/dev/null
+	umount "$A" 2>/dev/null
+	umount "$B" 2>/dev/null
+	stop_checked "$BUILD_DIR/out/ganesha"
+	stop_checked "$BUILD_DIR/out/ganesha-1" --instance 1
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
+# restart:  A's clients' locks across A's crash and restart, with grace
+if [[ "$MODE" == restart ]]; then
+	if [[ -z "${PYNFS:-}" || ! -f "$PYNFS/nfs4.1/nfs4client.py" ]]; then
+		echo "error: PYNFS must name a pynfs checkout (no nfs4.1/nfs4client.py in '${PYNFS:-}')" >&2
+		exit 2
+	fi
+	PYNFS="$(realpath "$PYNFS")"
+	PY="$PYNFS/.venv/bin/python"
+	[[ -x "$PY" ]] || PY=python3
+	OUT="${LOGDIR:-$BUILD_DIR/out}"
+	mkdir -p "$OUT"
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --grace --daemon > /dev/null ||
+		{ echo "error: gateway A did not start" >&2; exit 1; }
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --instance 1 \
+		--daemon > /dev/null ||
+		{ echo "error: gateway B did not start" >&2; exit 1; }
+	ALOG="$BUILD_DIR/out/ganesha-librgw.log"
+	mkdir -p "$A" "$B"
+	mount -t nfs -o vers=4.2 localhost:/ "$A" ||
+		{ echo "error: client A's mount failed" >&2; exit 1; }
+	BKT="ganesha-restart-$$"
+	# A's first grace:  the mkdir waits it out
+	mkdir "$A/$BKT" || { echo "error: mkdir of the bucket failed" >&2; exit 1; }
+	mount -t nfs -o vers=4.2,port=2050,noac localhost:/ "$B" ||
+		{ echo "error: client B's mount failed" >&2; exit 1; }
+	printf '%064d' 0 > "$A/$BKT/f"
+	chmod 666 "$A/$BKT/f"		# the pynfs client's credentials
+	SYNC="$BUILD_DIR/out/ganesha-restart-$$"
+	mkdir -p "$SYNC"
+
+	check() {
+		local what="$1"
+		shift
+		checks=$((checks + 1))
+		if "$@"; then
+			echo "ok    $what"
+			passed=$((passed + 1))
+		else
+			echo "FAIL  $what"
+		fi
+	}
+	# try FILE START LEN:  a non-blocking exclusive lock, released at once:
+	# "ok", or the errno's name
+	try() {
+		python3 -c '
+import errno, fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, int(sys.argv[3]), int(sys.argv[2]))
+    print("ok")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+os.close(fd)
+' "$@" 2>&1
+	}
+	# grep -c prints 0 itself, and fails, when nothing matches
+	swept() { grep -ac "swept at grace's end" "$ALOG" 2>/dev/null || true; }
+
+	# A's kernel client:  [0, 10), held until SYNC/a.close is written
+	mkfifo "$SYNC/a.close"
+	python3 -c '
+import fcntl, os, sys
+f, sync = sys.argv[1], sys.argv[2]
+fd = os.open(f, os.O_RDWR)
+fcntl.lockf(fd, fcntl.LOCK_EX, 10, 0)
+open(sync + ".out", "w").write("locked\n")
+open(sync + ".close").read()
+fcntl.lockf(fd, fcntl.LOCK_UN, 10, 0)
+os.close(fd)
+' "$A/$BKT/f" "$SYNC/a" 2>"$SYNC/a.err" &
+	# the pynfs client:  [20, 30) through A, its lease renewed until killed
+	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
+import use_local
+import sys, time
+from nfs4client import NFS4Client
+from rpc.security import AuthSys
+from server41tests.environment import open_file, check
+from xdrdef.nfs4_const import *
+from xdrdef.nfs4_type import open_to_lock_owner4, lock_owner4, locker4
+import nfs_ops
+op = nfs_ops.NFS4ops()
+bkt = sys.argv[1].encode()
+c = NFS4Client(b"localhost", 2049, minorversion=1)
+c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-restart"))
+s = c.new_client_session(b"fsio-restart-" + bkt)
+def past_grace(f):
+    # the first grace:  NFS4ERR_GRACE until it ends
+    for _ in range(60):
+        res = f()
+        if res.status != NFS4ERR_GRACE:
+            return res
+        time.sleep(1)
+    return res
+res = past_grace(lambda: open_file(s, b"oo", path=[bkt, b"f"],
+                                   access=OPEN4_SHARE_ACCESS_BOTH))
+check(res)
+fh = res.resarray[-1].object
+stateid = res.resarray[-2].stateid
+lo = locker4(open_owner=open_to_lock_owner4(0, stateid, 0,
+                                            lock_owner4(0, b"lk")),
+             new_lock_owner=True)
+res = past_grace(lambda: s.compound([op.putfh(fh),
+                                     op.lock(WRITE_LT, False, 20, 10, lo)]))
+check(res)
+print("locked", flush=True)
+while True:
+    time.sleep(3)
+    s.compound([])
+' "$BKT") > "$OUT/restart-pynfs.out" 2>&1 &
+	PYNFS_PID=$!
+
+	for _ in $(seq 900); do
+		[[ -s "$SYNC/a.out" ]] && grep -aq '^locked' "$OUT/restart-pynfs.out" && break
+		sleep 0.1
+	done
+	check "A's kernel client holds [0, 10)" test -s "$SYNC/a.out"
+	check "the pynfs client holds [20, 30)" grep -aq '^locked' "$OUT/restart-pynfs.out"
+	got="$(try "$B/$BKT/f" 0 10)"
+	check "B's client's lock of [0, 10):  a conflict (got $got)" test "$got" = EAGAIN
+	got="$(try "$B/$BKT/f" 20 10)"
+	check "B's client's lock of [20, 30):  a conflict (got $got)" test "$got" = EAGAIN
+
+	# A dies;  the pynfs client with it, never to reclaim
+	before="$(swept)"
+	warmed() { grep -ac "of the predecessors' .* heads looked up" "$ALOG" 2>/dev/null || true; }
+	wbefore="$(warmed)"
+	apid="$(cat "$BUILD_DIR/out/ganesha/ganesha.pid" 2>/dev/null || true)"
+	[[ -n "$apid" ]] && kill -9 "$apid"
+	pkill -9 -P "$PYNFS_PID" 2>/dev/null
+	kill -9 "$PYNFS_PID" 2>/dev/null
+	for _ in $(seq 50); do kill -0 "$apid" 2>/dev/null || break; sleep 0.1; done
+	rm -f "$BUILD_DIR/out/ganesha/ganesha.pid"
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --grace --daemon > /dev/null ||
+		{ echo "error: gateway A did not start again" >&2; exit 1; }
+	check "A's librgw looked up its predecessor's heads at mount" \
+		test "$(warmed)" -gt "$wbefore"
+	got="$(try "$B/$BKT/f" 20 10)"
+	ingrace=$([[ "$(swept)" -eq "$before" ]] && echo yes || echo no)
+	check "during A's grace (still in it:  $ingrace), [20, 30) held (got $got)" \
+		test "$got" = EAGAIN -a "$ingrace" = yes
+	# A's grace (45 s), after its predecessor's watch lapses
+	for _ in $(seq 1200); do
+		[[ "$(swept)" -gt "$before" ]] && break
+		sleep 0.1
+	done
+	check "A's librgw swept its predecessor at grace's end" \
+		test "$(swept)" -gt "$before"
+	got="$(try "$B/$BKT/f" 20 10)"
+	check "after A's grace, [20, 30) free:  dropped (got $got)" test "$got" = ok
+	got="$(try "$B/$BKT/f" 0 10)"
+	check "after A's grace, [0, 10) held:  reclaimed (got $got)" test "$got" = EAGAIN
+
+	timeout 10 sh -c "echo > '$SYNC/a.close'" || echo "FAIL  no helper read $SYNC/a.close"
+	wait
+	[[ -s "$SYNC/a.err" ]] && sed "s/^/      a:  /" "$SYNC/a.err"
 	rm -rf "$SYNC"
 	rm -f "$A/$BKT/f"
 	rmdir "$A/$BKT" 2>/dev/null

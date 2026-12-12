@@ -959,6 +959,9 @@ namespace rgw {
     /* §3.1 step 1, D4:  the name is gone at the head, removed by another
      * client while the handle stayed cached;  an FSIO-served file only */
     bool fsio_name_gone();
+    /* §9 (R3):  a reclaimed open's denies, rebound before it joins */
+    int fsio_reclaim_share(
+      const rgw::sal::Object::FSIOObject::LockClient& client);
     int do_open(file::Open** /* out */, uint32_t posix_flags,
                 uint32_t rgw_openflags,
                 const struct rgw_open_args* args = nullptr,
@@ -1546,6 +1549,7 @@ namespace rgw {
 
       if (!root || !strcmp(root, "/")) {
         root_fh.init_rootfs(uid, RGWFileHandle::root_name, false);
+        root_is_slash = true;
       } else {
         root_fh.init_rootfs(uid, root, true);
       }
@@ -2202,6 +2206,16 @@ namespace rgw {
 
     void close();
     void gc();
+
+    /* §9 (R3, provisional):  the heads this gateway's predecessors held
+     * state on (their presence hints), looked up at mount so a client's
+     * reclaim by filehandle finds them, and held until grace ends:  a
+     * handle's key is a deterministic hash of its bucket and name */
+    bool root_is_slash = false;
+    std::mutex fsio_warm_mtx;
+    std::vector<RGWFileHandle*> fsio_warmed;
+    void fsio_warm();
+    void fsio_unwarm();
   }; /* RGWLibFS */
 
 } /* namespace rgw */

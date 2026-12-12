@@ -1360,10 +1360,15 @@ TEST(FsioLock, LockValidation) {
   make_file("lockchecks", &f);
   Locker a{RGW_STATE_OWNER_NFS4_LOCK, 161, "a"};
   int cookie = 0;
-  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
-			0, 1, RGW_LOCK_RECLAIM)) << "not yet";
-  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
-			0, 1, RGW_LOCK_RECLAIM)) << "not yet";
+  /* §9 (R3):  a reclaim is a LOCK's;  with no predecessor holding the
+   * owner, a plain grant */
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE,
+			0, 1, RGW_LOCK_RECLAIM)) << "RECLAIM on a TEST";
+  EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0,
+			0, 1, RGW_LOCK_RECLAIM)) << "RECLAIM on an UNLOCK";
+  EXPECT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+		  0, 1, RGW_LOCK_RECLAIM)) << "RECLAIM, no predecessor";
+  EXPECT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_UNLOCK, 0, 0, 1));
   EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
 			0, 1, RGW_LOCK_WAIT)) << "WAIT without a cookie";
   EXPECT_EQ(-EINVAL, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_TEST, RGW_LOCK_WRITE,

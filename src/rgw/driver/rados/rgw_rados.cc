@@ -14386,6 +14386,143 @@ void RGWRados::fsio_rearm_shutdown()
   }
 }
 
+int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
+{
+  fsio_grace_over = true;
+  const auto preds = fsio_preds();
+  ldpp_dout_fmt(dpp, 1, "FSIO:  grace's end:  node {}, predecessors {}",
+		fsio_node, fmt::join(preds, ","));
+  if (preds.empty() || !fsio_control_ioc) {
+    return 0;
+  }
+  auto& neo = driver->get_neorados();
+  std::set<uint64_t> live;
+  if (int r = rgw::fsio::live_incarnations(
+	dpp, neo, *fsio_control_ioc, cct->_conf->rgw_num_control_oids, &live);
+      r < 0) {
+    return r;
+  }
+  const cls_rgw_fsio_handle caller{fsio_incarnation(), 0};
+  int first = 0;
+  for (const auto p : preds) {
+    if (live.contains(p)) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {} alive at grace's end:  "
+		    "kept", p);
+      continue;
+    }
+    /* its rows, on the heads its hints list:  the hint stays while they
+     * do (step 10), and the FSIO expirer drops it once they are gone */
+    int failed = 0;
+    const int lr = fsio_presence_heads(dpp, p, [&](const cls_rgw_fsio_hint& hint) {
+      std::unique_ptr<rgw::sal::Bucket> bucket;
+      if (int r = driver->load_bucket(dpp, hint.bucket, &bucket, null_yield);
+	  r == -ENOENT) {
+	return;				// the bucket gone, its state with it
+      } else if (r < 0) {
+	failed = r;
+	return;
+      }
+      const auto& info = bucket->get_info();
+      rgw_raw_obj head;
+      obj_to_raw(info.placement_rule,
+		 rgw_obj(info.bucket, rgw_obj_key(hint.key.name)), &head);
+      neorados::IOContext ioc;
+      try {
+	ioc = rgw::init_iocontext(dpp, neo, head.pool,
+				  ceph::async::use_blocked);
+      } catch (const sys::system_error& e) {
+	failed = ceph::from_error_code(e.code());
+	return;
+      }
+      rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
+				  head.oid, std::move(ioc), caller);
+      o.set_expiring(p);
+      if (int r = o.drop_dead_locks(dpp, true); r < 0) {
+	failed = r;
+      }
+    });
+    if (lr < 0) {
+      failed = lr;
+    }
+    if (failed < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  predecessor {}'s rows at grace's "
+		    "end:  {};  kept for a later pass", p, cpp_strerror(-failed));
+      if (!first) {
+	first = failed;
+      }
+      continue;
+    }
+    if (int r = fsio_node_swept(dpp, p); r < 0) {
+      if (!first) {
+	first = r;
+      }
+      continue;
+    }
+    {
+      std::lock_guard l{fsio_pred_mtx};
+      fsio_predecessors.erase(p);
+    }
+    ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {} swept at grace's end", p);
+  }
+  return first;
+}
+
+int RGWRados::fsio_presence_heads(
+  const DoutPrefixProvider* dpp, uint64_t incarnation,
+  fu2::function_view<void(const cls_rgw_fsio_hint&)> f)
+{
+  auto& neo = driver->get_neorados();
+  const auto shards = static_cast<uint32_t>(
+    cct->_conf.get_val<uint64_t>("rgw_fsio_open_hints_num_shards"));
+  for (uint32_t i = 0; i < shards; ++i) {
+    const auto shard = rgw::fsio::open_hint_shard_oid(i);
+    cls_rgw_fsio_hint_list_op lop;
+    lop.incarnation = incarnation;
+    for (;;) {
+      cls_rgw_fsio_hint_list_ret ret;
+      neorados::ReadOp op;
+      op.exec(neorados::cls::rgw_fsio::open_hint_list(lop, &ret));
+      sys::error_code ec;
+      neo.execute(neorados::Object{shard}, fsio_hint_ioc(), std::move(op),
+		  nullptr, ceph::async::use_blocked[ec]);
+      if (ec == sys::errc::no_such_file_or_directory) {
+	break;
+      }
+      if (ec) {
+	return ceph::from_error_code(ec);
+      }
+      for (const auto& hint : ret.hints) {
+	if (hint.incarnation == incarnation &&
+	    hint.kind == cls_rgw_fsio_hint_kind::PRESENCE &&
+	    hint.target == cls_rgw_fsio_hint_target::HEAD) {
+	  f(hint);
+	}
+      }
+      if (!ret.truncated) {
+	break;
+      }
+      lop.marker = ret.marker;
+    }
+  }
+  return 0;
+}
+
+int RGWRados::fsio_predecessor_heads(
+  const DoutPrefixProvider* dpp,
+  std::vector<std::pair<rgw_bucket, std::string>>* heads)
+{
+  for (const auto p : fsio_preds()) {
+    if (int r = fsio_presence_heads(dpp, p, [&](const cls_rgw_fsio_hint& h) {
+	  heads->emplace_back(h.bucket, h.key.name);
+	}); r < 0) {
+      return r;
+    }
+  }
+  std::sort(heads->begin(), heads->end());
+  heads->erase(std::unique(heads->begin(), heads->end()), heads->end());
+  return 0;
+}
+
 int RGWRados::fsio_node_swept(const DoutPrefixProvider* dpp,
 			      uint64_t incarnation)
 {
@@ -14394,6 +14531,19 @@ int RGWRados::fsio_node_swept(const DoutPrefixProvider* dpp,
   }
   return rgw::fsio::node_swept(dpp, driver->get_neorados(), *fsio_control_ioc,
 			       fsio_node, incarnation);
+}
+
+void RGWRados::fsio_node_leave()
+{
+  if (fsio_node.empty() ||
+      (fsio_lock_coordinator && fsio_lock_coordinator->holds_rows())) {
+    return;
+  }
+  const DoutPrefix dp(cct, dout_subsys, "rgw fsio: ");
+  if (int r = fsio_node_swept(&dp, fsio_incarnation()); r < 0) {
+    ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  leaving node {}'s record:  {}",
+		  fsio_node, cpp_strerror(-r));
+  }
 }
 
 void RGWRados::fsio_expirer_run()
@@ -14414,6 +14564,11 @@ void RGWRados::fsio_expirer_run()
     if (int r = fsio_expirer_pass(&dp); r < 0) {
       ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  the expirer's pass:  {};  again "
 		    "next interval", cpp_strerror(-r));
+    }
+    /* §9 (R3):  predecessors kept at grace's end, alive then or not swept,
+     * swept once they can be */
+    if (fsio_grace_over && !fsio_preds().empty()) {
+      (void)fsio_grace_ended(&dp);
     }
   }
 }

@@ -2055,9 +2055,32 @@ public:
    * joined:  its predecessors, whose held lock state its clients may
    * reclaim;  none without a node id */
   std::string fsio_node;
-  std::set<uint64_t> fsio_predecessors;
+  std::set<uint64_t> fsio_predecessors;	// under fsio_pred_mtx
+  mutable std::mutex fsio_pred_mtx;
+  /* the caller's grace has ended:  the FSIO expirer sweeps what it kept */
+  std::atomic<bool> fsio_grace_over{false};
+  std::set<uint64_t> fsio_preds() const {
+    std::lock_guard l{fsio_pred_mtx};
+    return fsio_predecessors;
+  }
   /* `incarnation` swept:  out of this node's record */
   int fsio_node_swept(const DoutPrefixProvider* dpp, uint64_t incarnation);
+  /* §9 (R2):  an orderly stop holding no lock state leaves its node's
+   * record;  else it stays, for a successor's grace to sweep */
+  void fsio_node_leave();
+  /* §9 (R3):  the caller's grace has ended:  each predecessor the
+   * watchers show dead has its unreclaimed lock rows dropped, on the
+   * heads its hints list, and is swept;  one alive is kept */
+  int fsio_grace_ended(const DoutPrefixProvider* dpp);
+  /* §9 (R3, provisional):  the heads the predecessors' presence hints
+   * list */
+  int fsio_predecessor_heads(
+    const DoutPrefixProvider* dpp,
+    std::vector<std::pair<rgw_bucket, std::string>>* heads);
+  /* `incarnation`'s presence hints on heads, every shard's */
+  int fsio_presence_heads(
+    const DoutPrefixProvider* dpp, uint64_t incarnation,
+    fu2::function_view<void(const cls_rgw_fsio_hint&)> f);
 private:
   std::thread fsio_rearm_thread;
   std::mutex fsio_rearm_mtx;

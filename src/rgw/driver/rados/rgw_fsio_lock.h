@@ -185,6 +185,9 @@ public:
   void recheck(const DoutPrefixProvider* dpp);
   /* for a test:  the failed releases kept, over every file */
   size_t unreleased() const;
+  /* whether this gateway may hold a row anywhere:  a file kept holding
+   * one (never pruned), one not known, or a release still owed */
+  bool holds_rows() const;
   /* for a test:  the next lock write fails with this error, unsent */
   std::atomic<int> inject_write_error{0};
 

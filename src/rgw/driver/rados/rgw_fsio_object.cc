@@ -5,6 +5,7 @@
 
 #include <future>
 #include <algorithm>
+#include <fmt/ranges.h>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -3565,6 +3566,62 @@ rgw::fsio::lock_client lock_client_of(
   return l;
 }
 
+/* the head's lock record, read:  absent, nullopt */
+int read_lockf(RadosStore* store, const std::string& oid,
+	       const neorados::IOContext& ioc,
+	       std::optional<cls_rgw_fsio_lockf>* rec)
+{
+  rec->reset();
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{oid}, ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec == sys::errc::no_such_file_or_directory ||
+      ec == sys::errc::no_message_available) {
+    return 0;
+  }
+  if (ec) {
+    return ceph::from_error_code(ec);
+  }
+  try {
+    auto it = bl.cbegin();
+    decode(rec->emplace(), it);
+  } catch (const ceph::buffer::error&) {
+    rec->reset();
+    return -EIO;
+  }
+  return 0;
+}
+
+/* §9 (R3):  whether an owner held through a predecessor is the one a
+ * reclaim names:  the same client -- a v4 client by its long-form
+ * identity, its clientid new since the restart;  an NLM client by its
+ * caller name -- and the same owner, whatever its open.  SMB has no
+ * reclaim */
+bool reclaims(const rgw::fsio::lock_client& dead,
+	      const rgw::fsio::lock_owner& dk,
+	      const rgw::fsio::lock_client& want,
+	      const rgw::fsio::lock_owner& wk)
+{
+  using t = rgw::fsio::lock_owner_type;
+  if (dead.owner_type != want.owner_type || dk.owner != wk.owner ||
+      dk.owner_id != wk.owner_id || dk.windows != wk.windows) {
+    return false;
+  }
+  switch (static_cast<t>(want.owner_type)) {
+  case t::NFS4_LOCK:
+  case t::NFS4_OPEN:
+  case t::NFS4_CLIENT:
+    return !want.client_owner.empty() && dead.client_owner == want.client_owner;
+  case t::NLM:
+    return !want.client.empty() && dead.client == want.client;
+  default:
+    return false;
+  }
+}
+
 /* the owner's key;  its row is the plan's to find */
 rgw::fsio::lock_owner key_of(
   const rgw::sal::Object::FSIOObject::LockOwner& o)
@@ -3634,6 +3691,36 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   cls_rgw_fsio_lockf_ret ret;
+  const auto preds = o.reclaim ? store->getRados()->fsio_preds() :
+    std::set<uint64_t>{};
+  /* a reclaim plans from the record as read:  the copy here holds only
+   * this gateway's own rows (absent for a file it holds nothing on), never
+   * the predecessor's */
+  std::optional<cls_rgw_fsio_lockf> read;
+  if (!preds.empty()) {
+    if (int e = read_lockf(store, head_oid, head_ioc, &read); e < 0) {
+      return e;
+    }
+    /* §9 (R3):  the owner held through a predecessor the watchers still
+     * list, its watch not yet lapsed:  -EBUSY, reclaimed again later
+     * (DECISIONS 2026-12-12) -- never a conflict, which ends a client's
+     * reclaim */
+    if (read) {
+      for (const auto& [row, ol] : read->table.owners()) {
+	const auto c = read->table.clients.find(ol.key.row);
+	if (preds.contains(row.incarnation) &&
+	    c != read->table.clients.end() &&
+	    reclaims(c->second, ol.key, q.client, q.key) &&
+	    co->is_live(row.incarnation)) {
+	  ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  predecessor {} still "
+			"listed:  -EBUSY", head_oid, row.incarnation);
+	  return -EBUSY;
+	}
+      }
+    }
+  }
+  size_t pred_owners = 0, matched = 0;	// the reclaim's, for its log
+  std::vector<std::string> seen;
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
@@ -3641,8 +3728,59 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * lock comes under broke it (fsio_join recalls one, D1b), and while
        * the open stands none is granted.  The record's re-check keeps
        * the state, whatever the order */
-      return rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
-				       h.incarnation, &p);
+      const auto& src = read ? read : rec;
+      if (preds.empty() || !src) {
+	return rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
+					 h.incarnation, &p);
+      }
+      /* §9 (R3, DECISIONS 2026-12-11):  a reclaim:  the owner it held
+       * through a dead predecessor -- matched by the client's long-form
+       * identity or NLM caller name, and the owner -- removed whole in the
+       * granting write;  the grant planned without it */
+      auto mine = src;
+      std::vector<rgw::fsio::lock_row> dead;
+      std::set<uint64_t> gone;
+      std::map<uint64_t, bool> live;	// presence's verdict, once each
+      auto is_dead = [&](uint64_t inc) {
+	auto [i, added] = live.try_emplace(inc, false);
+	if (added) {
+	  i->second = co->is_live(inc);
+	}
+	return !i->second;
+      };
+      pred_owners = matched = 0;
+      seen.clear();
+      for (const auto& [row, ol] : src->table.owners()) {
+	seen.push_back(fmt::format("{}.{}(client {}.{}):{}", row.incarnation,
+				   row.n, ol.key.row.incarnation, ol.key.row.n,
+				   preds.contains(row.incarnation) ?
+				   (is_dead(row.incarnation) ? "dead" : "live") :
+				   "-"));
+	if (!preds.contains(row.incarnation) || !is_dead(row.incarnation)) {
+	  continue;
+	}
+	++pred_owners;
+	const auto c = src->table.clients.find(ol.key.row);
+	if (c != src->table.clients.end() &&
+	    reclaims(c->second, ol.key, q.client, q.key)) {
+	  dead.push_back(row);
+	  gone.insert(row.incarnation);
+	}
+      }
+      matched = dead.size();
+      for (const auto& row : dead) {
+	(void)mine->table.remove_owner(row);
+      }
+      mine->table.drop_unused();
+      auto lp = rgw::fsio::plan_lock_call(mine, co->waits_of(head_oid), q,
+					  h.incarnation, &p);
+      if (lp.delta && !dead.empty()) {
+	for (const auto& row : dead) {
+	  lp.delta->remove_owners.push_back(row);
+	}
+	lp.expired = gone;
+      }
+      return lp;
     }, false, &ret,
     [&](int e) {
       if (e < 0) {
@@ -3660,6 +3798,12 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   }
   for (auto& g : grants) {
     g();
+  }
+  if (o.reclaim) {
+    ldpp_dout_fmt(dpp, 16, "FSIO:  reclaim on {}:  predecessors {}, their "
+		  "owners {} (dead), matched {}, record read {}, owners [{}]:  "
+		  "{}", head_oid, fmt::join(preds, ","), pred_owners, matched,
+		  read.has_value(), fmt::join(seen, " "), rr < 0 ? rr : p.result);
   }
   if (rr == 0 && p.result == 0 && o.mandatory) {
     if (int e = confirm_mandatory(dpp, &ret); e < 0) {
@@ -4135,12 +4279,83 @@ int RadosFSIOObject::lock_record(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::reclaim_denies(const DoutPrefixProvider* dpp,
+				    const LockClient& client,
+				    const std::set<uint64_t>& preds)
+{
+  auto co = store->getRados()->fsio_lock_coordinator;
+  if (!co) {
+    return -EBUSY;
+  }
+  const auto want = lock_client_of(client, h.incarnation);
+  std::optional<cls_rgw_fsio_lockf> read;	// as lock()'s reclaim
+  if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
+    return r;
+  }
+  if (read) {				// as lock()'s:  -EBUSY, again later
+    for (const auto& n : read->table.denies) {
+      const auto c = read->table.clients.find(n.row);
+      if (preds.contains(n.incarnation()) &&
+	  c != read->table.clients.end() &&
+	  reclaims(c->second, {}, want, {}) && co->is_live(n.incarnation())) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  reclaimed open's denies on {}:  "
+		      "predecessor {} still listed:  -EBUSY", head_oid,
+		      n.incarnation());
+	return -EBUSY;
+      }
+    }
+  }
+  /* the client's, whatever its open:  every open of its the predecessor
+   * held is the client's to reclaim, and while grace lasts nobody else's
+   * open comes between (DECISIONS 2026-12-11, C2 is R6's) */
+  size_t removed = 0;
+  const int r = co->update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& copy) {
+      rgw::fsio::LockPlanned p;
+      const auto& rec = read ? read : copy;	// as lock()'s reclaim
+      if (!rec) {
+	return p;
+      }
+      std::map<uint64_t, bool> live;
+      cls_rgw_fsio_lockf_delta d;
+      std::set<uint64_t> gone;
+      for (const auto& n : rec->table.denies) {
+	const auto inc = n.incarnation();
+	if (!preds.contains(inc)) {
+	  continue;
+	}
+	auto [i, added] = live.try_emplace(inc, false);
+	if (added) {
+	  i->second = co->is_live(inc);
+	}
+	const auto c = rec->table.clients.find(n.row);
+	if (i->second || c == rec->table.clients.end() ||
+	    !reclaims(c->second, {}, want, {})) {
+	  continue;
+	}
+	d.remove_denies.push_back(n);
+	gone.insert(inc);
+      }
+      removed = d.remove_denies.size();
+      if (!d.remove_denies.empty()) {
+	p.delta = std::move(d);
+	p.expired = std::move(gone);
+      }
+      return p;
+    }, true);
+  ldpp_dout_fmt(dpp, 16, "FSIO:  reclaimed open's denies on {}:  predecessors "
+		"{}, record read {}, removed {}:  {}", head_oid,
+		fmt::join(preds, ","), read.has_value(), removed, r);
+  return r;
+}
+
+int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
 {
   const uint64_t dead = target;
   /* the takeover's removals, as planned from a record:  none, nothing to
    * write */
-  auto plan = [dead](const std::optional<cls_rgw_fsio_lockf>& rec) {
+  auto plan = [dead, all](const std::optional<cls_rgw_fsio_lockf>& rec) {
     rgw::fsio::LockPlanned p;
     if (!rec) {
       return p;
@@ -4154,7 +4369,7 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp)
     }
     for (const auto& [row, c] : rec->table.clients) {
       if (row.incarnation == dead &&
-	  c.owner_type == static_cast<uint32_t>(t::SMB)) {
+	  (all || c.owner_type == static_cast<uint32_t>(t::SMB))) {
 	d.remove_clients.push_back(row);	// SMB rows:  not held
       }
     }
@@ -4168,32 +4383,41 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp)
   };
   auto* rados = store->getRados();
   if (auto co = rados->fsio_lock_coordinator) {
-    return co->update(dpp, head_ioc, head_oid, info.bucket.marker, plan, true);
+    /* planned from the record as read:  the copy here holds only this
+     * gateway's own rows, never the dead incarnation's */
+    std::optional<cls_rgw_fsio_lockf> read;
+    if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
+      return r;
+    }
+    size_t rows = 0;
+    const int r = co->update(
+      dpp, head_ioc, head_oid, info.bucket.marker,
+      [&](const std::optional<cls_rgw_fsio_lockf>&) {
+	auto p = plan(read);
+	rows = p.delta ? p.delta->remove_clients.size() +
+	  p.delta->remove_delegs.size() : 0;
+	return p;
+      }, true);
+    std::vector<std::string> held;	// the record as read, for the log
+    if (read) {
+      for (const auto& [row, c] : read->table.clients) {
+	held.push_back(fmt::format("{}.{}", row.incarnation, row.n));
+      }
+    }
+    ldpp_dout_fmt(dpp, 16, "FSIO:  incarnation {}'s rows on {} dropped{}:  {} "
+		  "planned, record read {} (clients {}, owners {}, denies {}):  "
+		  "{}", dead, head_oid, all ? " (all)" : "", rows,
+		  read.has_value(), fmt::join(held, ","),
+		  read ? read->table.owners().size() : 0,
+		  read ? read->table.denies.size() : 0, r);
+    return r;
   }
   /* no coordinator (an S3 gateway, the harness):  the write is its own,
    * numbered from the gateway's own counter, the only lock writes this
    * process makes;  removals only, so never refused */
   std::optional<cls_rgw_fsio_lockf> rec;
-  {
-    ceph::buffer::list bl;
-    sys::error_code ec;
-    store->get_neorados().execute(
-      neorados::Object{head_oid}, head_ioc,
-      neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl), nullptr,
-      ceph::async::use_blocked[ec]);
-    if (ec == sys::errc::no_such_file_or_directory ||
-	ec == sys::errc::no_message_available) {
-      return 0;
-    }
-    if (ec) {
-      return ceph::from_error_code(ec);
-    }
-    try {
-      auto it = bl.cbegin();
-      decode(rec.emplace(), it);
-    } catch (const ceph::buffer::error&) {
-      return -EIO;
-    }
+  if (int r = read_lockf(store, head_oid, head_ioc, &rec); r < 0) {
+    return r;
   }
   auto p = plan(rec);
   if (!p.delta) {
@@ -7636,6 +7860,30 @@ Object::FSIOResult RadosFSIODriver::open(const DoutPrefixProvider* dpp,
     h->set_origin(origin);	// its changes' notifications skip its mount
   }
   return res;
+}
+
+int RadosFSIODriver::reclaim_share(const DoutPrefixProvider* dpp,
+				   const rgw_obj_key& key,
+				   const Object::FSIOObject::LockClient& client)
+{
+  auto* rados = store->getRados();
+  const auto preds = rados->fsio_preds();
+  if (preds.empty()) {
+    return 0;
+  }
+  const auto& info = bucket->get_info();
+  rgw_raw_obj head;
+  rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &head);
+  neorados::IOContext ioc;
+  try {
+    ioc = rgw::init_iocontext(dpp, store->get_neorados(), head.pool,
+			      ceph::async::use_blocked);
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
+		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
+  return o.reclaim_denies(dpp, client, preds);
 }
 
 int RadosFSIODriver::stat_view(const DoutPrefixProvider* dpp,

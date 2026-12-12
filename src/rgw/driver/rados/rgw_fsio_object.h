@@ -41,6 +41,8 @@ public:
   RadosFSIODriver(RadosStore* store, RadosBucket* bucket)
     : store(store), bucket(bucket) {}
   void set_origin(uint64_t mount) override { origin = mount; }
+  int reclaim_share(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+		    const Object::FSIOObject::LockClient& client) override;
   Object::FSIOResult open(const DoutPrefixProvider* dpp,
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
@@ -274,8 +276,13 @@ public:
   /* the head's lock table, as read;  empty if none */
   int lock_record(const DoutPrefixProvider* dpp, rgw::fsio::lock_table* t);
   /* §9, R (DECISIONS 2026-12-11):  `target`'s delegations, SMB rows and
-   * waiting listing removed, by a write naming it dead */
-  int drop_dead_locks(const DoutPrefixProvider* dpp);
+   * waiting listing removed, by a write naming it dead;  `all`, every row
+   * of its (grace's end, R3) */
+  int drop_dead_locks(const DoutPrefixProvider* dpp, bool all = false);
+  /* §9 (R3):  the denies `client` held through a dead one of `preds`,
+   * removed */
+  int reclaim_denies(const DoutPrefixProvider* dpp, const LockClient& client,
+		     const std::set<uint64_t>& preds);
   /* a presence hint on an instance head:  fsio_ocnt_expire for the
    * incarnation, and what drained sent and forgotten (H2) */
   int expire_own_instance(const DoutPrefixProvider* dpp,

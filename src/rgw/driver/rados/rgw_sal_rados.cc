@@ -2882,6 +2882,7 @@ void RadosStore::shutdown(void) {
    * runs:  finalize() comes after it stops */
   if (rados && rados->fsio_watch) {
     rados->fsio_rearm_shutdown();	// before the watches it may restart
+    rados->fsio_node_leave();
     rados->fsio_watch->stop();
   }
   /* FSIO_LOCKING_DESIGN.md §4.3:  the inbox likewise;  an orderly stop

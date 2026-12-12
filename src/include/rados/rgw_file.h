@@ -529,8 +529,19 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 */
 #define RGW_OPEN_FLAG_SMB             0x0020
 
+/*
+ a reclaimed open (NFSv4 CLAIM_PREVIOUS, FSIO_LOCKING_DESIGN.md §9):  with
+ deny bits, the share deny its client held through this gateway's
+ predecessor (rgw_fsio_node_id) is rebound to it.  While the predecessor
+ still holds opens on the file, -EAGAIN;  while the liveness watchers
+ still list it, -EBUSY:  reclaim again later.  On a per-open open_fd
+ only:  -EINVAL with RGW_OPEN_FLAG_V3
+*/
+#define RGW_OPEN_FLAG_RECLAIM         0x0040
+
 #define RGW_OPEN_FLAG_MASK (RGW_OPEN_FLAG_CREATE|RGW_OPEN_FLAG_V3|\
-                            RGW_OPEN_FLAG_DENY_MASK|RGW_OPEN_FLAG_SMB)
+                            RGW_OPEN_FLAG_DENY_MASK|RGW_OPEN_FLAG_SMB|\
+                            RGW_OPEN_FLAG_RECLAIM)
 
 /*
  librgw's own error codes, for conditions no errno names, returned
@@ -809,7 +820,13 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
  -ENOLCK:  the record's cap;  -EINVAL:  a bad range or flags;  -EBADF:  a
  closed open_fd.  A per-open open_fd's locks are released at its close;
  the global open_fd's only by UNLOCK.  conflict:  the lock first found in
- the way, no owner;  NULL allowed
+ the way, no owner;  NULL allowed.
+ RGW_LOCK_RECLAIM, with LOCK (FSIO_LOCKING_DESIGN.md §9):  a lock the
+ owner held through this gateway's predecessor (rgw_fsio_node_id), whose
+ matching owner -- the client's long-form identity (reclaim) or NLM
+ caller name, and the owner bytes -- is removed in the same write;  the
+ grant is otherwise a lock's.  While the liveness watchers still list
+ that predecessor, -EBUSY:  reclaim again later, never a conflict
 */
 #define RGW_LOCK_OP_LOCK      1
 #define RGW_LOCK_OP_TEST      2
@@ -823,7 +840,7 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 #define RGW_LOCK_MANDATORY    0x0001
 #define RGW_LOCK_WINDOWS      0x0002
 #define RGW_LOCK_WAIT         0x0004
-#define RGW_LOCK_RECLAIM      0x0008 /* reserved (recovery):  -EINVAL */
+#define RGW_LOCK_RECLAIM      0x0008 /* with LOCK:  a reclaim (§9) */
 #define RGW_LOCK_TO_EOF       0x0010
 #define RGW_LOCK_NOTIFY       0x0020 /* with WAIT, or CANCEL */
 
@@ -842,6 +859,18 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     uint32_t op, uint32_t type, uint64_t offset, uint64_t length,
 	     struct rgw_lock_conflict *conflict, void *cookie,
 	     uint32_t flags);
+
+/*
+ the caller's grace period has ended (FSIO_LOCKING_DESIGN.md §9;  an NFS
+ server's, after its clients' reclaims):  the lock state of this
+ gateway's predecessors (rgw_fsio_node_id) that no client reclaimed is
+ dropped, and each predecessor swept leaves the node's record.  One the
+ liveness watchers still show alive, or not swept for an error, is swept
+ by a later pass of librgw's own, once it can be.  0, or the first error
+*/
+#define RGW_GRACE_FLAG_NONE 0x0000
+
+int rgw_grace_ended(librgw_t rgw, uint32_t flags);
 
 /*
   free a per-open open_fd, closing it first if it is not closed.  Every

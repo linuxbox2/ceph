@@ -96,7 +96,8 @@ edition = "2021"
 //!                  libganesha_nfsd, and the daemon, which forks, then
 //!                  crashes at exit);  and byte-range locks, pynfs's
 //!                  NFSv4.0 lock tests (locks), from --pynfs DIR (a
-//!                  pynfs checkout, built);  needs the
+//!                  pynfs checkout, built), and locks across a gateway's
+//!                  restart with grace (restart, its v4.1 library);  needs the
 //!                  ganesha ganesha-vstart.sh --rebuild installed (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but
@@ -602,6 +603,12 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         /* §4 (L5):  both gateways' clients lock one file;  a
                          * release on one wakes a waiter on the other */
                         pass("locks-gateways", "byte-range locks from both gateways"),
+                        /* §9 (R3):  a lock reclaimed across a gateway's
+                         * restart, one not reclaimed dropped at grace's end */
+                        sh("ganesha", "locks across a gateway's restart, with grace", format!(
+                            "PYNFS={} ../src/script/rgw/ganesha-gateways.sh restart {}/ganesha-restart",
+                            o.pynfs.as_ref().expect("checked by parse_args").display(),
+                            run_dir.display())),
                     ]
                 }
                 /* FSIO design 3.9:  S3's attribute writers through radosgw.

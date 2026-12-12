@@ -8,7 +8,10 @@
  * cached attributes only past an hour, so what the other shows changes
  * only by an invalidation.  Run by fsio_validate.rs's `gateways` step,
  * once relaxed and once with FSIO_GATEWAYS_DELIVERY=reliable, every mount
- * then reliable (rgw_mount3), and the reliable cases run. */
+ * then reliable (rgw_mount3), and the reliable cases run.  The second
+ * gateway has a node (rgw_fsio_node_id);  a restart of it is this program
+ * run again in the child's mode, on the same node (FSIO_LOCKING_DESIGN.md
+ * §9). */
 
 #include <fcntl.h>
 #include <csignal>
@@ -39,6 +42,10 @@ namespace {
 std::string uid, akey, skey;
 std::string bucket;
 librgw_t h = nullptr;
+std::string argv0;
+std::vector<std::string> passed;	// the command line's, after gtest's
+/* the second gateway's node, kept across its restarts */
+std::string child_node() { return "--rgw-fsio-node-id=" + bucket + "-child"; }
 /* §4.4:  every mount's delivery mode */
 rgw_mount_args margs{RGW_FSIO_DELIVERY_RELAXED};
 bool reliable() { return margs.fsio_delivery == RGW_FSIO_DELIVERY_RELIABLE; }
@@ -99,6 +106,28 @@ bool eventually(fu2::function_view<bool()> f, int secs = 10)
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   return f();
+}
+
+/* §9 (R3):  a lock owner of the client "client-A" (a v4 client's
+ * long-form identity), its clientid `client_id` -- new at each restart */
+rgw_state_owner owner_a(uint32_t type, const std::string& owner,
+			uint64_t client_id)
+{
+  static const std::string client = "client-A";
+  rgw_state_owner o{};
+  o.owner_type = type;
+  o.client_id = client_id;
+  o.owner_len = owner.size();
+  o.owner = owner.data();
+  o.reclaim_len = client.size();
+  o.reclaim = client.data();
+  return o;
+}
+
+/* the owners' ranges:  "o1" [0, 10), "o2" [20, 30), "o3" [40, 50) */
+uint64_t range_of(const std::string& owner)
+{
+  return owner == "o1" ? 0 : owner == "o2" ? 20 : 40;
 }
 
 /* --- the second gateway:  a command loop on its pipes --- */
@@ -166,6 +195,39 @@ struct Child {
 			 RGW_WRITE_FLAG_NONE);
       return fmt::format("{} {}", r, n);
     }
+    /* "lock name owner client_id", "reclaim ...":  a write lock of the
+     * owner's range, through the write open */
+    if (cmd == "lock" || cmd == "reclaim") {
+      std::string owner;
+      uint64_t client_id = 0;
+      in >> owner >> client_id;
+      const auto o = owner_a(RGW_STATE_OWNER_NFS4_LOCK, owner, client_id);
+      return std::to_string(rgw_lock(
+	fs, fhs.at(name), fds.at("w:" + name), &o, RGW_LOCK_OP_LOCK,
+	RGW_LOCK_WRITE, range_of(owner), 10, nullptr, nullptr,
+	cmd == "reclaim" ? RGW_LOCK_RECLAIM : RGW_LOCK_FLAG_NONE));
+    }
+    /* "opendeny name client_id", "reclaimdeny ...":  a write open denying
+     * writes (its fd "d:name") */
+    if (cmd == "opendeny" || cmd == "reclaimdeny") {
+      uint64_t client_id = 0;
+      in >> client_id;
+      static const std::string oo = "oo";
+      const auto o = owner_a(RGW_STATE_OWNER_NFS4_OPEN, oo, client_id);
+      rgw_open_args args{};
+      args.owner = &o;
+      rgw_open_fd fd = nullptr;
+      int r = rgw_open2(fs, fhs.at(name), &fd, &args, O_RDWR,
+			RGW_OPEN_FLAG_DENY_WRITE_MAND |
+			(cmd == "reclaimdeny" ? RGW_OPEN_FLAG_RECLAIM : 0));
+      if (r == 0) {
+	fds["d:" + name] = fd;
+      }
+      return std::to_string(r);
+    }
+    if (cmd == "grace") {
+      return std::to_string(rgw_grace_ended(h, RGW_GRACE_FLAG_NONE));
+    }
     /* the gateway dies:  no close, no umount, no reply */
     if (cmd == "crash") {
       kill(getpid(), SIGKILL);
@@ -218,6 +280,7 @@ struct Child {
 
 FILE* to_child = nullptr;
 FILE* from_child = nullptr;
+pid_t restarted = 0;			// the second gateway's latest restart
 rgw_fs* fs = nullptr;
 rgw_file_handle* bfh = nullptr;
 
@@ -261,6 +324,67 @@ std::string published(const std::string& name)
     bl.claim_append(part);
   }
   return bl.to_str();
+}
+
+/* §9:  the second gateway started again, on its node:  this program
+ * run in the child's mode, its pipes fds 3 and 4.  Not a fork alone:  this
+ * process's librgw has threads */
+bool restart_child()
+{
+  if (to_child) {
+    fclose(to_child);
+    fclose(from_child);
+    to_child = from_child = nullptr;
+  }
+  int down[2], up[2];
+  if (pipe(down) < 0 || pipe(up) < 0) {
+    return false;
+  }
+  if (restarted) {
+    waitpid(restarted, nullptr, 0);
+    restarted = 0;
+  }
+  const pid_t pid = fork();
+  if (pid == 0) {
+    dup2(down[0], 3);
+    dup2(up[1], 4);
+    for (int fd : {down[0], down[1], up[0], up[1]}) {
+      if (fd > 4) {
+	close(fd);
+      }
+    }
+    std::vector<const char*> a{argv0.c_str(), "--fsio-gateways-restarted",
+			       bucket.c_str()};
+    for (const auto& s : passed) {
+      a.push_back(s.c_str());
+    }
+    a.push_back(nullptr);
+    execv(argv0.c_str(), const_cast<char**>(a.data()));
+    _exit(2);
+  }
+  restarted = pid;
+  close(down[0]);
+  close(up[1]);
+  to_child = fdopen(down[1], "w");
+  from_child = fdopen(up[0], "r");
+  char line[64];
+  return fgets(line, sizeof(line), from_child) &&
+    std::string(line) == "ready\n";
+}
+
+/* a write lock of "client-P"'s at `offset`, length 10, through `fd` */
+int parent_lock(rgw_file_handle* fh, rgw_open_fd fd, uint64_t offset)
+{
+  static const std::string client = "client-P", owner = "p";
+  rgw_state_owner o{};
+  o.owner_type = RGW_STATE_OWNER_NFS4_LOCK;
+  o.client_id = 9;
+  o.owner_len = owner.size();
+  o.owner = owner.data();
+  o.reclaim_len = client.size();
+  o.reclaim = client.data();
+  return rgw_lock(fs, fh, fd, &o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, offset,
+		  10, nullptr, nullptr, RGW_LOCK_FLAG_NONE);
 }
 
 /* a file written and published by this gateway */
@@ -500,6 +624,65 @@ TEST(FSIOGateways, TheOthersCrashIsTakenOver)
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* §9 (R3, FSIO_LOCKING_DESIGN.md):  the second gateway, holding two lock
+ * owners' locks and a share deny, dies and starts again on its node.  Its
+ * client reclaims one owner and the open:  the reclaims take over what the
+ * predecessor held, and what no client reclaimed is held until grace's
+ * end, then dropped.  After the crash case */
+TEST(FSIOGateways, ARestartReclaimsItsLocks)
+{
+  (void)ask("crash");			// if the crash case did not run
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("reclaim", "locks");
+  rgw_file_handle* dfh = write_file("reclaimdeny", "deny");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_NE(nullptr, dfh);
+  ASSERT_EQ("0", ask("lookup reclaim"));
+  ASSERT_EQ("0", ask("openw reclaim"));
+  ASSERT_EQ("0", ask("lock reclaim o1 1"));
+  ASSERT_EQ("0", ask("lock reclaim o2 1"));
+  ASSERT_EQ("0", ask("lookup reclaimdeny"));
+  ASSERT_EQ("0", ask("opendeny reclaimdeny 1"));
+  /* this gateway's own lock, which neither the reclaims nor grace's end
+   * touch */
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, parent_lock(fh, fd, 40));
+  EXPECT_EQ("EOF", ask("crash"));
+
+  /* the same node:  the dead incarnation its predecessor, its client
+   * with a new clientid */
+  ASSERT_TRUE(restart_child());
+  ASSERT_EQ("0", ask("lookup reclaim"));
+  ASSERT_EQ("0", ask("openw reclaim"));
+  /* the predecessor presumed dead once its watches lapse:  the reclaim
+   * conflicts with its own old lock until then */
+  EXPECT_TRUE(eventually([] { return ask("reclaim reclaim o1 2") == "0"; },
+			 180));
+  /* the deny reclaimed once the predecessor's opens are expired */
+  ASSERT_EQ("0", ask("lookup reclaimdeny"));
+  EXPECT_TRUE(eventually([] {
+    return ask("reclaimdeny reclaimdeny 2") == "0";
+  }, 60));
+
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "o1, reclaimed";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 20)) << "o2, held through grace";
+  ASSERT_EQ("0", ask("grace"));
+  EXPECT_EQ(0, parent_lock(fh, fd, 20)) << "o2, dropped at grace's end";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "o1, still held";
+  EXPECT_EQ(std::to_string(-EAGAIN), ask("lock reclaim o3 2"))
+    << "this gateway's lock, untouched";
+  rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+
+  /* the reclaimed deny refuses this gateway's writer */
+  rgw_open_fd dfd = nullptr;
+  EXPECT_EQ(-RGW_ERR_SHARE_DENIED,
+	    rgw_open2(fs, dfh, &dfd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs, dfh, RGW_FH_RELE_FLAG_NONE);
+}
+
 int main(int argc, char** argv)
 {
   signal(SIGPIPE, SIG_IGN);		// the last case's child is gone
@@ -509,6 +692,29 @@ int main(int argc, char** argv)
   if (akey.empty() || skey.empty()) {
     std::cerr << "needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY\n";
     return 2;
+  }
+  argv0 = argv[0];
+  /* a restarted second gateway:  its bucket, its pipes fds 3 and 4 */
+  if (argc > 2 && std::string_view(argv[1]) == "--fsio-gateways-restarted") {
+    bucket = argv[2];
+    if (const char* d = getenv("FSIO_GATEWAYS_DELIVERY");
+	d && std::string_view(d) == "reliable") {
+      margs.fsio_delivery = RGW_FSIO_DELIVERY_RELIABLE;
+    }
+    auto args = librgw_args(argv[0]);
+    const std::string node = child_node();
+    args.push_back(node.c_str());
+    for (int i = 3; i < argc; ++i) {
+      args.push_back(argv[i]);
+    }
+    if (librgw_create(&h, int(args.size()), const_cast<char**>(args.data()))
+	< 0) {
+      return 2;
+    }
+    Child c;
+    const int r = c.serve(3, 4);
+    librgw_shutdown(h);
+    return r < 0 ? 2 : 0;
   }
   bucket = fmt::format("fsio-gw-{}", getpid());
   if (const char* d = getenv("FSIO_GATEWAYS_DELIVERY");
@@ -525,6 +731,7 @@ int main(int argc, char** argv)
   ::testing::InitGoogleTest(&argc, argv);
   for (int i = 1; i < argc; ++i) {
     args.push_back(argv[i]);
+    passed.push_back(argv[i]);
   }
   const pid_t child = fork();
   if (child == 0) {
@@ -535,6 +742,8 @@ int main(int argc, char** argv)
     if (read(down[0], &go, 1) != 1) {
       _exit(2);
     }
+    const std::string node = child_node();
+    args.push_back(node.c_str());
     if (librgw_create(&h, int(args.size()), const_cast<char**>(args.data()))
 	< 0) {
       _exit(2);
@@ -573,14 +782,19 @@ int main(int argc, char** argv)
       } else {
 	std::cerr << "the second gateway did not start\n";
       }
-      fputs("quit\n", to_child);
-      fflush(to_child);
+      if (to_child) {
+	fputs("quit\n", to_child);
+	fflush(to_child);
+      }
       rgw_fh_rele(fs, bfh, RGW_FH_RELE_FLAG_NONE);
     }
     rgw_umount(fs, RGW_UMOUNT_FLAG_NONE);
   }
   int status = 0;
   waitpid(child, &status, 0);
+  if (restarted) {
+    waitpid(restarted, &status, 0);
+  }
   librgw_shutdown(h);
   return rc;
 }

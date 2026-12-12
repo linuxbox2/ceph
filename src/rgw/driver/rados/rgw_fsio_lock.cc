@@ -882,6 +882,25 @@ size_t LockCoordinator::unreleased() const
   return n;
 }
 
+bool LockCoordinator::holds_rows() const
+{
+  std::vector<std::shared_ptr<File>> all;
+  {
+    std::lock_guard l{files_mtx};
+    for (const auto& [oid, f] : files) {
+      all.push_back(f);
+    }
+  }
+  for (const auto& f : all) {
+    std::lock_guard fl{f->mtx};
+    if (!f->known || !f->unreleased.empty() ||
+	holds_own(f->rec, rados.instance_id())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
 {
   /* every file with a waiting request:  the copy kept here may be what is

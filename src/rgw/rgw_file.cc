@@ -30,6 +30,7 @@ static_assert(rgw::unix_fields::META_PREFIX == RGW_ATTR_META_PREFIX);
 #include "rgw_lib_frontend.h"
 #include "rgw_perf_counters.h"
 #include "common/errno.h"
+#include "common/split.h"
 #include "include/scope_guard.h"
 
 #include "services/svc_zone.h"
@@ -2065,6 +2066,7 @@ namespace rgw {
 
   void RGWLibFS::close()
   {
+    fsio_unwarm();
     drain();
     state.flags |= FLAG_CLOSED;
 
@@ -2617,6 +2619,22 @@ namespace rgw {
     const int r = fd->stat_view(&dp, rgw_obj_key(relative_object_name()), &st,
                                 nullptr, &v, 0);
     return r == -ENOENT || r == -ENOTSUP;
+  }
+
+  int RGWFileHandle::fsio_reclaim_share(
+    const rgw::sal::Object::FSIOObject::LockClient& client)
+  {
+    CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+    const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (int r = g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(fs->get_user()->user_id.tenant, bucket_name()), &b,
+	  null_yield); r < 0) {
+      return r == -ENOENT ? -ESTALE : r;
+    }
+    auto* fd = fs->fsio_driver(b.get());
+    return fd ? fd->reclaim_share(&dp, rgw_obj_key(relative_object_name()),
+				  client) : 0;
   }
 
   int RGWFileHandle::do_open(file::Open** out, uint32_t posix_flags,
@@ -5063,6 +5081,7 @@ int rgw_mount3(librgw_t rgw, const char *uid, const char *acc_key,
 
   struct rgw_fs *fs = new_fs->get_fs();
   fs->rgw = rgw;
+  new_fs->fsio_warm();			// §9 (R3), before any reclaim
 
   /* XXX we no longer assume "/" is unique, but we aren't tracking the
    * roots atm */
@@ -5071,6 +5090,69 @@ int rgw_mount3(librgw_t rgw, const char *uid, const char *acc_key,
 
   return 0;
 }
+
+namespace rgw {
+
+void RGWLibFS::fsio_warm()
+{
+  if (!root_is_slash) {
+    return;			// an export of a bucket:  not looked up (R3)
+  }
+  std::vector<std::pair<rgw_bucket, std::string>> heads;
+  if (int r = g_rgwlib->get_driver()->fsio_predecessor_heads(this, &heads);
+      r < 0) {
+    ldpp_dout_fmt(this, 0, "ERROR: FSIO:  the predecessors' heads:  {}",
+		  cpp_strerror(-r));
+    return;
+  }
+  if (heads.empty()) {
+    return;
+  }
+  const auto& tenant = get_user()->user_id.tenant;
+  size_t found = 0;
+  for (const auto& [b, name] : heads) {
+    if (b.tenant != tenant) {
+      continue;			// its handle key carries its bucket's tenant
+    }
+    rgw_file_handle* fh = nullptr;
+    if (rgw_lookup(get_fs(), get_fs()->root_fh, b.name.c_str(), &fh, nullptr,
+		   0, RGW_LOOKUP_FLAG_NONE) < 0) {
+      continue;
+    }
+    for (const auto part : ceph::split(name, "/")) {
+      rgw_file_handle* next = nullptr;
+      const std::string c{part};
+      const int r = rgw_lookup(get_fs(), fh, c.c_str(), &next, nullptr, 0,
+			       RGW_LOOKUP_FLAG_NONE);
+      rgw_fh_rele(get_fs(), fh, RGW_FH_RELE_FLAG_NONE);
+      fh = r < 0 ? nullptr : next;
+      if (!fh) {
+	break;
+      }
+    }
+    if (fh) {
+      std::lock_guard l{fsio_warm_mtx};
+      fsio_warmed.push_back(get_rgwfh(fh));
+      ++found;
+    }
+  }
+  ldpp_dout_fmt(this, 1, "FSIO:  {} of the predecessors' {} heads looked up, "
+		"held until grace's end", found, heads.size());
+}
+
+void RGWLibFS::fsio_unwarm()
+{
+  std::vector<RGWFileHandle*> held;
+  {
+    std::lock_guard l{fsio_warm_mtx};
+    held.swap(fsio_warmed);
+  }
+  for (auto* fh : held) {
+    unref(fh);
+  }
+}
+
+} // namespace rgw
 
 /*
  register invalidate callbacks
@@ -5692,7 +5774,8 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   /* §7.5:  share denies, on a per-open open_fd only, under its owner */
   const uint32_t deny = flags & RGW_OPEN_FLAG_DENY_MASK;
   const bool smb = flags & RGW_OPEN_FLAG_SMB;	// §6.2, likewise
-  if ((deny || smb) && (flags & RGW_OPEN_FLAG_V3)) {
+  const bool reclaim = flags & RGW_OPEN_FLAG_RECLAIM;	// §9, likewise
+  if ((deny || smb || reclaim) && (flags & RGW_OPEN_FLAG_V3)) {
     return -EINVAL;
   }
   const rgw_state_owner* owner = args ? args->owner : nullptr;
@@ -5724,7 +5807,13 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
       c.client_owner.assign(owner->reclaim, owner->reclaim_len);
     }
   }
-  flags &= ~(RGW_OPEN_FLAG_DENY_MASK | RGW_OPEN_FLAG_SMB);
+  flags &= ~(RGW_OPEN_FLAG_DENY_MASK | RGW_OPEN_FLAG_SMB |
+	     RGW_OPEN_FLAG_RECLAIM);
+  if (reclaim && deny) {
+    if (int r = rgw_fh->fsio_reclaim_share(*owner_client); r < 0) {
+      return r;
+    }
+  }
   RGWFileHandle::file::Open* open{nullptr};
   int rc;
   if (flags & RGW_OPEN_FLAG_V3) {
@@ -5747,7 +5836,9 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   }
   *open_fd = open_to_fd(open);
   if (rc == -ETXTBSY) {
-    return -RGW_ERR_SHARE_DENIED;	// librgw's interface code (§7.5)
+    /* a reclaim's deny meets only its predecessor's opens, until they are
+     * expired (§9):  reclaimed again later */
+    return reclaim ? -EAGAIN : -RGW_ERR_SHARE_DENIED;
   }
   /* §3.1 step 1:  an open is by handle -- the name was resolved by
    * rgw_lookup(), whose ENOENT a missing name gets -- so an object gone
@@ -5892,6 +5983,22 @@ int rgw_deleg(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 }
 
 /*
+   the caller's grace period has ended (FSIO_LOCKING_DESIGN.md §9)
+*/
+int rgw_grace_ended(librgw_t rgw, uint32_t flags)
+{
+  if (flags != RGW_GRACE_FLAG_NONE || !rgw::g_rgwlib) {
+    return -EINVAL;
+  }
+  const DoutPrefix dp(static_cast<CephContext*>(rgw), dout_subsys,
+		      "rgw grace: ");
+  /* the predecessors' heads, held for reclaims since mount (R3) */
+  rgw::g_rgwlib->get_fe()->get_process()->for_each_fs(
+    [](rgw::RGWLibFS* fs) { fs->fsio_unwarm(); });
+  return rgw::g_rgwlib->get_driver()->fsio_grace_ended(&dp);
+}
+
+/*
    a byte-range lock (FSIO_LOCKING_DESIGN.md §7.2)
 */
 int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
@@ -5901,11 +6008,12 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
 	     uint32_t flags)
 {
   constexpr uint32_t known = RGW_LOCK_MANDATORY | RGW_LOCK_WINDOWS |
-    RGW_LOCK_WAIT |
+    RGW_LOCK_WAIT | RGW_LOCK_RECLAIM |
     RGW_LOCK_TO_EOF | RGW_LOCK_NOTIFY;
   if ((flags & ~known) || !owner || op < RGW_LOCK_OP_LOCK ||
-      op > RGW_LOCK_OP_CANCEL) {
-    return -EINVAL;			// RECLAIM:  not yet
+      op > RGW_LOCK_OP_CANCEL ||
+      ((flags & RGW_LOCK_RECLAIM) && op != RGW_LOCK_OP_LOCK)) {
+    return -EINVAL;
   }
   const bool wait = flags & RGW_LOCK_WAIT;
   const bool notify = flags & RGW_LOCK_NOTIFY;
@@ -5962,6 +6070,7 @@ int rgw_lock(struct rgw_fs *rgw_fs, struct rgw_file_handle *fh,
   }
   o.windows = windows;
   o.mandatory = flags & RGW_LOCK_MANDATORY;
+  o.reclaim = flags & RGW_LOCK_RECLAIM;
   if (op == RGW_LOCK_OP_CANCEL) {
     /* §7.2:  queued, removed;  granted (or never queued), released;  no
      * GRANT for cookie after this returns */
