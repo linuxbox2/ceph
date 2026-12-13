@@ -4614,10 +4614,48 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
     p.expired = {dead};
     return p;
   };
+  return remove_dead(dpp, plan, fmt::format(
+    "incarnation {}'s rows{}", dead, all ? " (all)" : ""));
+}
+
+int RadosFSIOObject::drop_dead_read_delegs(const DoutPrefixProvider* dpp,
+					   const std::set<uint64_t>& dead)
+{
+  auto plan = [&dead](const std::optional<cls_rgw_fsio_lockf>& rec) {
+    rgw::fsio::LockPlanned p;
+    if (!rec) {
+      return p;
+    }
+    cls_rgw_fsio_lockf_delta d;
+    std::set<uint64_t> named;
+    for (const auto& dg : rec->table.delegs) {
+      if (dg.type == rgw::fsio::lock_deleg::READ &&
+	  dead.contains(dg.row.incarnation)) {
+	d.remove_delegs.push_back(dg);
+	named.insert(dg.row.incarnation);
+      }
+    }
+    if (d.remove_delegs.empty()) {
+      return p;
+    }
+    p.delta = std::move(d);
+    p.expired = std::move(named);
+    return p;
+  };
+  return remove_dead(dpp, plan, fmt::format(
+    "the read delegations of incarnations {}", fmt::join(dead, ",")));
+}
+
+int RadosFSIOObject::remove_dead(
+  const DoutPrefixProvider* dpp,
+  fu2::function_view<rgw::fsio::LockPlanned(
+    const std::optional<cls_rgw_fsio_lockf>&)> plan,
+  const std::string& what)
+{
   auto* rados = store->getRados();
   if (auto co = rados->fsio_lock_coordinator) {
     /* planned from the record as read:  the copy here holds only this
-     * gateway's own rows, never the dead incarnation's */
+     * gateway's own rows, never a dead incarnation's */
     std::optional<cls_rgw_fsio_lockf> read;
     if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
       return r;
@@ -4637,17 +4675,17 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
 	held.push_back(fmt::format("{}.{}", row.incarnation, row.n));
       }
     }
-    ldpp_dout_fmt(dpp, 16, "FSIO:  incarnation {}'s rows on {} dropped{}:  {} "
-		  "planned, record read {} (clients {}, owners {}, denies {}):  "
-		  "{}", dead, head_oid, all ? " (all)" : "", rows,
-		  read.has_value(), fmt::join(held, ","),
+    ldpp_dout_fmt(dpp, 16, "FSIO:  {} on {} dropped:  {} planned, record "
+		  "read {} (clients {}, owners {}, denies {}):  {}", what,
+		  head_oid, rows, read.has_value(), fmt::join(held, ","),
 		  read ? read->table.owners().size() : 0,
 		  read ? read->table.denies.size() : 0, r);
     return r;
   }
   /* no coordinator (an S3 gateway, the harness):  the write is its own,
-   * numbered from the gateway's own counter, the only lock writes this
-   * process makes;  removals only, so never refused */
+   * numbered from the gateway's own counter;  numbered and sent under one
+   * mutex, as the class takes a lower number than the head's last from
+   * this incarnation for a resend;  removals only, so never refused */
   std::optional<cls_rgw_fsio_lockf> rec;
   if (int r = read_lockf(store, head_oid, head_ioc, &rec); r < 0) {
     return r;
@@ -4664,13 +4702,14 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
   in.delta = std::move(*p.delta);
   in.expired = p.expired;
   in.marker = info.bucket.marker;
+  std::lock_guard l{rados->fsio_direct_lockf_mtx};
   in.seq = ++rados->fsio_expirer_lockf_seq;
   neorados::WriteOp op;
   op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
   if (int r = exec_head(head_oid, head_ioc, std::move(op));
       r < 0 && r != -ENOENT) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the takeover's lock drop of "
-		  "incarnation {} on {}:  {}", dead, head_oid, cpp_strerror(-r));
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the drop of {} on {}:  {}", what,
+		  head_oid, cpp_strerror(-r));
     return r;
   }
   return 0;

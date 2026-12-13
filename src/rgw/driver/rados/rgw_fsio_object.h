@@ -24,7 +24,7 @@
 #include "rgw_fsio_geometry.h"
 #include "rgw_sal.h"
 
-namespace rgw::fsio { class MandatoryLocks; }
+namespace rgw::fsio { class MandatoryLocks; struct LockPlanned; }
 
 namespace rgw::sal {
 
@@ -297,6 +297,11 @@ public:
    * waiting listing removed, by a write naming it dead;  `all`, every row
    * of its, delegations included (grace's or its window's end) */
   int drop_dead_locks(const DoutPrefixProvider* dpp, bool all = false);
+  /* §9 (R6, DECISIONS 2026-12-12 (b)):  the READ delegations held by the
+   * `dead` incarnations, removed by a write naming them dead:  a change of
+   * the current version outranks them (the versioned link) */
+  int drop_dead_read_delegs(const DoutPrefixProvider* dpp,
+			    const std::set<uint64_t>& dead);
   /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
    * (RadosFSIODriver::reclaim_open) */
   int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,
@@ -741,6 +746,13 @@ private:
    * state is the pass's over that incarnation (§4.3);  its destruction is
    * a close, not one while open */
   std::atomic<bool> stale{false};
+  /* the dead incarnations' removals `plan` makes from the record:
+   * through the coordinator, or a write of this gateway's own;  `what`,
+   * for the log */
+  int remove_dead(const DoutPrefixProvider* dpp,
+		  fu2::function_view<rgw::fsio::LockPlanned(
+		    const std::optional<cls_rgw_fsio_lockf>&)> plan,
+		  const std::string& what);
   bool expiring = false;	// set_expiring()
   uint64_t target = 0;		// the incarnation the pass expires
   bool target_live = false;

@@ -2068,6 +2068,9 @@ public:
   /* the expirer's lock writes' numbers where no coordinator numbers them
    * (a sequenced call, §4.2) */
   std::atomic<uint64_t> fsio_expirer_lockf_seq{0};
+  /* held from numbering such a write to its reply:  the class takes a
+   * lower number than the head's last as a resend */
+  std::mutex fsio_direct_lockf_mtx;
   /* FSIO_LOCKING_DESIGN.md §9 (R2):  this gateway's node
    * (rgw_fsio_node_id), and the incarnations its record listed before it
    * joined:  its predecessors, whose held lock state its clients may
@@ -2170,6 +2173,12 @@ public:
    * then passed over;  `olh_obj` the key's head */
   /* §9 (R6):  the incarnations holding read delegations on `obj` that the
    * watchers no longer list */
+  /* §9 (R6):  the `dead` holders' READ delegations on `obj`'s head
+   * removed (RadosFSIOObject::drop_dead_read_delegs) */
+  int fsio_drop_dead_read_delegs(const DoutPrefixProvider* dpp,
+				 const RGWBucketInfo& bucket_info,
+				 const rgw_obj& obj,
+				 const std::set<uint64_t>& dead);
   int fsio_dead_read_holders(const DoutPrefixProvider* dpp,
 			     const RGWBucketInfo& bucket_info,
 			     const rgw_obj& obj, std::set<uint64_t>* dead);

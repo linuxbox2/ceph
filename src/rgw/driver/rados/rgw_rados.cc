@@ -14197,6 +14197,7 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
   const auto until = ceph::mono_clock::now() + lease;
   auto backoff = std::chrono::milliseconds(50);
   bool recalled = false;
+  bool dropped = false;
   for (;;) {
     ceph::buffer::list bl;
     int xr = 0;
@@ -14213,9 +14214,20 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
     } catch (const ceph::buffer::error&) {
       return;
     }
-    /* §9 (R6):  a holder not live is neither recalled nor waited on */
+    /* §9 (R6):  a holder not live is neither recalled nor waited on;
+     * its read delegation removed before the link, as an unversioned PUT
+     * removes it in its replace (DECISIONS 2026-12-12 (b)) */
     std::set<uint64_t> dead;
     (void)fsio_dead_read_holders(dpp, bucket_info, olh_obj, &dead);
+    if (!dropped && !dead.empty()) {
+      dropped = true;
+      if (int r = fsio_drop_dead_read_delegs(dpp, bucket_info, olh_obj, dead);
+	  r < 0) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  {}'s current version changes:  the dead "
+		      "holders' read delegations not removed:  {}",
+		      olh_obj.key.name, cpp_strerror(-r));
+      }
+    }
     std::vector<rgw::fsio::lock_client> reads;
     for (const auto& d : l.table.delegs) {
       const auto c = l.table.clients.find(d.row);
@@ -14252,6 +14264,25 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
     }
     backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
   }
+}
+
+int RGWRados::fsio_drop_dead_read_delegs(const DoutPrefixProvider* dpp,
+					 const RGWBucketInfo& bucket_info,
+					 const rgw_obj& obj,
+					 const std::set<uint64_t>& dead)
+{
+  rgw_raw_obj head;
+  obj_to_raw(bucket_info.placement_rule, obj, &head);
+  neorados::IOContext ioc;
+  try {
+    ioc = rgw::init_iocontext(dpp, driver->get_neorados(), head.pool,
+			      ceph::async::use_blocked);
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  rgw::sal::RadosFSIOObject o(driver, bucket_info, obj.key, head.oid,
+			      std::move(ioc), {fsio_incarnation(), 0});
+  return o.drop_dead_read_delegs(dpp, dead);
 }
 
 int RGWRados::fsio_dead_read_holders(const DoutPrefixProvider* dpp,
