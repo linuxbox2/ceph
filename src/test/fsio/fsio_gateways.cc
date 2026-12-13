@@ -927,6 +927,53 @@ TEST(FSIOGateways, TheOthersLocksEndWithItsWindow)
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* R6 (DECISIONS 2026-12-13):  this gateway's expirer held, the second
+ * gateway starts, locks, dies, and its watches lapse:  no pass ever lists
+ * it, so no pass sees the live set change.  Its key in fsio.incarnations
+ * has the next pass presume it dead, and its window's end drops its lock */
+TEST(FSIOGateways, ADeathNoPassListedIsFound)
+{
+  (void)ask("crash");			// a fresh second gateway
+  /* hold "1" or "0", or nothing:  the expirer's passes and the listing */
+  auto expirer = [](const char* hold) {
+    std::map<std::string, std::string> params, out;
+    if (hold) {
+      params["hold"] = hold;
+    }
+    (void)rgw::g_rgwlib->get_driver()->driver_hint(
+      rgw::g_rgwlib, "fsio-expirer", params, &out);
+    return out;
+  };
+  auto passes = [&] { return std::stoull(expirer(nullptr)["passes"]); };
+  /* the earlier second gateways' watches lapsed:  this one listed alone;
+   * a pass that lists it alone, then the passes held */
+  ASSERT_TRUE(eventually([&] { return expirer(nullptr)["listed"] == "1"; },
+			 120)) << "an earlier second gateway still listed";
+  const auto before = passes();
+  ASSERT_TRUE(eventually([&] { return passes() > before; }, 30));
+  (void)expirer("1");
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("unlisted", "locked");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup unlisted"));
+  ASSERT_EQ("0", ask("openw unlisted"));
+  ASSERT_EQ("0", ask("lock unlisted o1 8"));
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "the other's lock, held";
+  EXPECT_EQ("EOF", ask("crash"));
+  EXPECT_TRUE(eventually([&] { return expirer(nullptr)["listed"] == "1"; },
+			 120)) << "the dead gateway's watches never lapsed";
+  const auto held = passes();
+  (void)expirer("0");
+  /* the next pass's listing is the one the last pass took */
+  EXPECT_TRUE(eventually([&] { return parent_lock(fh, fd, 0) == 0; }, 180))
+    << "the lock of a gateway no pass listed was never dropped";
+  EXPECT_GT(passes(), held);
+  close_fd(fd);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 int main(int argc, char** argv)
 {
   signal(SIGPIPE, SIG_IGN);		// the last case's child is gone

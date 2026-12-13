@@ -2055,6 +2055,16 @@ private:
   std::set<uint64_t> fsio_expirer_last_live;
   bool fsio_expirer_listed = false;
 public:
+  /* a test's (the fsio-expirer driver hint):  the timer's passes held,
+   * and the passes finished */
+  std::atomic<bool> fsio_expirer_held{false};
+  std::atomic<uint64_t> fsio_expirer_passes{0};
+  void fsio_expirer_hold(bool hold) {
+    fsio_expirer_held = hold;
+    if (hold) {
+      std::lock_guard l{fsio_expirer_mtx};	// a pass running finishes
+    }
+  }
   /* the expirer's lock writes' numbers where no coordinator numbers them
    * (a sequenced call, §4.2) */
   std::atomic<uint64_t> fsio_expirer_lockf_seq{0};
@@ -2074,8 +2084,14 @@ public:
   /* `incarnation` swept:  out of this node's record */
   int fsio_node_swept(const DoutPrefixProvider* dpp, uint64_t incarnation);
   /* §9 (R2):  an orderly stop holding no lock state leaves its node's
-   * record;  else it stays, for a successor's grace to sweep */
+   * record and fsio.incarnations (DECISIONS 2026-12-13);  else it stays in
+   * both, for a successor's grace or its reclaim window's end to sweep */
   void fsio_node_leave();
+  /* R6 (DECISIONS 2026-12-13):  a dead `incarnation` done with, at its
+   * reclaim window's end:  out of its node's record (its key's value
+   * names the node), then its key out of fsio.incarnations */
+  int fsio_incarnation_ended(const DoutPrefixProvider* dpp,
+			     uint64_t incarnation);
   /* §9 (R3):  the caller's grace has ended:  each predecessor the
    * watchers show dead has its unreclaimed lock rows dropped, on the
    * heads its hints list, and is swept;  one alive is kept */
@@ -2083,36 +2099,18 @@ public:
   /* §9 (R3, R6):  every row `incarnation` holds, on the heads its open
    * hints list */
   int fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t incarnation);
-  /* R6:  the heads of the dead incarnations with an unended reclaim
-   * window (the control pool's fsio.reclaim_window.* objects listed), and
-   * of those this gateway's expirer presumes dead whose window is still
-   * pending (no record yet), cached a few seconds:  read only on a handle
-   * miss (DECISIONS 2026-12-12) */
+  /* R6:  the heads of the dead incarnations whose reclaim window has not
+   * ended:  fsio.incarnations' keys the watchers do not list, read on
+   * every handle miss, their window records by name (DECISIONS
+   * 2026-12-12, 2026-12-13) */
   int fsio_window_heads(const DoutPrefixProvider* dpp,
 			std::vector<std::pair<rgw_bucket, std::string>>* heads);
-  std::mutex fsio_wheads_mtx;
-  std::optional<ceph::mono_time> fsio_wheads_at;
-  std::vector<std::pair<rgw_bucket, std::string>> fsio_wheads;
-  /* the expirer's presumed dead as of its last pass, for the above;  under
-   * fsio_wheads_mtx (the pass holds fsio_expirer_mtx throughout) */
-  std::set<uint64_t> fsio_wheads_presumed;
-  /* R6:  the dead incarnations an open reclaim may find its open recorded
-   * at:  those with an unended reclaim window, and those presumed dead
-   * whose window is pending;  cached as the heads are */
-  int fsio_window_incarnations(const DoutPrefixProvider* dpp,
-			       std::set<uint64_t>* incs);
-  int fsio_window_incs_locked(const DoutPrefixProvider* dpp,
-			      std::set<uint64_t>* incs);
-  std::optional<ceph::mono_time> fsio_wincs_at;
-  std::set<uint64_t> fsio_wincs;
-  /* (B′):  the incarnations an open reclaim looks for its record at:  the
-   * above, this gateway's predecessors, those the watchers list now, and
-   * those the expirer's last pass found live -- so one dead but not yet
-   * presumed so, or still listed, is found, and the reclaim waits
-   * (-EBUSY) rather than NO_GRACE */
+  /* (B′, DECISIONS 2026-12-13):  the incarnations an open reclaim looks
+   * for its record at:  fsio.incarnations' keys but this gateway's, read
+   * on every reclaim, and its predecessors -- one still listed among
+   * them, so the reclaim waits (-EBUSY) rather than NO_GRACE */
   int fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
 			      std::set<uint64_t>* incs);
-  std::set<uint64_t> fsio_wheads_last_live;	// under fsio_wheads_mtx
   /* R6:  `incarnation`'s reclaim-window record;  none, -ENOENT */
   int fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
 		  rgw::fsio::reclaim_window* w);
@@ -2120,8 +2118,9 @@ public:
    * adopted each (its own clock);  under fsio_expirer_mtx */
   std::map<uint64_t, ceph::mono_time> fsio_running;
   /* R6:  the reclaim windows' part of an expirer pass:  open one for each
-   * incarnation found dead with hints left, adopt a dead runner's, end
-   * those run here once their length has passed */
+   * incarnation found dead with hints or its fsio.incarnations key left,
+   * adopt a dead runner's, end those run here once their length has
+   * passed (the end retiring the key and its node's record entry) */
   void fsio_reclaim_windows(const DoutPrefixProvider* dpp,
 			    const std::set<uint64_t>& dead,
 			    const std::set<uint64_t>& live);

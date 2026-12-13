@@ -59,6 +59,7 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "rgw_fsio_geometry.h"
 #include "rgw_fsio_watch.h"
+#include "rgw_fsio_incarnations.h"
 #include "rgw_fsio_node.h"
 #include "rgw_fsio_reclaim_window.h"
 #include <fmt/ranges.h>
@@ -14067,6 +14068,13 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
    * predecessors found */
   if (fsio_control_ioc) {
     fsio_node = cct->_conf.get_val<std::string>("rgw_fsio_node_id");
+    /* R6 (DECISIONS 2026-12-13):  in fsio.incarnations before it serves,
+     * so the expirer finds it dead even if no pass ever lists it */
+    if (int r = rgw::fsio::incarnation_add(
+	  dpp, driver->get_neorados(), *fsio_control_ioc, fsio_incarnation(),
+	  {ceph::real_clock::now(), fsio_node}); r < 0) {
+      return r;
+    }
     if (!fsio_node.empty()) {
       if (int r = rgw::fsio::node_join(dpp, driver->get_neorados(),
 				       *fsio_control_ioc, fsio_node,
@@ -14517,124 +14525,62 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  removing predecessor {}'s reclaim "
 		    "window:  {}", p, cpp_strerror(-r));
     }
+    /* and its key (DECISIONS 2026-12-13);  left, the expirer presumes it
+     * dead again and its window's end retires it */
+    (void)rgw::fsio::incarnation_remove(dpp, driver->get_neorados(),
+					*fsio_control_ioc, p);
     ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {} swept at grace's end", p);
   }
   return first;
 }
 
-int RGWRados::fsio_window_incs_locked(const DoutPrefixProvider* dpp,
-				      std::set<uint64_t>* incs)
-{
-  const auto now = ceph::mono_clock::now();
-  if (fsio_wincs_at && now - *fsio_wincs_at < std::chrono::seconds(5)) {
-    *incs = fsio_wincs;
-    return 0;
-  }
-  std::set<uint64_t> found;
-  /* pending:  presumed dead, no record yet */
-  for (const auto inc : fsio_wheads_presumed) {
-    rgw::fsio::reclaim_window w;
-    if (fsio_window(dpp, inc, &w) == -ENOENT) {
-      found.insert(inc);
-    }
-  }
-  librados::IoCtx ioctx;
-  if (int r = rgw_init_ioctx(dpp, get_rados_handle(),
-			     svc.zone->get_zone_params().control_pool, ioctx);
-      r < 0) {
-    return r;
-  }
-  static const std::string prefix = "fsio.reclaim_window.";
-  std::string marker;
-  for (bool more = true; more; ) {
-    std::vector<std::string> oids;
-    const int r = rgw_list_pool(dpp, ioctx, 1000,
-				rgw::AccessListFilterPrefix(prefix), marker,
-				&oids, &more);
-    if (r == -ENOENT) {
-      break;
-    }
-    if (r < 0) {
-      return r;
-    }
-    for (const auto& oid : oids) {
-      uint64_t inc = 0;
-      try {
-	inc = std::stoull(oid.substr(prefix.size()));
-      } catch (const std::exception&) {
-	continue;
-      }
-      rgw::fsio::reclaim_window w;
-      if (fsio_window(dpp, inc, &w) == 0 &&
-	  w.state != rgw::fsio::rw_state::ENDED) {
-	found.insert(inc);
-      }
-    }
-  }
-  fsio_wincs = found;
-  fsio_wincs_at = now;
-  *incs = std::move(found);
-  return 0;
-}
-
 int RGWRados::fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
 				      std::set<uint64_t>* incs)
 {
-  {
-    std::lock_guard l{fsio_wheads_mtx};
-    if (int r = fsio_window_incs_locked(dpp, incs); r < 0) {
+  incs->clear();
+  if (fsio_control_ioc) {
+    std::map<uint64_t, rgw::fsio::incarnation_record> keys;
+    if (int r = rgw::fsio::incarnations_read(dpp, driver->get_neorados(),
+					     *fsio_control_ioc, &keys);
+	r < 0) {
       return r;
     }
-    incs->insert(fsio_wheads_last_live.begin(), fsio_wheads_last_live.end());
+    for (const auto& [inc, rec] : keys) {
+      incs->insert(inc);
+    }
   }
   for (const auto p : fsio_preds()) {
     incs->insert(p);
   }
-  if (fsio_control_ioc) {
-    std::set<uint64_t> live;
-    if (rgw::fsio::live_incarnations(dpp, driver->get_neorados(),
-				     *fsio_control_ioc,
-				     cct->_conf->rgw_num_control_oids,
-				     &live) == 0) {
-      incs->insert(live.begin(), live.end());
-    }
-  }
   incs->erase(fsio_incarnation());
   return 0;
-}
-
-int RGWRados::fsio_window_incarnations(const DoutPrefixProvider* dpp,
-				       std::set<uint64_t>* incs)
-{
-  std::lock_guard l{fsio_wheads_mtx};
-  return fsio_window_incs_locked(dpp, incs);
 }
 
 int RGWRados::fsio_window_heads(
   const DoutPrefixProvider* dpp,
   std::vector<std::pair<rgw_bucket, std::string>>* heads)
 {
-  std::lock_guard l{fsio_wheads_mtx};
-  const auto now = ceph::mono_clock::now();
-  if (fsio_wheads_at && now - *fsio_wheads_at < std::chrono::seconds(5)) {
-    *heads = fsio_wheads;
-    return 0;
-  }
+  heads->clear();
   std::set<uint64_t> incs;
-  if (int r = fsio_window_incs_locked(dpp, &incs); r < 0) {
+  if (int r = fsio_reclaim_candidates(dpp, &incs); r < 0) {
     return r;
   }
-  std::vector<std::pair<rgw_bucket, std::string>> found;
+  auto co = fsio_lock_coordinator;
   for (const auto inc : incs) {
+    if (co && co->is_live(inc)) {
+      continue;				// listed:  no window yet
+    }
+    rgw::fsio::reclaim_window w;
+    if (fsio_window(dpp, inc, &w) == 0 &&
+	w.state == rgw::fsio::rw_state::ENDED) {
+      continue;
+    }
     (void)fsio_open_hint_heads(dpp, inc, [&](const cls_rgw_fsio_hint& h) {
-      found.emplace_back(h.bucket, h.key.name);
+      heads->emplace_back(h.bucket, h.key.name);
     });
   }
-  std::sort(found.begin(), found.end());
-  found.erase(std::unique(found.begin(), found.end()), found.end());
-  fsio_wheads = found;
-  fsio_wheads_at = now;
-  *heads = std::move(found);
+  std::sort(heads->begin(), heads->end());
+  heads->erase(std::unique(heads->begin(), heads->end()), heads->end());
   return 0;
 }
 
@@ -14722,6 +14668,7 @@ void RGWRados::fsio_reclaim_windows(const DoutPrefixProvider* dpp,
 	  continue;
 	}
 	(void)rgw::fsio::window_remove(dpp, neo, control, inc);
+	(void)fsio_incarnation_ended(dpp, inc);
 	ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window ended",
 		      inc);
       }
@@ -14733,6 +14680,7 @@ void RGWRados::fsio_reclaim_windows(const DoutPrefixProvider* dpp,
 	continue;
       }
       (void)rgw::fsio::window_remove(dpp, neo, control, inc);
+      (void)fsio_incarnation_ended(dpp, inc);
     } else if (r == 0) {
       ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window is no "
 		    "longer run here (state {}, runner {})", inc,
@@ -14865,15 +14813,52 @@ int RGWRados::fsio_node_swept(const DoutPrefixProvider* dpp,
 
 void RGWRados::fsio_node_leave()
 {
-  if (fsio_node.empty() ||
+  if (!fsio_control_ioc ||
       (fsio_lock_coordinator && fsio_lock_coordinator->holds_rows())) {
     return;
   }
   const DoutPrefix dp(cct, dout_subsys, "rgw fsio: ");
-  if (int r = fsio_node_swept(&dp, fsio_incarnation()); r < 0) {
-    ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  leaving node {}'s record:  {}",
-		  fsio_node, cpp_strerror(-r));
+  if (!fsio_node.empty()) {
+    if (int r = fsio_node_swept(&dp, fsio_incarnation()); r < 0) {
+      ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  leaving node {}'s record:  {}",
+		    fsio_node, cpp_strerror(-r));
+      return;			// both kept:  swept as a dead incarnation
+    }
   }
+  (void)rgw::fsio::incarnation_remove(&dp, driver->get_neorados(),
+				      *fsio_control_ioc, fsio_incarnation());
+}
+
+int RGWRados::fsio_incarnation_ended(const DoutPrefixProvider* dpp,
+				     uint64_t incarnation)
+{
+  if (!fsio_control_ioc) {
+    return 0;
+  }
+  auto& neo = driver->get_neorados();
+  std::map<uint64_t, rgw::fsio::incarnation_record> keys;
+  if (int r = rgw::fsio::incarnations_read(dpp, neo, *fsio_control_ioc, &keys);
+      r < 0) {
+    return r;
+  }
+  const auto k = keys.find(incarnation);
+  if (k == keys.end()) {
+    return 0;
+  }
+  /* its node's record first:  the key left, a later pass presumes it and
+   * ends it again;  removed first, a restart of its node could find it a
+   * predecessor whose window no one would end */
+  if (!k->second.node.empty()) {
+    if (int r = rgw::fsio::node_swept(dpp, neo, *fsio_control_ioc,
+				      k->second.node, incarnation); r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  removing incarnation {} from node "
+		    "{}'s record:  {}", incarnation, k->second.node,
+		    cpp_strerror(-r));
+      return r;
+    }
+  }
+  return rgw::fsio::incarnation_remove(dpp, neo, *fsio_control_ioc,
+				       incarnation);
 }
 
 void RGWRados::fsio_expirer_run()
@@ -14888,8 +14873,8 @@ void RGWRados::fsio_expirer_run()
 	return;
       }
     }
-    if (fsio_rearming) {
-      continue;				// its own pass first
+    if (fsio_rearming || fsio_expirer_held) {
+      continue;				// its own pass first;  a test's hold
     }
     if (int r = fsio_expirer_pass(&dp); r < 0) {
       ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  the expirer's pass:  {};  again "
@@ -14939,6 +14924,13 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     live->insert(self);
     return 0;
   };
+  /* R6 (DECISIONS 2026-12-13):  fsio.incarnations, read before the
+   * listing:  an incarnation adds its key after its watch, so a key the
+   * listing does not show is dead, never one just started */
+  std::map<uint64_t, rgw::fsio::incarnation_record> keys;
+  if (int r = rgw::fsio::incarnations_read(dpp, neo, *cioc, &keys); r < 0) {
+    return r;
+  }
   /* the split:  shard i falls to the live incarnation at position
    * i mod |live|, sorted;  while the live set changes, a shard may be
    * passed twice (harmless) or by none (the next interval's) */
@@ -14957,8 +14949,13 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
    * Otherwise only what can still need action is read:  each presumed-
    * dead incarnation's hints, by its key prefix, and the uncompleted
    * publishes (8j), whose keys lead with no incarnation */
-  const bool full = every_shard || !fsio_expirer_listed ||
+  bool full = every_shard || !fsio_expirer_listed ||
     live != fsio_expirer_last_live;
+  /* a key neither listed nor presumed:  an incarnation that started and
+   * died between two passes, which no listing showed (2026-12-13) */
+  for (const auto& [inc, rec] : keys) {
+    full |= !live.contains(inc) && !fsio_presumed.contains(inc);
+  }
   fsio_expirer_last_live = live;
   fsio_expirer_listed = true;
   size_t done = 0;
@@ -15076,9 +15073,21 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
       ++reads;
     }
   }
-  /* an incarnation with no hint left in this share, of any kind, is done
-   * here:  out of the map, so it neither grows nor is read again (until
-   * the shares move, when a full read finds whatever is left) */
+  /* a dead incarnation's key presumes it, hints or none, so its reclaim
+   * window opens and its end retires the key (2026-12-13) */
+  {
+    const auto now = ceph::mono_clock::now();
+    for (const auto& [inc, rec] : keys) {
+      if (!live.contains(inc)) {
+	fsio_presumed.try_emplace(inc, now);
+	seen.insert(inc);
+      }
+    }
+  }
+  /* an incarnation with no hint left in this share, of any kind, and no
+   * key, is done here:  out of the map, so it neither grows nor is read
+   * again (until the shares move, when a full read finds whatever is
+   * left) */
   for (auto it = fsio_presumed.begin(); it != fsio_presumed.end(); ) {
     if (!seen.contains(it->first)) {
       it = fsio_presumed.erase(it);
@@ -15086,21 +15095,8 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
       ++it;
     }
   }
-  {
-    std::set<uint64_t> p;
-    for (const auto& [inc, t] : fsio_presumed) {
-      p.insert(inc);
-    }
-    std::lock_guard l{fsio_wheads_mtx};
-    fsio_wheads_last_live = fsio_expirer_last_live;
-    if (p != fsio_wheads_presumed) {
-      fsio_wheads_presumed = std::move(p);
-      fsio_wheads_at.reset();
-      fsio_wincs_at.reset();
-    }
-  }
-  /* R6:  the dead past their grace, whose hints remain (a held lock row
-   * keeps one, step 10) */
+  /* R6:  the dead past their grace, whose hints or key remain (a held
+   * lock row keeps a hint, step 10) */
   {
     std::set<uint64_t> graced;
     const auto now = ceph::mono_clock::now();
@@ -15114,6 +15110,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
       fsio_reclaim_windows(dpp, graced, after);
     }
   }
+  ++fsio_expirer_passes;
   ldpp_dout_fmt(dpp, 20, "FSIO:  the expirer's pass:  {} read{}, {} shard "
 		"reads, {} presumed dead", full ? "full" : "by prefix",
 		full && !every_shard ? " (the live set changed)" : "", reads,

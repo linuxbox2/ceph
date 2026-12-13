@@ -7839,6 +7839,28 @@ int RadosStore::driver_hint(const DoutPrefixProvider* dpp,
 			    const std::map<std::string, std::string>& params,
 			    std::map<std::string, std::string>* out)
 {
+  /* R6 (DECISIONS 2026-12-13), for the two-gateway test:  hold=1 holds
+   * the expirer's timer passes (a pass running finishes first), hold=0
+   * lets them run;  out["passes"], the passes finished, and out["listed"],
+   * the incarnations the watchers list */
+  if (hint == "fsio-expirer") {
+    auto* rados = getRados();
+    if (!out || !rados->fsio_control_ioc) {
+      return -ENOENT;
+    }
+    if (const auto h = params.find("hold"); h != params.end()) {
+      rados->fsio_expirer_hold(h->second == "1");
+    }
+    std::set<uint64_t> live;
+    if (int r = rgw::fsio::live_incarnations(
+	  dpp, get_neorados(), *rados->fsio_control_ioc,
+	  ctx()->_conf->rgw_num_control_oids, &live); r < 0) {
+      return r;
+    }
+    (*out)["passes"] = std::to_string(rados->fsio_expirer_passes.load());
+    (*out)["listed"] = std::to_string(live.size());
+    return 0;
+  }
   /* §4.4 (C):  the present protocol's count and F12's acked, for the
    * two-gateway test */
   if (hint == "fsio-presence") {

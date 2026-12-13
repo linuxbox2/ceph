@@ -398,6 +398,9 @@ fn quick_locks() -> Vec<Run> {
     /* an open's record, written not waited, which its reclaim needs
      * (DECISIONS 2026-12-12 (B′)) */
     const RECORDS: Env = &[("FSIO_MODEL_OPEN_RECORDS", "1")];
+    /* the watcher listing and the expirer's passes, a restarted gateway
+     * dying again, fsio.incarnations (DECISIONS 2026-12-13) */
+    const PASSES: Env = &[("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -431,6 +434,9 @@ fn quick_locks() -> Vec<Run> {
          &[RESTART, DELEGS, EXPIRERS2, FAILOVER, RECORDS]),
         /* R3 with open records:  a restart's open reclaims need them */
         ("quick-locks-11-restart-records", "11", "1", &[RESTART, RECORDS]),
+        /* R6:  an incarnation that starts and dies between two passes is
+         * found through fsio.incarnations */
+        ("quick-locks-11-restart-passes", "11", "1", &[RESTART, PASSES]),
         ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
@@ -518,6 +524,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-restart-expirers2", "quick-locks-11-restart-denies-expirers2",
     "quick-locks-11-failover", "quick-locks-11-failover-denies",
     "quick-locks-11-failover-delegs", "quick-locks-11-restart-records",
+    /* the passes (2026-12-13):  past 2,000,000 states */
+    "quick-locks-11-restart-passes",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1035,6 +1043,12 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
            ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1")], true),
+        /* R6 (DECISIONS 2026-12-13):  an incarnation found though no pass
+         * saw it listed (kept as a vector too) */
+        ("INCARNATIONS_LISTED", locks,
+         &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
+           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+           ("FSIO_MODEL_PASSES", "1")], true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
