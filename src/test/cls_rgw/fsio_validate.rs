@@ -97,7 +97,9 @@ edition = "2021"
 //!                  crashes at exit);  and byte-range locks, pynfs's
 //!                  NFSv4.0 lock tests (locks), from --pynfs DIR (a
 //!                  pynfs checkout, built), and locks across a gateway's
-//!                  restart with grace (restart, its v4.1 library);  needs the
+//!                  restart with grace (restart, its v4.1 library), and
+//!                  a dead gateway's client reclaiming at another
+//!                  (failover, the same);  needs the
 //!                  ganesha ganesha-vstart.sh --rebuild installed (RADOS)
 //!   model          the model's in-memory tiers:  quick vectors skips
 //!   nsfs-librgw    write2, and nfsns with every group flag but
@@ -609,6 +611,12 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                          * restart, one not reclaimed dropped at grace's end */
                         sh("ganesha", "locks across a gateway's restart, with grace", format!(
                             "PYNFS={} ../src/script/rgw/ganesha-gateways.sh restart {}/ganesha-restart",
+                            o.pynfs.as_ref().expect("checked by parse_args").display(),
+                            run_dir.display())),
+                        /* §9 (R6):  a dead gateway's client reclaims at
+                         * another, by the dead one's filehandle */
+                        sh("ganesha", "locks reclaimed at another gateway, after one dies", format!(
+                            "PYNFS={} ../src/script/rgw/ganesha-gateways.sh failover {}/ganesha-failover",
                             o.pynfs.as_ref().expect("checked by parse_args").display(),
                             run_dir.display())),
                     ]

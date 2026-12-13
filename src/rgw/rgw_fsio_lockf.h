@@ -292,14 +292,15 @@ struct lock_deleg {
 WRITE_CLASS_ENCODER(lock_deleg)
 
 /* §6, §7.5:  a share deny, kept only for an open that denies something;
- * keyed by its client's row and its open (DECISIONS 2026-12-11:  a
- * reclaimed open's deny is rebound with its client, as its locks are) */
+ * keyed by its client's row and its open, with its open-owner, which a
+ * reclaim retires it by (DECISIONS 2026-12-11, 2026-12-12 (B′)) */
 struct lock_deny {
   /* RGW_OPEN_FLAG_DENY_READ, _DENY_WRITE, _DENY_WRITE_MAND */
   static constexpr uint8_t READ = 1, WRITE = 2, WRITE_MAND = 4;
   lock_row row;                    // the client's, of its incarnation
   uint64_t open_id = 0;
   uint8_t deny = 0;
+  std::string owner;               // its open-owner (open_owner4)
 
   auto operator<=>(const lock_deny&) const = default;
   uint64_t incarnation() const { return row.incarnation; }
@@ -309,6 +310,7 @@ struct lock_deny {
     encode(row, bl);
     encode(open_id, bl);
     encode(deny, bl);
+    encode(owner, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -316,6 +318,7 @@ struct lock_deny {
     decode(row, bl);
     decode(open_id, bl);
     decode(deny, bl);
+    decode(owner, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -759,6 +762,13 @@ struct lock_plan {
   std::optional<lock_conflict> conflict;
 };
 
+/* §5, (a):  the waiters `owner`'s shrinking unblocks, granted into `t`
+ * and `d` -- a notify waiter only told, nothing granted;  their ids
+ * appended to `woken`;  a waiter still blocked has its blockers renewed.
+ * A rebind's shrinking of a dead owner (§9, R6) re-checks this way too */
+void wake_into(lock_table& t, lock_changes& d, lock_waits& w,
+	       const lock_row& owner, std::vector<uint64_t>& woken);
+
 /* `q`'s lock, its key.row ignored:  granted;  or a conflict, -EAGAIN, or
  * with an id, queued, -EINPROGRESS.  A grant may shrink what its owner
  * held (a downgrade), and wakes whom that unblocks */
@@ -791,11 +801,12 @@ bool waits_on_others(const lock_table& t, const lock_waits& w,
  * client and file;  0 returns it */
 lock_plan plan_deleg(const lock_table& t, const lock_client& client,
 		     uint8_t type);
-/* §7.5:  `client`'s open `open_id` denies `deny`, replacing what it
- * denied;  0 denies nothing.  Under the client's row, made if it has
- * none */
+/* §7.5:  `client`'s open `open_id`, of open-owner `owner`, denies
+ * `deny`, replacing what it denied;  0 denies nothing.  Under the
+ * client's row, made if it has none */
 lock_plan plan_deny(const lock_table& t, const lock_client& client,
-		    uint64_t open_id, uint8_t deny);
+		    uint64_t open_id, uint8_t deny,
+		    const std::string& owner = {});
 
 } // namespace rgw::fsio
 

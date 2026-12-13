@@ -1547,8 +1547,10 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   {
     const auto at = lockf();
     ASSERT_TRUE(at) << "the held lock went with the takeover";
-    EXPECT_TRUE(at->table.delegs.empty())
-      << "the delegation kept at presumption";
+    /* held for its client's reclaim until its window ends (DECISIONS
+     * 2026-12-12) */
+    EXPECT_FALSE(at->table.delegs.empty())
+      << "the delegation dropped at presumption";
     EXPECT_EQ(1u, at->table.owners().size()) << "the lock not held";
   }
   EXPECT_TRUE(expired(dhead, dh.handle)) << "its open kept";
@@ -1568,7 +1570,8 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
     << "the abandoned session's end not invalidated";
   const auto after = lockf();
   ASSERT_TRUE(after) << "the held lock went with the takeover";
-  EXPECT_TRUE(after->table.delegs.empty()) << "the delegation kept";
+  EXPECT_FALSE(after->table.delegs.empty())
+    << "the delegation dropped before its window's end";
   EXPECT_EQ(1u, after->table.owners().size()) << "the lock not held";
   EXPECT_FALSE(records_of(dhead, dead).opens)
     << "its last sequence number kept after grace";

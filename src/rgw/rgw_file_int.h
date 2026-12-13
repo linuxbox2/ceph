@@ -270,12 +270,18 @@ namespace rgw {
         std::optional<rgw::sal::Object::FSIOObject::LockClient> deleg_client;
         uint32_t deleg_type{0};
         /* §7.5:  the share deny this open holds on the file (the lock
-         * record's bits), removed at its close;  its entry's key.  Under
-         * the handle's mtx */
+         * record's bits), removed at its close;  with open_id, the key of
+         * its deny in the lock record.  Under the handle's mtx */
         uint8_t deny{0};
         /* §7.5:  its owner's client (rgw_open_args.owner), whose row its
          * deny is kept under;  none, it may deny nothing */
         std::optional<rgw::sal::Object::FSIOObject::LockClient> owner_client;
+        /* its open-owner's bytes (rgw_open_args.owner), which its deny
+         * and its CLIENT_OPEN hint carry (§9, R6) */
+        std::string owner;
+        /* §9 (R6, DECISIONS 2026-12-12 (B′)):  its CLIENT_OPEN hint set,
+         * removed at its close */
+        bool client_open{false};
         uint64_t open_id{0};
         /* §6.2:  RGW_OPEN_FLAG_SMB, set before the open_fd is returned */
         bool smb{false};
@@ -910,7 +916,8 @@ namespace rgw {
 
     int open2(file::Open** /* out */, uint32_t posix_flags,
               uint32_t rgw_openflags,
-              const struct rgw_open_args* args = nullptr);
+              const struct rgw_open_args* args = nullptr,
+              const rgw::sal::Object::FSIOReclaim* reclaim = nullptr);
 
     /* the global (stateless, NFSv3) record:  one per file, established
      * on demand and finalized by the idle event, rgw_close2(), the
@@ -959,9 +966,20 @@ namespace rgw {
     /* §3.1 step 1, D4:  the name is gone at the head, removed by another
      * client while the handle stayed cached;  an FSIO-served file only */
     bool fsio_name_gone();
-    /* §9 (R3):  a reclaimed open's denies, rebound before it joins */
-    int fsio_reclaim_share(
-      const rgw::sal::Object::FSIOObject::LockClient& client);
+    /* §9 (R3, R6):  an open reclaim of `client`'s open-owner `owner`,
+     * before it joins (FSIODriver::reclaim_open) */
+    int fsio_reclaim_open(
+      const rgw::sal::Object::FSIOObject::LockClient& client,
+      const std::string& owner, std::set<uint64_t>* from,
+      std::set<uint64_t>* recorded);
+    /* §9 (R6, (B′)):  a reclaimed open made:  its record retired
+     * (FSIODriver::retire_client_open) */
+    int fsio_retire_client_open(
+      const rgw::sal::Object::FSIOObject::LockClient& client,
+      const std::string& owner, const std::set<uint64_t>& incs);
+    /* §9 (R6, (B′)):  `open`'s CLIENT_OPEN hint set or removed, not
+     * waited;  an NFSv4 per-open open_fd with a client's reclaim key */
+    void fsio_client_open(file::Open* open, bool add);
     /* §9 (R6, M2):  this file, or `name` under this directory, removed,
      * renamed or resized:  -EBUSY while it holds a dead incarnation's lock
      * state under an unended reclaim window */
@@ -970,7 +988,8 @@ namespace rgw {
                 uint32_t rgw_openflags,
                 const struct rgw_open_args* args = nullptr,
                 first_open* fo = nullptr,
-                file::Open* reuse = nullptr);
+                file::Open* reuse = nullptr,
+                const rgw::sal::Object::FSIOReclaim* reclaim = nullptr);
     /* mtx must be held.  close2()'s work on one open short of freeing it:
      * the counts, the publish (or with discard, the discard) when it
      * returns the last write open, the FSIO handle's close or the legacy
@@ -2221,7 +2240,8 @@ namespace rgw {
     void fsio_warm();
     void fsio_unwarm();
     /* §9 (R6, DECISIONS 2026-12-12):  a handle missed in the cache, among
-     * the heads of the dead incarnations with an unended reclaim window:
+     * the heads of the dead incarnations with an unended reclaim window,
+     * or one still pending:
      * looked up and returned (a reference held), else nullptr */
     RGWFileHandle* fsio_resolve_handle(const struct rgw_fh_hk& want);
   }; /* RGWLibFS */

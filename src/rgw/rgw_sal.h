@@ -807,7 +807,8 @@ class Driver {
       const DoutPrefixProvider* dpp,
       std::vector<std::pair<rgw_bucket, std::string>>* heads) { return 0; }
     /** §9 (R6, DECISIONS 2026-12-12):  the heads the dead incarnations
-     *  with an unended reclaim window held state on, as their open hints
+     *  with an unended reclaim window, or one still pending (presumed
+     *  dead, no record yet), held state on, as their open hints
      *  list them:  a handle a failed-over client presents is found among
      *  them */
     virtual int fsio_window_heads(
@@ -1314,6 +1315,13 @@ class Object {
    * A handle exposing a posix-like, mutable i/o view on an Object
    */
     struct FSIOCreateSpec;
+    /** §9 (R6, DECISIONS 2026-12-12):  an open reclaim's client (its
+     *  reclaim key) and the dead incarnations it reclaims from:  its own
+     *  delegations held by them do not refuse its open */
+    struct FSIOReclaim {
+      std::string client;
+      std::set<uint64_t> from;
+    };
     class FSIOObject {
     public:
       /* FSIODriver::open() flags */
@@ -1380,6 +1388,9 @@ class Object {
        * for a driver whose published object belongs to its writer */
       virtual int begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 			      const rgw_owner* writer = nullptr) = 0;
+      /* §9 (R6):  the open reclaim the next join is for (begin_write's,
+       * begin_create's);  none, cleared */
+      virtual void set_reclaim(const FSIOReclaim* r) {}
       /* D4:  a create-open on a handle an earlier open made, of a name
        * that is gone:  as begin_write(), its join a create (exclusive
        * with excl), applying spec as a create-open does.  -ENOTSUP:  the
@@ -1522,11 +1533,12 @@ class Object {
       virtual void set_write_delegated(bool d) {}
       /* FSIO_LOCKING_DESIGN.md §7.5:  this open's share deny on the file
        * (rgw::fsio::lock_deny's bits), replacing what it denied;  0
-       * removes it.  Kept under `client`'s row (DECISIONS 2026-12-11).
-       * -ETXTBSY:  another gateway's open conflicts */
+       * removes it.  Kept under `client`'s row (DECISIONS 2026-12-11),
+       * with its open-owner `owner`, which a reclaim retires it by
+       * (2026-12-12).  -ETXTBSY:  another gateway's open conflicts */
       virtual int share(const DoutPrefixProvider* dpp,
 			const LockClient& client, uint64_t open_id,
-			uint8_t deny) {
+			uint8_t deny, const std::string& owner) {
 	return -ENOTSUP;
       }
       /* the object has been unlinked:  this handle's shadow leaves the
@@ -2049,14 +2061,38 @@ public:
    *  and the handles open() returns, carry it (DECISIONS 2026-12-07) */
   virtual void set_origin(uint64_t mount) {}
 
-  /** FSIO_LOCKING_DESIGN.md §9 (R3):  a reclaimed open's share denies:
-   *  those `client` held on `key` through a dead predecessor of this
-   *  gateway's (rgw_fsio_node_id) removed, before the open joins */
-  virtual int reclaim_share(const DoutPrefixProvider* dpp,
-			    const rgw_obj_key& key,
-			    const Object::FSIOObject::LockClient& client) {
-    return 0;
+  /** FSIO_LOCKING_DESIGN.md §9 (R3, R6, DECISIONS 2026-12-12 (B′)):  an
+   *  open reclaim of `client`'s open-owner `owner` on `key`, before the
+   *  open joins:  the open recorded for it (its CLIENT_OPEN hint), or its
+   *  denies, at a dead incarnation it may reclaim from;  its denies
+   *  retired, guarded;  `from`, those incarnations, for the open's join;
+   *  `recorded`, those holding its hint, for retire_client_open() once the
+   *  open is made.  -EBUSY:  one still listed or pending, reclaimed again
+   *  later;  -ESRCH:  nothing of the open-owner's to reclaim */
+  virtual int reclaim_open(const DoutPrefixProvider* dpp,
+			   const rgw_obj_key& key,
+			   const Object::FSIOObject::LockClient& client,
+			   const std::string& owner, std::set<uint64_t>* from,
+			   std::set<uint64_t>* recorded) {
+    return -ESRCH;
   }
+  /** §9 (R6, (B′)):  a reclaimed open made:  its CLIENT_OPEN hint at
+   *  `incs` removed, guarded;  none found (the window ended meanwhile),
+   *  -ESRCH */
+  virtual int retire_client_open(const DoutPrefixProvider* dpp,
+				 const rgw_obj_key& key,
+				 const Object::FSIOObject::LockClient& client,
+				 const std::string& owner,
+				 const std::set<uint64_t>& incs) {
+    return -ESRCH;
+  }
+  /** §9 (R6, (B′)):  `client`'s open-owner `owner` has an NFSv4 open of
+   *  `key` (`add`), or no longer:  its CLIENT_OPEN hint set or removed,
+   *  not waited */
+  virtual void client_open(const DoutPrefixProvider* dpp,
+			   const rgw_obj_key& key,
+			   const Object::FSIOObject::LockClient& client,
+			   const std::string& owner, bool add) {}
 
   /** FSIO_LOCKING_DESIGN.md §9 (R6, review M2, DECISIONS 2026-12-12):
    *  a REMOVE, RENAME or size change of `key` while it holds lock state of
@@ -2072,7 +2108,8 @@ public:
     const DoutPrefixProvider* dpp, const rgw_obj_key& key,
     uint32_t flags = Object::FSIOObject::OPEN_FLAG_NONE,
     const Object::FSIOCreateSpec* spec = nullptr,
-    const rgw_owner* writer = nullptr) = 0;
+    const rgw_owner* writer = nullptr,
+    const Object::FSIOReclaim* reclaim = nullptr) = 0;
 
   /** Resolve the positional (NFS) view of this name: the active
    *  shadow if one exists, else the published object.  A probe, not

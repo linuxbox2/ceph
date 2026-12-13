@@ -453,6 +453,7 @@ fsio::replace_in to_core(const cls_rgw_fsio_replace_op& op)
   in.owner = op.owner;
   in.now = op.now;
   in.over_read_delegs = op.over_read_delegs;
+  in.drop_read_delegs = op.drop_read_delegs;
   return in;
 }
 
@@ -594,6 +595,7 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     jin.now = op.now;
     jin.lineage_tag = op.lineage_tag;
     jin.bypass_deny_write = op.bypass_deny_write;
+    jin.reclaim_client = op.reclaim_client;
     jin.head_data = h.exists && l.size > 0;	// load_head()'s stat
     fsio::join_out jout;
     int r = fsio::join(h, jin, jout, fx);
@@ -1634,6 +1636,9 @@ std::string hint_key(const cls_rgw_fsio_hint& h, const std::string& oid)
     return fmt::format("{}{}_{}", UNCOMPLETED_PREFIX, oid,
 		       h.r ? h.r->to_str() : std::string{});
   }
+  if (h.kind == cls_rgw_fsio_hint_kind::CLIENT_OPEN) {
+    return cls_rgw_fsio_client_open_key(h.incarnation, oid, h.client, h.owner);
+  }
   auto k = fmt::format("{}{:016x}_{}_{}", incarnation_prefix(h.incarnation),
 		       h.handle, static_cast<unsigned>(h.kind), oid);
   if (h.r) {
@@ -1657,7 +1662,8 @@ int rgw_fsio_state_index_add(cls_method_context_t hctx, ceph::buffer::list* in,
   return cls_cxx_map_set_val(hctx, hint_key(op.hint, op.oid), &bl);
 }
 
-/* removing an absent hint succeeds:  a release after a resend */
+/* removing an absent hint succeeds:  a release after a resend;  but not
+ * with must_exist */
 int rgw_fsio_state_index_remove(cls_method_context_t hctx, ceph::buffer::list* in,
 			      ceph::buffer::list* out)
 {
@@ -1668,8 +1674,15 @@ int rgw_fsio_state_index_remove(cls_method_context_t hctx, ceph::buffer::list* i
   if (op.oid.empty()) {
     return -EINVAL;
   }
-  int r = cls_cxx_map_remove_key(hctx, hint_key(op.hint, op.oid));
-  return r == -ENOENT ? 0 : r;
+  const auto k = hint_key(op.hint, op.oid);
+  if (op.must_exist) {
+    ceph::buffer::list v;
+    if (int r = cls_cxx_map_get_val(hctx, k, &v); r < 0) {
+      return r;
+    }
+  }
+  int r = cls_cxx_map_remove_key(hctx, k);
+  return r == -ENOENT && !op.must_exist ? 0 : r;
 }
 
 /* the most keys one call reads, filtered or not */

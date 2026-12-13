@@ -395,6 +395,9 @@ fn quick_locks() -> Vec<Run> {
     const EXPIRERS2: Env = &[("FSIO_MODEL_EXPIRERS", "2"),
                              ("FSIO_MODEL_RECLAIM_WINDOWS", "1")];
     const FAILOVER: Env = &[("FSIO_MODEL_LOCK_FAILOVER", "1")];
+    /* an open's record, written not waited, which its reclaim needs
+     * (DECISIONS 2026-12-12 (B′)) */
+    const RECORDS: Env = &[("FSIO_MODEL_OPEN_RECORDS", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -419,8 +422,15 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-restart-denies-expirers2", "11", "1", &[RESTART, DENIES, EXPIRERS2]),
         /* R6 (C2):  a dead gateway's client fails over and reclaims at a
          * live one, a range a write */
-        ("quick-locks-11-failover", "11", "2", &[RESTART, EXPIRERS2, FAILOVER]),
-        ("quick-locks-11-failover-denies", "11", "1", &[RESTART, DENIES, EXPIRERS2, FAILOVER]),
+        ("quick-locks-11-failover", "11", "2", &[RESTART, EXPIRERS2, FAILOVER, RECORDS]),
+        ("quick-locks-11-failover-denies", "11", "1",
+         &[RESTART, DENIES, EXPIRERS2, FAILOVER, RECORDS]),
+        /* R6:  a dead gateway's delegations held to its window's end, and a
+         * failed-over client's reclaim of its own (DECISIONS 2026-12-12) */
+        ("quick-locks-11-failover-delegs", "11", "1",
+         &[RESTART, DELEGS, EXPIRERS2, FAILOVER, RECORDS]),
+        /* R3 with open records:  a restart's open reclaims need them */
+        ("quick-locks-11-restart-records", "11", "1", &[RESTART, RECORDS]),
         ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
@@ -507,6 +517,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-wr-expirers2", "quick-w-handoff-expirers2", "quick-v-w-expirers2",
     "quick-locks-11-restart-expirers2", "quick-locks-11-restart-denies-expirers2",
     "quick-locks-11-failover", "quick-locks-11-failover-denies",
+    "quick-locks-11-failover-delegs", "quick-locks-11-restart-records",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */

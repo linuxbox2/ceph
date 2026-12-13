@@ -116,6 +116,14 @@
  * told they hold, rebinding the dead rows into its own in one write, and
  * grace's end drops what was not reclaimed.  A client whose state is
  * dropped loses it.  Every run that ends must leave no lock record.
+ * FSIO_MODEL_OPEN_RECORDS=1 (with a restart or reclaim windows, R6,
+ * DECISIONS 2026-12-12 (B′)) gives each open a record, set after the open
+ * and removed at its close by writes not waited on, lost with their
+ * gateway:  an open it had at its gateway's death is reclaimed only where
+ * its record is found, at an incarnation it may reclaim from, else
+ * NO_GRACE;  the record retired, guarded, once the open is made (gone, the
+ * window ended:  the open not kept);  a window's or grace's end drops the
+ * dead incarnation's records, and a run that ends leaves none.
  * FSIO_MODEL_LOCK_DENIES=1 lets a client open denying reads (§7.5), the
  * deny kept under its client's row:  another incarnation's open is then
  * refused;  a reclaim rebinds the deny before the client opens again.
@@ -422,10 +430,23 @@ struct LkClient {
   uint64_t from_inc = 0;
   uint8_t from_ci = 0;
   uint8_t moved = 0;
+  /* FSIO_MODEL_OPEN_RECORDS (R6, DECISIONS 2026-12-12 (B′)):  its open's
+   * record in the state index, written not waited:  0 none, 1 its set in
+   * flight, 2 landed, 3 its removal in flight, 4 set then removal in
+   * flight.  `reopen_inc`, `reopen_ci`:  the dead incarnation and index
+   * its open, open at that death, is to be reclaimed from (0 none);
+   * `retire`:  its reclaimed open made, the record's guarded retire to
+   * come */
+  uint8_t rec = 0;
+  uint64_t reopen_inc = 0;
+  uint8_t reopen_ci = 0;
+  uint8_t retire = 0;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(open, bl); encode(ops, bl); encode(cs, bl);
     encode(from_inc, bl); encode(from_ci, bl); encode(moved, bl);
+    encode(rec, bl); encode(reopen_inc, bl); encode(reopen_ci, bl);
+    encode(retire, bl);
     for (auto b : told) encode(b, bl);
     for (auto b : unknown) encode(b, bl);
     encode(waiting, bl); encode(deleg, bl); encode(deleg_unknown, bl);
@@ -714,6 +735,10 @@ struct Config {
    * (review C2) */
   bool lock_failover = false;
   bool lock_denies = false;      // FSIO_MODEL_LOCK_DENIES:  share denies
+  /* FSIO_MODEL_OPEN_RECORDS (with a restart or reclaim windows):  an
+   * open's record, written not waited, which its reclaim after its
+   * gateway's death needs (DECISIONS 2026-12-12 (B′)) */
+  bool open_records = false;
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
 };
 
@@ -1874,6 +1899,9 @@ struct World {
   std::vector<Expirer> xs{1};    // the FSIO expirers
   std::vector<Recov> recovs;     // two expirers:  the lock recoverers
   std::map<uint64_t, RWin> rwins;  // R6:  by dead incarnation
+  /* (B′):  the open records the state index holds, by the incarnation
+   * and client index whose open it was */
+  std::set<std::pair<uint64_t, uint8_t>> crecs;
   std::map<std::string, int> acked;              // shadow -> writes acked
   /* D6:  the shadows with an acknowledged data write (acked counts a
    * create's acknowledgement too) */
@@ -2015,6 +2043,11 @@ struct World {
     for (const auto& [inc, r] : rwins) {
       encode(inc, bl);
       r.encode(bl);
+    }
+    encode(static_cast<uint32_t>(crecs.size()), bl);
+    for (const auto& [inc, ci] : crecs) {
+      encode(inc, bl);
+      encode(ci, bl);
     }
     encode(acked, bl); encode(data_acked, bl); encode(base, bl);
     encode(recloned, bl);
@@ -8865,6 +8898,20 @@ std::optional<rgw::fsio::lock_deny> lk_deny_at(const rgw::fsio::lock_table& t,
   return std::nullopt;
 }
 
+/* the delegation the record keeps under `inc`'s row for client `ci` */
+std::optional<rgw::fsio::lock_deleg> lk_deleg_at(const rgw::fsio::lock_table& t,
+						 uint64_t inc, size_t ci)
+{
+  const auto c = lk_client_at(inc, ci);
+  for (const auto& d : t.delegs) {
+    if (auto i = t.clients.find(d.row);
+	i != t.clients.end() && i->second == c) {
+      return d;
+    }
+  }
+  return std::nullopt;
+}
+
 /* R6:  a failed-over client's dead rows still hold something of what it
  * knows it holds */
 bool lk_dead_left(const World& w, const LkClient& c)
@@ -8879,8 +8926,10 @@ bool lk_dead_left(const World& w, const LkClient& c)
       return true;
     }
   }
-  return c.deny && !c.deny_unknown &&
-    lk_deny_at(t, c.from_inc, c.from_ci).has_value();
+  return (c.deny && !c.deny_unknown &&
+	  lk_deny_at(t, c.from_inc, c.from_ci).has_value()) ||
+    (c.deleg && !c.deleg_unknown &&
+     lk_deleg_at(t, c.from_inc, c.from_ci).has_value());
 }
 
 /* R6:  before `dead`'s rows drop, a client failed over from it loses what
@@ -8908,6 +8957,10 @@ void lk_lose_residue(World& w, uint64_t dead)
 	c.deny = 0;
 	c.deny_unknown = 0;
       }
+      if (lk_deleg_at(t, c.from_inc, c.from_ci)) {
+	c.deleg = 0;
+	c.deleg_unknown = 0;
+      }
       c.from_inc = 0;
       c.reclaim = 0;
     }
@@ -8917,6 +8970,7 @@ void lk_lose_residue(World& w, uint64_t dead)
 /* R6 (C2, DECISIONS 2026-12-12):  one range rebound from a dead owner:
  * unlocked there and locked under the client's own, in one write */
 rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
+				    const rgw::fsio::lock_waits& waits,
 				    uint64_t inc, size_t ci, uint64_t from,
 				    size_t fci, size_t b, uint8_t type)
 {
@@ -8961,6 +9015,11 @@ rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
     p.result = -EAGAIN;
     return p;
   }
+  /* §5 (R6):  the requests queued behind the dead owner re-checked
+   * against the table as the rebind leaves it (the driver's rebind) */
+  auto w = waits;
+  rgw::fsio::wake_into(after, ch, w, *dead, p.woken);
+  p.waits = std::move(w);
   p.changes = std::move(ch);
   return p;
 }
@@ -8996,6 +9055,24 @@ rgw::fsio::lock_plan lk_rebind_deny_plan(const rgw::fsio::lock_table& t,
     p.result = -EAGAIN;
     return p;
   }
+  p.changes = std::move(ch);
+  return p;
+}
+
+/* R6 (DECISIONS 2026-12-12):  a failed-over client's delegation reclaim:
+ * its dead delegation retired, guarded (gone, the window ended);  the
+ * grant afresh is ganesha's pre-recalled one, returned at once */
+rgw::fsio::lock_plan lk_rebind_deleg_plan(const rgw::fsio::lock_table& t,
+					  uint64_t from, size_t fci)
+{
+  rgw::fsio::lock_plan p;
+  const auto d = lk_deleg_at(t, from, fci);
+  if (!d) {
+    p.result = -ESRCH;
+    return p;
+  }
+  rgw::fsio::lock_changes ch;
+  ch.remove_delegs.push_back(*d);
   p.changes = std::move(ch);
   return p;
 }
@@ -9098,10 +9175,14 @@ std::optional<std::string> lk_done(World& w, Gw& g, int r)
 {
   const bool closes = g.lk->write->closes;
   const size_t ci = g.lk->write->client;
+  /* (B′):  an open reclaim refused NO_GRACE before it opened has no open
+   * to leave */
+  const bool opened = g.lk->clients[ci].open == 1 ||
+    g.lk->clients[ci].open == 3;
   if (auto v = lk_told(w, g, r)) {
     return v;
   }
-  if (closes) {
+  if (closes && opened) {
     fsio::leave_out out;
     cls_rgw_fsio_effects fx;
     if (int e = counted_leave(w.head, g, g.lk->clients[ci].cs, false,
@@ -9157,6 +9238,29 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
     }
     if (r < 0 || wr.plan.result < 0) {
       return fmt::format("a reclaim failed:  {}", who);
+    }
+    /* §5 (R6):  what the rebind's re-check woke, told */
+    std::map<uint64_t, rgw::fsio::lock_request> was;
+    for (const auto& q : lk.waits.requests()) {
+      was.emplace(q.id, q);
+    }
+    if (wr.plan.waits) {
+      lk.waits = *wr.plan.waits;
+    }
+    for (auto id : wr.plan.woken) {
+      auto i = was.find(id);
+      if (i == was.end()) {
+	return fmt::format("woke a request not queued:  {}, {}", who, id);
+      }
+      const auto& q = i->second;
+      auto& wc = lk.clients[q.client.client_id - 1];
+      if (!wc.waiting.erase(id)) {
+	return fmt::format("woke a request cancelled or told already:  {}, {}",
+			   who, id);
+      }
+      if (!q.notify) {
+	lk_tell(wc, static_cast<uint8_t>(q.type), q.range);
+      }
     }
     /* R6:  a failed-over client reclaims a range a write */
     c.reclaim = c.from_inc ? lk_dead_left(w, c) : 0;
@@ -9406,6 +9510,45 @@ std::optional<std::string> lk_begin(World& w, Gw& g, LkWrite wr)
 {
   g.lk->write = std::move(wr);
   return lk_plan(w, g);
+}
+
+/* (B′):  an open reclaim refused NO_GRACE, or its retire finding the
+ * record gone:  the open closed, what came under it here released;  what
+ * it reclaimed, its outcome unknown to it */
+std::optional<std::string> lk_no_grace(World& w, Gw& g, size_t ci)
+{
+  auto& c = g.lk->clients[ci];
+  c.reopen_inc = 0;
+  c.reopen_ci = 0;
+  c.retire = 0;
+  c.told.fill(0);
+  c.stack.clear();
+  c.unknown.fill(1);
+  c.deleg = 0;
+  c.deleg_unknown = 1;
+  c.deny = 0;
+  c.deny_unknown = 1;
+  c.reclaim = 0;
+  c.from_inc = 0;
+  LkWrite wr;
+  wr.client = ci;
+  wr.what = "close, NO_GRACE";
+  wr.closes = true;
+  wr.range = {0, 0, true};
+  wr.make = [inc = g.inc, cl = lk_client(g, ci), ci](const auto& t,
+						     const auto& waits) {
+    auto p = rgw::fsio::plan_release(t, waits, inc, ci + 1);
+    if (auto d = rgw::fsio::plan_deny(t, cl, ci + 1, 0); d.changes) {
+      if (!p.changes) {
+	p.changes.emplace();
+      }
+      for (const auto& n : d.changes->remove_denies) {
+	p.changes->remove_denies.push_back(n);
+      }
+    }
+    return p;
+  };
+  return lk_begin(w, g, std::move(wr));
 }
 
 /* one send of the call:  LockCoordinator::update()'s */
@@ -9670,20 +9813,21 @@ void lk_holders_of(World& w, uint64_t dead, F&& f)
   }
 }
 
-/* §9 (R1):  `actor`'s write removing `dead`'s delegations, and with `all`
- * its every row, naming it dead;  a shrinking write wakes the waiting */
-/* the removals of a dead incarnation's rows:  its delegations;  `all`,
- * every row of its */
+/* §9 (R1):  `actor`'s write removing, with `all`, `dead`'s every row,
+ * naming it dead;  a shrinking write wakes the waiting */
+/* the removals of a dead incarnation's rows:  with `all`, every row of
+ * its, its delegations among them (held for its clients' reclaims until
+ * then, DECISIONS 2026-12-12) */
 cls_rgw_fsio_lockf_delta lk_drop_plan(const rgw::fsio::lock_table& t,
 				      uint64_t dead, bool all)
 {
   cls_rgw_fsio_lockf_delta d;
-  for (const auto& dg : t.delegs) {
-    if (dg.row.incarnation == dead) {
-      d.remove_delegs.push_back(dg);
-    }
-  }
   if (all) {
+    for (const auto& dg : t.delegs) {
+      if (dg.row.incarnation == dead) {
+	d.remove_delegs.push_back(dg);
+      }
+    }
     for (const auto& [row, c] : t.clients) {
       if (row.incarnation == dead) {
 	d.remove_clients.push_back(row);
@@ -9756,6 +9900,27 @@ bool lk_holds_opens(const cls_rgw_fsio_head& h, uint64_t inc)
     }
   }
   return false;
+}
+
+/* (B′):  its gateway died:  an open it had is to be reclaimed from
+ * `dead` (its index there `ci`);  its record's writes in flight lost */
+void lk_reopen_at(LkClient& c, uint64_t dead, size_t ci)
+{
+  if (!cfg.open_records) {
+    return;
+  }
+  if (c.open == 1 || c.open == 3) {
+    c.reopen_inc = dead;
+    c.reopen_ci = static_cast<uint8_t>(ci);
+  }
+  c.rec = 0;
+  c.retire = 0;
+}
+
+/* (B′):  the window or grace of `dead` ended:  its open records dropped */
+void lk_drop_crecs(World& w, uint64_t dead)
+{
+  std::erase_if(w.crecs, [dead](const auto& k) { return k.first == dead; });
 }
 
 /* a client loses what the record no longer holds for it */
@@ -9860,9 +10025,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  [gi, ci](World& w) { return lk_land(w, w.gws[gi], ci); }});
     }
   }
-  /* §9 (R1):  a dead gateway's takeover drops its delegations and its
-   * waiting listing;  its window's end, every row of its left.  Neither
-   * waits on a live gateway:  a stand-in actor writes */
+  /* §9 (R1):  a dead gateway's takeover drops its waiting listing;  its
+   * window's end, every row of its left, its delegations among them
+   * (DECISIONS 2026-12-12).  Neither waits on a live gateway:  a stand-in
+   * actor writes */
   if (gi == 0 && w0.head.lockf && w0.recovs.empty()) {
     const auto& l = *w0.head.lockf;
     for (const auto& s : w0.gws) {
@@ -9870,13 +10036,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	if (!dead) {
 	  continue;
 	}
-	const bool delegs = std::any_of(l.table.delegs.begin(),
-					l.table.delegs.end(), [dead](const auto& d) {
-					  return d.row.incarnation == dead;
-					});
 	/* its FSIO opens expired too (fsio_expire), its clients' opens with
 	 * them;  their reclaim reopens */
-	if (delegs || l.waiting.contains(dead) ||
+	if (l.waiting.contains(dead) ||
 	    lk_holds_opens(w0.head, dead)) {
 	  acts.push_back({fmt::format("gw{} taken over", dead),
 	      [dead](World& w) {
@@ -9898,9 +10060,11 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		}
 		lk_holders_of(w, dead, [dead](Gw& g) {
 		  for (auto& c : g.lk->clients) {
-		    lk_lose(c, false);
+		    /* nothing of its clients' state taken:  its delegations
+		     * held too (DECISIONS 2026-12-12) */
 		    /* the dead gateway's own clients' opens:  expired */
 		    if (g.inc == dead && (c.open == 1 || c.open == 3)) {
+		      lk_reopen_at(c, dead, &c - g.lk->clients.data());
 		      c.open = 0;
 		    }
 		  }
@@ -9970,11 +10134,12 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		left.open = 2;
 		c.from_inc = from.inc;
 		c.from_ci = static_cast<uint8_t>(ci);
+		lk_reopen_at(c, from.inc, ci);
 		c.open = 0;
 		c.io = 0;
 		c.waiting.clear();
-		c.deleg = 0;		// not held across a death
-		c.deleg_unknown = 0;
+		/* its delegation held across the death, to reclaim
+		 * (DECISIONS 2026-12-12) */
 		c.reclaim = 1;
 		w.gws[yi].lk->clients.push_back(c);
 		return std::optional<std::string>{};
@@ -10012,6 +10177,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		rw->second.state = RW_ENDED;
 		++rw->second.ver;
 		lk_lose_residue(w, dead);	// failed-over clients' unreclaimed
+		lk_drop_crecs(w, dead);		// (B′)
 		/* then the drop, from the record as it is now */
 		c.plan = lk_drop_plan(w.head.lockf->table, dead, true);
 	      }
@@ -10030,8 +10196,11 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	      lk_holders_of(w, dead, [dead, all](Gw& g) {
 		for (auto& cl : g.lk->clients) {
-		  lk_lose(cl, all);
+		  if (all) {
+		    lk_lose(cl, true);	// a takeover takes nothing (2026-12-12)
+		  }
 		  if (!all && g.inc == dead && (cl.open == 1 || cl.open == 3)) {
+		    lk_reopen_at(cl, dead, &cl - g.lk->clients.data());
 		    cl.open = 0;
 		  }
 		}
@@ -10051,10 +10220,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  if (!dead) {
 	    continue;
 	  }
-	  const bool delegs = std::any_of(
-	    l.table.delegs.begin(), l.table.delegs.end(),
-	    [dead](const auto& d) { return d.row.incarnation == dead; });
-	  if (delegs || l.waiting.contains(dead) ||
+	  if (l.waiting.contains(dead) ||
 	      lk_holds_opens(w0.head, dead)) {
 	    acts.push_back({fmt::format("{} decides gw{} taken over", who, dead),
 		[r, dead](World& w) {
@@ -10173,6 +10339,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       lk.seq = 0;
       lk.next_id = 1;
       for (auto& c : lk.clients) {
+	lk_reopen_at(c, lk.pred, &c - lk.clients.data());
 	if (c.open == 1 || c.open == 3) {
 	  c.open = 0;
 	}
@@ -10247,6 +10414,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       if (cfg.lock_failover) {
 	lk_lose_residue(w, lk.pred);	// R6:  failed-over clients' too
       }
+      lk_drop_crecs(w, lk.pred);	// (B′)
       if (auto e = lk_drop(w, g.inc, ++lk.seq, lk.pred, true)) {
 	return e;
       }
@@ -10337,6 +10505,81 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     if (c0.moved) {
       continue;			// R6:  failed over, its state with it
     }
+    /* (B′):  its open record's write lands, not waited on */
+    if (c0.rec == 1 || c0.rec == 3 || c0.rec == 4) {
+      add(who + " open record lands", [ci](World& w, Gw& g) {
+	auto& c = g.lk->clients[ci];
+	const std::pair<uint64_t, uint8_t> k{g.inc, static_cast<uint8_t>(ci)};
+	if (c.rec == 3) {
+	  w.crecs.erase(k);
+	  c.rec = 0;
+	} else {
+	  w.crecs.insert(k);
+	  c.rec = c.rec == 4 ? 3 : 2;
+	}
+	return std::nullopt;
+      });
+    }
+    /* (B′):  its reclaimed open made:  the record retired, guarded;  gone,
+     * the window ended meanwhile, and the open is not kept */
+    if (c0.retire) {
+      add(who + " retires its open record", [ci](World& w, Gw& g) {
+	auto& c = g.lk->clients[ci];
+	const std::pair<uint64_t, uint8_t> k{c.reopen_inc, c.reopen_ci};
+	c.retire = 0;
+	c.reopen_inc = 0;
+	c.reopen_ci = 0;
+	if (w.crecs.erase(k)) {
+	  c.rec = 1;			// its own open's, set
+	  return std::optional<std::string>{};
+	}
+	return lk_no_grace(w, g, ci);	// the window ended meanwhile
+      });
+      continue;
+    }
+    /* (B′):  an open it had at its gateway's death, reclaimed:  its record
+     * found at an incarnation it may reclaim from;  none, NO_GRACE */
+    if (cfg.open_records && c0.reopen_inc && c0.open == 0) {
+      const std::pair<uint64_t, uint8_t> k{c0.reopen_inc, c0.reopen_ci};
+      if (!w0.crecs.contains(k)) {
+	add(who + " open reclaim:  NO_GRACE", [ci](World& w, Gw& g) {
+	  return lk_no_grace(w, g, ci);
+	});
+      } else {
+	bool auth = lk0.pred == c0.reopen_inc;	// a restart, in grace
+	if (!auth && cfg.reclaim_windows) {
+	  const auto rw = w0.rwins.find(c0.reopen_inc);
+	  auth = rw != w0.rwins.end() &&
+	    (rw->second.state == RW_OPEN ||
+	     (rw->second.state == RW_SUCCEEDED && rw->second.runner == g0.inc));
+	}
+	if (auth) {
+	  add(who + " reclaims its open",
+	      [ci](World& w, Gw& g) -> std::optional<std::string> {
+	    fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
+			     w.dead_for(g)};
+	    fsio::join_out out;
+	    cls_rgw_fsio_effects fx;
+	    const int r = counted_join(w.head, g, in, out, fx);
+	    if ((r == -CLS_RGW_ERR_FSIO_CONFLICT && cfg.lock_delegs) ||
+		(r == -CLS_RGW_ERR_FSIO_SHARE_DENIED && cfg.lock_denies)) {
+	      return std::nullopt;	// refused:  reclaimed again later
+	    }
+	    if (r < 0) {
+	      return fmt::format("an open reclaim returned {}:  {}", r,
+				 lk_name(g, ci));
+	    }
+	    w.took_nonce();
+	    auto& c = g.lk->clients[ci];
+	    c.open = cfg.lock_mandatory && w.head.lockf &&
+	      !FSIO_SKIP_CHECK(MANDATORY_OPEN_READS_LOCKS) ? 3 : 1;
+	    c.cs = out.bound;
+	    c.retire = 1;
+	    return std::nullopt;
+	  });
+	}
+      }
+    }
     /* R6 (C2, DECISIONS 2026-12-12):  failed over, it reclaims a range a
      * write -- the authority its dead incarnation's open reclaim window --
      * and nothing else until its dead rows hold nothing it knows of */
@@ -10362,6 +10605,22 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  return lk_begin(w, g, std::move(wr));
 	});
       }
+      if (c0.deleg && !c0.deleg_unknown &&
+	  lk_deleg_at(t, c0.from_inc, c0.from_ci)) {
+	add(who + " reclaims its delegation", [ci](World& w, Gw& g) {
+	  const auto& c = g.lk->clients[ci];
+	  LkWrite wr;
+	  wr.client = ci;
+	  wr.what = "reclaim delegation";
+	  wr.reclaims = true;
+	  wr.expired = {c.from_inc};
+	  wr.make = [from = c.from_inc, fci = c.from_ci](const auto& t,
+							 const auto&) {
+	    return lk_rebind_deleg_plan(t, from, fci);
+	  };
+	  return lk_begin(w, g, std::move(wr));
+	});
+      }
       const auto dead_b = lk_held_at(t, c0.from_inc, c0.from_ci);
       for (size_t b = 0; b < LOCK_BYTES; ++b) {
 	if (!dead_b[b] || !c0.told[b] || c0.unknown[b]) {
@@ -10375,8 +10634,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  wr.reclaims = true;
 	  wr.expired = {c.from_inc};
 	  wr.make = [inc = g.inc, ci, from = c.from_inc, fci = c.from_ci, b,
-		     type = c.told[b]](const auto& t, const auto&) {
-	    return lk_rebind_plan(t, inc, ci, from, fci, b, type);
+		     type = c.told[b]](const auto& t, const auto& waits) {
+	    return lk_rebind_plan(t, waits, inc, ci, from, fci, b, type);
 	  };
 	  return lk_begin(w, g, std::move(wr));
 	});
@@ -10444,6 +10703,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       if (other_write_deleg) {
 	continue;		// recalled first:  after its return
       }
+      if (cfg.open_records && (c0.rec || c0.reopen_inc)) {
+	continue;		// (B′):  its record's removal first;  or a reclaim
+      }
       /* §7.5:  an open, denying reads or not:  the deny written after
        * the join, under the client's row */
       for (uint8_t deny : {uint8_t{0}, rgw::fsio::lock_deny::READ}) {
@@ -10470,6 +10732,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  g.lk->clients[ci].open = cfg.lock_mandatory && w.head.lockf &&
 	    !FSIO_SKIP_CHECK(MANDATORY_OPEN_READS_LOCKS) ? 3 : 1;
 	  g.lk->clients[ci].cs = out.bound;
+	  if (cfg.open_records) {
+	    g.lk->clients[ci].rec = 1;	// (B′):  its record, not waited
+	  }
 	  if (!deny) {
 	    return std::nullopt;
 	  }
@@ -10519,6 +10784,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       }
     }
     auto close = [ci](World& w, Gw& g) -> std::optional<std::string> {
+      /* (B′):  its open record removed, not waited on */
+      if (auto& c = g.lk->clients[ci]; c.rec == 1 || c.rec == 2) {
+	c.rec = c.rec == 2 ? 3 : 4;
+      }
       LkWrite wr;
       wr.client = ci;
       wr.what = "close";
@@ -10672,6 +10941,22 @@ std::optional<std::string> lock_check_state(const World& w)
 	}
       }
     }
+    /* §6, §9 (R6, DECISIONS 2026-12-12):  while it holds a write
+     * delegation it was told of -- through a dead gateway too, until it
+     * reclaims or its window ends -- no other live incarnation's client
+     * has the file open */
+    if (!c.deleg_unknown && c.deleg == rgw::fsio::lock_deleg::WRITE) {
+      const auto& holder = c.from_inc ? c.from_inc : o.g->inc;
+      for (const auto& p : all) {
+	const auto& d = p.g->lk->clients[p.ci];
+	if (p.g->inc != holder && p.g != o.g && p.g->alive && !p.g->zombie &&
+	    (d.open == 1 || d.open == 3)) {
+	  return fmt::format("an open beside a write delegation:  {} holds "
+			     "it, {} is open", lk_name(*o.g, o.ci),
+			     lk_name(*p.g, p.ci));
+	}
+      }
+    }
     if (const auto d = lk_deleg(w, *o.g, o.ci);
 	!c.deleg_unknown && c.deleg != d) {
       return fmt::format("told and recorded delegations differ:  {} was told {}, "
@@ -10781,6 +11066,11 @@ std::optional<std::string> lock_check_end(const World& w)
     return fmt::format("a reclaim-window record left at the end:  gw{}'s, "
 		       "state {}, runner {}", inc, static_cast<int>(r.state),
 		       r.runner);
+  }
+  if (!w.crecs.empty()) {
+    const auto& [inc, ci] = *w.crecs.begin();
+    return fmt::format("an open record left at the end:  gw{}'s client {}",
+		       inc, ci);
   }
   if (w.head.lockf) {
     const auto& t = w.head.lockf->table;
@@ -12030,6 +12320,8 @@ TEST(FSIOModel, Explore)
   cfg.lock_failover = cfg.reclaim_windows && !cfg.lock_windows &&
     env_int("FSIO_MODEL_LOCK_FAILOVER", 0) != 0;
   cfg.lock_denies = env_int("FSIO_MODEL_LOCK_DENIES", 0) != 0;
+  cfg.open_records = (cfg.lock_restart || cfg.reclaim_windows) &&
+    env_int("FSIO_MODEL_OPEN_RECORDS", 0) != 0;
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
     for (auto m : ceph::split(d, ",")) {
       cfg.dup.emplace(m);

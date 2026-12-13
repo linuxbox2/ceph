@@ -405,6 +405,7 @@ struct join_in {
   /* §7.5:  a write through the global open (NLM shares, stateless I/O):
    * past DENY_WRITE, never DENY_WRITE_MAND */
   bool bypass_deny_write = false;
+  std::string reclaim_client;       // §9 (R6):  an open reclaim's client
 };
 struct join_out {
   cls_rgw_fsio_id bound;
@@ -659,6 +660,7 @@ struct replace_in {
   std::string owner;
   ceph::real_time now;
   bool over_read_delegs = false;    // SUPERSEDE:  an S3 PUT's last retry (§6.3)
+  std::set<uint64_t> drop_read_delegs;  // SUPERSEDE:  dead holders' (R6)
 };
 struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain

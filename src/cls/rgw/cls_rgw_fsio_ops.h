@@ -78,6 +78,9 @@ struct cls_rgw_fsio_join_op {
   /* §7.5:  a write through the global open:  bypasses DENY_WRITE, not
    * DENY_WRITE_MAND */
   bool bypass_deny_write = false;
+  /* §9 (R6):  an open reclaim's client (its reclaim key):  its own
+   * delegation, held by an incarnation in `expired`, does not refuse it */
+  std::string reclaim_client;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -96,6 +99,7 @@ struct cls_rgw_fsio_join_op {
     encode(now, bl);
     encode(lineage_tag, bl);
     encode(bypass_deny_write, bl);
+    encode(reclaim_client, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -116,6 +120,7 @@ struct cls_rgw_fsio_join_op {
       decode(now, bl);
       decode(lineage_tag, bl);
       decode(bypass_deny_write, bl);
+      decode(reclaim_client, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1334,6 +1339,9 @@ struct cls_rgw_fsio_replace_op {
   /* supersede:  an S3 PUT's retry once its wait for a recall ended,
    * passing over read delegations (FSIO_LOCKING_DESIGN.md §6.3) */
   bool over_read_delegs = false;
+  /* supersede:  incarnations not live whose held read delegations the PUT
+   * removes and passes (§9, R6, DECISIONS 2026-12-12) */
+  std::set<uint64_t> drop_read_delegs;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -1353,6 +1361,7 @@ struct cls_rgw_fsio_replace_op {
     encode(owner, bl);
     encode(now, bl);
     encode(over_read_delegs, bl);
+    encode(drop_read_delegs, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1374,6 +1383,7 @@ struct cls_rgw_fsio_replace_op {
       decode(owner, bl);
       decode(now, bl);
       decode(over_read_delegs, bl);
+      decode(drop_read_delegs, bl);
     }
     DECODE_FINISH(bl);
   }
@@ -1426,17 +1436,22 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_replace_ret)
 struct cls_rgw_fsio_hint_op {
   cls_rgw_fsio_hint hint;
   std::string oid;
+  /* a removal:  -ENOENT if the hint is absent (an open reclaim's guarded
+   * retire, R6), where a release succeeds */
+  bool must_exist = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(hint, bl);
     encode(oid, bl);
+    encode(must_exist, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(hint, bl);
     decode(oid, bl);
+    decode(must_exist, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

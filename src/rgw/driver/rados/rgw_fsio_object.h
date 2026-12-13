@@ -41,14 +41,25 @@ public:
   RadosFSIODriver(RadosStore* store, RadosBucket* bucket)
     : store(store), bucket(bucket) {}
   void set_origin(uint64_t mount) override { origin = mount; }
-  int reclaim_share(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
-		    const Object::FSIOObject::LockClient& client) override;
+  int reclaim_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+		   const Object::FSIOObject::LockClient& client,
+		   const std::string& owner, std::set<uint64_t>* from,
+		   std::set<uint64_t>* recorded) override;
+  int retire_client_open(const DoutPrefixProvider* dpp,
+			 const rgw_obj_key& key,
+			 const Object::FSIOObject::LockClient& client,
+			 const std::string& owner,
+			 const std::set<uint64_t>& incs) override;
+  void client_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+		   const Object::FSIOObject::LockClient& client,
+		   const std::string& owner, bool add) override;
   int reclaim_hold(const DoutPrefixProvider* dpp,
 		   const rgw_obj_key& key) override;
   Object::FSIOResult open(const DoutPrefixProvider* dpp,
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
-			  const rgw_owner* writer) override;
+			  const rgw_owner* writer,
+			  const Object::FSIOReclaim* reclaim) override;
   int stat_view(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		struct stat* st, Attrs* attrs, FSIOView* view,
 		uint32_t flags) override;
@@ -114,6 +125,11 @@ public:
    * later one with another identity replaces it (fsio_writer_identity) */
   int begin_write(const DoutPrefixProvider* dpp, uint32_t flags,
 		  const rgw_owner* writer = nullptr) override;
+  void set_reclaim(const Object::FSIOReclaim* r) override {
+    reclaim = r ? std::optional<Object::FSIOReclaim>(*r) : std::nullopt;
+  }
+  /* §9 (R6):  the open reclaim its joins are for */
+  std::optional<Object::FSIOReclaim> reclaim;
   int begin_create(const DoutPrefixProvider* dpp, bool excl,
 		   const rgw_owner* writer,
 		   const Object::FSIOCreateSpec* spec) override;
@@ -164,7 +180,7 @@ public:
 				   uint64_t ofs, uint64_t length) override;
   void io_release(uint32_t admitted) override;
   int share(const DoutPrefixProvider* dpp, const LockClient& client,
-	    uint64_t open_id, uint8_t deny) override;
+	    uint64_t open_id, uint8_t deny, const std::string& owner) override;
   /* §7.5:  the writer joins for the global open, past DENY_WRITE */
   bool bypass_deny_write = false;
   /* §6:  the delegations of other gateways' clients its open conflicts
@@ -277,13 +293,15 @@ public:
   int expire_own_head(const DoutPrefixProvider* dpp, bool* cleared);
   /* the head's lock table, as read;  empty if none */
   int lock_record(const DoutPrefixProvider* dpp, rgw::fsio::lock_table* t);
-  /* §9, R (DECISIONS 2026-12-11):  `target`'s delegations, SMB rows and
+  /* §9, R (DECISIONS 2026-12-11, 2026-12-12):  `target`'s SMB rows and
    * waiting listing removed, by a write naming it dead;  `all`, every row
-   * of its (grace's end, R3) */
+   * of its, delegations included (grace's or its window's end) */
   int drop_dead_locks(const DoutPrefixProvider* dpp, bool all = false);
-  /* §9 (R3, R6):  the denies `client` held through a dead incarnation it
-   * may reclaim from, removed */
-  int reclaim_denies(const DoutPrefixProvider* dpp, const LockClient& client);
+  /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
+   * (RadosFSIODriver::reclaim_open) */
+  int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,
+		   const std::string& owner, std::set<uint64_t>* from,
+		   std::set<uint64_t>* recorded);
   /* R6 (M2):  -EBUSY while the head holds a row of a dead incarnation
    * whose reclaim window has not ended (none yet included) */
   int reclaim_hold(const DoutPrefixProvider* dpp);

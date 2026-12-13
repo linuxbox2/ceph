@@ -112,6 +112,10 @@ struct cls_rgw_fsio_lockf_delta {
   rgw::fsio::lock_map<rgw::fsio::lock_row, rgw::fsio::lock_owner> add_owners;
   std::vector<rgw::fsio::lock_op> lock_ops;
   std::vector<rgw::fsio::lock_row> remove_owners;
+  /* §9 (R6, DECISIONS 2026-12-12):  a reclaim's rebind:  each removal of
+   * a dead incarnation's deny or delegation must find it, else the write
+   * is stale (its reclaim window ended) */
+  bool rebind = false;
 
   cls_rgw_fsio_lockf_delta() = default;
   /* a lock or delegation call's changes, as planned (rgw_fsio_lockf.h) */
@@ -142,6 +146,7 @@ struct cls_rgw_fsio_lockf_delta {
     encode(add_owners, bl);
     encode(lock_ops, bl);
     encode(remove_owners, bl);
+    encode(rebind, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -155,6 +160,7 @@ struct cls_rgw_fsio_lockf_delta {
     decode(add_owners, bl);
     decode(lock_ops, bl);
     decode(remove_owners, bl);
+    decode(rebind, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

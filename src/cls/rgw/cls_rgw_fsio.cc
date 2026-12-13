@@ -585,12 +585,19 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * open, a read one against a writer -- refuses it, nothing changed;  the
    * gateway recalls it.  Its own clients' are its own to check.  A holder
    * presumed dead is not passed over:  its state ends only by its removal
-   * from the record (§9, DECISIONS 2026-12-11) */
+   * from the record (§9, DECISIONS 2026-12-11);  but an open reclaim's
+   * client's own, held by an incarnation the caller names dead, is its to
+   * reclaim (R6, DECISIONS 2026-12-12) */
   if (h.lockf) {
     for (const auto& d : h.lockf->table.delegs) {
       const auto c = h.lockf->table.clients.find(d.row);
       if (c == h.lockf->table.clients.end() ||
 	  c->second.incarnation == in.caller.incarnation) {
+	continue;
+      }
+      if (!in.reclaim_client.empty() &&
+	  in.expired.contains(c->second.incarnation) &&
+	  c->second.client_owner == in.reclaim_client) {
 	continue;
       }
       if (d.type == rgw::fsio::lock_deleg::WRITE || in.writer) {
@@ -2144,10 +2151,22 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
    * delegated client's publish, if it writes, lands over the PUT */
   if (in.mode == replace_mode::SUPERSEDE && h.lockf && !in.over_read_delegs) {
     for (const auto& d : h.lockf->table.delegs) {
-      if (d.type == rgw::fsio::lock_deleg::READ) {
+      if (d.type == rgw::fsio::lock_deleg::READ &&
+	  !in.drop_read_delegs.contains(d.row.incarnation)) {
 	return -CLS_RGW_ERR_FSIO_DELEGATED;
       }
     }
+  }
+  /* §9 (R6, DECISIONS 2026-12-12):  a dead holder's held read delegation
+   * outranked by the PUT:  removed, so its client's reclaim finds none */
+  if (in.mode == replace_mode::SUPERSEDE && h.lockf &&
+      !in.drop_read_delegs.empty()) {
+    auto& t = h.lockf->table;
+    std::erase_if(t.delegs, [&](const auto& d) {
+      return d.type == rgw::fsio::lock_deleg::READ &&
+	in.drop_read_delegs.contains(d.row.incarnation);
+    });
+    t.drop_unused();
   }
   if (in.mode == replace_mode::PUBLISH && in.versioned) {
     return publish_versioned(h, in, out, fx);
@@ -3287,7 +3306,8 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     }
   }
   /* §9 (R6, DECISIONS 2026-12-12):  a rebind -- an UNLOCK of a dead
-   * incarnation's owner, or a removal of its deny beside an added one --
+   * incarnation's owner, a removal of its deny beside an added one, or
+   * any removal of its deny or delegation in a delta marked `rebind` --
    * moves what that incarnation still holds;  gone, its reclaim window
    * ended and its rows were dropped:  the write is stale, so the caller
    * plans again and finds nothing to reclaim, never a fresh grant.  A
@@ -3302,11 +3322,20 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 	return -ESTALE;
       }
     }
-    if (!in.delta.add_denies.empty()) {
+    if (in.delta.rebind || !in.delta.add_denies.empty()) {
       for (const auto& n : in.delta.remove_denies) {
 	if (dead(n.incarnation()) &&
 	    std::find(l.table.denies.begin(), l.table.denies.end(), n) ==
 	    l.table.denies.end()) {
+	  return -ESTALE;
+	}
+      }
+    }
+    if (in.delta.rebind) {
+      for (const auto& d : in.delta.remove_delegs) {
+	if (dead(d.row.incarnation) &&
+	    std::find(l.table.delegs.begin(), l.table.delegs.end(), d) ==
+	    l.table.delegs.end()) {
 	  return -ESTALE;
 	}
       }

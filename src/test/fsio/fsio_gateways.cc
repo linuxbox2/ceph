@@ -160,6 +160,23 @@ struct Child {
       }
       return std::to_string(r);
     }
+    /* "create name":  a file of this gateway's, empty, looked up here */
+    if (cmd == "create") {
+      struct stat st{};
+      st.st_mode = 0644;
+      rgw_file_handle* fh = nullptr;
+      int r = rgw_create(fs, bfh, name.c_str(), &st, RGW_SETATTR_MODE, &fh,
+			 0, RGW_CREATE_FLAG_NONE);
+      if (r == 0) {
+	fhs[name] = fh;
+      }
+      return std::to_string(r);
+    }
+    /* "fhk name":  its handle's key, as a client holds it */
+    if (cmd == "fhk") {
+      const auto* fh = fhs.at(name);
+      return fmt::format("{} {}", fh->fh_hk.bucket, fh->fh_hk.object);
+    }
     if (cmd == "getattr") {
       struct stat st{};
       int r = rgw_getattr(fs, fhs.at(name), &st, RGW_GETATTR_FLAG_NONE);
@@ -226,6 +243,31 @@ struct Child {
 	fds["d:" + name] = fd;
       }
       return std::to_string(r);
+    }
+    /* "openo name client_id":  client-A's open-owner "oo"'s write open,
+     * denying nothing (its fd "o:name");  "deleg name client_id":  a write
+     * delegation for client-A through it */
+    if (cmd == "openo") {
+      uint64_t client_id = 0;
+      in >> client_id;
+      static const std::string oo = "oo";
+      const auto o = owner_a(RGW_STATE_OWNER_NFS4_OPEN, oo, client_id);
+      rgw_open_args args{};
+      args.owner = &o;
+      rgw_open_fd fd = nullptr;
+      int r = rgw_open2(fs, fhs.at(name), &fd, &args, O_RDWR,
+			RGW_OPEN_FLAG_NONE);
+      if (r == 0) {
+	fds["o:" + name] = fd;
+      }
+      return std::to_string(r);
+    }
+    if (cmd == "deleg") {
+      uint64_t client_id = 0;
+      in >> client_id;
+      const auto o = owner_a(RGW_STATE_OWNER_NFS4_CLIENT, {}, client_id);
+      return std::to_string(rgw_deleg(fs, fhs.at(name), fds.at("o:" + name),
+				      &o, RGW_DELEG_WRITE, RGW_DELEG_FLAG_NONE));
     }
     if (cmd == "grace") {
       return std::to_string(rgw_grace_ended(h, RGW_GRACE_FLAG_NONE));
@@ -398,6 +440,23 @@ int reclaim_as_a(rgw_file_handle* fh, rgw_open_fd fd, const std::string& owner,
   const auto o = owner_a(RGW_STATE_OWNER_NFS4_LOCK, owner, 9);
   return rgw_lock(fs, fh, fd, &o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, offset,
 		  10, nullptr, nullptr, RGW_LOCK_RECLAIM);
+}
+
+/* §9 (R6):  client-A's open reclaim of open-owner `owner` here, through a
+ * dead gateway:  0 its open made (*fd), else the error */
+int reclaim_open_as_a(rgw_file_handle* fh, const std::string& owner,
+		      rgw_open_fd* fd)
+{
+  const auto o = owner_a(RGW_STATE_OWNER_NFS4_OPEN, owner, 9);
+  rgw_open_args args{};
+  args.owner = &o;
+  return rgw_open2(fs, fh, fd, &args, O_RDWR, RGW_OPEN_FLAG_RECLAIM);
+}
+
+void close_fd(rgw_open_fd fd)
+{
+  rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
 }
 
 /* a file written and published by this gateway */
@@ -744,6 +803,107 @@ TEST(FSIOGateways, AFailedOverClientReclaimsHere)
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
   EXPECT_EQ(0, rgw_unlink(fs, bfh, "failover", RGW_UNLINK_FLAG_NONE))
     << "removed once the window ended";
+}
+
+/* §9 (R6, DECISIONS 2026-12-12):  a handle this gateway never looked up,
+ * of a file the second gateway held a lock on when it died, is not found
+ * while the dead gateway is still listed, then is found once it is
+ * presumed dead (its window pending, then open), and reclaimed through */
+TEST(FSIOGateways, AFailedOverHandleIsFound)
+{
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
+  ASSERT_EQ("0", ask("create unseen"));
+  ASSERT_EQ("0", ask("openw unseen"));
+  ASSERT_EQ("0", ask("lock unseen o1 1"));
+  rgw_fh_hk hk{};
+  {
+    std::istringstream in(ask("fhk unseen"));
+    in >> hk.bucket >> hk.object;
+  }
+  ASSERT_NE(0u, hk.object);
+  EXPECT_EQ("EOF", ask("crash"));
+  rgw_file_handle* fh = nullptr;
+  EXPECT_NE(0, rgw_lookup_handle(fs, &hk, &fh, RGW_LOOKUP_FLAG_NONE))
+    << "found while the dead gateway is still listed";
+  EXPECT_TRUE(eventually([&] {
+    return rgw_lookup_handle(fs, &hk, &fh, RGW_LOOKUP_FLAG_NONE) == 0;
+  }, 120)) << "never found among the dead gateway's heads";
+  ASSERT_NE(nullptr, fh);
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  int r = -EBUSY;
+  EXPECT_TRUE(eventually([&] {
+    r = reclaim_as_a(fh, fd, "o1", 0);
+    return r != -EBUSY;
+  }, 180)) << "the reclaim never left -EBUSY";
+  EXPECT_EQ(0, r) << "the reclaim through the found handle";
+  rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
+  rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §9 (R6, DECISIONS 2026-12-12 (B′)):  the second gateway dies with
+ * client-A's open-owner "oo" holding a plain open (no deny, no lock).  Its
+ * open reclaim here:  -EBUSY while the dead gateway is listed, then made;
+ * an open-owner with no open recorded there, NO_GRACE */
+TEST(FSIOGateways, AFailedOverOpenIsReclaimed)
+{
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("opened", "open");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup opened"));
+  ASSERT_EQ("0", ask("openo opened 1"));
+  EXPECT_EQ("EOF", ask("crash"));
+  rgw_open_fd fd = nullptr;
+  EXPECT_EQ(-EBUSY, reclaim_open_as_a(fh, "oo", &fd))
+    << "the dead still listed";
+  int r = -EBUSY;
+  EXPECT_TRUE(eventually([&] {
+    r = reclaim_open_as_a(fh, "oo", &fd);
+    return r != -EBUSY;
+  }, 180)) << "the open reclaim never left -EBUSY";
+  ASSERT_EQ(0, r) << "the recorded open reclaimed";
+  rgw_open_fd zfd = nullptr;
+  EXPECT_EQ(-RGW_ERR_NO_GRACE, reclaim_open_as_a(fh, "zz", &zfd))
+    << "an open-owner with nothing recorded";
+  close_fd(fd);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §9 (R6, DECISIONS 2026-12-12):  the second gateway dies with client-A
+ * holding a write delegation.  It is held:  another open here returns
+ * -EAGAIN, before and during the reclaim window.  Client-A's open reclaim
+ * passes its own delegation, and its delegation grant moves it here */
+TEST(FSIOGateways, TheOthersDelegationIsHeld)
+{
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("delegated", "deleg");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup delegated"));
+  ASSERT_EQ("0", ask("openo delegated 1"));
+  ASSERT_EQ("0", ask("deleg delegated 1"));
+  EXPECT_EQ("EOF", ask("crash"));
+  rgw_open_fd other = nullptr;
+  EXPECT_EQ(-EAGAIN, rgw_open2(fs, fh, &other, nullptr, O_RDWR,
+			       RGW_OPEN_FLAG_NONE))
+    << "an open beside the dead gateway's write delegation";
+  rgw_open_fd fd = nullptr;
+  int r = -EBUSY;
+  EXPECT_TRUE(eventually([&] {
+    r = reclaim_open_as_a(fh, "oo", &fd);
+    return r != -EBUSY;
+  }, 180)) << "the open reclaim never left -EBUSY";
+  ASSERT_EQ(0, r) << "client-A's open, past its own delegation";
+  const auto c = owner_a(RGW_STATE_OWNER_NFS4_CLIENT, {}, 9);
+  EXPECT_EQ(0, rgw_deleg(fs, fh, fd, &c, RGW_DELEG_WRITE,
+			 RGW_DELEG_FLAG_NONE)) << "its delegation, moved here";
+  EXPECT_EQ(0, rgw_deleg(fs, fh, fd, &c, RGW_DELEG_NONE,
+			 RGW_DELEG_FLAG_NONE));
+  close_fd(fd);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
 TEST(FSIOGateways, TheOthersLocksEndWithItsWindow)

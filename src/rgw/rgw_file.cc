@@ -2587,7 +2587,8 @@ namespace rgw {
 
   int RGWFileHandle::open2(file::Open** out, uint32_t posix_flags,
                            uint32_t rgw_openflags,
-                           const struct rgw_open_args* args)
+                           const struct rgw_open_args* args,
+                           const rgw::sal::Object::FSIOReclaim* reclaim)
   {
     if (!is_file()) {
       return -EINVAL;
@@ -2599,7 +2600,8 @@ namespace rgw {
       return rc;
     }
     lock_guard guard(mtx);
-    return do_open(out, posix_flags, rgw_openflags, args, &fo);
+    return do_open(out, posix_flags, rgw_openflags, args, &fo, nullptr,
+                   reclaim);
   } /* RGWFileHandle::open2(...) */
 
   /* mtx must be held */
@@ -2624,8 +2626,10 @@ namespace rgw {
     return r == -ENOENT || r == -ENOTSUP;
   }
 
-  int RGWFileHandle::fsio_reclaim_share(
-    const rgw::sal::Object::FSIOObject::LockClient& client)
+  int RGWFileHandle::fsio_reclaim_open(
+    const rgw::sal::Object::FSIOObject::LockClient& client,
+    const std::string& owner, std::set<uint64_t>* from,
+    std::set<uint64_t>* recorded)
   {
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
@@ -2636,8 +2640,49 @@ namespace rgw {
       return r == -ENOENT ? -ESTALE : r;
     }
     auto* fd = fs->fsio_driver(b.get());
-    return fd ? fd->reclaim_share(&dp, rgw_obj_key(relative_object_name()),
-				  client) : 0;
+    return fd ? fd->reclaim_open(&dp, rgw_obj_key(relative_object_name()),
+				 client, owner, from, recorded) : -ESRCH;
+  }
+
+  int RGWFileHandle::fsio_retire_client_open(
+    const rgw::sal::Object::FSIOObject::LockClient& client,
+    const std::string& owner, const std::set<uint64_t>& incs)
+  {
+    CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+    const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (int r = g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(fs->get_user()->user_id.tenant, bucket_name()), &b,
+	  null_yield); r < 0) {
+      return r == -ENOENT ? -ESTALE : r;
+    }
+    auto* fd = fs->fsio_driver(b.get());
+    return fd ? fd->retire_client_open(&dp,
+				       rgw_obj_key(relative_object_name()),
+				       client, owner, incs) : -ESRCH;
+  }
+
+  void RGWFileHandle::fsio_client_open(file::Open* open, bool add)
+  {
+    using t = rgw::fsio::lock_owner_type;
+    if (open->global || !open->owner_client ||
+	open->owner_client->client_owner.empty() ||
+	open->owner_client->owner_type != static_cast<uint32_t>(t::NFS4_OPEN) ||
+	add == open->client_open) {
+      return;
+    }
+    auto* f = std::get_if<file>(&variant_type);
+    if (!f || !f->sal_bucket) {
+      return;
+    }
+    auto* fd = fs->fsio_driver(f->sal_bucket.get());
+    if (!fd) {
+      return;
+    }
+    const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw open: ");
+    fd->client_open(&dp, rgw_obj_key(relative_object_name()),
+		    *open->owner_client, open->owner, add);
+    open->client_open = add;
   }
 
   int RGWFileHandle::fsio_reclaim_hold(const char* name)
@@ -2673,7 +2718,8 @@ namespace rgw {
   int RGWFileHandle::do_open(file::Open** out, uint32_t posix_flags,
                              uint32_t rgw_openflags,
                              const struct rgw_open_args* args,
-                             first_open* fo, file::Open* reuse)
+                             first_open* fo, file::Open* reuse,
+                             const rgw::sal::Object::FSIOReclaim* reclaim)
   {
 
     /*
@@ -2886,7 +2932,7 @@ namespace rgw {
         const rgw_owner writer = fs->fsio_writer();
         auto f_result = fd ?
           fd->open(&dp, fo->sal_object->get_key(), hopen_flags, specp,
-                   &writer) :
+                   &writer, reclaim) :
           rgw::sal::Object::FSIOResult{-ENOTSUP, nullptr};
         created = true;
         if (!get<0>(f_result)) {
@@ -2989,11 +3035,14 @@ namespace rgw {
       }
       if (write_open && f->fsio_hdl && ! created && (f->write_opens == 0)) {
         const rgw_owner writer = fs->fsio_writer();
-        /* §7.5:  the global open's writer passes DENY_WRITE */
+        /* §7.5:  the global open's writer passes DENY_WRITE;  §9 (R6):  an
+         * open reclaim's join passes its client's own dead delegation */
+        f->fsio_hdl->set_reclaim(reclaim);
         int rc = f->fsio_hdl->begin_write(
           &dp, (rgw_openflags & RGW_OPEN_FLAG_V3) ?
 	  rgw::sal::Object::FSIOObject::WRITE_FLAG_BYPASS_DENY_WRITE :
 	  rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE, &writer);
+        f->fsio_hdl->set_reclaim(nullptr);
         if (!!rc) {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to establish shadow for write open",
 			__func__, obj_name);
@@ -4199,12 +4248,15 @@ namespace rgw {
       /* §7.5:  its share deny with it */
       if (open->deny && f->fsio_hdl && open->owner_client) {
 	if (int r = f->fsio_hdl->share(&dp, *open->owner_client,
-				       open->open_id, 0); r < 0) {
+				       open->open_id, 0, open->owner);
+	    r < 0) {
 	  ldpp_dout_fmt(&dp, 0, "ERROR: {} {}:  removing open {}'s share "
 			"deny:  {}", __func__, object_name(), open->open_id, r);
 	}
 	open->deny = 0;
       }
+      /* §9 (R6, (B′)):  no longer reclaimable */
+      fsio_client_open(open, false);
 
       if (should_close) {
         if (f->fsio_hdl) {
@@ -4315,7 +4367,7 @@ namespace rgw {
     }
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw share: ");
     const int r = f->fsio_hdl->share(&dp, *open->owner_client,
-				     open_id_of(open), d);
+				     open_id_of(open), d, open->owner);
     if (r == 0) {
       open->deny = d;
     }
@@ -5907,12 +5959,26 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
       c.client_owner.assign(owner->reclaim, owner->reclaim_len);
     }
   }
+  std::string owner_bytes;
+  if (owner && owner->owner_len) {
+    owner_bytes.assign(owner->owner, owner->owner_len);
+  }
   flags &= ~(RGW_OPEN_FLAG_DENY_MASK | RGW_OPEN_FLAG_SMB |
 	     RGW_OPEN_FLAG_RECLAIM);
-  if (reclaim && deny) {
-    if (int r = rgw_fh->fsio_reclaim_share(*owner_client); r < 0) {
-      return r;
+  /* §9 (R3, R6, DECISIONS 2026-12-12 (B′)):  the open recorded for its
+   * open-owner at a dead incarnation, and its denies, retired before it
+   * joins;  none, nothing to reclaim */
+  std::optional<rgw::sal::Object::FSIOReclaim> rec;
+  std::set<uint64_t> recorded;
+  if (reclaim && owner_client) {
+    std::set<uint64_t> from;
+    if (int r = rgw_fh->fsio_reclaim_open(*owner_client, owner_bytes, &from,
+					  &recorded);
+	r < 0) {
+      return r == -ESRCH ? -RGW_ERR_NO_GRACE : r;
     }
+    rec.emplace(rgw::sal::Object::FSIOReclaim{owner_client->client_owner,
+					      std::move(from)});
   }
   RGWFileHandle::file::Open* open{nullptr};
   int rc;
@@ -5920,11 +5986,13 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     /* the file's global open:  shared, persistent, librgw's to finalize */
     rc = rgw_fh->open_global(posix_flags, flags, nullptr, args, &open);
   } else {
-    rc = rgw_fh->open2(&open, posix_flags, flags, args);
+    rc = rgw_fh->open2(&open, posix_flags, flags, args,
+		       rec ? &*rec : nullptr);
   }
   if (rc == 0) {
     open->smb = smb;
     open->owner_client = std::move(owner_client);
+    open->owner = std::move(owner_bytes);
   }
   if (rc == 0 && deny) {
     if (rc = rgw_fh->share(open, deny); rc < 0) {
@@ -5933,6 +6001,21 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
       (void)rgw_fh->release2(open, RGW_RELEASE_FLAG_NONE);
       open = nullptr;
     }
+  }
+  /* §9 (R6, (B′)):  the reclaimed open's record retired, guarded:  gone,
+   * its window ended meanwhile, and the open is not kept */
+  if (rc == 0 && !recorded.empty()) {
+    if (int r = rgw_fh->fsio_retire_client_open(*open->owner_client,
+						open->owner, recorded);
+	r < 0) {
+      (void)rgw_fh->close2(open, RGW_CLOSE_FLAG_NONE);
+      (void)rgw_fh->release2(open, RGW_RELEASE_FLAG_NONE);
+      open = nullptr;
+      rc = r == -ESRCH ? -RGW_ERR_NO_GRACE : r;
+    }
+  }
+  if (rc == 0 && open) {
+    rgw_fh->fsio_client_open(open, true);	// §9 (R6, (B′)), not waited
   }
   *open_fd = open_to_fd(open);
   if (rc == -ETXTBSY) {

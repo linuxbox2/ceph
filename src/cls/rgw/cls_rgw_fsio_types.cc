@@ -403,6 +403,10 @@ void cls_rgw_fsio_hint::dump(ceph::Formatter *f) const
   encode_json("incarnation", incarnation, f);
   encode_json("handle", handle, f);
   encode_json("r", r, f);
+  if (kind == cls_rgw_fsio_hint_kind::CLIENT_OPEN) {
+    encode_json("client", client, f);
+    encode_json("owner", owner, f);
+  }
 }
 
 std::list<cls_rgw_fsio_hint> cls_rgw_fsio_hint::generate_test_instances()
@@ -415,6 +419,14 @@ std::list<cls_rgw_fsio_hint> cls_rgw_fsio_hint::generate_test_instances()
   i.handle = 6;
   i.r = cls_rgw_fsio_id{7, 7};
   o.push_back(std::move(i));
+  cls_rgw_fsio_hint c;
+  c.kind = cls_rgw_fsio_hint_kind::CLIENT_OPEN;
+  c.bucket = rgw_bucket(rgw_bucket_key("", "b8", "m8"));
+  c.key = rgw_obj_key("k9");
+  c.incarnation = 10;
+  c.client = "127.0.0.1-(4:ab12)";
+  c.owner = std::string("\x00\x01oo", 4);
+  o.push_back(std::move(c));
   o.emplace_back();
   return o;
 }
@@ -1273,6 +1285,7 @@ void cls_rgw_fsio_replace_op::dump(ceph::Formatter *f) const
   }
   encode_json("owner", owner, f);
   encode_json("now", now, f);
+  encode_json("drop_read_delegs", drop_read_delegs, f);
 }
 
 std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instances()
@@ -1323,6 +1336,7 @@ void cls_rgw_fsio_hint_op::dump(ceph::Formatter *f) const
 {
   encode_json("hint", hint, f);
   encode_json("oid", oid, f);
+  encode_json("must_exist", must_exist, f);
 }
 
 std::list<cls_rgw_fsio_hint_op> cls_rgw_fsio_hint_op::generate_test_instances()
@@ -1591,6 +1605,7 @@ void cls_rgw_fsio_lockf_delta::dump(ceph::Formatter *f) const
   encode_json("remove_delegs", remove_delegs, f);
   encode_json("add_denies", add_denies, f);
   encode_json("remove_denies", remove_denies, f);
+  encode_json("rebind", rebind, f);
   f->open_array_section("add_owners");
   for (const auto& [row, o] : add_owners) {
     f->open_object_section("owner");

@@ -655,6 +655,10 @@ enum class cls_rgw_fsio_hint_kind : uint8_t {
   OPEN = 1,       // the handle has opens recorded on the target;  or a rename hold
   PUBLISH  = 2,   // one publish's leftovers on the target
   UNCOMPLETED_PUBLISH = 3,  // a publish handed off, nobody holding it (§4.3, 8j)
+  /* an NFSv4 client's open state on the target, by its reclaim key and
+   * open-owner:  what its open reclaim is checked against (the locking
+   * design's §9, R6, DECISIONS 2026-12-12 (B′)) */
+  CLIENT_OPEN = 4,
 };
 
 enum class cls_rgw_fsio_hint_target : uint8_t {
@@ -671,6 +675,8 @@ struct cls_rgw_fsio_hint {
   uint64_t handle = 0;            // which of its handles (Z4)
   std::optional<cls_rgw_fsio_id> r;  // PUBLISH on a HEAD:  the leaf clone;
                                      // UNCOMPLETED_PUBLISH:  the shadow (8j)
+  std::string client;             // CLIENT_OPEN:  its client's reclaim key
+  std::string owner;              // CLIENT_OPEN:  its open-owner
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -681,6 +687,8 @@ struct cls_rgw_fsio_hint {
     encode(incarnation, bl);
     encode(handle, bl);
     encode(r, bl);
+    encode(client, bl);
+    encode(owner, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -695,12 +703,48 @@ struct cls_rgw_fsio_hint {
     decode(incarnation, bl);
     decode(handle, bl);
     decode(r, bl);
+    decode(client, bl);
+    decode(owner, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
   static std::list<cls_rgw_fsio_hint> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_hint)
+
+/* a CLIENT_OPEN hint's omap key, the class's and the gateway's alike:
+ * the incarnation first (the expirer's prefix reads), then the target's
+ * oid, the reclaim key and the open-owner in hex (exact:  no two clients'
+ * keys meet) */
+inline std::string cls_rgw_fsio_client_open_key(uint64_t incarnation,
+						const std::string& oid,
+						const std::string& client,
+						const std::string& owner)
+{
+  static constexpr char hex[] = "0123456789abcdef";
+  auto put = [](std::string& s, uint64_t v, int digits) {
+    for (int i = digits - 1; i >= 0; --i) {
+      s += hex[(v >> (4 * i)) & 0xf];
+    }
+  };
+  std::string k;
+  k.reserve(64 + oid.size() + 2 * (client.size() + owner.size()));
+  put(k, incarnation, 16);
+  k += '_';
+  put(k, 0, 16);
+  k += '_';
+  k += std::to_string(static_cast<unsigned>(cls_rgw_fsio_hint_kind::CLIENT_OPEN));
+  k += '_';
+  k += oid;
+  for (const auto* v : {&client, &owner}) {
+    k += '_';
+    for (const unsigned char c : *v) {
+      k += hex[c >> 4];
+      k += hex[c & 0xf];
+    }
+  }
+  return k;
+}
 
 /* FSIO_RADOS_DESIGN.md §8:  the FSIO part of a manifest-form GC entry,
  * opaque to cls_rgw_gc:  the shadow whose chunks f(anchor, id) and

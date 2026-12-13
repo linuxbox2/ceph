@@ -859,6 +859,8 @@ public:
     /* an S3 PUT's retry after its wait on a recall passes over read
      * delegations (FSIO_LOCKING_DESIGN.md §6.3) */
     bool fsio_over_read_delegs = false;
+    /* §9 (R6):  holders not live whose read delegations it removes */
+    std::set<uint64_t> fsio_drop_read_delegs;
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
@@ -2082,13 +2084,35 @@ public:
    * hints list */
   int fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t incarnation);
   /* R6:  the heads of the dead incarnations with an unended reclaim
-   * window (the control pool's fsio.reclaim_window.* objects listed),
-   * cached a few seconds:  read only on a handle miss */
+   * window (the control pool's fsio.reclaim_window.* objects listed), and
+   * of those this gateway's expirer presumes dead whose window is still
+   * pending (no record yet), cached a few seconds:  read only on a handle
+   * miss (DECISIONS 2026-12-12) */
   int fsio_window_heads(const DoutPrefixProvider* dpp,
 			std::vector<std::pair<rgw_bucket, std::string>>* heads);
   std::mutex fsio_wheads_mtx;
   std::optional<ceph::mono_time> fsio_wheads_at;
   std::vector<std::pair<rgw_bucket, std::string>> fsio_wheads;
+  /* the expirer's presumed dead as of its last pass, for the above;  under
+   * fsio_wheads_mtx (the pass holds fsio_expirer_mtx throughout) */
+  std::set<uint64_t> fsio_wheads_presumed;
+  /* R6:  the dead incarnations an open reclaim may find its open recorded
+   * at:  those with an unended reclaim window, and those presumed dead
+   * whose window is pending;  cached as the heads are */
+  int fsio_window_incarnations(const DoutPrefixProvider* dpp,
+			       std::set<uint64_t>* incs);
+  int fsio_window_incs_locked(const DoutPrefixProvider* dpp,
+			      std::set<uint64_t>* incs);
+  std::optional<ceph::mono_time> fsio_wincs_at;
+  std::set<uint64_t> fsio_wincs;
+  /* (B′):  the incarnations an open reclaim looks for its record at:  the
+   * above, this gateway's predecessors, those the watchers list now, and
+   * those the expirer's last pass found live -- so one dead but not yet
+   * presumed so, or still listed, is found, and the reclaim waits
+   * (-EBUSY) rather than NO_GRACE */
+  int fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
+			      std::set<uint64_t>* incs);
+  std::set<uint64_t> fsio_wheads_last_live;	// under fsio_wheads_mtx
   /* R6:  `incarnation`'s reclaim-window record;  none, -ENOENT */
   int fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
 		  rgw::fsio::reclaim_window* w);
@@ -2145,6 +2169,11 @@ public:
   /* §6.4 (2026-12-09):  before a versioned key's current version changes,
    * its read delegations recalled and waited for, at most the lease,
    * then passed over;  `olh_obj` the key's head */
+  /* §9 (R6):  the incarnations holding read delegations on `obj` that the
+   * watchers no longer list */
+  int fsio_dead_read_holders(const DoutPrefixProvider* dpp,
+			     const RGWBucketInfo& bucket_info,
+			     const rgw_obj& obj, std::set<uint64_t>* dead);
   void fsio_recall_reads_before(const DoutPrefixProvider* dpp,
 				const RGWBucketInfo& bucket_info,
 				const rgw_obj& olh_obj, optional_yield y);

@@ -12,6 +12,7 @@
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh access-restriction [LOGDIR]
 #   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh locks [LOGDIR]
 #   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh restart [LOGDIR]
+#   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh failover [LOGDIR]
 #
 #   reliable   both exports FSIO_Delivery = reliable:  each change shows on
 #              the other gateway once the call that made it returns
@@ -75,6 +76,23 @@
 #              RECLAIM_COMPLETE, then a LOCK reclaim:  NFS4ERR_NO_GRACE
 #              (RFC 8881 18.51.3).  The pynfs clients' output goes to
 #              LOGDIR/restart-pynfs.out and restart-recc.out
+#   failover   a client's reclaim at a gateway that is not the dead one's
+#              successor (FSIO_LOCKING_DESIGN.md §9, R6), both graceless
+#              and reliable, FSAL_RGW handling grace:  a pynfs v4.1 client
+#              (PYNFS) creates a file through B, which A never looks up,
+#              and locks [0, 10) and [20, 30) by two lock owners.  B is
+#              killed (-9) and not started again.  The client, by the same
+#              co_ownerid, fails over to A and presents B's filehandle:
+#              A's librgw finds it among the dead gateway's heads once B
+#              is presumed dead (until then NFS4ERR_STALE or DELAY, which
+#              it retries).  It reclaims its open and the [0, 10) lock
+#              (NFS4ERR_DELAY until B's reclaim window opens), and a
+#              reclaim of [40, 50), which it never held, and an open
+#              reclaim by an open-owner that never opened the file, are
+#              NFS4ERR_NO_GRACE from librgw.  A's kernel client then finds
+#              [0, 10) and [20, 30) in its way;  once the window ends,
+#              [20, 30) is free and [0, 10) still held.  The client's
+#              output goes to LOGDIR/failover-b.out and failover-a.out
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
 # (2050).  Client A mounts A;  client B mounts B with noac, so each of its
@@ -109,8 +127,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart|failover) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart|failover [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -687,11 +705,12 @@ while True:
 		test "$(warmed)" -gt "$wbefore"
 	check "the reclaimer registered before A died" \
 		grep -aq '^registered' "$OUT/restart-recc.out"
-	# in A's grace:  the reclaimer reclaims its open, sends a global
+	# in A's grace:  the reclaimer reclaims its open (NFS4ERR_DELAY until
+	# the watch of A's predecessor lapses), sends a global
 	# RECLAIM_COMPLETE, then tries a LOCK reclaim:  NFS4ERR_NO_GRACE
 	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
 import use_local
-import sys
+import sys, time
 from nfs4client import NFS4Client
 from rpc.security import AuthSys
 from server41tests.environment import open_file, check
@@ -706,10 +725,19 @@ s = c.new_client(b"fsio-recc-" + bkt).create_session()
 res = s.compound([op.putrootfh(), op.lookup(bkt), op.lookup(b"f"), op.getfh()])
 check(res)
 fh = res.resarray[-1].object
-res = open_file(s, b"ro", path=fh, claim_type=CLAIM_PREVIOUS,
-                access=OPEN4_SHARE_ACCESS_BOTH, deny=OPEN4_SHARE_DENY_NONE,
-                deleg_type=OPEN_DELEGATE_NONE)
-print("open reclaim", nfsstat4[res.status], flush=True)
+# NFS4ERR_DELAY while the predecessor of A is still listed
+seen = []
+for _ in range(600):
+    res = open_file(s, b"ro", path=fh, claim_type=CLAIM_PREVIOUS,
+                    access=OPEN4_SHARE_ACCESS_BOTH, deny=OPEN4_SHARE_DENY_NONE,
+                    deleg_type=OPEN_DELEGATE_NONE)
+    st = nfsstat4[res.status]
+    if not seen or seen[-1] != st:
+        seen.append(st)
+    if res.status != NFS4ERR_DELAY:
+        break
+    time.sleep(0.5)
+print("open reclaim", " ".join(seen), flush=True)
 check(res)
 stateid = res.resarray[-2].stateid
 check(s.compound([op.reclaim_complete(FALSE)]))
@@ -748,6 +776,199 @@ print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
 	umount "$B" 2>/dev/null
 	stop_checked "$BUILD_DIR/out/ganesha"
 	stop_checked "$BUILD_DIR/out/ganesha-1" --instance 1
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
+# failover:  B's client reclaims at A (R6)
+if [[ "$MODE" == failover ]]; then
+	if [[ -z "${PYNFS:-}" || ! -f "$PYNFS/nfs4.1/nfs4client.py" ]]; then
+		echo "error: PYNFS must name a pynfs checkout (no nfs4.1/nfs4client.py in '${PYNFS:-}')" >&2
+		exit 2
+	fi
+	PYNFS="$(realpath "$PYNFS")"
+	PY="$PYNFS/.venv/bin/python"
+	[[ -x "$PY" ]] || PY=python3
+	OUT="${LOGDIR:-$BUILD_DIR/out}"
+	mkdir -p "$OUT"
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --daemon > /dev/null ||
+		{ echo "error: gateway A did not start" >&2; exit 1; }
+	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --instance 1 \
+		--daemon > /dev/null ||
+		{ echo "error: gateway B did not start" >&2; exit 1; }
+	ALOG="$BUILD_DIR/out/ganesha-librgw.log"
+	mkdir -p "$A"
+	mount -t nfs -o vers=4.2,noac localhost:/ "$A" ||
+		{ echo "error: client A's mount failed" >&2; exit 1; }
+	BKT="ganesha-failover-$$"
+	mkdir "$A/$BKT" || { echo "error: mkdir of the bucket failed" >&2; exit 1; }
+	chmod 777 "$A/$BKT"
+
+	check() {
+		local what="$1"
+		shift
+		checks=$((checks + 1))
+		if "$@"; then
+			echo "ok    $what"
+			passed=$((passed + 1))
+		else
+			echo "FAIL  $what"
+		fi
+	}
+	try() {
+		python3 -c '
+import errno, fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, int(sys.argv[3]), int(sys.argv[2]))
+    print("ok")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+os.close(fd)
+' "$@" 2>&1
+	}
+
+	# the client through B:  creates f, locks [0, 10) and [20, 30), prints
+	# f's filehandle, renews its lease until killed
+	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
+import use_local
+import sys, time
+from nfs4client import NFS4Client
+from rpc.security import AuthSys
+from server41tests.environment import create_file, check
+from xdrdef.nfs4_const import *
+from xdrdef.nfs4_type import open_to_lock_owner4, lock_owner4, locker4
+import nfs_ops
+op = nfs_ops.NFS4ops()
+bkt = sys.argv[1].encode()
+c = NFS4Client(b"127.0.0.1", 2050, minorversion=1)
+c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-failover"))
+s = c.new_client(b"fsio-failover-" + bkt).create_session()
+check(s.compound([op.reclaim_complete(FALSE)]))
+res = create_file(s, b"oo", path=[bkt, b"f"], attrs={FATTR4_MODE: 0o666})
+check(res)
+fh = res.resarray[-1].object
+stateid = res.resarray[-2].stateid
+for lk, start in ((b"l1", 0), (b"l2", 20)):
+    lo = locker4(open_owner=open_to_lock_owner4(0, stateid, 0,
+                                                lock_owner4(0, lk)),
+                 new_lock_owner=True)
+    check(s.compound([op.putfh(fh), op.lock(WRITE_LT, False, start, 10, lo)]))
+print("fh", fh.hex(), flush=True)
+print("locked", flush=True)
+while True:
+    time.sleep(3)
+    s.compound([])
+' "$BKT") > "$OUT/failover-b.out" 2>&1 &
+	BPID=$!
+	for _ in $(seq 300); do
+		grep -aq '^locked' "$OUT/failover-b.out" && break
+		sleep 0.1
+	done
+	check "the client holds [0, 10) and [20, 30) through B" \
+		grep -aq '^locked' "$OUT/failover-b.out"
+	FH="$(grep -a '^fh ' "$OUT/failover-b.out" | cut -d' ' -f2)"
+
+	# B dies, with the client's connection to it
+	bpid="$(cat "$BUILD_DIR/out/ganesha-1/ganesha.pid" 2>/dev/null || true)"
+	[[ -n "$bpid" ]] && kill -9 "$bpid"
+	pkill -9 -P "$BPID" 2>/dev/null
+	kill -9 "$BPID" 2>/dev/null
+	for _ in $(seq 50); do kill -0 "$bpid" 2>/dev/null || break; sleep 0.1; done
+	rm -f "$BUILD_DIR/out/ganesha-1/ganesha.pid"
+
+	# the client fails over to A:  B's filehandle, its reclaims, then its
+	# lease renewed until killed.  Each status it saw, in order
+	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
+import use_local
+import sys, time
+from nfs4client import NFS4Client
+from rpc.security import AuthSys
+from server41tests.environment import open_file, check
+from xdrdef.nfs4_const import *
+from xdrdef.nfs4_type import open_to_lock_owner4, lock_owner4, locker4
+import nfs_ops
+op = nfs_ops.NFS4ops()
+bkt = sys.argv[1].encode()
+fh = bytes.fromhex(sys.argv[2])
+c = NFS4Client(b"127.0.0.1", 2049, minorversion=1)
+c.set_cred(AuthSys().init_cred(uid=0, gid=0, name=b"fsio-failover"))
+s = c.new_client(b"fsio-failover-" + bkt).create_session()
+def retried(what, f):
+    seen = []
+    for _ in range(600):
+        res = f()
+        st = nfsstat4[res.status]
+        if not seen or seen[-1] != st:
+            seen.append(st)
+        if res.status not in (NFS4ERR_STALE, NFS4ERR_DELAY, NFS4ERR_GRACE):
+            break
+        time.sleep(0.5)
+    print(what, " ".join(seen), flush=True)
+    return res
+res = retried("open reclaim", lambda: open_file(
+    s, b"oo", path=fh, claim_type=CLAIM_PREVIOUS,
+    access=OPEN4_SHARE_ACCESS_BOTH, deny=OPEN4_SHARE_DENY_NONE,
+    deleg_type=OPEN_DELEGATE_NONE))
+check(res)
+stateid = res.resarray[-2].stateid
+def reclaim(lk, start):
+    lo = locker4(open_owner=open_to_lock_owner4(0, stateid, 0,
+                                                lock_owner4(0, lk)),
+                 new_lock_owner=True)
+    return s.compound([op.putfh(fh), op.lock(WRITE_LT, True, start, 10, lo)])
+retried("lock reclaim", lambda: reclaim(b"l1", 0))
+res = reclaim(b"l3", 40)
+print("never held", nfsstat4[res.status], flush=True)
+res = open_file(s, b"zz", path=fh, claim_type=CLAIM_PREVIOUS,
+                access=OPEN4_SHARE_ACCESS_BOTH, deny=OPEN4_SHARE_DENY_NONE,
+                deleg_type=OPEN_DELEGATE_NONE)
+print("open never held", nfsstat4[res.status], flush=True)
+check(s.compound([op.reclaim_complete(FALSE)]))
+print("reclaimed", flush=True)
+while True:
+    time.sleep(3)
+    s.compound([])
+' "$BKT" "$FH") > "$OUT/failover-a.out" 2>&1 &
+	APID=$!
+	for _ in $(seq 3000); do
+		grep -aq '^reclaimed' "$OUT/failover-a.out" && break
+		grep -aq 'Traceback' "$OUT/failover-a.out" && break
+		sleep 0.1
+	done
+	check "B's filehandle opened by reclaim at A:  $(grep -a '^open reclaim' "$OUT/failover-a.out")" \
+		grep -aq '^open reclaim.* NFS4_OK$' "$OUT/failover-a.out"
+	check "A's librgw found the handle among the dead gateway's heads" \
+		grep -aq 'a missed handle found in a reclaim window' "$ALOG"
+	check "the [0, 10) lock reclaimed at A:  $(grep -a '^lock reclaim' "$OUT/failover-a.out")" \
+		grep -aq '^lock reclaim.* NFS4_OK$' "$OUT/failover-a.out"
+	check "a reclaim of [40, 50), never held:  NFS4ERR_NO_GRACE" \
+		grep -aq '^never held NFS4ERR_NO_GRACE$' "$OUT/failover-a.out"
+	check "an open reclaim by an open-owner that never opened it:  NFS4ERR_NO_GRACE" \
+		grep -aq '^open never held NFS4ERR_NO_GRACE$' "$OUT/failover-a.out"
+	got="$(try "$A/$BKT/f" 0 10)"
+	check "A's client's lock of [0, 10):  the reclaimed lock (got $got)" test "$got" = EAGAIN
+	got="$(try "$A/$BKT/f" 20 10)"
+	check "A's client's lock of [20, 30):  still the dead gateway's (got $got)" \
+		test "$got" = EAGAIN
+	# B's reclaim window (rgw_fsio_reclaim_window, 90 s) ends
+	for _ in $(seq 200); do
+		[[ "$(try "$A/$BKT/f" 20 10)" == ok ]] && break
+		sleep 1
+	done
+	got="$(try "$A/$BKT/f" 20 10)"
+	check "after B's window, [20, 30) free:  dropped (got $got)" test "$got" = ok
+	got="$(try "$A/$BKT/f" 0 10)"
+	check "after B's window, [0, 10) held:  reclaimed (got $got)" test "$got" = EAGAIN
+
+	pkill -9 -P "$APID" 2>/dev/null
+	kill -9 "$APID" 2>/dev/null
+	wait
+	rm -f "$A/$BKT/f"
+	rmdir "$A/$BKT" 2>/dev/null
+	umount "$A" 2>/dev/null
+	stop_checked "$BUILD_DIR/out/ganesha"
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit

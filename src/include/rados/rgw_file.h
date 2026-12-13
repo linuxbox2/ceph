@@ -534,12 +534,16 @@ int rgw_truncate(struct rgw_fs *rgw_fs,
 #define RGW_OPEN_FLAG_SMB             0x0020
 
 /*
- a reclaimed open (NFSv4 CLAIM_PREVIOUS, FSIO_LOCKING_DESIGN.md §9):  with
- deny bits, the share deny its client held through this gateway's
- predecessor (rgw_fsio_node_id) is rebound to it.  While the predecessor
- still holds opens on the file, -EAGAIN;  while the liveness watchers
- still list it, -EBUSY:  reclaim again later.  On a per-open open_fd
- only:  -EINVAL with RGW_OPEN_FLAG_V3
+ a reclaimed open (NFSv4 CLAIM_PREVIOUS, FSIO_LOCKING_DESIGN.md §9), of
+ rgw_open_args.owner's open-owner:  the open it held on the file through
+ a dead gateway (this gateway's predecessor, or one whose reclaim window
+ is open), with its share deny and its client's delegation there, taken
+ over.  Every stateful NFSv4 open records its open-owner for this, not
+ waited, so a gateway that dies before the record lands loses it.  Nothing
+ recorded:  -RGW_ERR_NO_GRACE.  While that gateway's opens on the file
+ still refuse it, -EAGAIN;  while the liveness watchers still list it, or
+ its window is not yet open, -EBUSY:  reclaim again later.  On a per-open
+ open_fd only:  -EINVAL with RGW_OPEN_FLAG_V3
 */
 #define RGW_OPEN_FLAG_RECLAIM         0x0040
 

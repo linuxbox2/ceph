@@ -625,6 +625,8 @@ lock_row stage_owner(lock_table& t, lock_changes& d, const lock_client& c,
   return orow;
 }
 
+} // anonymous namespace
+
 /* §5, (a):  the waiters `owner`'s shrinking unblocks, granted into `t`
  * and `d` -- a notify waiter only told, nothing granted;  their ids
  * appended to `woken`.  A grant may itself shrink what its owner held (a
@@ -651,7 +653,6 @@ void wake_into(lock_table& t, lock_changes& d, lock_waits& w,
   }
 }
 
-} // anonymous namespace
 
 lock_plan plan_lock(lock_table t, const lock_waits& w, lock_request q)
 {
@@ -848,7 +849,7 @@ lock_plan plan_deleg(const lock_table& t, const lock_client& client,
 }
 
 lock_plan plan_deny(const lock_table& t, const lock_client& client,
-		    uint64_t open_id, uint8_t deny)
+		    uint64_t open_id, uint8_t deny, const std::string& owner)
 {
   lock_plan p;
   auto row = client_row(t, client);
@@ -870,7 +871,7 @@ lock_plan plan_deny(const lock_table& t, const lock_client& client,
       row = t.next_row(client.incarnation);
       d.add_clients[*row] = client;
     }
-    d.add_denies.push_back({*row, open_id, deny});
+    d.add_denies.push_back({*row, open_id, deny, owner});
   }
   p.changes = std::move(d);
   return p;
@@ -951,12 +952,13 @@ void lock_deny::dump(ceph::Formatter *f) const
   encode_json("row", row, f);
   encode_json("open_id", open_id, f);
   encode_json("deny", static_cast<int>(deny), f);
+  encode_json("owner", owner, f);
 }
 
 std::list<lock_deny> lock_deny::generate_test_instances()
 {
   std::list<lock_deny> o;
-  o.push_back(lock_deny{{1, 1}, 2, lock_deny::WRITE_MAND});
+  o.push_back(lock_deny{{1, 1}, 2, lock_deny::WRITE_MAND, "oo"});
   o.emplace_back();
   return o;
 }

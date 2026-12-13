@@ -366,6 +366,32 @@ struct ForeignInbox : rgw::fsio::InboxSink {
   }
 };
 
+/* §9 (R6):  the sender listed live, as a running gateway is:  a watch on
+ * a liveness object (FSIO_RADOS_DESIGN.md §4.3);  a recall skips a
+ * holder presence does not list */
+struct ForeignLive : librados::WatchCtx2 {
+  librados::IoCtx io;
+  uint64_t handle = 0;
+  void handle_notify(uint64_t id, uint64_t cookie, uint64_t,
+		     ceph::buffer::list&) override {
+    ceph::buffer::list none;
+    io.notify_ack("fsio.live.0", id, cookie, none);
+  }
+  void handle_error(uint64_t, int) override {}
+  int start() {
+    if (int r = cluster.ioctx_create(control_pool.c_str(), io); r < 0) {
+      return r;
+    }
+    (void)io.create("fsio.live.0", false);
+    return io.watch2("fsio.live.0", &handle, this);
+  }
+  ~ForeignLive() override {
+    if (handle) {
+      io.unwatch2(handle);
+    }
+  }
+};
+
 /* §6 (D1b):  an open conflicting with another gateway's client's
  * delegation returns EAGAIN, and that gateway's inbox receives the
  * RECALL, naming the file and the client;  once it is returned, the open
@@ -380,6 +406,8 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   make_file(name, &f, 0);
   Head hd;
   ASSERT_EQ(0, head_of(name, &hd));
+  ForeignLive live;
+  ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
@@ -491,6 +519,8 @@ TEST(FsioLock, S3PutRecallsAndWaits) {
   make_file(name, &f, 0);
   Head hd;
   ASSERT_EQ(0, head_of(name, &hd));
+  ForeignLive live;
+  ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));

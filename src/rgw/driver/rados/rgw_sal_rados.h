@@ -665,7 +665,8 @@ class RadosObject : public StoreObject {
     FSIOResult get_fsio_handle(const DoutPrefixProvider* dpp,
 			       uint32_t flags = FSIOObject::OPEN_FLAG_NONE,
 			       const FSIOCreateSpec* spec = nullptr,
-			       const rgw_owner* writer = nullptr);
+			       const rgw_owner* writer = nullptr,
+			       const FSIOReclaim* reclaim = nullptr);
     /* §3.1, §7:  the current shadow's hints over the published object;
      * -ENOTSUP for a name only the S3 op path resolves.  §4.6:  the
      * identity and times NFS shows, by the fields (cls_rgw_fsio::

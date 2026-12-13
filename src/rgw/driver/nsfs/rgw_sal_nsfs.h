@@ -1665,7 +1665,8 @@ public:
   Object::FSIOResult open(const DoutPrefixProvider* dpp,
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
-			  const rgw_owner* writer) override {
+			  const rgw_owner* writer,
+			  const Object::FSIOReclaim* reclaim) override {
     std::unique_ptr<NSFSObject> obj(
       static_cast<NSFSObject*>(bucket->get_object(key).release()));
     auto res = obj->get_fsio_handle(dpp, flags, spec, writer);

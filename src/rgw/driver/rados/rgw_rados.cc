@@ -4115,9 +4115,18 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
     }
     if (r != -CLS_RGW_ERR_FSIO_DELEGATED) {
       target->fsio_over_read_delegs = false;
+      target->fsio_drop_read_delegs.clear();
       return r;
     }
     const auto& obj = target->get_obj();
+    /* §9 (R6, DECISIONS 2026-12-12):  a holder not live is not waited on:
+     * its read delegation removed by the retry */
+    if (std::set<uint64_t> dead;
+	store->fsio_dead_read_holders(rctx.dpp, bucket_info, obj, &dead) == 0 &&
+	!dead.empty() && dead != target->fsio_drop_read_delegs) {
+      target->fsio_drop_read_delegs = std::move(dead);
+      continue;
+    }
     const auto now = ceph::mono_clock::now();
     if (!until) {
       if (int e = store->fsio_recall_delegs(rctx.dpp, bucket_info, obj,
@@ -7967,6 +7976,7 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
     call.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::SUPERSEDE);
     call.keep_tail = fsio_write_keeps_tail;
     call.over_read_delegs = fsio_over_read_delegs;
+    call.drop_read_delegs = fsio_drop_read_delegs;
     break;
   }
   call.r = r;
@@ -14195,10 +14205,14 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
     } catch (const ceph::buffer::error&) {
       return;
     }
+    /* §9 (R6):  a holder not live is neither recalled nor waited on */
+    std::set<uint64_t> dead;
+    (void)fsio_dead_read_holders(dpp, bucket_info, olh_obj, &dead);
     std::vector<rgw::fsio::lock_client> reads;
     for (const auto& d : l.table.delegs) {
       const auto c = l.table.clients.find(d.row);
-      if (d.type == rgw::fsio::lock_deleg::READ && c != l.table.clients.end()) {
+      if (d.type == rgw::fsio::lock_deleg::READ && c != l.table.clients.end() &&
+	  !dead.contains(d.row.incarnation)) {
 	reads.push_back(c->second);
       }
     }
@@ -14232,6 +14246,55 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
   }
 }
 
+int RGWRados::fsio_dead_read_holders(const DoutPrefixProvider* dpp,
+				     const RGWBucketInfo& bucket_info,
+				     const rgw_obj& obj, std::set<uint64_t>* dead)
+{
+  if (!fsio_control_ioc) {
+    return -ENOTSUP;
+  }
+  rgw_rados_ref ref;
+  if (int r = get_obj_head_ref(dpp, bucket_info, obj, &ref); r < 0) {
+    return r;
+  }
+  ceph::buffer::list bl;
+  int xr = 0;
+  librados::ObjectReadOperation op;
+  op.getxattr("user.rgw.fsio.lockf", &bl, &xr);
+  if (int r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op),
+				nullptr, null_yield); r < 0) {
+    return (r == -ENOENT || r == -ENODATA) ? 0 : r;
+  }
+  cls_rgw_fsio_lockf l;
+  try {
+    auto it = bl.cbegin();
+    decode(l, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  std::set<uint64_t> holders;
+  for (const auto& d : l.table.delegs) {
+    if (d.type == rgw::fsio::lock_deleg::READ) {
+      holders.insert(d.row.incarnation);
+    }
+  }
+  if (holders.empty()) {
+    return 0;
+  }
+  std::set<uint64_t> live;
+  if (int r = rgw::fsio::live_incarnations(
+	dpp, driver->get_neorados(), *fsio_control_ioc,
+	cct->_conf->rgw_num_control_oids, &live); r < 0) {
+    return r;			// unknown:  none presumed dead
+  }
+  for (const auto i : holders) {
+    if (!live.contains(i)) {
+      dead->insert(i);
+    }
+  }
+  return 0;
+}
+
 int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
 				 const RGWBucketInfo& bucket_info,
 				 const rgw_obj& obj, optional_yield y)
@@ -14255,8 +14318,11 @@ int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return -EIO;
   }
+  std::set<uint64_t> dead;	// §9 (R6):  not recalled
+  (void)fsio_dead_read_holders(dpp, bucket_info, obj, &dead);
   for (const auto& d : l.table.delegs) {
-    if (d.type != rgw::fsio::lock_deleg::READ) {
+    if (d.type != rgw::fsio::lock_deleg::READ ||
+	dead.contains(d.row.incarnation)) {
       continue;			// §6.3:  a write delegation the PUT passes
     }
     const auto c = l.table.clients.find(d.row);
@@ -14456,15 +14522,21 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
   return first;
 }
 
-int RGWRados::fsio_window_heads(
-  const DoutPrefixProvider* dpp,
-  std::vector<std::pair<rgw_bucket, std::string>>* heads)
+int RGWRados::fsio_window_incs_locked(const DoutPrefixProvider* dpp,
+				      std::set<uint64_t>* incs)
 {
-  std::lock_guard l{fsio_wheads_mtx};
   const auto now = ceph::mono_clock::now();
-  if (fsio_wheads_at && now - *fsio_wheads_at < std::chrono::seconds(5)) {
-    *heads = fsio_wheads;
+  if (fsio_wincs_at && now - *fsio_wincs_at < std::chrono::seconds(5)) {
+    *incs = fsio_wincs;
     return 0;
+  }
+  std::set<uint64_t> found;
+  /* pending:  presumed dead, no record yet */
+  for (const auto inc : fsio_wheads_presumed) {
+    rgw::fsio::reclaim_window w;
+    if (fsio_window(dpp, inc, &w) == -ENOENT) {
+      found.insert(inc);
+    }
   }
   librados::IoCtx ioctx;
   if (int r = rgw_init_ioctx(dpp, get_rados_handle(),
@@ -14473,7 +14545,6 @@ int RGWRados::fsio_window_heads(
     return r;
   }
   static const std::string prefix = "fsio.reclaim_window.";
-  std::vector<std::pair<rgw_bucket, std::string>> found;
   std::string marker;
   for (bool more = true; more; ) {
     std::vector<std::string> oids;
@@ -14494,14 +14565,70 @@ int RGWRados::fsio_window_heads(
 	continue;
       }
       rgw::fsio::reclaim_window w;
-      if (fsio_window(dpp, inc, &w) < 0 ||
-	  w.state == rgw::fsio::rw_state::ENDED) {
-	continue;
+      if (fsio_window(dpp, inc, &w) == 0 &&
+	  w.state != rgw::fsio::rw_state::ENDED) {
+	found.insert(inc);
       }
-      (void)fsio_open_hint_heads(dpp, inc, [&](const cls_rgw_fsio_hint& h) {
-	found.emplace_back(h.bucket, h.key.name);
-      });
     }
+  }
+  fsio_wincs = found;
+  fsio_wincs_at = now;
+  *incs = std::move(found);
+  return 0;
+}
+
+int RGWRados::fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
+				      std::set<uint64_t>* incs)
+{
+  {
+    std::lock_guard l{fsio_wheads_mtx};
+    if (int r = fsio_window_incs_locked(dpp, incs); r < 0) {
+      return r;
+    }
+    incs->insert(fsio_wheads_last_live.begin(), fsio_wheads_last_live.end());
+  }
+  for (const auto p : fsio_preds()) {
+    incs->insert(p);
+  }
+  if (fsio_control_ioc) {
+    std::set<uint64_t> live;
+    if (rgw::fsio::live_incarnations(dpp, driver->get_neorados(),
+				     *fsio_control_ioc,
+				     cct->_conf->rgw_num_control_oids,
+				     &live) == 0) {
+      incs->insert(live.begin(), live.end());
+    }
+  }
+  incs->erase(fsio_incarnation());
+  return 0;
+}
+
+int RGWRados::fsio_window_incarnations(const DoutPrefixProvider* dpp,
+				       std::set<uint64_t>* incs)
+{
+  std::lock_guard l{fsio_wheads_mtx};
+  return fsio_window_incs_locked(dpp, incs);
+}
+
+int RGWRados::fsio_window_heads(
+  const DoutPrefixProvider* dpp,
+  std::vector<std::pair<rgw_bucket, std::string>>* heads)
+{
+  std::lock_guard l{fsio_wheads_mtx};
+  const auto now = ceph::mono_clock::now();
+  if (fsio_wheads_at && now - *fsio_wheads_at < std::chrono::seconds(5)) {
+    *heads = fsio_wheads;
+    return 0;
+  }
+  std::set<uint64_t> incs;
+  if (int r = fsio_window_incs_locked(dpp, &incs); r < 0) {
+    return r;
+  }
+  std::vector<std::pair<rgw_bucket, std::string>> found;
+  for (const auto inc : incs) {
+    (void)fsio_open_hint_heads(dpp, inc, [&](const cls_rgw_fsio_hint& h) {
+      found.emplace_back(h.bucket, h.key.name);
+    });
   }
   std::sort(found.begin(), found.end());
   found.erase(std::unique(found.begin(), found.end()), found.end());
@@ -14644,6 +14771,18 @@ int RGWRados::fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t p)
 	failed = ceph::from_error_code(e.code());
 	return;
       }
+      if (hint.kind == cls_rgw_fsio_hint_kind::CLIENT_OPEN) {
+	/* (B′):  an open no longer reclaimable */
+	const auto shards = static_cast<uint32_t>(
+	  cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
+	if (int r = fsio_drop_hint(
+	      dpp, rgw::fsio::state_index_shard_oid(
+		rgw::fsio::state_index_shard(head.oid, shards)),
+	      hint, head.oid); r < 0) {
+	  failed = r;
+	}
+	return;
+      }
       rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
 				  head.oid, std::move(ioc), caller);
       o.set_expiring(p);
@@ -14683,7 +14822,8 @@ int RGWRados::fsio_open_hint_heads(
       }
       for (const auto& hint : ret.hints) {
 	if (hint.incarnation == incarnation &&
-	    hint.kind == cls_rgw_fsio_hint_kind::OPEN &&
+	    (hint.kind == cls_rgw_fsio_hint_kind::OPEN ||
+	     hint.kind == cls_rgw_fsio_hint_kind::CLIENT_OPEN) &&
 	    hint.target == cls_rgw_fsio_hint_target::HEAD) {
 	  f(hint);
 	}
@@ -14946,6 +15086,19 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
       ++it;
     }
   }
+  {
+    std::set<uint64_t> p;
+    for (const auto& [inc, t] : fsio_presumed) {
+      p.insert(inc);
+    }
+    std::lock_guard l{fsio_wheads_mtx};
+    fsio_wheads_last_live = fsio_expirer_last_live;
+    if (p != fsio_wheads_presumed) {
+      fsio_wheads_presumed = std::move(p);
+      fsio_wheads_at.reset();
+      fsio_wincs_at.reset();
+    }
+  }
   /* R6:  the dead past their grace, whose hints remain (a held lock row
    * keeps one, step 10) */
   {
@@ -15082,6 +15235,11 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
 			       const cls_rgw_fsio_handle& caller, bool live,
 			       bool graced)
 {
+  /* (B′):  a dead incarnation's open, kept for its client's reclaim until
+   * its reclaim window ends, whose end drops it (fsio_drop_dead_rows) */
+  if (hint.kind == cls_rgw_fsio_hint_kind::CLIENT_OPEN) {
+    return 0;
+  }
   /* the target's oid, which keys the hint, as the handle that added it
    * named it */
   std::string oid;
