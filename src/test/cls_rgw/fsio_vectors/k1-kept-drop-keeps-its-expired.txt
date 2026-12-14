@@ -1,0 +1,22 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_SECONDS=60
+# R4 round 13's review, H1:  a restarted gateway's grace-end drop of its
+# predecessor's rows (RadosFSIOObject::remove_dead, a release through
+# LockCoordinator) fails, not applied, and the coordinator keeps the
+# removals in File::unreleased without the `expired` that let the class
+# take them.  With (k1) every later exec on the head carries them in
+# `earlier`, with only the call's own `expired`:  own_rows returns EPERM,
+# the re-check's retry too, and they are never erased.  Now the kept
+# releases' `expired` goes with them:  the search from here finds no
+# violation.
+gw1 crash
+gw1 restarts
+gw11's grace ends
+gw11 client1 open
+gw11 client1 close
+gw2 client1 open
+gw2 client1 lock R[0,2)
+gw2 client1 lock R[0,2):  fsio_lockf
+gw2 crash
+gw2 taken over
+gw2 restarts
+gw12's grace ends:  drops, fsio_lockf fails, not applied

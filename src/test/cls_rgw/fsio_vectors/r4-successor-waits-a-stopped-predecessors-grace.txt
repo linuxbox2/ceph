@@ -1,0 +1,24 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_SECONDS=60
+# R4 round 13's review, M1:  a predecessor superseded at a pass of its
+# own ((b3)) stops with a lock write under way;  no grace drains it.  Its
+# successor's grace end re-lists, finds it unlisted, writes ended_by,
+# drops and removes the key, and the recoverers end its window;  then the
+# exec sent before the stop lands, and its row is left in the record with
+# no key and no window.  Now the successor's step 1 waits the
+# predecessor's grace from its unlisting, as a peer's presumption does:
+# the search from here finds no violation.
+recoverer2 passes
+gw1 presumed dead, still running
+recoverer1 passes
+gw1 rearms:  increment
+gw2 client1 open
+gw2 client1 lock R[0,2) wait
+gw1 rearms:  reads its node's record
+gw1 restarts beside its zombie, its clients staying
+gw11 reads gw1's key
+gw1 rearms:  swaps and serves
+recoverer1 passes
+gw1 client1 open
+gw1 client1 lock R[0,2) notify
+gw2 client1 lock R[0,2) wait:  fsio_lockf
+gw1 superseded, stops

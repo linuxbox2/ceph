@@ -262,9 +262,14 @@ private:
      * again is always safe.  In memory:  an abend leaves them to recovery,
      * whose window's end drops the rows no client reclaims */
     std::vector<cls_rgw_fsio_lockf_delta> unreleased;
+    /* the incarnations presumed dead whose rows they remove (a drop's or a
+     * deny rebind's `expired`), sent with every write carrying them:  a
+     * dead incarnation stays dead, so the set never goes stale */
+    std::set<uint64_t> unreleased_expired;
   };
   /* a failed release's removals, kept on its file */
-  static void keep_unreleased(File& f, const cls_rgw_fsio_lockf_delta& d);
+  static void keep_unreleased(File& f, const cls_rgw_fsio_lockf_delta& d,
+			      const std::set<uint64_t>& expired);
 
   neorados::RADOS& rados;
   Live live;

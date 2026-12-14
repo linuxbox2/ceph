@@ -502,6 +502,9 @@ struct LkWrite {
    * `expired`, into its own */
   bool reclaims = false;
   fsio::expired_t expired;
+  /* a write the coordinator sends as a release (update(..., true)):  the
+   * deny rebind's (RadosFSIOObject::reclaim_deny), kept on a failure */
+  bool releases = false;
   std::optional<uint8_t> share;  // a share deny's write:  the deny
   /* (k1), R4:  the failed releases it carries first (File::unreleased as
    * it was sent;  a resend sends the same) */
@@ -556,21 +559,20 @@ struct Lk {
   /* FSIO_MODEL_R4:  its live lock generation, and its predecessor's at
    * its restart (the rows grace holds are that generation's) */
   uint32_t gen = 0, pred_gen = 0;
-  /* FSIO_MODEL_R4:  rearmed once already;  revoked generations a listed
-   * recoverer's ENDED window kept from its own window (1 if any), the
-   * highest of them */
-  uint8_t rearmed = 0, pending = 0;
-  uint32_t pending_max = 0;
+  /* FSIO_MODEL_R4:  rearmed once already;  generations it revoked that no
+   * window of its own covers yet (a listed recoverer's ENDED window kept,
+   * or its rearm's, until a pass of its own), the highest of them */
+  uint8_t rearmed = 0, revoked = 0;
+  uint32_t revoked_max = 0;
   /* FSIO_MODEL_R4 stage 2:  its node (the slot it started in;  a
    * successor beside a zombie shares it);  a successor started beside it
    * while it was a zombie;  the predecessor's rearms its successor read;
    * its grace end's step (0 the re-list and re-read, 1 ended_by to
-   * write, 2 the drops, 3 the key's removal) and whether its ended_by
-   * failed (round 12, 3.4) */
+   * write, 2 the drops, 3 the key's removal) (round 13, 3.4) */
   uint64_t node = 0;
   uint8_t beside = 0;
   uint32_t pred_rearms = 0;
-  uint8_t grace_step = 0, grace_failed = 0;
+  uint8_t grace_step = 0;
   /* stage 2 (b3, 2026-12-14):  its rearm in steps (0 none, 1 the
    * increment made, 2 its node's record read, not superseded) and the
    * increment's reply:  the key missing, or ended_by's writer;  a
@@ -581,17 +583,27 @@ struct Lk {
   /* its grace end's bound:  the generation its re-read before ended_by
    * found (R4_ALL_GENS:  no key) */
   uint32_t grace_max = 0;
-  /* stage 3 (K2c):  the kept-state carry owed:  its NLM clients' kept
-   * locks still under the revoked generation `carry_gen` */
-  uint8_t carry_due = 0;
-  uint32_t carry_gen = 0;
-  /* ghost:  a wake owed it by a gateway that died with a shrinking write
-   * applied and unanswered:  the periodic re-check's */
-  uint8_t owed = 0;
+  /* stage 3 (K2c):  a revocation kept its NLM clients' granted locks,
+   * under the revoked generation `nlm_locks_kept_gen`, for the kept-state
+   * carry (or their release) */
+  uint8_t nlm_locks_kept_at_revocation = 0;
+  uint32_t nlm_locks_kept_gen = 0;
+  /* FSIO_MODEL_R4 (b3):  stopped at a pass of its own with a lock write
+   * under way, which no grace drained:  its exec may still land (round
+   * 13's review, M1) */
+  uint8_t stopped_mid_write = 0;
+  /* ghost:  a shrinking write landed without the WAKE it would have sent
+   * it (its gateway died, or the write failed):  the periodic re-check's */
+  uint8_t wake_lost = 0;
   /* FSIO_MODEL_LOCK_FAILS:  File::unreleased, a failed release's removals
    * and unlocks, each retried by the re-check as a write of its own;
    * failures made */
   std::vector<cls_rgw_fsio_lockf_delta> unreleased;
+  /* File::unreleased_expired:  their `expired`, sent with them */
+  fsio::expired_t unreleased_expired;
+  /* ghost:  the dead incarnations whose grace-end drop is among them
+   * (not a deny rebind's removal) */
+  std::map<uint64_t, uint32_t> kept_drops;   // and each one's bound
   uint8_t fails = 0;
   void encode(ceph::buffer::list& bl) const;
 };
@@ -8794,12 +8806,12 @@ void Lk::encode(ceph::buffer::list& bl) const
   encode(static_cast<uint32_t>(clients.size()), bl);
   for (const auto& c : clients) c.encode(bl);
   encode(gen, bl); encode(pred_gen, bl);
-  encode(rearmed, bl); encode(pending, bl); encode(pending_max, bl);
+  encode(rearmed, bl); encode(revoked, bl); encode(revoked_max, bl);
   encode(node, bl); encode(beside, bl); encode(pred_rearms, bl);
-  encode(grace_step, bl); encode(grace_failed, bl);
+  encode(grace_step, bl);
   encode(rearm_step, bl); encode(rearm_nokey, bl); encode(rearm_eb, bl);
   encode(start_read, bl); encode(grace_max, bl);
-  encode(carry_due, bl); encode(carry_gen, bl);
+  encode(nlm_locks_kept_at_revocation, bl); encode(nlm_locks_kept_gen, bl);
   enc_waits(waits);
   encode(confirm.has_value(), bl);
   if (confirm) {
@@ -8816,9 +8828,10 @@ void Lk::encode(ceph::buffer::list& bl) const
   }
   encode(wake, bl); encode(rows, bl);
   encode(wake_deltas, bl); encode(wake_bare, bl);
-  encode(unreleased, bl); encode(fails, bl);
+  encode(unreleased, bl); encode(unreleased_expired, bl); encode(kept_drops, bl); encode(fails, bl);
   encode(next_id, bl); encode(lost, bl);
-  encode(preds, bl); encode(pred, bl); encode(owed, bl);
+  encode(preds, bl); encode(pred, bl); encode(wake_lost, bl);
+  encode(stopped_mid_write, bl);
   encode(write.has_value(), bl);
   if (write) {
     const auto& p = write->plan;
@@ -8832,6 +8845,7 @@ void Lk::encode(ceph::buffer::list& bl) const
     encode(write->nowait, bl); encode(write->opens_listed, bl);
     encode(write->tries, bl); encode(write->applied, bl);
     encode(write->reclaims, bl); encode(write->expired, bl);
+    encode(write->releases, bl);
     encode(write->share, bl); encode(write->earlier, bl);
     encode(static_cast<int32_t>(p.result), bl);
     if (p.changes) {
@@ -8881,8 +8895,8 @@ std::vector<LkId> lk_ids(const Gw& g, size_t ci)
   std::vector<LkId> v{{g.inc, ci, g.lk->gen}};
   const auto& c = g.lk->clients[ci];
   /* FSIO_MODEL_R4 stage 3:  its kept NLM locks, awaiting the carry */
-  if (g.lk->carry_due) {
-    v.push_back({g.inc, ci, g.lk->carry_gen});
+  if (g.lk->nlm_locks_kept_at_revocation) {
+    v.push_back({g.inc, ci, g.lk->nlm_locks_kept_gen});
   }
   if (g.lk->pred && c.reclaim) {
     /* FSIO_MODEL_R4:  under every generation of the predecessor up to the
@@ -9385,6 +9399,12 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
     if (r == -EAGAIN && lk_holds_opens(w.head, dead)) {
       return std::nullopt;
     }
+    /* FSIO_MODEL_LOCK_FAILS:  a deny rebind failed with an op error:
+     * DELAY, the client reclaims again;  its outcome unknown meanwhile */
+    if (r == -EBUSY && wr.releases) {
+      c.deny_unknown = 1;
+      return std::nullopt;
+    }
     /* R6:  its dead state gone, the window ended:  NO_GRACE;  what it
      * had not rebound it already lost (lk_lose_residue) */
     if (wr.plan.result == -ESRCH) {
@@ -9452,7 +9472,7 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
     }
     if (wr.closes) {
       c.open = 2;		// the close goes on without it
-      c.deny_unknown = c.deny ? 1 : 0;
+      c.deny_unknown = c.deny || c.deny_unknown ? 1 : 0;
       c.waiting.clear();
       lk.waits = rgw::fsio::plan_release({}, lk.waits, g.inc,
 					 wr.client + 1).waits.value();
@@ -9719,6 +9739,30 @@ bool lk_any(const cls_rgw_fsio_lockf_delta& r)
     !r.lock_ops.empty();
 }
 
+/* kept removals of dead incarnations' rows (`expired`) landed:  as the
+ * drop that succeeds, failed-over clients lose what they had not rebound,
+ * read from the record as it was before */
+void r4_keep_live_waiting(World& w, bool was_waiting, uint64_t dead,
+			  uint32_t max_gen);
+
+void lk_kept_landed(World& w, const decltype(World::head)& before,
+		    const std::map<uint64_t, uint32_t>& drops)
+{
+  for (const auto& [dead, max_gen] : drops) {
+    r4_keep_live_waiting(w, before.lockf && before.lockf->waiting.contains(dead),
+			 dead, max_gen);
+  }
+  if (!cfg.lock_failover || drops.empty()) {
+    return;
+  }
+  auto after = std::move(w.head);
+  w.head = before;
+  for (const auto& [dead, max_gen] : drops) {
+    lk_lose_residue(w, dead);
+  }
+  w.head = std::move(after);
+}
+
 std::optional<std::string> lk_begin(World& w, Gw& g, LkWrite wr)
 {
   g.lk->write = std::move(wr);
@@ -9779,6 +9823,10 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
   in.seq = lk.seq;
   in.expired = wr.expired;
   in.earlier = wr.earlier;
+  if (!wr.earlier.empty()) {
+    in.expired.insert(lk.unreleased_expired.begin(),
+		      lk.unreleased_expired.end());
+  }
   fsio::lockf_out out;
   cls_rgw_fsio_effects fx;
   const auto before = w.head;
@@ -9788,15 +9836,22 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
   }
   /* (k1), R4:  the reply come back, its grant not refused ((f1):  a
    * refusal applies none):  the kept releases it carried applied */
+  if (r == 0 && !out.refused && !wr.earlier.empty()) {
+    lk_kept_landed(w, before, lk.kept_drops);
+  }
   if (!lose && r == 0 && !out.refused && !wr.earlier.empty()) {
     lk.unreleased.erase(lk.unreleased.begin(),
 			lk.unreleased.begin() +
 			std::min(wr.earlier.size(), lk.unreleased.size()));
+    if (lk.unreleased.empty()) {
+      lk.unreleased_expired.clear();
+      lk.kept_drops.clear();
+    }
     /* what they released, its own waiters' re-check's to find:  the
      * call's plan does not look at them */
     if (std::any_of(wr.earlier.begin(), wr.earlier.end(),
 		    [](const auto& d) { return d.shrinks(); })) {
-      lk.owed = 1;
+      lk.wake_lost = 1;
     }
   }
   /* §4.2:  a resend of an applied write changes nothing */
@@ -10099,13 +10154,37 @@ cls_rgw_fsio_lockf_delta lk_drop_plan_of(const World& w, uint64_t dead,
     cls_rgw_fsio_lockf_delta{};
 }
 
+/* FSIO_MODEL_R4 (e4), 2026-12-14:  the waiting set's entries carry the
+ * generation, and a drop bounded by `max_gen` erases only entries at or
+ * below it, as it removes only rows at or below it (I4).  The class's set
+ * holds bare incarnations (a stand-in until R4's build, as the client
+ * names' generations):  a bounded drop's erasure of an incarnation live
+ * above its bound, with requests queued (a revocation forgot the older
+ * ones, so they are its live generation's), is undone */
+void r4_keep_live_waiting(World& w, bool was_waiting, uint64_t dead,
+			  uint32_t max_gen)
+{
+  if (!cfg.r4 || max_gen == R4_ALL_GENS || !was_waiting || !w.head.lockf) {
+    return;
+  }
+  for (const auto& g : w.gws) {
+    if (g.inc == dead && g.alive && g.lk->gen > max_gen &&
+	!g.lk->waits.empty()) {
+      w.head.lockf->waiting.insert(dead);
+      return;
+    }
+  }
+}
+
 std::optional<std::string> lk_drop_apply(World& w, uint64_t actor,
 					 uint64_t seq, uint64_t dead,
-					 const cls_rgw_fsio_lockf_delta& d)
+					 const cls_rgw_fsio_lockf_delta& d,
+					 uint32_t max_gen = R4_ALL_GENS)
 {
   if (!w.head.lockf) {
     return std::nullopt;
   }
+  const bool was_waiting = w.head.lockf->waiting.contains(dead);
   fsio::lockf_in in;
   in.incarnation = actor;
   in.delta = d;
@@ -10122,6 +10201,7 @@ std::optional<std::string> lk_drop_apply(World& w, uint64_t actor,
 		       out.refused ? ", refused" : "");
   }
   apply_remove_head(w, fx);
+  r4_keep_live_waiting(w, was_waiting, dead, max_gen);
   if (d.shrinks()) {
     for (auto& o : w.gws) {
       if (o.inc != actor && o.alive && out.waiting.contains(o.inc)) {
@@ -10141,6 +10221,72 @@ std::optional<std::string> lk_drop(World& w, uint64_t actor, uint64_t seq,
   }
   return lk_drop_apply(w, actor, seq, dead,
 		       lk_drop_plan(w.head.lockf->table, dead, all));
+}
+
+/* FSIO_MODEL_LOCK_FAILS:  a gateway's drop of a dead incarnation's rows
+ * (RadosFSIOObject::remove_dead, a release through its coordinator)
+ * fails with an op error, landed or not:  no WAKE, the periodic
+ * re-checks owe it;  its removals kept for the re-check
+ * (LockCoordinator::keep_unreleased), the drop tried again later */
+void lk_lose(LkClient& c, bool locks);
+void lk_drop_crecs(World& w, uint64_t dead);
+
+std::optional<std::string> lk_drop_fails(World& w, Gw& g, uint64_t dead,
+					 uint32_t max_gen, bool landed)
+{
+  auto& lk = *g.lk;
+  const auto d = lk_drop_plan_of(w, dead, true, max_gen);
+  /* landed:  failed-over clients' residue lost, read from the record
+   * before the drop (as the drop that succeeds);  not landed, the dead
+   * rows stay for their reclaims */
+  if (landed) {
+    if (cfg.lock_failover) {
+      lk_lose_residue(w, dead);
+    }
+    lk_drop_crecs(w, dead);		// (B′)
+  }
+  if (landed && w.head.lockf) {
+    const bool was_waiting = w.head.lockf->waiting.contains(dead);
+    fsio::lockf_in in;
+    in.incarnation = g.inc;
+    in.delta = d;
+    in.seq = ++lk.seq;
+    in.expired = {dead};
+    fsio::lockf_out out;
+    cls_rgw_fsio_effects fx;
+    const auto before = w.head;
+    if (int r = fsio::lockf_apply(w.head, in, out, fx); r < 0 || out.refused) {
+      w.head = before;
+      return fmt::format("a drop of gw{}'s rows returned {}{}", dead, r,
+			 out.refused ? ", refused" : "");
+    }
+    apply_remove_head(w, fx);
+    r4_keep_live_waiting(w, was_waiting, dead, max_gen);
+    if (d.shrinks()) {
+      for (auto& o : w.gws) {
+	o.lk->wake_lost = 1;
+      }
+    }
+  }
+  /* what its clients did not reclaim, lost */
+  for (auto& c : lk.clients) {
+    if (c.reclaim) {
+      lk_lose(c, true);
+    }
+  }
+  lk_holders_of(w, dead, [dead](Gw& o) {
+    if (o.inc == dead) {
+      for (auto& cl : o.lk->clients) {
+	lk_lose(cl, true);
+      }
+    }
+  });
+  ++lk.fails;
+  lk.cached = false;
+  lk.unreleased.push_back(lk_unreleased_of(d));
+  lk.unreleased_expired.insert(dead);
+  lk.kept_drops[dead] = max_gen;
+  return std::nullopt;
 }
 
 /* whether `inc` still holds an open count on the head:  what the record's
@@ -10403,7 +10549,7 @@ std::optional<std::string> r4_recov_step(World& w, size_t r)
     const auto max_gen = rw->second.max_gen;
     lk_drop_crecs(w, dead);
     c.plan = lk_drop_plan_of(w, dead, true, max_gen);
-    if (auto e = lk_drop_apply(w, c.inc, ++c.seq, dead, c.plan)) {
+    if (auto e = lk_drop_apply(w, c.inc, ++c.seq, dead, c.plan, max_gen)) {
       return e;
     }
     lk_holders_of(w, dead, [dead](Gw& g) {
@@ -10442,7 +10588,7 @@ void r4_own_window(World& w, Gw& g)
   auto rw = w.rwins.find(g.inc);
   if (rw == w.rwins.end()) {
     w.rwins[g.inc] = RWin{RW_OPEN, g.inc, 1, revoked};
-    g.lk->pending = 0;
+    g.lk->revoked = 0;
     return;
   }
   if (rw->second.state == RW_OPEN) {
@@ -10451,11 +10597,11 @@ void r4_own_window(World& w, Gw& g)
     rw->second.runner = g.inc;
     rw->second.max_gen = revoked;
     ++rw->second.ver;
-    g.lk->pending = 0;
+    g.lk->revoked = 0;
     return;
   }
-  g.lk->pending = 1;
-  g.lk->pending_max = std::max(g.lk->pending_max, revoked);
+  g.lk->revoked = 1;
+  g.lk->revoked_max = std::max(g.lk->revoked_max, revoked);
 }
 
 /* FSIO_MODEL_R4:  a revocation of everything:  its clients told (they
@@ -10476,8 +10622,8 @@ void r4_revoke_all(Gw& g)
     c.unknown.fill(0);
   }
   if (nlm) {
-    lk.carry_due = 1;
-    lk.carry_gen = lk.gen;
+    lk.nlm_locks_kept_at_revocation = 1;
+    lk.nlm_locks_kept_gen = lk.gen;
   }
   lk.copy.reset();
   lk.cached = false;
@@ -10500,7 +10646,7 @@ void r4_revoke_nlm(Gw& g)
       c.waiting.clear();
     }
   }
-  g.lk->carry_due = 0;
+  g.lk->nlm_locks_kept_at_revocation = 0;
 }
 
 /* FSIO_MODEL_R4 stage 2:  `inc` a live incarnation newer than g in g's
@@ -11021,7 +11167,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       if (lk.write && lk.write->applied) {
 	for (auto& o : w.gws) {
 	  if (&o != &g) {
-	    o.lk->owed = 1;
+	    o.lk->wake_lost = 1;
 	  }
 	}
       }
@@ -11051,11 +11197,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	lk.pred_rearms = 0;
       }
       lk.grace_step = 0;
-      lk.grace_failed = 0;
       lk.gen = 0;
       lk.rearmed = 0;
-      lk.pending = 0;
-      lk.pending_max = 0;
+      lk.revoked = 0;
+      lk.revoked_max = 0;
       /* R6:  it takes its predecessor's reclaim window over, asserted;
        * none yet, it creates it taken over, so no live gateway opens one */
       if (cfg.reclaim_windows && lk.pred) {
@@ -11082,6 +11227,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       lk.seq = 0;
       lk.next_id = 1;
       lk.unreleased.clear();		// a new process:  its memory gone
+      lk.unreleased_expired.clear();
+      lk.kept_drops.clear();
       for (auto& c : lk.clients) {
 	if (lk.pred) {
 	  lk_reopen_at(c, lk.pred, &c - lk.clients.data());
@@ -11114,6 +11261,57 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       }
       return std::optional<std::string>{};
     }});
+  }
+  /* FSIO_MODEL_R4 (b3):  a stopped gateway's exec sent before its stop
+   * lands late (a failure), or its grace passes without it:  nobody is
+   * told either way */
+  if (!g0.alive && lk0.stopped_mid_write && lk0.write) {
+    for (const bool lands : {true, false}) {
+      acts.push_back({fmt::format("gw{}'s write sent before its stop {}",
+				  g0.inc, lands ? "lands" : "is lost"),
+	  [gi, lands](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    auto& lk = *g.lk;
+	    const auto& wr = *lk.write;
+	    if (lands) {
+	      fsio::lockf_in in;
+	      in.incarnation = g.inc;
+	      if (wr.plan.changes) {
+		in.delta = cls_rgw_fsio_lockf_delta{*wr.plan.changes};
+	      }
+	      in.waiting = wr.waiting;
+	      in.queue = wr.queue;
+	      in.seq = lk.seq;
+	      in.expired = wr.expired;
+	      in.earlier = wr.earlier;
+	      if (!wr.earlier.empty()) {
+		in.expired.insert(lk.unreleased_expired.begin(),
+				  lk.unreleased_expired.end());
+	      }
+	      fsio::lockf_out out;
+	      cls_rgw_fsio_effects fx;
+	      const auto before = w.head;
+	      if (fsio::lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
+		w.head = before;
+	      } else {
+		apply_remove_head(w, fx);
+		/* its reply goes to a stopped gateway:  no WAKE;  the
+		 * periodic re-checks stand for it */
+		const bool shrank = in.delta.shrinks() ||
+		  std::any_of(in.earlier.begin(), in.earlier.end(),
+			      [](const auto& d) { return d.shrinks(); });
+		if (shrank) {
+		  for (auto& o : w.gws) {
+		    o.lk->wake_lost = 1;
+		  }
+		}
+	      }
+	    }
+	    lk.write.reset();
+	    lk.stopped_mid_write = 0;
+	    return std::nullopt;
+	  }, lands});
+    }
   }
   if (!g0.alive) {
     return;
@@ -11317,10 +11515,18 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	key->second.eb_writer = 0;
 	key->second.eb_max = 0;
       }
-      r4_own_window(w, g);
-      if (lk.pending &&		// a listed peer's ENDED window:  revoked
+      /* its own window, created or taken back at a pass of its own
+       * (round 13, 3.4), not here:  owed meanwhile, so a crash between
+       * the rearm and that pass leaves a peer's window as it was (round
+       * 13's review, H2) */
+      if (lk.gen > 0) {
+	lk.revoked = 1;
+	lk.revoked_max = std::max(lk.revoked_max, lk.gen - 1);
+      }
+      if (auto rw = w.rwins.find(g.inc);
+	  rw != w.rwins.end() && rw->second.state != RW_OPEN &&
 	  !FSIO_SKIP_CHECK(R4_NLM_RELEASED_WHEN_PEER_ACTED)) {
-	r4_revoke_nlm(g);
+	r4_revoke_nlm(g);		// a listed peer's ENDED window:  revoked
       }
       return std::nullopt;
     });
@@ -11329,6 +11535,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
    * in its node's record:  it stops */
   if (cfg.r4 && !g0.zombie && r4_superseded(w0, g0)) {
     add(fmt::format("gw{} superseded, stops", g0.inc), [](World& w, Gw& g) {
+      g.lk->stopped_mid_write = g.lk->write ? 1 : 0;
       r4_stop(w, g);
       return std::nullopt;
     });
@@ -11363,12 +11570,12 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
    * drop bounded by max_gen */
   if (cfg.r4) {
     const auto rw = w0.rwins.find(g0.inc);
-    if (lk0.pending && rw == w0.rwins.end()) {
+    if (lk0.revoked && rw == w0.rwins.end()) {
       add(fmt::format("gw{} opens its own window", g0.inc),
 	  [](World& w, Gw& g) {
-	    w.rwins[g.inc] = RWin{RW_OPEN, g.inc, 1, g.lk->pending_max};
-	    g.lk->pending = 0;
-	    g.lk->pending_max = 0;
+	    w.rwins[g.inc] = RWin{RW_OPEN, g.inc, 1, g.lk->revoked_max};
+	    g.lk->revoked = 0;
+	    g.lk->revoked_max = 0;
 	    return std::optional<std::string>{};
 	  });
     }
@@ -11386,7 +11593,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     }
     if (rw != w0.rwins.end() && rw->second.state == RW_OPEN &&
 	rw->second.runner == g0.inc && !lk0.write && !lk0.confirm &&
-	!lk0.carry_due) {
+	!lk0.nlm_locks_kept_at_revocation) {
       add(fmt::format("gw{}'s own window ends", g0.inc),
 	  [](World& w, Gw& g) -> std::optional<std::string> {
 	    const auto max_gen = w.rwins.at(g.inc).max_gen;
@@ -11405,7 +11612,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
    * locks rebound from the revoked generation to the live one, only what
    * each knows it holds;  a held row found missing (a peer acted):
    * everything revoked, NLM included, a new generation served */
-  if (cfg.r4 && lk0.carry_due && !lk0.write && !lk0.confirm) {
+  if (cfg.r4 && lk0.nlm_locks_kept_at_revocation && !lk0.write && !lk0.confirm) {
     add(fmt::format("gw{} carries its NLM locks", g0.inc),
 	[](World& w, Gw& g) -> std::optional<std::string> {
       auto& lk = *g.lk;
@@ -11417,7 +11624,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  continue;
 	}
 	const auto& t = w.head.lockf ? w.head.lockf->table : none;
-	const auto row = lk_row_at(t, g.inc, ci, lk.carry_gen);
+	const auto row = lk_row_at(t, g.inc, ci, lk.nlm_locks_kept_gen);
 	for (size_t b = 0; b < LOCK_BYTES; ++b) {
 	  if (!c.told[b] || c.unknown[b]) {
 	    continue;
@@ -11440,7 +11647,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       if (missing) {
 	r4_revoke_nlm(g);
 	r4_revoke_all(g);		// v4 state too, the next generation
-	lk.carry_due = 0;
+	lk.nlm_locks_kept_at_revocation = 0;
 	if (auto k = w.r4keys.find(g.inc); k != w.r4keys.end()) {
 	  k->second.gen = lk.gen;	// the clearing swap
 	  k->second.eb_writer = 0;
@@ -11455,7 +11662,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  continue;
 	}
 	auto p = lk_reclaim_plan(w.head.lockf->table, g.inc, g.inc, ci, c,
-				 lk.gen, lk.carry_gen);
+				 lk.gen, lk.nlm_locks_kept_gen);
 	if (p.result < 0) {
 	  return fmt::format("gw{}'s carry for client{} returned {}", g.inc,
 			     ci + 1, p.result);
@@ -11468,7 +11675,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  return e;
 	}
       }
-      lk.carry_due = 0;
+      lk.nlm_locks_kept_at_revocation = 0;
       lk.cached = false;
       return std::nullopt;
     });
@@ -11498,12 +11705,16 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   if (cfg.r4 && lk0.pred && !lk0.start_read && !lk0.write && !lk0.confirm) {
     const auto pred = lk0.pred;
+    /* its grace over:  dead, and no exec it sent before a stop still to
+     * land (round 13's review, M1) */
     const bool graced = !w0.watches.contains(pred) &&
       std::none_of(w0.gws.begin(), w0.gws.end(), [pred](const Gw& o) {
-	return o.inc == pred && o.alive;
+	return o.inc == pred && (o.alive || o.lk->stopped_mid_write);
       });
-    if (lk0.grace_step == 0 && !w0.watches.contains(pred) &&
-	(!lk0.grace_failed || graced)) {
+    /* step 1:  unlisted, and its grace over from its unlisting, as a
+     * peer's presumption waits (round 14;  round 12's repair 5 waited only
+     * after a failed ended_by) */
+    if (lk0.grace_step == 0 && graced) {
       add(fmt::format("gw{}'s grace ends:  re-lists, reads gw{}'s key",
 		      g0.inc, pred),
 	  [](World& w, Gw& g) {
@@ -11525,14 +11736,12 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    if (auto k = w.r4keys.find(lk.pred); k != w.r4keys.end()) {
 	      if (lk.grace_max == R4_ALL_GENS ||
 		  k->second.rearms != lk.pred_rearms) {
-		lk.grace_failed = 1;
-		lk.grace_step = 0;
+		lk.grace_step = 0;		// kept:  step 1 again, graced
 		return std::optional<std::string>{};
 	      }
 	      k->second.eb_writer = g.inc;
 	      k->second.eb_max = lk.grace_max;
 	    }
-	    lk.grace_failed = 0;
 	    lk.grace_step = 2;
 	    return std::optional<std::string>{};
 	  });
@@ -11543,7 +11752,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto& lk = *g.lk;
 	    lk_drop_crecs(w, lk.pred);	// (B′)
 	    const auto d = lk_drop_plan_of(w, lk.pred, true, lk.grace_max);
-	    if (auto e = lk_drop_apply(w, g.inc, ++lk.seq, lk.pred, d)) {
+	    if (auto e = lk_drop_apply(w, g.inc, ++lk.seq, lk.pred, d,
+				       lk.grace_max)) {
 	      return e;
 	    }
 	    for (auto& c : lk.clients) {
@@ -11568,6 +11778,17 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    lk.grace_step = 3;
 	    return std::optional<std::string>{};
 	  });
+      if (cfg.lock_fails && !lk0.fails &&
+	  lk_any(lk_unreleased_of(lk_drop_plan_of(w0, lk0.pred, true,
+						  lk0.grace_max)))) {
+	for (const bool landed : {true, false}) {
+	  add(fmt::format("gw{}'s grace ends:  drops, fsio_lockf fails, {}",
+			  g0.inc, landed ? "applied" : "not applied"),
+	      [landed](World& w, Gw& g) {
+		return lk_drop_fails(w, g, g.lk->pred, g.lk->grace_max, landed);
+	      });
+	}
+      }
     }
     if (lk0.grace_step == 3) {
       add(fmt::format("gw{}'s grace ends:  key removed", g0.inc),
@@ -11614,6 +11835,16 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       lk.cached = false;
       return std::optional<std::string>{};
     });
+    if (cfg.lock_fails && !lk0.fails &&
+	lk_any(lk_unreleased_of(lk_drop_plan_of(w0, lk0.pred, true)))) {
+      for (const bool landed : {true, false}) {
+	add(fmt::format("gw{}'s grace ends:  drops, fsio_lockf fails, {}",
+			g0.inc, landed ? "applied" : "not applied"),
+	    [landed](World& w, Gw& g) {
+	      return lk_drop_fails(w, g, g.lk->pred, R4_ALL_GENS, landed);
+	    });
+      }
+    }
   }
   if (lk0.write) {
     const auto who = fmt::format("{} {}", lk_name(g0, lk0.write->client),
@@ -11630,7 +11861,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
      * (its outcome unknown to the client), its removals kept for the
      * re-check (rgw_fsio_lock.cc:528-545, :764-770) */
     if (cfg.lock_fails && !lk0.fails && lk0.write->plan.changes &&
-	!lk0.write->reclaims && !lk0.write->wakes && !lk0.write->undoes &&
+	(!lk0.write->reclaims || lk0.write->releases) &&
+	!lk0.write->wakes && !lk0.write->undoes &&
 	!lk0.write->share &&
 	(!lk0.write->type || lk0.write->closes || lk0.write->deleg == 0) &&
 	lk_any(lk_unreleased_of(
@@ -11651,18 +11883,25 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    in.seq = lk.seq;
 	    in.expired = wr.expired;
 	    in.earlier = wr.earlier;
+	    if (!wr.earlier.empty()) {
+	      in.expired.insert(lk.unreleased_expired.begin(),
+				lk.unreleased_expired.end());
+	    }
 	    fsio::lockf_out out;
 	    cls_rgw_fsio_effects fx;
 	    const auto before = w.head;
 	    if (fsio::lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
 	      w.head = before;
 	    } else {
+	      if (!wr.earlier.empty()) {
+		lk_kept_landed(w, before, lk.kept_drops);
+	      }
 	      apply_remove_head(w, fx);
 	      /* no WAKE on a failure:  the periodic re-checks owe it, its own
 	       * waiters' too */
 	      if (d.shrinks()) {
 		for (auto& o : w.gws) {
-		  o.lk->owed = 1;
+		  o.lk->wake_lost = 1;
 		}
 	      }
 	    }
@@ -11671,12 +11910,13 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	   * either */
 	  if (!landed && wr.applied && d.shrinks()) {
 	    for (auto& o : w.gws) {
-	      o.lk->owed = 1;
+	      o.lk->wake_lost = 1;
 	    }
 	  }
 	  ++lk.fails;
 	  lk.cached = false;
 	  lk.unreleased.push_back(lk_unreleased_of(d));
+	  lk.unreleased_expired.insert(wr.expired.begin(), wr.expired.end());
 	  lk_unknown(w, g, wr);
 	  return lk_done(w, g, -EBUSY);	// answered with the error
 	});
@@ -11700,6 +11940,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  in.incarnation = g.inc;
 	  in.seq = ++lk.seq;
 	  in.earlier = lk.unreleased;
+	  in.expired = lk.unreleased_expired;
 	  fsio::lockf_out out;
 	  cls_rgw_fsio_effects fx;
 	  const auto before = w.head;
@@ -11707,6 +11948,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    w.head = before;
 	    return fmt::format("gw{}'s re-check write returned {}", g.inc, r);
 	  }
+	  lk_kept_landed(w, before, lk.kept_drops);
 	  apply_remove_head(w, fx);
 	  if (std::any_of(in.earlier.begin(), in.earlier.end(),
 			  [](const auto& d) { return d.shrinks(); })) {
@@ -11718,6 +11960,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	  }
 	  lk.unreleased.clear();
+	  lk.unreleased_expired.clear();
+	  lk.kept_drops.clear();
 	  lk.cached = false;
 	  /* recheck()'s wake(oid) after its retries:  its own waiters */
 	  if (!lk.waits.empty()) {
@@ -11730,7 +11974,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   /* §4 (L5):  the periodic re-check of its waiters, for the wake a dead
    * gateway owed;  only after a death, so that it hides no other */
   if (!lk0.wake && !lk0.waits.empty() &&
-      (lk0.owed || std::any_of(w0.gws.begin(), w0.gws.end(), [](const Gw& o) {
+      (lk0.wake_lost || std::any_of(w0.gws.begin(), w0.gws.end(), [](const Gw& o) {
 	return !o.alive || o.zombie;
       }))) {
     add(fmt::format("gw{} re-checks its waiters", g0.inc), [](World&, Gw& g) {
@@ -11762,7 +12006,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       lk.wake = 0;
       lk.wake_bare = 0;
       lk.wake_deltas.clear();
-      lk.owed = 0;
+      lk.wake_lost = 0;
       LkWrite wr;
       wr.what = "wake";
       wr.wakes = true;
@@ -11781,7 +12025,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     if (c0.moved) {
       continue;			// R6:  failed over, its state with it
     }
-    if (lk0.carry_due) {
+    if (lk0.nlm_locks_kept_at_revocation) {
       continue;			// stage 3:  the carry goes first on the head
     }
     /* (B′):  its open record's write lands, not waited on */
@@ -11876,6 +12120,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  wr.client = ci;
 	  wr.what = "reclaim deny";
 	  wr.reclaims = true;
+	  wr.releases = true;
 	  wr.expired = {c.from_inc};
 	  wr.make = [inc = g.inc, ci, from = c.from_inc, fci = c.from_ci,
 		     deny = c.deny](const auto& t, const auto&) {
@@ -12224,7 +12469,7 @@ std::optional<std::string> lock_check_state(const World& w)
      * a peer acted on its key (ended_by, or the key gone) are lost without
      * notice;  its rearm releases them */
     bool waived = false;
-    if (cfg.r4 && g.lk->carry_due && g.zombie) {
+    if (cfg.r4 && g.lk->nlm_locks_kept_at_revocation && g.zombie) {
       auto k = w.r4keys.find(g.inc);
       waived = k == w.r4keys.end() || k->second.eb_writer;
     }
@@ -12324,7 +12569,7 @@ std::optional<std::string> lock_check_state(const World& w)
   }
   for (const auto& g : w.gws) {
     if (!g.alive || g.zombie || g.lk->write || g.lk->confirm || g.lk->wake ||
-	g.lk->owed) {
+	g.lk->wake_lost) {
       continue;
     }
     for (const auto& q : g.lk->waits.requests()) {

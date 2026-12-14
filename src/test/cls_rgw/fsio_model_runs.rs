@@ -479,6 +479,13 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-fails-restart", "11", "3", &[RESTART, FAILS]),
         ("quick-locks-11-fails-windows", "11", "3",
          &[QUIET, NO_RESTART, WINDOWS, FAILS, &[("FSIO_MODEL_RESENDS", "0")]]),
+        /* R4 round 13's review:  kept drops and deny rebinds (their
+         * `expired` kept with them), beside failed-over clients, and with
+         * R4's end protocol and its NLM carry */
+        ("quick-locks-11-fails-failover-denies", "11", "1",
+         &[RESTART, DENIES, EXPIRERS2, FAILOVER, RECORDS, FAILS]),
+        ("quick-locks-11-r4-fails", "11", "1", &[ZOMBIE, R4, FAILS]),
+        ("quick-locks-11-r4-nlm-fails", "11", "1", &[ZOMBIE, R4, NLM, FAILS]),
     ];
     configs
         .iter()
@@ -567,6 +574,9 @@ const QUICK_LONG: &[&str] = &[
     /* R4's (k1) (2026-12-14) */
     "quick-locks-11-fails", "quick-locks-11-fails-resend", "quick-locks-11-fails-restart",
     "quick-locks-11-fails-windows",
+    /* R4 round 13's review (2026-12-14) */
+    "quick-locks-11-fails-failover-denies", "quick-locks-11-r4-fails",
+    "quick-locks-11-r4-nlm-fails",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */

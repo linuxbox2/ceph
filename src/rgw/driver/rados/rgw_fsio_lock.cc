@@ -555,7 +555,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
     if (e != -ENOENT &&
 	std::any_of(batch.begin(), batch.end(),
 		    [](const Call* c) { return c->releases; })) {
-      keep_unreleased(f, in.delta);	// the head gone:  its state too
+      keep_unreleased(f, in.delta, in.expired);	// the head gone:  its state too
     }
     for (auto* c : batch) {
       c->r = e;
@@ -706,13 +706,14 @@ int LockCoordinator::write(
       in.waiting = -1;
     }
     in.earlier = f.unreleased;
+    in.expired = f.unreleased_expired;
     const size_t carried = in.earlier.size();
     if (!p.delta && in.waiting <= 0 && in.earlier.empty()) {
       return 0;
     }
     if (p.delta) {
       in.delta = std::move(*p.delta);
-      in.expired = p.expired;
+      in.expired.insert(p.expired.begin(), p.expired.end());
     }
     in.seq = ++last_seq;
     if (lease) {
@@ -738,6 +739,9 @@ int LockCoordinator::write(
      * gone, and its state with it */
     if (carried && ((e == 0 && !r.refused) || e == -ENOENT)) {
       f.unreleased.erase(f.unreleased.begin(), f.unreleased.begin() + carried);
+      if (f.unreleased.empty()) {
+	f.unreleased_expired.clear();
+      }
     }
     if (e == 0 && r.refused) {
       ldpp_dout_fmt(dpp, 10, "FSIO:  a grant on {} refused, another owner's "
@@ -812,7 +816,7 @@ int LockCoordinator::write(
     if (e != -ESTALE) {
       f.known = false;		// applied or not, not known
       if (releases && e != -ENOENT) {
-	keep_unreleased(f, in.delta);	// the head gone:  its state too
+	keep_unreleased(f, in.delta, in.expired);	// the head gone:  its state too
       }
       return e;
     }
@@ -892,7 +896,8 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
 }
 
 void LockCoordinator::keep_unreleased(File& f,
-				      const cls_rgw_fsio_lockf_delta& d)
+				      const cls_rgw_fsio_lockf_delta& d,
+				      const std::set<uint64_t>& expired)
 {
   cls_rgw_fsio_lockf_delta r;
   r.remove_clients = d.remove_clients;
@@ -908,6 +913,7 @@ void LockCoordinator::keep_unreleased(File& f,
       !r.remove_denies.empty() || !r.remove_owners.empty() ||
       !r.lock_ops.empty()) {
     f.unreleased.push_back(std::move(r));
+    f.unreleased_expired.insert(expired.begin(), expired.end());
   }
 }
 

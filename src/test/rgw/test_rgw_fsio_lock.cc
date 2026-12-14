@@ -249,6 +249,37 @@ TEST_F(FsioLock, AKeptReleaseGoesFirst)
     << "the re-check removed nothing granted since";
 }
 
+/* (k1), R4 round 13's review H1:  a kept release that removes a dead
+ * incarnation's rows (a drop's, a deny rebind's) keeps the `expired` that
+ * let the class take it:  the next write carrying it applies, never EPERM
+ * for rows not the caller's */
+TEST_F(FsioLock, AKeptDropKeepsItsExpired)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id(), B = nb->instance_id();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(1, B)));
+  cls_rgw_fsio_lockf_delta rm;
+  rm.remove_clients = {{B, 1}};
+  ca.inject_write_error = -EIO;
+  EXPECT_EQ(-EIO, ca.update(&dpp, ioc, head, "zone.4125.1",
+			    [&](const std::optional<cls_rgw_fsio_lockf>&) {
+			      rgw::fsio::LockPlanned p{rm};
+			      p.expired = {B};
+			      return p;
+			    }, true));
+  ASSERT_EQ(1u, ca.unreleased());
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+  EXPECT_EQ(0u, ca.unreleased()) << "carried in the next write";
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_FALSE(rec->table.clients.contains({B, 1})) << "the kept drop";
+  EXPECT_TRUE(rec->table.clients.contains({A, 1})) << "the later grant";
+}
+
 /* §4 (semantic writes):  another gateway's write between the plan and
  * the write -- a row added or removed -- costs nothing:  the write applies
  * first time, planned once, and the rows are each gateway's own */
