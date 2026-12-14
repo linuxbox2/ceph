@@ -198,6 +198,11 @@ public:
    * on), kept again by set_waits().  Only within update()'s `fn` and
    * `done`, under the file's mutex */
   rgw::fsio::lock_waits waits_of(const std::string& oid) const;
+  /* (k1), R4:  the head `oid`'s copy without the failed releases kept
+   * (`fn` is given it with them applied), none if not known:  an unlock
+   * finding its lock gone only through them is answered done.  Only
+   * within update()'s `fn` */
+  std::optional<rgw::fsio::lock_table> unkept_of(const std::string& oid) const;
   void set_waits(const std::string& oid, rgw::fsio::lock_waits w);
   /* every waiter by request id:  one added when its request is queued,
    * one taken back on its cancel */
@@ -250,11 +255,12 @@ private:
     neorados::IOContext ioc;		// for a wake's write
     std::string marker;
     /* §9 (R2, DECISIONS 2026-12-11):  the removals of releases whose
-     * write failed (applied or not, not known), retried by the periodic
-     * re-check until they apply;  a removal of what is gone changes
-     * nothing, so a retry is always safe.  In memory:  an abend leaves
-     * them to recovery, whose window's end drops the rows no client
-     * reclaims */
+     * write failed (applied or not, not known), oldest first;  (k1), R4:
+     * carried ahead of the call in the file's next write, the periodic
+     * re-check's if no call comes, and kept until a write carrying them
+     * returns;  a removal of what is gone changes nothing, so carrying one
+     * again is always safe.  In memory:  an abend leaves them to recovery,
+     * whose window's end drops the rows no client reclaims */
     std::vector<cls_rgw_fsio_lockf_delta> unreleased;
   };
   /* a failed release's removals, kept on its file */

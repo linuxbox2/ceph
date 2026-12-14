@@ -1613,6 +1613,11 @@ struct cls_rgw_fsio_lockf_op {
   /* §9 (R1):  incarnations the caller presumes dead:  the delta may remove
    * their rows, and they leave the waiting set */
   std::set<uint64_t> expired;
+  /* (k1), R4:  deltas applied first, in order, each against the table the
+   * ones before it left:  the caller's unapplied releases (failed writes'
+   * removals and unlocks, oldest first);  `delta`, the call's own, last.
+   * A refused grant applies none of them ((f1)) */
+  std::vector<cls_rgw_fsio_lockf_delta> earlier;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1623,6 +1628,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(marker, bl);
     encode(seq, bl);
     encode(expired, bl);
+    encode(earlier, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1634,6 +1640,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(marker, bl);
     decode(seq, bl);
     decode(expired, bl);
+    decode(earlier, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

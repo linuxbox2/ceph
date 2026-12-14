@@ -792,6 +792,8 @@ struct lockf_in {
   std::optional<cls_rgw_fsio_lockf_queue> queue;
   uint64_t seq = 0;                 // the caller's sequenced call
   expired_t expired;                // presumed dead:  their rows removable
+  /* cls_rgw_fsio_lockf_op's:  applied first, in order;  `delta` last */
+  std::vector<cls_rgw_fsio_lockf_delta> earlier;
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_version version;   // the record's, if present

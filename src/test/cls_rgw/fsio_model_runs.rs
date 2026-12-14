@@ -407,6 +407,7 @@ fn quick_locks() -> Vec<Run> {
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
     const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
+    const FAILS: Env = &[("FSIO_MODEL_LOCK_FAILS", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -469,6 +470,15 @@ fn quick_locks() -> Vec<Run> {
          * acted;  alone, and beside a successor */
         ("quick-locks-11-r4-nlm", "11", "1", &[ZOMBIE, NO_RESTART, R4, NLM]),
         ("quick-locks-11-r4-nlm-succ", "11", "1", &[ZOMBIE, R4, NLM]),
+        /* R4's (k1):  a release's exec failing, applied or not, its
+         * removals kept and carried first in the next write;  alone,
+         * with lost replies, with a restart, with [MS-FSA] windows */
+        ("quick-locks-11-fails", "11", "3", &[QUIET, NO_RESTART, FAILS]),
+        ("quick-locks-11-fails-resend", "11", "3",
+         &[&[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")], NO_RESTART, FAILS]),
+        ("quick-locks-11-fails-restart", "11", "3", &[RESTART, FAILS]),
+        ("quick-locks-11-fails-windows", "11", "3",
+         &[QUIET, NO_RESTART, WINDOWS, FAILS, &[("FSIO_MODEL_RESENDS", "0")]]),
     ];
     configs
         .iter()
@@ -554,6 +564,9 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-succ",
     /* R4 stage 3 (2026-12-14) */
     "quick-locks-11-r4-nlm", "quick-locks-11-r4-nlm-succ",
+    /* R4's (k1) (2026-12-14) */
+    "quick-locks-11-fails", "quick-locks-11-fails-resend", "quick-locks-11-fails-restart",
+    "quick-locks-11-fails-windows",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */

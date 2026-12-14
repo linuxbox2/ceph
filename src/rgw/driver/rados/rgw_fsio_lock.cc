@@ -344,6 +344,25 @@ rgw::fsio::lock_waits LockCoordinator::waits_of(const std::string& oid) const
   return f->waits;			// the caller holds f->mtx
 }
 
+std::optional<rgw::fsio::lock_table>
+LockCoordinator::unkept_of(const std::string& oid) const
+{
+  std::shared_ptr<File> f;
+  {
+    std::lock_guard l{files_mtx};
+    auto i = files.find(oid);
+    if (i == files.end()) {
+      return std::nullopt;
+    }
+    f = i->second;
+  }
+  /* the caller holds f->mtx */
+  if (!f->known || f->unreleased.empty()) {
+    return std::nullopt;
+  }
+  return f->rec ? f->rec->table : rgw::fsio::lock_table{};
+}
+
 void LockCoordinator::set_waits(const std::string& oid,
 				rgw::fsio::lock_waits w)
 {
@@ -458,7 +477,8 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
 			     std::vector<Call*>& batch)
 {
   const uint64_t inc = rados.instance_id();
-  if (!f.known) {
+  /* failed releases kept:  write() carries them, one call at a time */
+  if (!f.known || !f.unreleased.empty()) {
     return false;
   }
   const auto saved_waits = f.waits;
@@ -619,7 +639,17 @@ int LockCoordinator::write(
     }
     auto& n = f.rec->table.next_rows[inc];
     n = std::max(n, next_row_n.load());
-    auto p = next ? std::move(*next) : fn(f.rec);
+    /* (k1), R4:  failed releases kept go first in the write, so the call
+     * is planned against the copy as they leave it */
+    std::optional<cls_rgw_fsio_lockf> kept_applied;
+    if (!f.unreleased.empty()) {
+      kept_applied = f.rec;
+      for (const auto& d : f.unreleased) {
+	(void)d.apply_to(kept_applied->table);
+      }
+    }
+    const auto& from = kept_applied ? kept_applied : f.rec;
+    auto p = next ? std::move(*next) : fn(from);
     next.reset();
     if (p.conflict && !fresh) {
       if (int r = reread(); r < 0) {
@@ -637,7 +667,7 @@ int LockCoordinator::write(
      * copy does not list it (an emptied record took the set with it:  a
      * wake reads first, so it sees that);  one leaving no such request
      * leaves it, if the copy lists it */
-    const auto& tab = f.rec ? f.rec->table : lock_table{};
+    const auto& tab = from ? from->table : lock_table{};
     const bool listed = f.rec && f.rec->waiting.contains(inc);
     auto blocked_elsewhere = [&](const lock_request& q) {
       return std::any_of(q.blockers.begin(), q.blockers.end(),
@@ -675,7 +705,9 @@ int LockCoordinator::write(
     } else if (listed && !any_other_blocker()) {
       in.waiting = -1;
     }
-    if (!p.delta && in.waiting <= 0) {
+    in.earlier = f.unreleased;
+    const size_t carried = in.earlier.size();
+    if (!p.delta && in.waiting <= 0 && in.earlier.empty()) {
       return 0;
     }
     if (p.delta) {
@@ -701,6 +733,12 @@ int LockCoordinator::write(
     }
     l.lock();
     int e = ceph::from_error_code(ec);
+    /* the kept deltas it carried:  applied once the exec returns and its
+     * grant was not refused ((f1):  a refusal applies none);  or the head
+     * gone, and its state with it */
+    if (carried && ((e == 0 && !r.refused) || e == -ENOENT)) {
+      f.unreleased.erase(f.unreleased.begin(), f.unreleased.begin() + carried);
+    }
     if (e == 0 && r.refused) {
       ldpp_dout_fmt(dpp, 10, "FSIO:  a grant on {} refused, another owner's "
 		    "lock in the record", oid);
@@ -721,14 +759,19 @@ int LockCoordinator::write(
       /* §4.3:  a lock shrank:  those the record listed when the write
        * applied are woken (the reply's);  a resend, or a set too large for
        * the reply, every incarnation with the file open */
-      if (in.delta.shrinks()) {
+      const bool shrank = in.delta.shrinks() ||
+	std::any_of(in.earlier.begin(), in.earlier.end(),
+		    [](const auto& d) { return d.shrinks(); });
+      if (shrank) {
 	if (r.already_applied || r.waiting_overflow) {
 	  (void)open_incarnations(dpp, f.ioc, oid, tell);
 	} else {
-	  *tell = r.waiting;
+	  tell->insert(r.waiting.begin(), r.waiting.end());
 	}
 	tell->erase(inc);
-	*applied = in.delta;
+	/* the narrow push carries one delta;  with kept ones before it,
+	 * none, and the woken read */
+	*applied = in.earlier.empty() ? in.delta : cls_rgw_fsio_lockf_delta{};
       }
       /* the copy:  its own delta applied, as the object class applied it;
        * other gateways' rows as last read.  A resend's:  not known */
@@ -736,7 +779,11 @@ int LockCoordinator::write(
 	(void)reread();
       } else {
 	auto l = f.rec.value_or(cls_rgw_fsio_lockf{});
-	if (in.delta.apply_to(l.table) < 0) {
+	bool ok = true;
+	for (const auto& d : in.earlier) {
+	  ok = ok && d.apply_to(l.table) == 0;
+	}
+	if (!ok || in.delta.apply_to(l.table) < 0) {
 	  (void)reread();
 	} else {
 	  l.version = {inc, in.seq};
@@ -915,7 +962,6 @@ void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
     std::string oid;
     neorados::IOContext ioc;
     std::string marker;
-    std::vector<cls_rgw_fsio_lockf_delta> deltas;
   };
   std::vector<Retry> retries;
   for (const auto& [oid, f] : all) {
@@ -924,20 +970,16 @@ void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
       oids.push_back(oid);
     }
     if (!f->unreleased.empty() && !f->writing) {
-      retries.push_back({oid, f->ioc, f->marker, std::move(f->unreleased)});
-      f->unreleased.clear();
+      retries.push_back({oid, f->ioc, f->marker});
     }
   }
   for (auto& rt : retries) {
-    for (auto& d : rt.deltas) {
-      /* a release:  one failing again keeps its removals once more */
-      (void)update(dpp, rt.ioc, rt.oid, rt.marker,
-		   [&d](const std::optional<cls_rgw_fsio_lockf>&) {
-		     LockPlanned p;
-		     p.delta = d;
-		     return p;
-		   }, true);
-    }
+    /* (k1), R4:  one exec carrying the file's kept releases, no call of
+     * its own;  kept until an exec carrying them returns */
+    (void)update(dpp, rt.ioc, rt.oid, rt.marker,
+		 [](const std::optional<cls_rgw_fsio_lockf>&) {
+		   return LockPlanned{};
+		 }, true);
   }
   for (const auto& oid : oids) {
     (void)wake(dpp, oid);

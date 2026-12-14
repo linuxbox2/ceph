@@ -5569,6 +5569,89 @@ void lockf_semantic()
   EXPECT_FALSE(out.already_applied) << "the refused call was not counted";
 }
 
+/* (k1), R4:  a caller's unapplied releases go first in its write, in
+ * order, each against the table the ones before left, the call's own
+ * delta judged against what they leave;  a refused grant applies none of
+ * them and is not counted ((f1));  each is the caller's own rows */
+void lockf_earlier()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I1, 2}, LR, {0, 2}}})));
+  /* the punch list's case (2026-12-13):  a failed unlock kept, the same
+   * owner's lock again planned against the copy it leaves:  one write */
+  cls_rgw_fsio_lockf_delta unlock;
+  unlock.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 2}}};
+  /* planned as the coordinator plans it:  against the copy the kept
+   * unlock leaves */
+  auto planned_on = h.lockf->table;
+  ASSERT_EQ(0, unlock.apply_to(planned_on));
+  const rgw::fsio::lock_request q{0, lock_owner{{I1, 1}, 1, 0, "o2", false},
+				  LR, {0, 2}, {}, nfs4_client(I1, 1), false};
+  const auto p = rgw::fsio::plan_lock(planned_on, {}, q);
+  ASSERT_EQ(0, p.result);
+  ASSERT_TRUE(p.changes);
+  const cls_rgw_fsio_lockf_delta relock{*p.changes};
+  fsio::lockf_out out;
+  fsio::lockf_out o;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, relock, 0, std::nullopt, ++lockf_seq,
+				     {}, {unlock}}, out, fx));
+  EXPECT_FALSE(out.refused);
+  ASSERT_TRUE(h.lockf);
+  ASSERT_EQ(1u, h.lockf->table.owners().size());
+  const auto held = h.lockf->table.owners().begin()->first;
+  EXPECT_FALSE(owner_at(h, held.n).read.empty())
+    << "the kept unlock applied first, then the later grant, held";
+
+  /* in order:  a second kept delta judged against what the first left */
+  cls_rgw_fsio_lockf_delta un3;
+  un3.lock_ops = {{lock_op::UNLOCK, held, LR, {0, 2}}};
+  cls_rgw_fsio_lockf_delta rm1;
+  rm1.remove_clients = {{I1, 1}};
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, {}, 0, std::nullopt, ++lockf_seq,
+				     {}, {un3, rm1}}, out, fx))
+    << "no call of its own:  the re-check's";
+  EXPECT_FALSE(h.lockf) << "both applied, the record emptied";
+
+  /* (f1):  a refused grant applies none, and is not counted:  planned from
+   * a copy that lacks another incarnation's lock */
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  cls_rgw_fsio_lockf_delta unw;
+  unw.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LW, {0, 10}}};
+  auto stale = h.lockf->table;
+  ASSERT_EQ(0, unw.apply_to(stale));
+  const rgw::fsio::lock_request w{0, lock_owner{{I1, 1}, 1, 0, "o2", false},
+				  LW, {20, 5}, {}, nfs4_client(I1, 1), false};
+  const auto pw = rgw::fsio::plan_lock(stale, {}, w);
+  ASSERT_EQ(0, pw.result);
+  ASSERT_TRUE(pw.changes);
+  const cls_rgw_fsio_lockf_delta over{*pw.changes};
+  ASSERT_EQ(0, lockf(h, I2, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I2, 2}, LR, {20, 10}}},
+				       I2)));
+  const auto before = *h.lockf;
+  const uint64_t seq = ++lockf_seq;
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, std::nullopt, seq, {},
+				     {unw}}, out, fx));
+  EXPECT_TRUE(out.refused) << "over another incarnation's lock";
+  ASSERT_TRUE(out.conflict);
+  EXPECT_EQ((rgw::fsio::lock_row{I2, 2}), out.conflict->owner);
+  EXPECT_EQ(before, *h.lockf) << "the kept unlock not applied either";
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, std::nullopt, seq, {},
+				     {unw}}, o, fx));
+  EXPECT_FALSE(o.already_applied)
+    << "a resend judged again, not answered applied";
+  EXPECT_TRUE(o.refused);
+
+  /* each kept delta is its caller's own rows */
+  cls_rgw_fsio_lockf_delta theirs;
+  theirs.remove_clients = {{I2, 1}};
+  EXPECT_EQ(-EPERM, fsio::lockf_apply(h, {I1, {}, 0, std::nullopt,
+					  ++lockf_seq, {}, {theirs}}, out, fx));
+}
+
 /* §4.3 (semantic writes):  a waiting write lists its caller only while
  * another incarnation's lock blocks its request:  else ESTALE, nothing
  * changed;  its own locks never count.  The reply carries the waiting set
@@ -6029,6 +6112,7 @@ TEST(cls_rgw_fsio, supersede_waits_on_delegation) {
 }
 TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
 TEST(cls_rgw_fsio, lockf_semantic) { lockf_semantic(); }
+TEST(cls_rgw_fsio, lockf_earlier) { lockf_earlier(); }
 TEST(cls_rgw_fsio, lockf_queue_blocked) { lockf_queue_blocked(); }
 TEST(cls_rgw_fsio, lockf_own_rows) { lockf_own_rows(); }
 TEST(cls_rgw_fsio, lockf_removes_dead_rows) { lockf_removes_dead_rows(); }

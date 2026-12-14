@@ -4030,13 +4030,22 @@ int RadosFSIOObject::remove_lock(const DoutPrefixProvider* dpp,
   const int rr = co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      auto t = rec ? rec->table : lock_table{};
-      p = op == rgw::fsio::lock_op::RETRACT ?
-	rgw::fsio::plan_retract(std::move(t), co->waits_of(head_oid), c,
-				key_of(o),
-				static_cast<rgw::fsio::lock_type>(type), r) :
-	rgw::fsio::plan_unlock(std::move(t), co->waits_of(head_oid), c,
-			       key_of(o), r);
+      auto plan = [&](lock_table t) {
+	return op == rgw::fsio::lock_op::RETRACT ?
+	  rgw::fsio::plan_retract(std::move(t), co->waits_of(head_oid), c,
+				  key_of(o),
+				  static_cast<rgw::fsio::lock_type>(type), r) :
+	  rgw::fsio::plan_unlock(std::move(t), co->waits_of(head_oid), c,
+				 key_of(o), r);
+      };
+      p = plan(rec ? rec->table : lock_table{});
+      /* (k1), R4 (w1):  nothing to remove only because a failed release
+       * kept, carried first in this write, removes it:  done */
+      if (p.result == -ENOENT) {
+	if (auto u = co->unkept_of(head_oid); u && plan(*u).result == 0) {
+	  p = rgw::fsio::lock_plan{};
+	}
+      }
       return rgw::fsio::planned(p);
     }, true, nullptr,
     [&](int e) {

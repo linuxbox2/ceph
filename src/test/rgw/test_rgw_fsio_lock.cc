@@ -217,6 +217,38 @@ TEST_F(FsioLock, AFailedReleaseIsRetried)
   EXPECT_FALSE(rec) << "the retried release did not apply";
 }
 
+/* (k1), R4:  a failed release kept goes first in the file's next write,
+ * so the re-check finds nothing left to retry over a later grant (the
+ * punch list's 2026-12-13 defect) */
+TEST_F(FsioLock, AKeptReleaseGoesFirst)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto A = na->instance_id();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+  cls_rgw_fsio_lockf_delta rm;
+  rm.remove_clients = {{A, 1}};
+  ca.inject_write_error = -EIO;
+  EXPECT_EQ(-EIO, ca.update(&dpp, ioc, head, "zone.4125.1",
+			    [&rm](const std::optional<cls_rgw_fsio_lockf>&) {
+			      return rgw::fsio::LockPlanned{rm};
+			    }, true));
+  ASSERT_EQ(1u, ca.unreleased());
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A)));
+  EXPECT_EQ(0u, ca.unreleased()) << "carried in the next write";
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_FALSE(rec->table.clients.contains({A, 1})) << "the kept release";
+  EXPECT_TRUE(rec->table.clients.contains({A, 2})) << "the later grant";
+  ca.recheck(&dpp);
+  ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_TRUE(rec->table.clients.contains({A, 2}))
+    << "the re-check removed nothing granted since";
+}
+
 /* §4 (semantic writes):  another gateway's write between the plan and
  * the write -- a row added or removed -- costs nothing:  the write applies
  * first time, planned once, and the rows are each gateway's own */

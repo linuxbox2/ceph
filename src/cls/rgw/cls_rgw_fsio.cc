@@ -3283,12 +3283,24 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   if (in.expired.contains(in.incarnation)) {
     return -EINVAL;			// it cannot presume itself dead
   }
-  if (!own_rows(in.delta, in.incarnation, in.expired) &&
-      !FSIO_SKIP_CHECK(LOCKF_OWN_ROWS)) {
+  if (!FSIO_SKIP_CHECK(LOCKF_OWN_ROWS) &&
+      (!own_rows(in.delta, in.incarnation, in.expired) ||
+       std::any_of(in.earlier.begin(), in.earlier.end(), [&](const auto& d) {
+	 return !own_rows(d, in.incarnation, in.expired);
+       }))) {
     return -EPERM;
   }
   cls_rgw_fsio_lockf l = h.lockf.value_or(cls_rgw_fsio_lockf{});
   out.waiting = l.waiting;		// as the write found it:  whom to wake
+  /* (k1), R4:  the caller's unapplied releases first, in order, each
+   * against the table the ones before it left;  every check below judges
+   * the call's own delta against the table they leave */
+  for (const auto& d : in.earlier) {
+    if (int r = d.apply_to(l.table); r < 0) {
+      return r;
+    }
+  }
+  const auto before_call = l;
   /* §4.3 (semantic writes):  a waiting write lists its caller only while
    * another incarnation's lock still blocks its request;  else ESTALE,
    * and the caller plans again */
@@ -3380,9 +3392,10 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       }
     }
     if (!ok) {
+      /* nothing applied, earlier deltas included, and the call not
+       * counted:  a resend is judged again, whole ((f1), R4) */
       out.refused = true;
-      out.conflict = grant_conflict(
-	h.lockf ? h.lockf->table : rgw::fsio::lock_table{}, in.delta);
+      out.conflict = grant_conflict(before_call.table, in.delta);
       report();
       return 0;
     }
