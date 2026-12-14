@@ -401,6 +401,11 @@ fn quick_locks() -> Vec<Run> {
     /* the watcher listing and the expirer's passes, a restarted gateway
      * dying again, fsio.incarnations (DECISIONS 2026-12-13) */
     const PASSES: Env = &[("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1")];
+    /* R4's end protocol, stage 1 (inflight/r4-model-plan.md):  keys with
+     * generations, rearms and ended_by;  windows with max_gen;  a zombie
+     * that rearms;  two recoverers over the passes */
+    const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                      ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -448,6 +453,16 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-mandatory-resend", "11", "1",
          &[QUIET, &[("FSIO_MODEL_LOCK_MANDATORY", "1")]]),
         ("quick-locks-2-mandatory-windows", "2", "2", &[QUIET, MANDATORY, WINDOWS]),
+        /* R4 stage 1:  a zombie that rearms against the recoverers' ends;
+         * with crashes and the restart;  with delegations;  with denies */
+        ("quick-locks-11-r4", "11", "1", &[ZOMBIE, NO_RESTART, R4]),
+        ("quick-locks-11-r4-restart", "11", "1", &[&[("FSIO_MODEL_RESENDS", "0")], R4]),
+        ("quick-locks-11-r4-deleg", "11", "1", &[ZOMBIE, NO_RESTART, DELEGS, R4]),
+        ("quick-locks-11-r4-denies", "11", "1", &[ZOMBIE, NO_RESTART, DENIES, R4]),
+        /* R4 stage 2:  a successor started beside its zombie:  its grace
+         * end's ended_by and bounded drop against the zombie's rearm, the
+         * superseded test */
+        ("quick-locks-11-r4-succ", "11", "1", &[ZOMBIE, R4]),
     ];
     configs
         .iter()
@@ -526,6 +541,11 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-failover-delegs", "quick-locks-11-restart-records",
     /* the passes (2026-12-13):  past 2,000,000 states */
     "quick-locks-11-restart-passes",
+    /* R4 stage 1 (2026-12-13):  past 800,000 states in 90 s, walked */
+    "quick-locks-11-r4", "quick-locks-11-r4-restart", "quick-locks-11-r4-deleg",
+    "quick-locks-11-r4-denies",
+    /* R4 stage 2 (2026-12-14) */
+    "quick-locks-11-r4-succ",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
