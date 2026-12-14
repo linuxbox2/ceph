@@ -1,0 +1,14 @@
+# skip: R4_KEPT_STATE_CARRY
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_SECONDS=60
+# R4 stage 3 (K2c):  gw1's NLM client holds a read lock;  gw1 is
+# presumed, keeps it, rearms with no peer having acted, and carries it to
+# its live generation.  Skipped, the carry rebinds nothing and the client
+# is told of a lock the record holds under no generation it serves (I9).
+gw1 client1 open
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  fsio_lockf
+gw1 presumed dead, still running
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps and serves
+gw1 carries its NLM locks

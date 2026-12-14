@@ -578,6 +578,10 @@ struct Lk {
   /* its grace end's bound:  the generation its re-read before ended_by
    * found (R4_ALL_GENS:  no key) */
   uint32_t grace_max = 0;
+  /* stage 3 (K2c):  the kept-state carry owed:  its NLM clients' kept
+   * locks still under the revoked generation `carry_gen` */
+  uint8_t carry_due = 0;
+  uint32_t carry_gen = 0;
   /* ghost:  a wake owed it by a gateway that died with a shrinking write
    * applied and unanswered:  the periodic re-check's */
   uint8_t owed = 0;
@@ -765,6 +769,7 @@ struct Config {
   int lock_ops = 2;              // FSIO_MODEL_LOCK_OPS:  per client
   bool lock_delegs = false;      // FSIO_MODEL_LOCK_DELEGS:  and delegations
   bool lock_mandatory = false;   // FSIO_MODEL_LOCK_MANDATORY:  and writes
+  bool r4_nlm = false;           // FSIO_MODEL_R4_NLM:  node 1's clients are NLM (K2c)
   bool lock_restart = true;      // FSIO_MODEL_LOCK_RESTART:  a dead gateway restarts
   /* FSIO_MODEL_RECLAIM_WINDOWS:  R6's reclaim-window records, the lock
    * recoverers running them (DECISIONS 2026-12-12) */
@@ -1942,6 +1947,9 @@ struct RWin {
  * (inflight/locking-r4-lapse-v13.md 3.1):  its live generation, the
  * count of its rearms, and a peer's record that it is ending it */
 constexpr uint32_t R4_ALL_GENS = 0xffffffff;
+/* the model's generations stay below this (a presumption, then a
+ * revoke-everything), so "every generation" is enumerable */
+constexpr uint32_t R4_GEN_LIMIT = 4;
 struct R4Key {
   uint32_t gen = 0;
   uint32_t rearms = 0;
@@ -8779,6 +8787,7 @@ void Lk::encode(ceph::buffer::list& bl) const
   encode(grace_step, bl); encode(grace_failed, bl);
   encode(rearm_step, bl); encode(rearm_nokey, bl); encode(rearm_eb, bl);
   encode(start_read, bl); encode(grace_max, bl);
+  encode(carry_due, bl); encode(carry_gen, bl);
   enc_waits(waits);
   encode(confirm.has_value(), bl);
   if (confirm) {
@@ -8858,8 +8867,19 @@ std::vector<LkId> lk_ids(const Gw& g, size_t ci)
 {
   std::vector<LkId> v{{g.inc, ci, g.lk->gen}};
   const auto& c = g.lk->clients[ci];
+  /* FSIO_MODEL_R4 stage 3:  its kept NLM locks, awaiting the carry */
+  if (g.lk->carry_due) {
+    v.push_back({g.inc, ci, g.lk->carry_gen});
+  }
   if (g.lk->pred && c.reclaim) {
-    v.push_back({g.lk->pred, ci, g.lk->pred_gen});
+    /* FSIO_MODEL_R4:  under every generation of the predecessor up to the
+     * one its key named (stage 3:  kept NLM locks stay under an older
+     * one until carried) */
+    const uint32_t top = !cfg.r4 ? g.lk->pred_gen :
+      g.lk->pred_gen == R4_ALL_GENS ? R4_GEN_LIMIT : g.lk->pred_gen;
+    for (uint32_t gg = cfg.r4 ? 0 : g.lk->pred_gen; gg <= top; ++gg) {
+      v.push_back({g.lk->pred, ci, gg});
+    }
   }
   /* R6:  failed over:  its dead rows, under its old identity (never
    * with FSIO_MODEL_R4) */
@@ -10141,14 +10161,24 @@ void lk_lose(LkClient& c, bool locks)
 rgw::fsio::lock_plan lk_reclaim_plan(const rgw::fsio::lock_table& t,
 				     uint64_t inc, uint64_t pred, size_t ci,
 				     const LkClient& c, uint32_t gen = 0,
-				     uint32_t pred_gen = 0)
+				     uint32_t pred_gen = 0, bool upto = false)
 {
   rgw::fsio::lock_plan p;
   rgw::fsio::lock_changes ch;
-  if (auto drow = std::find_if(t.clients.begin(), t.clients.end(),
-			       [&](const auto& e) {
-				 return e.second == lk_client_at(pred, ci, pred_gen);
-			       }); drow != t.clients.end()) {
+  /* FSIO_MODEL_R4, `upto`:  the predecessor's rows of every generation up
+   * to `pred_gen` */
+  for (const auto& e : t.clients) {
+    bool match = e.second == lk_client_at(pred, ci, pred_gen);
+    if (upto && !match) {
+      for (uint32_t gg = 0; gg < std::min(pred_gen, R4_GEN_LIMIT + 1) && !match;
+	   ++gg) {
+	match = e.second == lk_client_at(pred, ci, gg);
+      }
+    }
+    if (!match) {
+      continue;
+    }
+    const auto drow = &e;
     for (const auto& [row, o] : t.owners()) {
       if (o.key.row == drow->first) {
 	ch.remove_owners.push_back(row);
@@ -10339,10 +10369,20 @@ void r4_own_window(World& w, Gw& g)
 void r4_revoke_all(Gw& g)
 {
   auto& lk = *g.lk;
+  /* stage 3 (K2c):  an NLM gateway keeps its granted locks, their rows
+   * under this generation until the carry */
+  const bool nlm = cfg.r4_nlm && lk.node == 1;
   for (auto& c : lk.clients) {
+    c.waiting.clear();
+    if (nlm) {
+      continue;
+    }
     lk_lose(c, true);
     c.unknown.fill(0);
-    c.waiting.clear();
+  }
+  if (nlm) {
+    lk.carry_due = 1;
+    lk.carry_gen = lk.gen;
   }
   lk.copy.reset();
   lk.cached = false;
@@ -10352,6 +10392,20 @@ void r4_revoke_all(Gw& g)
   lk.wake_deltas.clear();
   lk.wake_bare = 0;
   ++lk.gen;
+}
+
+/* FSIO_MODEL_R4 stage 3:  a peer acted:  everything revoked, NLM
+ * included, ganesha's SAL entries released (n1);  no carry */
+void r4_revoke_nlm(Gw& g)
+{
+  for (auto& c : g.lk->clients) {
+    if (!c.moved) {
+      lk_lose(c, true);
+      c.unknown.fill(0);
+      c.waiting.clear();
+    }
+  }
+  g.lk->carry_due = 0;
 }
 
 /* FSIO_MODEL_R4 stage 2:  `inc` a live incarnation newer than g in g's
@@ -11021,8 +11075,11 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  auto& lk = *s.lk;
 	  lk.node = z.lk->node;
 	  lk.preds.push_back(z.inc);
-	  lk.pred = z.inc;
-	  lk.start_read = 1;		// registered first, then the key read
+	  /* its node's record:  a zombie a peer's window already ended is no
+	   * longer there, so not its predecessor (as a restart's) */
+	  const bool swept = w.swept.contains(z.inc);
+	  lk.pred = swept ? 0 : z.inc;
+	  lk.start_read = !swept;	// registered first, then the key read
 	  lk.clients = z.lk->clients;
 	  if (!follow) {
 	    for (auto& c : lk.clients) {
@@ -11033,6 +11090,15 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }
 	  for (auto& c : lk.clients) {
 	    if (c.moved) {
+	      continue;
+	    }
+	    if (swept) {		// what it held lost at that window's end
+	      lk_lose(c, true);
+	      c.unknown.fill(0);
+	      c.waiting.clear();
+	      if (c.open == 1 || c.open == 3) {
+		c.open = 0;
+	      }
 	      continue;
 	    }
 	    lk_reopen_at(c, lk.pred, &c - lk.clients.data());
@@ -11058,12 +11124,14 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  w.watches.insert(s.inc);
 	  w.incs.insert(s.inc);
 	  w.r4keys[s.inc] = R4Key{};
-	  auto [rw, made] = w.rwins.try_emplace(
-	    lk.pred, RWin{RW_SUCCEEDED, s.inc, 1, R4_ALL_GENS});
-	  if (!made && rw->second.state != RW_ENDED) {
-	    rw->second.state = RW_SUCCEEDED;
-	    rw->second.runner = s.inc;
-	    ++rw->second.ver;
+	  if (lk.pred) {
+	    auto [rw, made] = w.rwins.try_emplace(
+	      lk.pred, RWin{RW_SUCCEEDED, s.inc, 1, R4_ALL_GENS});
+	    if (!made && rw->second.state != RW_ENDED) {
+	      rw->second.state = RW_SUCCEEDED;
+	      rw->second.runner = s.inc;
+	      ++rw->second.ver;
+	    }
 	  }
 	  w.gws.push_back(std::move(s));
 	  return std::optional<std::string>{};
@@ -11138,6 +11206,12 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       g.zombie = 0;
       lk.rearmed = 1;
       lk.rearm_step = 0;
+      /* stage 3:  a peer acted (its key gone, or ended_by):  NLM revoked,
+       * not carried */
+      if ((key == w.r4keys.end() || key->second.eb_writer) &&
+	  !FSIO_SKIP_CHECK(R4_NLM_RELEASED_WHEN_PEER_ACTED)) {
+	r4_revoke_nlm(g);
+      }
       w.swept.erase(g.inc);		// its node's record healed (rule 4)
       if (key == w.r4keys.end()) {
 	w.r4keys[g.inc] = R4Key{lk.gen, 0, 0, 0};
@@ -11148,6 +11222,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	key->second.eb_max = 0;
       }
       r4_own_window(w, g);
+      if (lk.pending &&		// a listed peer's ENDED window:  revoked
+	  !FSIO_SKIP_CHECK(R4_NLM_RELEASED_WHEN_PEER_ACTED)) {
+	r4_revoke_nlm(g);
+      }
       return std::nullopt;
     });
   }
@@ -11211,7 +11289,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  });
     }
     if (rw != w0.rwins.end() && rw->second.state == RW_OPEN &&
-	rw->second.runner == g0.inc && !lk0.write && !lk0.confirm) {
+	rw->second.runner == g0.inc && !lk0.write && !lk0.confirm &&
+	!lk0.carry_due) {
       add(fmt::format("gw{}'s own window ends", g0.inc),
 	  [](World& w, Gw& g) -> std::optional<std::string> {
 	    const auto max_gen = w.rwins.at(g.inc).max_gen;
@@ -11224,6 +11303,79 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  });
     }
+  }
+  /* FSIO_MODEL_R4 stage 3:  the kept-state carry (3.3 step 5, K2c), the
+   * head's next lockf exec before any new call:  its NLM clients' kept
+   * locks rebound from the revoked generation to the live one, only what
+   * each knows it holds;  a held row found missing (a peer acted):
+   * everything revoked, NLM included, a new generation served */
+  if (cfg.r4 && lk0.carry_due && !lk0.write && !lk0.confirm) {
+    add(fmt::format("gw{} carries its NLM locks", g0.inc),
+	[](World& w, Gw& g) -> std::optional<std::string> {
+      auto& lk = *g.lk;
+      static const rgw::fsio::lock_table none;
+      bool missing = false;
+      for (size_t ci = 0; ci < lk.clients.size(); ++ci) {
+	const auto& c = lk.clients[ci];
+	if (c.moved) {
+	  continue;
+	}
+	const auto& t = w.head.lockf ? w.head.lockf->table : none;
+	const auto row = lk_row_at(t, g.inc, ci, lk.carry_gen);
+	for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	  if (!c.told[b] || c.unknown[b]) {
+	    continue;
+	  }
+	  uint8_t held = 0;
+	  if (row) {
+	    const auto [s, e] = t.coverage().get_containing_range(
+	      rgw::fsio::lock_pos::byte(b), rgw::fsio::lock_pos::span(1));
+	    for (auto j = s; j != e; ++j) {
+	      for (const auto& [h, n] : j.get_val()) {
+		if (h.owner == *row) {
+		  held = std::max(held, static_cast<uint8_t>(h.type));
+		}
+	      }
+	    }
+	  }
+	  missing |= held < c.told[b];
+	}
+      }
+      if (missing) {
+	r4_revoke_nlm(g);
+	r4_revoke_all(g);		// v4 state too, the next generation
+	lk.carry_due = 0;
+	if (auto k = w.r4keys.find(g.inc); k != w.r4keys.end()) {
+	  k->second.gen = lk.gen;	// the clearing swap
+	  k->second.eb_writer = 0;
+	  k->second.eb_max = 0;
+	}
+	r4_own_window(w, g);
+	return std::nullopt;
+      }
+      for (size_t ci = 0; ci < lk.clients.size(); ++ci) {
+	const auto& c = lk.clients[ci];
+	if (c.moved || !w.head.lockf || FSIO_SKIP_CHECK(R4_KEPT_STATE_CARRY)) {
+	  continue;
+	}
+	auto p = lk_reclaim_plan(w.head.lockf->table, g.inc, g.inc, ci, c,
+				 lk.gen, lk.carry_gen);
+	if (p.result < 0) {
+	  return fmt::format("gw{}'s carry for client{} returned {}", g.inc,
+			     ci + 1, p.result);
+	}
+	if (!p.changes) {
+	  continue;
+	}
+	if (auto e = lk_drop_apply(w, g.inc, ++lk.seq, g.inc,
+				   cls_rgw_fsio_lockf_delta{*p.changes})) {
+	  return e;
+	}
+      }
+      lk.carry_due = 0;
+      lk.cached = false;
+      return std::nullopt;
+    });
   }
   /* FSIO_MODEL_R4:  its grace ends in steps (round 12, 3.4, and the
    * re-read chosen 2026-12-14):  it re-lists and re-reads the
@@ -11438,6 +11590,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     if (c0.moved) {
       continue;			// R6:  failed over, its state with it
     }
+    if (lk0.carry_due) {
+      continue;			// stage 3:  the carry goes first on the head
+    }
     /* (B′):  its open record's write lands, not waited on */
     if (c0.rec == 1 || c0.rec == 3 || c0.rec == 4) {
       add(who + " open record lands", [ci](World& w, Gw& g) {
@@ -11628,7 +11783,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	wr.make = [inc = g.inc, pred = g.lk->pred, ci,
 		   c = g.lk->clients[ci], gen = g.lk->gen,
 		   pred_gen = g.lk->pred_gen](const auto& t, const auto&) {
-	  return lk_reclaim_plan(t, inc, pred, ci, c, gen, pred_gen);
+	  return lk_reclaim_plan(t, inc, pred, ci, c, gen, pred_gen, cfg.r4);
 	};
 	return lk_begin(w, g, std::move(wr));
       });
@@ -11871,12 +12026,20 @@ std::optional<std::string> lock_check_state(const World& w)
       }
     }
   }
-  struct One { const Gw* g; size_t ci; lock_bytes held; };
+  struct One { const Gw* g; size_t ci; lock_bytes held; bool waived; };
   std::vector<One> all;
   for (const auto& g : w.gws) {
+    /* FSIO_MODEL_R4 stage 3, K2c's waiver:  a zombie's kept NLM locks once
+     * a peer acted on its key (ended_by, or the key gone) are lost without
+     * notice;  its rearm releases them */
+    bool waived = false;
+    if (cfg.r4 && g.lk->carry_due && g.zombie) {
+      auto k = w.r4keys.find(g.inc);
+      waived = k == w.r4keys.end() || k->second.eb_writer;
+    }
     for (size_t ci = 0; ci < g.lk->clients.size(); ++ci) {
       if (!g.lk->clients[ci].moved) {	// R6:  its state went with it
-	all.push_back({&g, ci, lk_held(w, g, ci)});
+	all.push_back({&g, ci, lk_held(w, g, ci), waived});
       }
     }
   }
@@ -11939,7 +12102,7 @@ std::optional<std::string> lock_check_state(const World& w)
 			   c.stack.size(), held.size());
       }
     }
-    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+    for (size_t b = 0; b < LOCK_BYTES && !o.waived; ++b) {
       /* I1:  what it was told it holds is in the record, and no more */
       if (!c.unknown[b] && c.told[b] != o.held[b]) {
 	return fmt::format("told and recorded locks differ:  {} was told {}, the "
@@ -11948,7 +12111,7 @@ std::optional<std::string> lock_check_state(const World& w)
 			   lk_show(o.held));
       }
       for (const auto& p : all) {
-	if (p.g == o.g && p.ci == o.ci) {
+	if ((p.g == o.g && p.ci == o.ci) || p.waived) {
 	  continue;
 	}
 	const auto& d = p.g->lk->clients[p.ci];
@@ -13257,6 +13420,9 @@ TEST(FSIOModel, Explore)
       {"MANDATORY_OPEN_READS_LOCKS",
        cls_rgw_fsio_check::MANDATORY_OPEN_READS_LOCKS},
       {"INCARNATIONS_LISTED", cls_rgw_fsio_check::INCARNATIONS_LISTED},
+      {"R4_KEPT_STATE_CARRY", cls_rgw_fsio_check::R4_KEPT_STATE_CARRY},
+      {"R4_NLM_RELEASED_WHEN_PEER_ACTED",
+       cls_rgw_fsio_check::R4_NLM_RELEASED_WHEN_PEER_ACTED},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;
@@ -13306,6 +13472,10 @@ TEST(FSIOModel, Explore)
   cfg.passes = cfg.locks && cfg.reclaim_windows &&
     env_int("FSIO_MODEL_PASSES", 0) != 0;
   cfg.r4 = env_int("FSIO_MODEL_R4", 0) != 0;
+  cfg.r4_nlm = cfg.r4 && env_int("FSIO_MODEL_R4_NLM", 0) != 0;
+  ASSERT_FALSE(cfg.r4_nlm && (cfg.lock_delegs || cfg.lock_denies ||
+			      cfg.lock_windows))
+    << "FSIO_MODEL_R4_NLM:  NLM clients hold byte-range locks only";
   ASSERT_FALSE(cfg.r4 && (!cfg.passes || cfg.lock_failover))
     << "FSIO_MODEL_R4 needs FSIO_MODEL_LOCKS, _RECLAIM_WINDOWS and _PASSES, "
        "and not _LOCK_FAILOVER";

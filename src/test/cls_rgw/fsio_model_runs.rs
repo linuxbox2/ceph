@@ -406,6 +406,7 @@ fn quick_locks() -> Vec<Run> {
      * that rearms;  two recoverers over the passes */
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
+    const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -463,6 +464,11 @@ fn quick_locks() -> Vec<Run> {
          * end's ended_by and bounded drop against the zombie's rearm, the
          * superseded test */
         ("quick-locks-11-r4-succ", "11", "1", &[ZOMBIE, R4]),
+        /* R4 stage 3:  gw1's clients NLM (K2c):  their locks kept across a
+         * revocation and carried at the rearm, or released when a peer
+         * acted;  alone, and beside a successor */
+        ("quick-locks-11-r4-nlm", "11", "1", &[ZOMBIE, NO_RESTART, R4, NLM]),
+        ("quick-locks-11-r4-nlm-succ", "11", "1", &[ZOMBIE, R4, NLM]),
     ];
     configs
         .iter()
@@ -546,6 +552,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-denies",
     /* R4 stage 2 (2026-12-14) */
     "quick-locks-11-r4-succ",
+    /* R4 stage 3 (2026-12-14) */
+    "quick-locks-11-r4-nlm", "quick-locks-11-r4-nlm-succ",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -759,6 +767,14 @@ const LOCKS_MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_
                                ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_SHORTEST", "0")];
 
 type Check = (&'static str, Env, Env, bool);
+
+/* R4 stage 3's skips:  gw1's clients NLM, a zombie that rearms against
+ * two recoverers */
+const R4_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+                           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
+                           ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                           ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1"),
+                           ("FSIO_MODEL_R4_NLM", "1")];
 
 fn skip_table() -> Vec<Check> {
     let unv: Env = &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1")];
@@ -1069,6 +1085,10 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
            ("FSIO_MODEL_PASSES", "1")], true),
+        /* R4 stage 3 (K2c):  the kept-state carry, and NLM released when a
+         * peer acted */
+        ("R4_KEPT_STATE_CARRY", locks, R4_NLM_SKIP, true),
+        ("R4_NLM_RELEASED_WHEN_PEER_ACTED", locks, R4_NLM_SKIP, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
