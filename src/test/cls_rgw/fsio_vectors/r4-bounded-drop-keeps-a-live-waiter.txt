@@ -1,12 +1,12 @@
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_SECONDS=60
-# R4 round 14, (e4):  a recoverer ends a zombie's window with a drop
+# R4 rounds 14 and 15:  a recoverer ends a zombie's window with a drop
 # bounded by the window's max_gen, after the zombie rearmed and queued a
 # request at its next generation (its own window owed until its first
 # pass).  The drop names it in `expired`, and the class erased it from
-# the record's waiting set:  a later release woke nobody.  The waiting
-# set's entries carry the generation, and a bounded drop erases only those
-# at or below its bound (the model's stand-in until R4's build):  the
-# search from here finds no violation.
+# the record's waiting set:  a later release woke nobody.  Round 14's (e4)
+# gave the set's entries the generation;  (m2) replaces it:  an entry
+# stays while its incarnation has an open on the head (the model's
+# stand-in until R4's build).  The search from here finds no violation.
 gw1 presumed dead, still running
 gw2 client1 open
 gw2 client1 lock W[0,2) notify

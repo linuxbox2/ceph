@@ -1143,6 +1143,10 @@ fn skip_table() -> Vec<Check> {
         ("R4_GRANT_UNDER_OPEN", locks, R4_LATE_SKIP, true),
         ("R4_DROP_AFTER_OPENS", locks, R4_LATE_SKIP, true),
         ("R4_CARRY_HELD_CHECK", locks, R4_LATE_NLM_SKIP, true),
+        /* R4 round 15, M1 and item 25:  an op that names an incarnation which
+         * rearmed since (each kept as a vector) */
+        ("R4_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),
+        ("R4_EXPIRE_NAMES_HANDLES", locks, R4_LATE_SKIP, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

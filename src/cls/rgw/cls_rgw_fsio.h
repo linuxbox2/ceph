@@ -147,6 +147,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_NLM_RELEASED_WHEN_PEER_ACTED,     // the model:  a rearm finding a peer acted releases kept NLM locks (R4)
   R4_GRANT_UNDER_OPEN,                 // the model:  a grant applies only while its handle is open on the head (R4)
   R4_DROP_AFTER_OPENS,                 // the model:  a dead incarnation's rows dropped only once its opens are gone (R4)
+  R4_WAITING_FOLLOWS_OPENS,            // the model:  a waiting entry goes with its incarnation's opens, never by name alone (R4)
+  R4_EXPIRE_NAMES_HANDLES,             // the model:  an expiry removes only handles hinted before its listing (R4)
   R4_CARRY_HELD_CHECK,                 // the model:  the kept-state carry applies only over rows still held (R4)
 };
 

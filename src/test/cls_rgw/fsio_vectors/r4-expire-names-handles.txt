@@ -1,0 +1,29 @@
+# skip: R4_EXPIRE_NAMES_HANDLES
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# R4 round 15, item 25 ((m2)):  a peer sends the expiry of gw2's opens,
+# decided from a listing without it;  gw2 rearms under the same incarnation
+# and reopens;  then the expiry lands.  Skipped, it takes the new open, and
+# gw2 serves an open the head no longer has.  In force, the expiry names
+# the handles hinted before its listing, and the new open is a later one.
+recoverer1 passes
+gw2 client1 open
+gw2 client1 lock R[1,3) notify
+gw2 presumed dead, still running
+recoverer2 passes
+recoverer1 passes
+recoverer2 sends gw2's opens' expiry
+recoverer2 opens gw2's reclaim window
+recoverer2 decides gw2's window ends
+gw2 rearms:  increment
+gw2 rearms:  reads its node's record
+gw1 client1 open
+gw1 client1 lock W[1,3) wait
+gw2 rearms:  swaps and serves
+gw1 presumed dead, still running
+recoverer2 passes
+gw2 client1 open
+recoverer2: gw2 writes ended_by
+gw1 rearms:  increment
+recoverer1 passes
+gw2's opens' expiry in flight lands late
