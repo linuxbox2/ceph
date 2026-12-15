@@ -1279,7 +1279,7 @@ int rgw_fsio_drop_seqs(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   return on_head(hctx, {}, [&](auto& h, auto& fx) {
-    return fsio::drop_seqs(h, op.incarnation, fx);
+    return fsio::drop_seqs(h, op.incarnation, fx, op.last_handle);
   });
 }
 

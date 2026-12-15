@@ -43,13 +43,14 @@ public:
   void set_origin(uint64_t mount) override { origin = mount; }
   int reclaim_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		   const Object::FSIOObject::LockClient& client,
-		   const std::string& owner, std::set<uint64_t>* from,
-		   std::set<uint64_t>* recorded) override;
+		   const std::string& owner,
+		   boost::container::flat_map<uint64_t, uint64_t>* from,
+		   boost::container::flat_set<uint64_t>* recorded) override;
   int retire_client_open(const DoutPrefixProvider* dpp,
 			 const rgw_obj_key& key,
 			 const Object::FSIOObject::LockClient& client,
 			 const std::string& owner,
-			 const std::set<uint64_t>& incs) override;
+			 const boost::container::flat_set<uint64_t>& incs) override;
   void client_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		   const Object::FSIOObject::LockClient& client,
 		   const std::string& owner, bool add) override;
@@ -281,7 +282,8 @@ public:
    * named in no `expired`, and only what the pass itself took is its.
    * `graced`:  its grace has elapsed (§4.3 rule 3);  before it, the steps
    * a late op of a zombie would race wait, and its hints stay */
-  void set_expiring(uint64_t target, bool live = false, bool graced = true);
+  void set_expiring(uint64_t target, bool live = false, bool graced = true,
+		    uint64_t last_handle = cls_rgw_fsio_expired::EVERY);
   /* a open hint on the head:  fsio_expire for the incarnation (its
    * opens expired, its publishes in flight taken over), every drained
    * chunk set sent and forgotten, then its kept sequence numbers dropped
@@ -305,8 +307,9 @@ public:
   /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
    * (RadosFSIODriver::reclaim_open) */
   int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,
-		   const std::string& owner, std::set<uint64_t>* from,
-		   std::set<uint64_t>* recorded);
+		   const std::string& owner,
+		   boost::container::flat_map<uint64_t, uint64_t>* from,
+		   boost::container::flat_set<uint64_t>* recorded);
   /* R6 (M2):  -EBUSY while the head holds a row of a dead incarnation
    * whose reclaim window has not ended (none yet included) */
   int reclaim_hold(const DoutPrefixProvider* dpp);
@@ -753,8 +756,16 @@ private:
 		  fu2::function_view<rgw::fsio::LockPlanned(
 		    const std::optional<cls_rgw_fsio_lockf>&)> plan,
 		  const std::string& what);
+  int read_dead(const DoutPrefixProvider* dpp,
+		std::optional<cls_rgw_fsio_lockf>* rec, bool* rearmed);
   bool expiring = false;	// set_expiring()
   uint64_t target = 0;		// the incarnation the pass expires
+  /* the last of its handles the pass knew when it found it dead:  one past
+   * it was opened since, by the target rearmed, and is not the pass's */
+  uint64_t target_last = cls_rgw_fsio_expired::EVERY;
+  bool of_target(const cls_rgw_fsio_handle& c) const {
+    return c.incarnation == target && c.handle <= target_last;
+  }
   bool target_live = false;
   bool target_graced = true;
   /* before its grace, the target holds a versioned publish on this head:
@@ -774,14 +785,17 @@ private:
   /* a publish the pass owns:  a dead target's, or taken over by its
    * expire (the publisher is then this handle;  §4.3 step 5) */
   bool passes(const cls_rgw_fsio_handle& publisher) const {
-    return (!target_live && !spared && publisher.incarnation == target) ||
+    return (!target_live && !spared && of_target(publisher)) ||
       publisher == h;
   }
   /* the calls' `expired`:  the target, presumed dead;  none when live or
    * spared */
-  std::set<uint64_t> gone() const {
-    return target_live || spared ? std::set<uint64_t>{} :
-      std::set<uint64_t>{target};
+  cls_rgw_fsio_expired gone() const {
+    cls_rgw_fsio_expired e;
+    if (!target_live && !spared) {
+      e.add(target, target_last);
+    }
+    return e;
   }
   /* §2.2:  an op to a head, an instance head or an OLH head that is not
    * an S3 write:  an explicit zero mtime, so the head's RADOS mtime (S3's

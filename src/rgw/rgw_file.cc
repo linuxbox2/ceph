@@ -2628,8 +2628,9 @@ namespace rgw {
 
   int RGWFileHandle::fsio_reclaim_open(
     const rgw::sal::Object::FSIOObject::LockClient& client,
-    const std::string& owner, std::set<uint64_t>* from,
-    std::set<uint64_t>* recorded)
+    const std::string& owner,
+    boost::container::flat_map<uint64_t, uint64_t>* from,
+    boost::container::flat_set<uint64_t>* recorded)
   {
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
@@ -2646,7 +2647,7 @@ namespace rgw {
 
   int RGWFileHandle::fsio_retire_client_open(
     const rgw::sal::Object::FSIOObject::LockClient& client,
-    const std::string& owner, const std::set<uint64_t>& incs)
+    const std::string& owner, const boost::container::flat_set<uint64_t>& incs)
   {
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
@@ -5969,9 +5970,9 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
    * open-owner at a dead incarnation, and its denies, retired before it
    * joins;  none, nothing to reclaim */
   std::optional<rgw::sal::Object::FSIOReclaim> rec;
-  std::set<uint64_t> recorded;
+  boost::container::flat_set<uint64_t> recorded;
   if (reclaim && owner_client) {
-    std::set<uint64_t> from;
+    boost::container::flat_map<uint64_t, uint64_t> from;
     if (int r = rgw_fh->fsio_reclaim_open(*owner_client, owner_bytes, &from,
 					  &recorded);
 	r < 0) {

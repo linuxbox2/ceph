@@ -15041,6 +15041,15 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     const auto now = ceph::mono_clock::now();
     for (const auto* v : {&opens, &publishes, &uncompleted}) {
       for (const auto& hint : *v) {
+	if (!after.contains(hint.incarnation)) {
+	  auto& p = fsio_presumed.try_emplace(hint.incarnation,
+					      FSIOPresumed{now}).first->second;
+	  p.last_handle = std::max(p.last_handle, hint.handle);
+	}
+      }
+    }
+    for (const auto* v : {&opens, &publishes, &uncompleted}) {
+      for (const auto& hint : *v) {
 	/* an uncompleted publish a live gateway handed off is the
 	 * expirer's at once (8j) */
 	const bool alive = after.contains(hint.incarnation);
@@ -15052,13 +15061,15 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	  }
 	}
 	bool graced = false;
+	uint64_t last_handle = 0;
 	if (!live) {
-	  auto [it, added] = fsio_presumed.try_emplace(hint.incarnation, now);
-	  graced = now - it->second >= grace;
+	  const auto& p = fsio_presumed[hint.incarnation];
+	  graced = now - p.since >= grace;
+	  last_handle = p.last_handle;
 	  seen.insert(hint.incarnation);
 	}
-	if (int r = fsio_expire_hint(dpp, shard, hint, {self, 0}, live,
-				     graced);
+	if (int r = fsio_expire_hint(dpp, shard, hint, {self, 0}, last_handle,
+				     live, graced);
 	    r < 0) {
 	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  incarnation {}'s hint in {}:  "
 			"{};  the next pass's", hint.incarnation, shard,
@@ -15073,7 +15084,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   /* the incarnations to read by prefix:  those presumed dead before this
    * pass;  a full read finds the rest */
   std::vector<uint64_t> presumed;
-  for (const auto& [inc, t] : fsio_presumed) {
+  for (const auto& [inc, p] : fsio_presumed) {
     presumed.push_back(inc);
   }
   size_t reads = 0;
@@ -15110,7 +15121,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     const auto now = ceph::mono_clock::now();
     for (const auto& [inc, rec] : keys) {
       if (!live.contains(inc)) {
-	fsio_presumed.try_emplace(inc, now);
+	fsio_presumed.try_emplace(inc, FSIOPresumed{now});
 	seen.insert(inc);
       }
     }
@@ -15131,8 +15142,8 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   {
     std::set<uint64_t> graced;
     const auto now = ceph::mono_clock::now();
-    for (const auto& [inc, t] : fsio_presumed) {
-      if (now - t >= grace) {
+    for (const auto& [inc, p] : fsio_presumed) {
+      if (now - p.since >= grace) {
 	graced.insert(inc);
       }
     }
@@ -15197,7 +15208,8 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 	if (hint.kind != cls_rgw_fsio_hint_kind::OPEN) {
 	  continue;
 	}
-	if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
+	if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0},
+				     cls_rgw_fsio_expired::EVERY); r < 0) {
 	  return r;
 	}
 	++done;
@@ -15209,7 +15221,8 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
     }
   }
   for (const auto& [shard, hint] : publishes) {
-    if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
+    if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0},
+				     cls_rgw_fsio_expired::EVERY); r < 0) {
       return r;
     }
   }
@@ -15245,7 +15258,8 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
       lop.marker = ret.marker;
     }
     for (const auto& hint : mine) {
-      if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0}); r < 0) {
+      if (int r = fsio_expire_hint(dpp, shard, hint, {inc, 0},
+				     cls_rgw_fsio_expired::EVERY); r < 0) {
 	return r;
       }
       ++uncompleted;
@@ -15260,8 +15274,8 @@ int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
 			       const std::string& shard,
 			       const cls_rgw_fsio_hint& hint,
-			       const cls_rgw_fsio_handle& caller, bool live,
-			       bool graced)
+			       const cls_rgw_fsio_handle& caller,
+			       uint64_t last_handle, bool live, bool graced)
 {
   /* (B′):  a dead incarnation's open, kept for its client's reclaim until
    * its reclaim window ends, whose end drops it (fsio_drop_dead_rows) */
@@ -15294,7 +15308,7 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
     }
     rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
 				head.oid, std::move(ioc), caller);
-    o.set_expiring(hint.incarnation, live, graced);
+    o.set_expiring(hint.incarnation, live, graced, last_handle);
     bool cleared = true;
     const int e =
       hint.kind == cls_rgw_fsio_hint_kind::UNCOMPLETED_PUBLISH ?

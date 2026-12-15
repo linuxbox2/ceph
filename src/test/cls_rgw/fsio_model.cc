@@ -384,7 +384,7 @@ struct Resend {
   uint64_t seq = 0;
   bool writer = false;           // fsio_join, fsio_leave
   uint64_t nonce = 0;            // join
-  std::set<uint64_t> expired;    // fsio_join, fsio_leave
+  fsio::expired_t expired;       // fsio_join, fsio_leave
   std::string instance;          // join, rejoin:  versioned
   fid_t cs, to;                  // leave, truncate:  cs;  rebind:  cs to `to`
   uint64_t size = 0;             // truncate
@@ -504,7 +504,7 @@ struct LkWrite {
   /* §9 (R1):  a reclaim, rebinding a dead incarnation's rows, named in
    * `expired`, into its own */
   bool reclaims = false;
-  fsio::expired_t expired;
+  std::set<uint64_t> expired;
   /* a write the coordinator sends as a release (update(..., true)):  the
    * deny rebind's (RadosFSIOObject::reclaim_deny), kept on a failure */
   bool releases = false;
@@ -619,7 +619,7 @@ struct Lk {
    * failures made */
   std::vector<cls_rgw_fsio_lockf_delta> unreleased;
   /* File::unreleased_expired:  their `expired`, sent with them */
-  fsio::expired_t unreleased_expired;
+  std::set<uint64_t> unreleased_expired;
   /* ghost:  the dead incarnations whose grace-end drop is among them
    * (not a deny rebind's removal) */
   std::map<uint64_t, uint32_t> kept_drops;   // and each one's bound
@@ -2276,13 +2276,13 @@ struct World {
   /* a gateway's list of presumed-dead incarnations:  never its own, which
    * it cannot know (a partitioned gateway does not see itself presumed
    * dead;  one that reconnects is a new incarnation) */
-  fsio::expired_t dead_for(const Gw& g) const {
+  std::set<uint64_t> dead_for(const Gw& g) const {
     auto d = dead();
     d.erase(g.inc);
     return d;
   }
-  fsio::expired_t dead() const {
-    fsio::expired_t d;
+  std::set<uint64_t> dead() const {
+    std::set<uint64_t> d;
     for (auto& g : gws) {
       if (!g.alive || g.zombie) d.insert(g.inc);
       if (g.lk) {
@@ -2340,7 +2340,7 @@ bool holds_head(const Gw& g)
 /* the dead incarnations whose hints lead the expirer to the head:  any on
  * the head, and publish hints on instance heads, whose rule runs
  * fsio_expire on the OLH first (§4.3) */
-bool head_reached(const World& w, const fsio::expired_t& dead)
+bool head_reached(const World& w, const std::set<uint64_t>& dead)
 {
   for (const auto& h : w.hints) {
     if (dead.count(h.incarnation) &&
@@ -2437,59 +2437,10 @@ std::string design_tags(const World& w, const std::string& s)
   return t == w.content_tags.end() ? std::string{} : t->second;
 }
 
-bool lk_holds_opens(const cls_rgw_fsio_head& h, uint64_t inc);
-
-/* FSIO_MODEL_R4 ((m2), round 15, for round 14's (e4);  a stand-in, the class's own at R4's
- * build):  an incarnation is in the waiting set only while it has an open
- * on the head.  An op that names it in `expired` leaves its entry while it
- * has one;  the op that takes its last open takes the entry too */
-int r4_lockf_apply(cls_rgw_fsio_head& h, const fsio::lockf_in& in,
-		   fsio::lockf_out& out, cls_rgw_fsio_effects& fx)
-{
-  std::vector<uint64_t> keep;
-  if (cfg.r4 && h.lockf && !FSIO_SKIP_CHECK(R4_WAITING_FOLLOWS_OPENS)) {
-    for (const auto e : in.expired) {
-      if (h.lockf->waiting.contains(e) && lk_holds_opens(h, e)) {
-	keep.push_back(e);
-      }
-    }
-  }
-  const int r = fsio::lockf_apply(h, in, out, fx);
-  if (r == 0 && !out.refused && !out.already_applied && !keep.empty()) {
-    if (!h.lockf) {
-      h.lockf.emplace();
-      h.lockf->version = {in.incarnation, in.seq};
-    }
-    h.lockf->waiting.insert(keep.begin(), keep.end());
-  }
-  return r;
-}
-
-void r4_waiting_goes_with_opens(World& w)
-{
-  if (!cfg.r4 || !w.head.lockf ||
-      FSIO_SKIP_CHECK(R4_WAITING_FOLLOWS_OPENS)) {
-    return;
-  }
-  std::vector<uint64_t> gone;
-  for (const auto e : w.head.lockf->waiting) {
-    if (!lk_holds_opens(w.head, e)) {
-      gone.push_back(e);
-    }
-  }
-  for (const auto e : gone) {
-    w.head.lockf->waiting.erase(e);
-  }
-  if (!gone.empty() && w.head.lockf->empty()) {
-    w.head.lockf.reset();
-  }
-}
-
 /* after each action:  the head's content's tags, as they now are */
 void note_tags(World& w)
 {
   if (cfg.locks) {
-    r4_waiting_goes_with_opens(w);
     return;
   }
   if (cfg.tags && w.head_real()) {
@@ -4845,7 +4796,7 @@ void ocnt_send(World& w, const std::string& inst)
  * takeover), rewrite and link, on objects the takeover does not touch,
  * land after the expirer's;  it waits for grace, when the lease has
  * stopped the zombie (DECISIONS 2026-12-08, the lease and grace) */
-fsio::expired_t expirable(const World& w, fsio::expired_t dead)
+std::set<uint64_t> expirable(const World& w, std::set<uint64_t> dead)
 {
   if (!w.head.hdr) {
     return dead;
@@ -8423,7 +8374,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
       in.caller = xh(w.xs[xi].inc);
       in.shadow = from;
       in.expired = dead;
-      in.expired.insert(w.xs[xi].inc);           // a publish it took over
+      in.expired.add(w.xs[xi].inc);           // a publish it took over
       fsio::replace_out out;
       cls_rgw_fsio_effects fx;
       auto save = w.head;
@@ -9936,7 +9887,7 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
   fsio::lockf_out out;
   cls_rgw_fsio_effects fx;
   const auto before = w.head;
-  const int r = r4_lockf_apply(w.head, in, out, fx);
+  const int r = fsio::lockf_apply(w.head, in, out, fx);
   if (r < 0) {
     w.head = before;
   }
@@ -10278,7 +10229,7 @@ std::optional<std::string> lk_drop_apply(World& w, uint64_t actor,
   }
   fsio::lockf_out out;
   cls_rgw_fsio_effects fx;
-  if (int r = r4_lockf_apply(w.head, in, out, fx); r < 0 || out.refused) {
+  if (int r = fsio::lockf_apply(w.head, in, out, fx); r < 0 || out.refused) {
     return fmt::format("a drop of gw{}'s rows returned {}{}", dead, r,
 		       out.refused ? ", refused" : "");
   }
@@ -10335,7 +10286,7 @@ std::optional<std::string> lk_drop_fails(World& w, Gw& g, uint64_t dead,
     fsio::lockf_out out;
     cls_rgw_fsio_effects fx;
     const auto before = w.head;
-    if (int r = r4_lockf_apply(w.head, in, out, fx); r < 0 || out.refused) {
+    if (int r = fsio::lockf_apply(w.head, in, out, fx); r < 0 || out.refused) {
       w.head = before;
       return fmt::format("a drop of gw{}'s rows returned {}{}", dead, r,
 			 out.refused ? ", refused" : "");
@@ -10607,16 +10558,9 @@ bool r4_opens_left(const World& w, uint64_t dead)
     });
 }
 
-std::optional<std::string> r4_expire_opens(World& w, uint64_t dead,
-					   uint64_t actor)
+/* its clients reopen */
+void r4_opens_gone(World& w, uint64_t dead)
 {
-  fsio::expire_out eo;
-  cls_rgw_fsio_effects fx;
-  if (int e = fsio::expire(w.head, {actor, 1}, {dead}, std::nullopt, eo, fx);
-      e < 0) {
-    return fmt::format("gw{}'s opens' expiry returned {}", dead, e);
-  }
-  apply_remove_head(w, fx);
   for (auto& g : w.gws) {
     if (g.inc != dead) {
       continue;
@@ -10628,6 +10572,19 @@ std::optional<std::string> r4_expire_opens(World& w, uint64_t dead,
       }
     }
   }
+}
+
+std::optional<std::string> r4_expire_opens(World& w, uint64_t dead,
+					   uint64_t actor)
+{
+  fsio::expire_out eo;
+  cls_rgw_fsio_effects fx;
+  if (int e = fsio::expire(w.head, {actor, 1}, {dead}, std::nullopt, eo, fx);
+      e < 0) {
+    return fmt::format("gw{}'s opens' expiry returned {}", dead, e);
+  }
+  apply_remove_head(w, fx);
+  r4_opens_gone(w, dead);
   return std::nullopt;
 }
 
@@ -10926,44 +10883,24 @@ std::optional<std::string> r4_late_lands(World& w, LkLate l)
 {
   if (l.expire) {
     const auto dead = l.in.incarnation;
-    bool named = false, later = false;
-    if (auto o = w.head.opens.find(dead); o != w.head.opens.end()) {
-      for (const auto& [k, ho] : o->second.handles) {
-	for (const auto& [id, c] : ho.chunk_sets) {
-	  if (c.readers || c.writers) {
-	    (k <= l.handle ? named : later) = true;
-	  }
-	}
-      }
-    }
-    if (!FSIO_SKIP_CHECK(R4_EXPIRE_NAMES_HANDLES)) {
-      if (!named) {
-	return std::nullopt;		// what it names is gone already
-      }
-      /* a rearm expires its earlier opens before it serves, so the
-       * incarnation's expiry below is exactly the handles named */
-      if (later) {
-	return fmt::format("gw{} has opens from before and after its rearm",
-			   dead);
-      }
-    } else if (!named && !later) {
-      return std::nullopt;
-    }
-    const bool live = std::any_of(w.gws.begin(), w.gws.end(),
-				  [dead](const Gw& g) {
-      return g.inc == dead && g.alive && !g.zombie;
-    });
-    if (!live) {
-      return r4_expire_opens(w, dead, RECOVERER);
-    }
-    /* a serving gateway's:  its clients are not told */
+    const bool had = lk_holds_opens(w.head, dead);
+    fsio::expired_t expired;
+    expired.add(dead, l.handle);
     fsio::expire_out eo;
     cls_rgw_fsio_effects fx;
-    if (int e = fsio::expire(w.head, {RECOVERER, 1}, {dead}, std::nullopt,
+    if (int e = fsio::expire(w.head, {RECOVERER, 1}, expired, std::nullopt,
 			     eo, fx); e < 0) {
       return fmt::format("gw{}'s opens' expiry returned {}", dead, e);
     }
     apply_remove_head(w, fx);
+    /* a serving gateway's clients are not told */
+    const bool live = std::any_of(w.gws.begin(), w.gws.end(),
+				  [dead](const Gw& g) {
+      return g.inc == dead && g.alive && !g.zombie;
+    });
+    if (!live && had && !lk_holds_opens(w.head, dead)) {
+      r4_opens_gone(w, dead);
+    }
     return std::nullopt;
   }
   if (l.carry) {
@@ -10980,7 +10917,7 @@ std::optional<std::string> r4_late_lands(World& w, LkLate l)
   fsio::lockf_out out;
   cls_rgw_fsio_effects fx;
   const auto before = w.head;
-  if (r4_lockf_apply(w.head, l.in, out, fx) < 0 || out.refused) {
+  if (fsio::lockf_apply(w.head, l.in, out, fx) < 0 || out.refused) {
     w.head = before;
     return std::nullopt;
   }
@@ -11621,7 +11558,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      fsio::lockf_out out;
 	      cls_rgw_fsio_effects fx;
 	      const auto before = w.head;
-	      if (r4_lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
+	      if (fsio::lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
 		w.head = before;
 	      } else {
 		apply_remove_head(w, fx);
@@ -12029,7 +11966,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	fsio::lockf_out out;
 	cls_rgw_fsio_effects fx;
 	const auto before = w.head;
-	if (int r = r4_lockf_apply(w.head, in, out, fx); r < 0) {
+	if (int r = fsio::lockf_apply(w.head, in, out, fx); r < 0) {
 	  w.head = before;
 	  return fmt::format("gw{}'s carry exec returned {}", g.inc, r);
 	}
@@ -12275,7 +12212,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    fsio::lockf_out out;
 	    cls_rgw_fsio_effects fx;
 	    const auto before = w.head;
-	    if (r4_lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
+	    if (fsio::lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
 	      w.head = before;
 	    } else {
 	      if (!wr.earlier.empty()) {
@@ -12329,7 +12266,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  fsio::lockf_out out;
 	  cls_rgw_fsio_effects fx;
 	  const auto before = w.head;
-	  if (int r = r4_lockf_apply(w.head, in, out, fx); r < 0) {
+	  if (int r = fsio::lockf_apply(w.head, in, out, fx); r < 0) {
 	    w.head = before;
 	    return fmt::format("gw{}'s re-check write returned {}", g.inc, r);
 	  }
@@ -14260,10 +14197,10 @@ TEST(FSIOModel, Explore)
       {"R4_GRANT_UNDER_OPEN", cls_rgw_fsio_check::R4_GRANT_UNDER_OPEN},
       {"R4_DROP_AFTER_OPENS", cls_rgw_fsio_check::R4_DROP_AFTER_OPENS},
       {"R4_CARRY_HELD_CHECK", cls_rgw_fsio_check::R4_CARRY_HELD_CHECK},
-      {"R4_WAITING_FOLLOWS_OPENS",
-       cls_rgw_fsio_check::R4_WAITING_FOLLOWS_OPENS},
-      {"R4_EXPIRE_NAMES_HANDLES",
-       cls_rgw_fsio_check::R4_EXPIRE_NAMES_HANDLES},
+      {"LOCKF_WAITING_FOLLOWS_OPENS",
+       cls_rgw_fsio_check::LOCKF_WAITING_FOLLOWS_OPENS},
+      {"EXPIRE_NAMES_HANDLES",
+       cls_rgw_fsio_check::EXPIRE_NAMES_HANDLES},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;

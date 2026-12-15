@@ -970,13 +970,14 @@ namespace rgw {
      * before it joins (FSIODriver::reclaim_open) */
     int fsio_reclaim_open(
       const rgw::sal::Object::FSIOObject::LockClient& client,
-      const std::string& owner, std::set<uint64_t>* from,
-      std::set<uint64_t>* recorded);
+      const std::string& owner,
+      boost::container::flat_map<uint64_t, uint64_t>* from,
+      boost::container::flat_set<uint64_t>* recorded);
     /* §9 (R6, (B′)):  a reclaimed open made:  its record retired
      * (FSIODriver::retire_client_open) */
     int fsio_retire_client_open(
       const rgw::sal::Object::FSIOObject::LockClient& client,
-      const std::string& owner, const std::set<uint64_t>& incs);
+      const std::string& owner, const boost::container::flat_set<uint64_t>& incs);
     /* §9 (R6, (B′)):  `open`'s CLIENT_OPEN hint set or removed, not
      * waited;  an NFSv4 per-open open_fd with a client's reclaim key */
     void fsio_client_open(file::Open* open, bool add);

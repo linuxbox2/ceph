@@ -1105,6 +1105,69 @@ TEST(cls_rgw_fsio, Z22_expiry_keeps_the_seq)
   z22_expiry_keeps_the_seq();
 }
 
+/* a gateway rearms under the same incarnation:  an expiry that names the
+ * last handle its caller saw takes nothing past it, in each call that
+ * expires:  a reader's open, a writer's shadow and its finalize, a kept
+ * sequence number, an instance head's count */
+void expiry_names_handles()
+{
+  const cls_rgw_fsio_handle OLD{I1, 1}, NEW{I1, 2};
+  fsio::expired_t seen;
+  seen.add(I1, OLD.handle);
+  cls_rgw_fsio_effects fx;
+  fsio::expire_out eout;
+  {
+    auto h = head("C0");
+    join_reader(h, OLD);
+    join_reader(h, NEW);
+    ASSERT_EQ(0, fsio::expire(h, EXPIRER, seen, std::nullopt, eout, fx));
+    EXPECT_EQ(nullptr, h.find(OLD));
+    EXPECT_NE(nullptr, h.find(NEW)) << "expired by fsio_expire";
+    ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx));
+    ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx, OLD.handle));
+    const auto i = h.opens.find(I1);
+    EXPECT_TRUE(i != h.opens.end() && i->second.seqs.contains(NEW.handle))
+      << "its sequence number dropped";
+    EXPECT_FALSE(i != h.opens.end() && i->second.seqs.contains(OLD.handle));
+  }
+  {
+    auto h = head("C0");
+    join_reader(h, OLD);
+    join_reader(h, NEW);
+    fsio::join_out out;
+    ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10, seen}, out,
+			    fx));
+    EXPECT_EQ(nullptr, h.find(OLD));
+    EXPECT_NE(nullptr, h.find(NEW)) << "expired by a join";
+  }
+  {
+    auto h = head("C0");
+    const auto s = construct(h, NEW);
+    cls_rgw_fsio_id to;
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	      fsio::fenced_finalize(h, EXPIRER, s, seen, to))
+      << "its shadow finalized";
+    EXPECT_EQ(1u, h.bound(s).writers);
+  }
+  {
+    cls_rgw_fsio_instance_head ih;
+    ih.exists = true;
+    ih.id_tag = "i0";
+    ASSERT_EQ(0, fsio::ocnt_add(ih, OLD));
+    ASSERT_EQ(0, fsio::ocnt_add(ih, NEW));
+    fsio::ocnt_drain d;
+    ASSERT_EQ(0, fsio::ocnt_expire(ih, seen, d));
+    ASSERT_TRUE(ih.ocnt);
+    EXPECT_FALSE(ih.ocnt->holders.contains(OLD));
+    EXPECT_TRUE(ih.ocnt->holders.contains(NEW)) << "its count removed";
+  }
+}
+
+TEST(cls_rgw_fsio, expiry_names_handles)
+{
+  expiry_names_handles();
+}
+
 /* Z22, Z4:  records are per handle, so a sibling handle's call is
  * another's:  a record it finds emptied keeps its last sequence number */
 void settle_keeps_sibling_seq()
@@ -3090,6 +3153,7 @@ TEST(cls_rgw_fsio, each_check_is_detected)
      z22_resend_is_already_applied},
     {cls_rgw_fsio_check::Z22_EXPIRY_KEEPS_SEQ, z22_expiry_keeps_the_seq},
     {cls_rgw_fsio_check::SETTLE_KEEPS_SIBLING_SEQ, settle_keeps_sibling_seq},
+    {cls_rgw_fsio_check::EXPIRE_NAMES_HANDLES, expiry_names_handles},
     {cls_rgw_fsio_check::HEAD_KEEPS_EXPIRED_SEQS, removed_head_keeps_expired_seqs},
     {cls_rgw_fsio_check::WRITER_BINDING_STAYS_IN_HEADER,
      writer_binding_stays_in_its_header},
@@ -5306,7 +5370,7 @@ int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
 	  std::optional<cls_rgw_fsio_lockf_queue> queue = std::nullopt,
-	  int8_t waiting = 0, fsio::expired_t expired = {})
+	  int8_t waiting = 0, std::set<uint64_t> expired = {})
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
@@ -5747,7 +5811,7 @@ void lockf_removes_dead_rows()
   ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
   ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, std::nullopt, 1));
   ASSERT_TRUE(h.lockf->waiting.contains(I1));
-  const fsio::expired_t dead{I1};
+  const std::set<uint64_t> dead{I1};
   /* the rebind:  I1's lock, reclaimed into I2's own rows, in one write */
   auto rebind = owner_ops(1, 2, false, {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}},
 			  I2);
@@ -5776,6 +5840,35 @@ void lockf_removes_dead_rows()
 			   {I2})) << "no caller presumes itself dead";
 }
 
+/* a gateway rearms under the same incarnation, so a drop naming it, sent
+ * before and landing after, leaves its place in the waiting set while it
+ * has an open here;  the op that takes its last open takes its place */
+void lockf_waiting_follows_opens()
+{
+  auto h = head("C0");
+  const auto p = join_reader(h, GW1);
+  ASSERT_EQ(0, lockf(h, I2, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}},
+				       I2)));
+  ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, std::nullopt, 1));
+  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 0, {I1}));
+  EXPECT_TRUE(h.lockf->waiting.contains(I1)) << "erased by name alone";
+  auto left = h;
+  fsio::leave_out lout;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::leave(left, GW1, next_seq(), p, false, {}, lout, fx));
+  EXPECT_FALSE(left.lockf->waiting.contains(I1)) << "kept with no open";
+  fsio::expire_out eout;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx));
+  ASSERT_TRUE(h.lockf);
+  EXPECT_FALSE(h.lockf->waiting.contains(I1)) << "kept past its expiry";
+}
+
+TEST(cls_rgw_fsio, lockf_waiting_follows_opens)
+{
+  lockf_waiting_follows_opens();
+}
+
 /* §9 (R6, C2, DECISIONS 2026-12-12):  a reclaim rebinds one range of a
  * dead owner:  an UNLOCK of it beside the reclaimer's LOCK, the dead
  * incarnation named;  once the dead owner is gone (its window ended), the
@@ -5785,7 +5878,7 @@ void lockf_rebind_finds_dead()
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
 				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
-  const fsio::expired_t dead{I1};
+  const std::set<uint64_t> dead{I1};
   auto first = owner_ops(1, 2, false,
 			 {{lock_op::UNLOCK, {I1, 2}, LW, {0, 5}},
 			  {lock_op::LOCK, {I2, 2}, LW, {0, 5}}}, I2);
@@ -6157,6 +6250,8 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_QUEUE_BLOCKED, lockf_queue_blocked},
     {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_own_rows},
     {cls_rgw_fsio_check::LOCKF_OWN_ROWS, lockf_removes_dead_rows},
+    {cls_rgw_fsio_check::LOCKF_WAITING_FOLLOWS_OPENS,
+     lockf_waiting_follows_opens},
     {cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD, lockf_rebind_finds_dead},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},

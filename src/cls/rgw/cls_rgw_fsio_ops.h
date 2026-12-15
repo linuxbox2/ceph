@@ -61,7 +61,7 @@ struct cls_rgw_fsio_join_op {
   bool writer = false;
   uint64_t nonce = 0;
   uint64_t counter_seed = 0;
-  std::set<uint64_t> expired;
+  cls_rgw_fsio_expired expired;
   std::string instance;          // versioned:  the instance the OLH named
   std::string marker;            // the bucket's, to name a head clone (§2.7)
   std::string identity;          // a writer:  its NFS open's (§3.5, Y16)
@@ -254,7 +254,7 @@ struct cls_rgw_fsio_construct_op {
   cls_rgw_fsio_handle caller;
   uint64_t seq = 0;
   cls_rgw_fsio_id cs;            // the chunk set its writer open is bound to
-  std::set<uint64_t> expired;
+  cls_rgw_fsio_expired expired;
   std::string marker;            // the bucket's, to name a head clone (§2.7)
   /* §4.6:  the data write's caller;  an older caller's is privileged */
   bool privileged = true;
@@ -653,7 +653,7 @@ struct cls_rgw_fsio_leave_op {
   uint64_t seq = 0;
   cls_rgw_fsio_id cs;
   bool writer = false;
-  std::set<uint64_t> expired;
+  cls_rgw_fsio_expired expired;
   std::optional<cls_rgw_fsio_intent> intent;
   bool handoff = false;          // a writer's:  its publish handed off (§3.4, 8j)
   bool discard = false;          // a writer's:  its publish refused (§3.4, 8h)
@@ -999,7 +999,7 @@ struct cls_rgw_fsio_rejoin_op {
   cls_rgw_fsio_id cs;            // the chunk set its writer open is bound to
   cls_rgw_fsio_id rcs;           // its readers'
   uint32_t readers = 0;
-  std::set<uint64_t> expired;
+  cls_rgw_fsio_expired expired;
   std::string instance;          // versioned:  the version the OLH names
   std::optional<std::string> lineage_tag;   // stage 3:  as the join op's
 
@@ -1127,7 +1127,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_retarget_op)
 struct cls_rgw_fsio_finalize_op {
   cls_rgw_fsio_handle finalizer;
   cls_rgw_fsio_id from;
-  std::set<uint64_t> expired;
+  cls_rgw_fsio_expired expired;
   std::optional<cls_rgw_fsio_intent> intent;
   std::string aborted;           // the claim the caller aborted (§3.7, V1)
 
@@ -1175,7 +1175,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_finalize_ret)
 /* fsio_expire */
 struct cls_rgw_fsio_expire_op {
   cls_rgw_fsio_handle caller;
-  std::set<uint64_t> expired;
+  cls_rgw_fsio_expired expired;
   std::optional<cls_rgw_fsio_id> clear;   // an abandoned construction (§3.8)
   std::optional<cls_rgw_fsio_id> uncompleted;  // an uncompleted publish to take (§3.8, 8j)
   std::optional<cls_rgw_fsio_intent> intent;   // with it, versioned:  the claim
@@ -1229,15 +1229,18 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_expire_ret)
 /* fsio_drop_seqs */
 struct cls_rgw_fsio_drop_seqs_op {
   uint64_t incarnation = 0;
+  uint64_t last_handle = cls_rgw_fsio_expired::EVERY;	// the last of its meant
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(incarnation, bl);
+    encode(last_handle, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(incarnation, bl);
+    decode(last_handle, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1249,7 +1252,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_drop_seqs_op)
  * fsio_ocnt_expire, fsio_ocnt_forget (§2.5) */
 struct cls_rgw_fsio_ocnt_op {
   cls_rgw_fsio_handle holder;    // add, remove
-  std::set<uint64_t> expired;    // expire
+  cls_rgw_fsio_expired expired;    // expire
   std::vector<cls_rgw_fsio_id> sent;	// forget:  the deferred entries sent
 
   void encode(ceph::buffer::list& bl) const {
@@ -1323,7 +1326,7 @@ struct cls_rgw_fsio_replace_op {
   cls_rgw_fsio_id shadow;        // publish
   bool versioned = false;        // publish:  the standalone call on the OLH
   bool complete = false;         // versioned publish:  for a dead publisher
-  std::set<uint64_t> expired;    // with complete
+  cls_rgw_fsio_expired expired;    // with complete
   std::list<std::string> keep_attr_prefixes;  // as cls_rgw_remove_obj's
   std::string marker;            // the bucket's, to name the leaf clone (§2.7)
   bool keep_tail = false;        // supersede:  the new object reuses the tail (Y2)

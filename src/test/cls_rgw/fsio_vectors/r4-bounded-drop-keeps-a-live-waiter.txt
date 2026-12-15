@@ -5,8 +5,8 @@
 # pass).  The drop names it in `expired`, and the class erased it from
 # the record's waiting set:  a later release woke nobody.  Round 14's (e4)
 # gave the set's entries the generation;  (m2) replaces it:  an entry
-# stays while its incarnation has an open on the head (the model's
-# stand-in until R4's build).  The search from here finds no violation.
+# stays while its incarnation has an open on the head.  The search from
+# here finds no violation.
 gw1 presumed dead, still running
 gw2 client1 open
 gw2 client1 lock W[0,2) notify

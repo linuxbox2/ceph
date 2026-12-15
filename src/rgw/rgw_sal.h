@@ -1316,11 +1316,13 @@ class Object {
    */
     struct FSIOCreateSpec;
     /** §9 (R6, DECISIONS 2026-12-12):  an open reclaim's client (its
-     *  reclaim key) and the dead incarnations it reclaims from:  its own
-     *  delegations held by them do not refuse its open */
+     *  reclaim key) and the dead incarnations it reclaims from, each with
+     *  the last of its handles open on the object when it was found dead:
+     *  its own delegations held by them do not refuse its open, and those
+     *  opens end with its join */
     struct FSIOReclaim {
       std::string client;
-      std::set<uint64_t> from;
+      boost::container::flat_map<uint64_t, uint64_t> from;
     };
     class FSIOObject {
     public:
@@ -2065,15 +2067,16 @@ public:
    *  open reclaim of `client`'s open-owner `owner` on `key`, before the
    *  open joins:  the open recorded for it (its CLIENT_OPEN hint), or its
    *  denies, at a dead incarnation it may reclaim from;  its denies
-   *  retired, guarded;  `from`, those incarnations, for the open's join;
+   *  retired, guarded;  `from`, FSIOReclaim's, for the open's join;
    *  `recorded`, those holding its hint, for retire_client_open() once the
    *  open is made.  -EBUSY:  one still listed or pending, reclaimed again
    *  later;  -ESRCH:  nothing of the open-owner's to reclaim */
   virtual int reclaim_open(const DoutPrefixProvider* dpp,
 			   const rgw_obj_key& key,
 			   const Object::FSIOObject::LockClient& client,
-			   const std::string& owner, std::set<uint64_t>* from,
-			   std::set<uint64_t>* recorded) {
+			   const std::string& owner,
+			   boost::container::flat_map<uint64_t, uint64_t>* from,
+			   boost::container::flat_set<uint64_t>* recorded) {
     return -ESRCH;
   }
   /** §9 (R6, (B′)):  a reclaimed open made:  its CLIENT_OPEN hint at
@@ -2083,7 +2086,7 @@ public:
 				 const rgw_obj_key& key,
 				 const Object::FSIOObject::LockClient& client,
 				 const std::string& owner,
-				 const std::set<uint64_t>& incs) {
+				 const boost::container::flat_set<uint64_t>& incs) {
     return -ESRCH;
   }
   /** §9 (R6, (B′)):  `client`'s open-owner `owner` has an NFSv4 open of

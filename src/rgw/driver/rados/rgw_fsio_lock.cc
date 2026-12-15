@@ -826,7 +826,9 @@ int LockCoordinator::write(
 	    l.waiting.erase(inc);
 	  }
 	  for (auto e : in.expired) {
-	    l.waiting.erase(e);		// as the class did
+	    /* the class keeps one with an open on the head;  of the copy's
+	     * set only this gateway's own place is read */
+	    l.waiting.erase(e);
 	  }
 	  for (auto want = l.table.next_row(inc).n, cur = next_row_n.load();
 	       cur < want && !next_row_n.compare_exchange_weak(cur, want);) {

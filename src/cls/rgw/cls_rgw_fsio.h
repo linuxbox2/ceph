@@ -147,8 +147,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_NLM_RELEASED_WHEN_PEER_ACTED,     // the model:  a rearm finding a peer acted releases kept NLM locks (R4)
   R4_GRANT_UNDER_OPEN,                 // the model:  a grant applies only while its handle is open on the head (R4)
   R4_DROP_AFTER_OPENS,                 // the model:  a dead incarnation's rows dropped only once its opens are gone (R4)
-  R4_WAITING_FOLLOWS_OPENS,            // the model:  a waiting entry goes with its incarnation's opens, never by name alone (R4)
-  R4_EXPIRE_NAMES_HANDLES,             // the model:  an expiry removes only handles hinted before its listing (R4)
+  LOCKF_WAITING_FOLLOWS_OPENS,         // lockf, settle:  a waiting entry goes with its incarnation's opens, never by name alone
+  EXPIRE_NAMES_HANDLES,                // an expiry:  past the last handle its caller saw of an incarnation, nothing goes
   R4_CARRY_HELD_CHECK,                 // the model:  the kept-state carry applies only over rows still held (R4)
 };
 
@@ -333,7 +333,7 @@ struct cls_rgw_fsio_effects {
 
 namespace cls_rgw_fsio {
 
-using expired_t = std::set<uint64_t>;
+using expired_t = cls_rgw_fsio_expired;
 
 /* §3.5, §4.6:  the attribute core's view of a head:  its attributes,
  * lineage tag and replaced-content records, a write session per shadow
@@ -796,7 +796,7 @@ struct lockf_in {
   int8_t waiting = 0;               // cls_rgw_fsio_lockf_op's
   std::optional<cls_rgw_fsio_lockf_queue> queue;
   uint64_t seq = 0;                 // the caller's sequenced call
-  expired_t expired;                // presumed dead:  their rows removable
+  std::set<uint64_t> expired;       // presumed dead:  their rows removable
   /* cls_rgw_fsio_lockf_op's:  applied first, in order;  `delta` last */
   std::vector<cls_rgw_fsio_lockf_delta> earlier;
 };
@@ -823,9 +823,10 @@ bool holds_state(const cls_rgw_fsio_head& h);
 bool olh_clear_strips(const cls_rgw_fsio_head& h);
 
 /* after an incarnation's grace:  the last_seq its expired handles kept
- * goes (§4.3, Z22) */
+ * goes (§4.3, Z22), up to `last_handle`'s */
 int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
-	      cls_rgw_fsio_effects& fx);
+	      cls_rgw_fsio_effects& fx,
+	      uint64_t last_handle = expired_t::EVERY);
 
 /* §3.4, §3.6:  `drained`, a chunk set the removal let drain (a shared
  * tail's holder), which the caller sends and forgets in turn */

@@ -2025,11 +2025,14 @@ public:
    * gateway's for step 10's expirer;  `live`, an uncompleted-publish hint
    * a live gateway left (§4.3, 8j);  `graced`, the incarnation's grace
    * has elapsed:  before it, the steps that wait for it are left, and a
-   * open hint stays (§4.3 rule 3, H2) */
+   * open hint stays (§4.3 rule 3, H2).  `last_handle`, the last of its
+   * handles hinted before the listing that did not show it:  a gateway
+   * rearms under the same incarnation, and what it opens after is past it;
+   * EVERY, for its own pass, which it serves nothing until the end of */
   int fsio_expire_hint(const DoutPrefixProvider* dpp,
 		       const std::string& shard, const cls_rgw_fsio_hint& hint,
-		       const cls_rgw_fsio_handle& caller, bool live = false,
-		       bool graced = true);
+		       const cls_rgw_fsio_handle& caller, uint64_t last_handle,
+		       bool live = false, bool graced = true);
   /* a hint removed from its shard;  `oid` the target that keys it */
   int fsio_drop_hint(const DoutPrefixProvider* dpp, const std::string& shard,
 		     const cls_rgw_fsio_hint& hint, const std::string& oid);
@@ -2045,10 +2048,15 @@ private:
   void fsio_expirer_run();
   std::thread fsio_expirer_thread;
   /* the expirer's:  when it first presumed each incarnation dead, which
-   * its grace runs from;  a restart starts the clock again.  One pass at
-   * a time, under fsio_expirer_mtx */
+   * its grace runs from (a restart starts the clock again), and the last
+   * of its handles hinted before a listing that did not show it.  One pass
+   * at a time, under fsio_expirer_mtx */
+  struct FSIOPresumed {
+    ceph::mono_time since;
+    uint64_t last_handle = 0;
+  };
   std::mutex fsio_expirer_mtx;
-  std::map<uint64_t, ceph::mono_time> fsio_presumed;
+  std::map<uint64_t, FSIOPresumed> fsio_presumed;
   /* step 10, by departures:  the live set of the last pass, and whether
    * one has run;  a change, or the first, reads this gateway's whole
    * share */

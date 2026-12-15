@@ -431,6 +431,21 @@ std::list<cls_rgw_fsio_hint> cls_rgw_fsio_hint::generate_test_instances()
   return o;
 }
 
+void cls_rgw_fsio_expired::dump(ceph::Formatter *f) const
+{
+  encode_json("last", last, f);
+}
+
+std::list<cls_rgw_fsio_expired> cls_rgw_fsio_expired::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_expired> o;
+  cls_rgw_fsio_expired i{3};
+  i.add(4, 12);
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
 void cls_rgw_fsio_intent::dump(ceph::Formatter *f) const
 {
   encode_json("instance", instance, f);
@@ -474,7 +489,7 @@ std::list<cls_rgw_fsio_join_op> cls_rgw_fsio_join_op::generate_test_instances()
   i.writer = true;
   i.nonce = 4;
   i.counter_seed = 5;
-  i.expired.insert(6);
+  i.expired.add(6, 12);
   i.instance = "v7";
   i.marker = "v8";
   i.identity = "v9";
@@ -506,7 +521,7 @@ std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_in
   i.caller = cls_rgw_fsio_handle{1, 1};
   i.seq = 2;
   i.cs = cls_rgw_fsio_id{3, 7};
-  i.expired.insert(4);
+  i.expired.add(4, 12);
   i.marker = "v5";
   i.privileged = false;
   i.offset = 6;
@@ -809,7 +824,7 @@ std::list<cls_rgw_fsio_leave_op> cls_rgw_fsio_leave_op::generate_test_instances(
   i.seq = 2;
   i.cs = cls_rgw_fsio_id{3, 7};
   i.writer = true;
-  i.expired.insert(5);
+  i.expired.add(5, 12);
   i.intent = cls_rgw_fsio_intent::generate_test_instances().front();
   i.handoff = true;
   i.discard = true;
@@ -1137,7 +1152,7 @@ std::list<cls_rgw_fsio_finalize_op> cls_rgw_fsio_finalize_op::generate_test_inst
   cls_rgw_fsio_finalize_op i;
   i.finalizer = cls_rgw_fsio_handle{1, 1};
   i.from = cls_rgw_fsio_id{2, 7};
-  i.expired.insert(3);
+  i.expired.add(3, 12);
   i.intent = cls_rgw_fsio_intent::generate_test_instances().front();
   i.aborted = "v5";
   o.push_back(std::move(i));
@@ -1174,7 +1189,7 @@ std::list<cls_rgw_fsio_expire_op> cls_rgw_fsio_expire_op::generate_test_instance
   std::list<cls_rgw_fsio_expire_op> o;
   cls_rgw_fsio_expire_op i;
   i.caller = cls_rgw_fsio_handle{1, 1};
-  i.expired.insert(2);
+  i.expired.add(2, 12);
   i.clear = cls_rgw_fsio_id{3, 7};
   i.uncompleted = cls_rgw_fsio_id{4, 7};
   i.intent = cls_rgw_fsio_intent::generate_test_instances().front();
@@ -1227,7 +1242,7 @@ std::list<cls_rgw_fsio_ocnt_op> cls_rgw_fsio_ocnt_op::generate_test_instances()
   std::list<cls_rgw_fsio_ocnt_op> o;
   cls_rgw_fsio_ocnt_op i;
   i.holder = cls_rgw_fsio_handle{1, 1};
-  i.expired.insert(2);
+  i.expired.add(2, 12);
   i.sent.push_back(cls_rgw_fsio_id{3, 7});
   o.push_back(std::move(i));
   o.emplace_back();
@@ -1299,7 +1314,7 @@ std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instan
   i.shadow = cls_rgw_fsio_id{5, 7};
   i.versioned = true;
   i.complete = true;
-  i.expired.insert(8);
+  i.expired.add(8, 12);
   i.keep_attr_prefixes.push_back("v9");
   i.marker = "v10";
   i.keep_tail = true;

@@ -9,6 +9,8 @@
 
 #include <compare>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <list>
 #include <map>
 #include <optional>
@@ -16,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <boost/container/flat_map.hpp>
 
 #include <fmt/format.h>
 
@@ -128,6 +131,53 @@ struct cls_rgw_fsio_handle {
   static std::list<cls_rgw_fsio_handle> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_handle)
+
+/* incarnations a call names presumed dead, each with the last of its
+ * handles meant.  A gateway whose watches lapsed rearms under the same
+ * incarnation, and handle numbers only grow, so what it opens after is
+ * past the last handle seen before the listing that did not show it */
+struct cls_rgw_fsio_expired {
+  static constexpr uint64_t EVERY = std::numeric_limits<uint64_t>::max();
+  boost::container::flat_map<uint64_t, uint64_t> last;
+
+  cls_rgw_fsio_expired() = default;
+  /* every handle of each */
+  cls_rgw_fsio_expired(std::initializer_list<uint64_t> incs) {
+    for (const auto i : incs) {
+      add(i);
+    }
+  }
+  cls_rgw_fsio_expired(const std::set<uint64_t>& incs) {
+    for (const auto i : incs) {
+      add(i);
+    }
+  }
+  void add(uint64_t incarnation, uint64_t last_handle = EVERY) {
+    auto& l = last[incarnation];
+    l = std::max(l, last_handle);
+  }
+  bool contains(uint64_t incarnation) const {
+    return last.contains(incarnation);
+  }
+  bool contains(const cls_rgw_fsio_handle& h) const {
+    const auto i = last.find(h.incarnation);
+    return i != last.end() && h.handle <= i->second;
+  }
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(last, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(last, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_expired> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_expired)
 
 struct cls_rgw_fsio_shadow {
   uint64_t size_hint = 0;

@@ -327,6 +327,27 @@ cls_rgw_fsio_chunk_set* live_session(const cls_rgw_fsio_head& h,
   return !h.olh && sh && sh->shadow && sh->shadow->data_written ? sh : nullptr;
 }
 
+/* whether `expired` means this handle */
+bool presumed_dead(const expired_t& expired, const cls_rgw_fsio_handle& c)
+{
+  return FSIO_SKIP_CHECK(EXPIRE_NAMES_HANDLES) ?
+    expired.contains(c.incarnation) : expired.contains(c);
+}
+
+/* whether `inc` has an open on the head */
+bool holds_opens(const cls_rgw_fsio_head& h, uint64_t inc)
+{
+  const auto o = h.opens.find(inc);
+  return o != h.opens.end() && !FSIO_SKIP_CHECK(LOCKF_WAITING_FOLLOWS_OPENS) &&
+    std::any_of(o->second.handles.begin(), o->second.handles.end(),
+		[](const auto& k) {
+      return std::any_of(k.second.chunk_sets.begin(), k.second.chunk_sets.end(),
+			 [](const auto& c) {
+			   return c.second.readers || c.second.writers;
+			 });
+    });
+}
+
 /* removes or drains what empties (§2.2, §3.4);  the drained ids go to the
  * caller, which sends their GC entries and calls forget() */
 void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
@@ -369,6 +390,19 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
       i = h.opens.erase(i);
     } else {
       ++i;
+    }
+  }
+  /* FSIO_LOCKING_DESIGN.md §4 (L5):  an incarnation waits on a lock only
+   * under an open here:  its place goes with its last */
+  if (h.lockf && !FSIO_SKIP_CHECK(LOCKF_WAITING_FOLLOWS_OPENS)) {
+    std::vector<uint64_t> gone;
+    for (const auto e : h.lockf->waiting) {
+      if (!holds_opens(h, e)) {
+	gone.push_back(e);
+      }
+    }
+    for (const auto e : gone) {
+      h.lockf->waiting.erase(e);
     }
   }
   if (h.hdr) {
@@ -429,15 +463,18 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired)
 {
   if (h.hdr) {
     std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
-      return expired.count(c.incarnation) > 0;
+      return presumed_dead(expired, c);
     });
   }
-  for (auto inc : expired) {
+  for (const auto& [inc, last] : expired.last) {
     auto i = h.opens.find(inc);
     if (i == h.opens.end()) {
       continue;
     }
-    for (auto& [hd, ho] : i->second.handles) {    // every handle (Z4)
+    for (auto& [hd, ho] : i->second.handles) {    // each one meant (Z4)
+      if (!presumed_dead(expired, {inc, hd})) {
+	continue;
+      }
       bool on_shadow = false;
       for (auto& [cs, c] : ho.chunk_sets) {
 	c.readers = 0;
@@ -2068,7 +2105,7 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
   }
   const auto publisher = sh->publishing->publisher;
   /* complete:  a dead publisher's, or one handed off (8j) */
-  if (in.complete ? (!in.expired.count(publisher.incarnation) &&
+  if (in.complete ? (!presumed_dead(in.expired, publisher) &&
 		     !sh->uncompleted_publish) :
       publisher != in.caller) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;
@@ -2087,12 +2124,10 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
     /* the writer opens of the dead:  the publisher's, whoever now holds
      * its publish (§4.2, V2) */
     for (auto& [inc, o] : h.opens) {
-      if (!in.expired.count(inc)) {
-	continue;
-      }
       for (auto& [hd, ho] : o.handles) {
 	auto c = ho.chunk_sets.find(sh_id);
-	if (c != ho.chunk_sets.end()) {
+	if (c != ho.chunk_sets.end() &&
+	    presumed_dead(in.expired, {inc, hd})) {
 	  c->second.writers = 0;
 	}
       }
@@ -2525,7 +2560,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
       return 0;
     }
     const auto prev = t->publishing->publisher;
-    if (prev != finalizer && !expired.count(prev.incarnation)) {
+    if (prev != finalizer && !presumed_dead(expired, prev)) {
       return -CLS_RGW_ERR_FSIO_BUSY;    // a live finalizer
     }
     /* versioned, resumed under a fresh claim:  the caller aborted `to`'s
@@ -2557,7 +2592,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     }
   } else if (f->state == state::PUBLISHING) {
     if (!f->publishing ||
-	(!expired.count(f->publishing->publisher.incarnation) &&
+	(!presumed_dead(expired, f->publishing->publisher) &&
 	 f->publishing->publisher != finalizer)) {
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
@@ -2575,7 +2610,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     for (const auto& [hd, ho] : o.handles) {
       auto c = ho.chunk_sets.find(from);
       if (c != ho.chunk_sets.end() && c->second.writers &&
-	  !expired.count(inc)) {
+	  !presumed_dead(expired, {inc, hd})) {
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
     }
@@ -3042,7 +3077,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
    * in this op, before any change, as a fenced finalize checks (W5) */
   if (clear && h.hdr && !FSIO_SKIP_CHECK(A29_CLEAR_RECHECKS_CONSTRUCTOR)) {
     if (const auto* e = h.hdr->find(*clear); e && e->shadow &&
-	!expired.count(e->shadow->constructor.incarnation)) {
+	!presumed_dead(expired, e->shadow->constructor)) {
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
@@ -3051,7 +3086,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (h.hdr && !FSIO_SKIP_CHECK(W6_EXPIRE_TAKES_OVER_PUBLISH)) {
     for (auto& e : h.hdr->chunk_sets) {
       if (e.state == state::PUBLISHING && e.publishing &&
-	  expired.count(e.publishing->publisher.incarnation)) {
+	  presumed_dead(expired, e.publishing->publisher)) {
 	e.publishing->publisher = caller;
       }
     }
@@ -3060,7 +3095,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     clear_constructing(h, *clear);
     /* the writers it released that are presumed dead:  no close comes */
     std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
-      return expired.count(c.incarnation) > 0;
+      return presumed_dead(expired, c);
     });
   }
   settle(h, out.drained, fx, caller);
@@ -3069,7 +3104,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (h.hdr) {
     for (const auto& e : h.hdr->chunk_sets) {
       if (e.state == state::PUBLISHING && e.publishing &&
-	  (expired.count(e.publishing->publisher.incarnation) ||
+	  (presumed_dead(expired, e.publishing->publisher) ||
 	   e.publishing->publisher == caller)) {
 	out.finalize = true;
       }
@@ -3079,7 +3114,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  for (const auto& [k, ho] : o.handles) {
 	    auto c = ho.chunk_sets.find(e.id);
 	    if (c != ho.chunk_sets.end() && c->second.writers &&
-		!expired.count(inc)) {
+		!presumed_dead(expired, {inc, k})) {
 	      live = true;
 	    }
 	  }
@@ -3170,7 +3205,7 @@ namespace {
  * may an UNLOCK, a reclaim rebinding one range from a dead owner:
  * undoing a dead incarnation's state, never adding to it */
 bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc,
-	      const expired_t& expired)
+	      const std::set<uint64_t>& expired)
 {
   auto mine = [inc](const rgw::fsio::lock_row& r) {
     return r.incarnation == inc;
@@ -3365,9 +3400,13 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     return r;
   }
   /* §9 (R1):  an incarnation presumed dead waits on nothing, and once it
-   * holds no row its counter goes with it:  it numbers no more rows */
+   * holds no row its counter goes with it:  it numbers no more rows.  One
+   * with an open here has rearmed since, or goes with its last open
+   * (settle()) */
   for (auto e : in.expired) {
-    l.waiting.erase(e);
+    if (!holds_opens(h, e)) {
+      l.waiting.erase(e);
+    }
     if (!holds_rows(t, e)) {
       t.next_rows.erase(e);
     }
@@ -3462,13 +3501,15 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 }
 
 int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
-	      cls_rgw_fsio_effects& fx)
+	      cls_rgw_fsio_effects& fx, uint64_t last_handle)
 {
+  expired_t meant;
+  meant.add(incarnation, last_handle);
   if (h.hdr) {
     /* §3.8:  and any of its writers an abandon released, whose record
      * may already be gone */
     std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
-      return c.incarnation == incarnation;
+      return presumed_dead(meant, c);
     });
   }
   auto i = h.opens.find(incarnation);
@@ -3477,7 +3518,9 @@ int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
     settle(h, drained, fx);              // the header goes if now empty
     return 0;
   }
-  i->second.seqs.clear();
+  std::erase_if(i->second.seqs, [&](const auto& s) {
+    return presumed_dead(meant, {incarnation, s.first});
+  });
   std::vector<cls_rgw_fsio_id> drained;
   settle(h, drained, fx);              // the record goes if nothing else is in it
   return 0;
@@ -3550,9 +3593,9 @@ int ocnt_expire(cls_rgw_fsio_instance_head& ih, const expired_t& expired,
   if (!ih.ocnt) {
     return 0;
   }
-  /* every handle of an expired incarnation (Z4) */
+  /* each handle meant of an expired incarnation's (Z4) */
   std::erase_if(ih.ocnt->holders, [&](const cls_rgw_fsio_handle& c) {
-    return expired.count(c.incarnation) > 0;
+    return presumed_dead(expired, c);
   });
   ocnt_settle(ih, out);
   return 0;

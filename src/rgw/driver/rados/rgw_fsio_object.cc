@@ -639,7 +639,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
     in.marker = info.bucket.marker;
     if (reclaim) {
       in.reclaim_client = reclaim->client;	// §9 (R6)
-      in.expired = reclaim->from;
+      in.expired.last = reclaim->from;
     }
     /* stage 3 (§3.5):  versioned, the joined version's lineage, keying a
      * writer's records before its first write */
@@ -3576,7 +3576,44 @@ rgw::fsio::lock_client lock_client_of(
   return l;
 }
 
-/* the head's lock record, read:  absent, nullopt */
+/* the head's lock record, read:  absent, nullopt;  with it, in the same
+ * read, every incarnation's opens there */
+int read_lockf(RadosStore* store, const std::string& oid,
+	       const neorados::IOContext& ioc,
+	       std::optional<cls_rgw_fsio_lockf>* rec,
+	       std::map<uint64_t, cls_rgw_fsio_opens>* opens)
+{
+  static constexpr std::string_view prefix = "user.rgw.fsio.m.";
+  rec->reset();
+  opens->clear();
+  boost::container::flat_map<std::string, ceph::buffer::list> attrs;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{oid}, ioc, neorados::ReadOp{}.get_xattrs(&attrs), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec == sys::errc::no_such_file_or_directory) {
+    return 0;
+  }
+  if (ec) {
+    return ceph::from_error_code(ec);
+  }
+  try {
+    for (const auto& [k, v] : attrs) {
+      auto it = v.cbegin();
+      if (k == "user.rgw.fsio.lockf") {
+	decode(rec->emplace(), it);
+      } else if (k.starts_with(prefix)) {
+	decode((*opens)[std::stoull(k.substr(prefix.size()), nullptr, 16)],
+	       it);
+      }
+    }
+  } catch (const std::exception&) {
+    rec->reset();
+    return -EIO;
+  }
+  return 0;
+}
+
 int read_lockf(RadosStore* store, const std::string& oid,
 	       const neorados::IOContext& ioc,
 	       std::optional<cls_rgw_fsio_lockf>* rec)
@@ -4159,12 +4196,14 @@ int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
   return rr;
 }
 
-void RadosFSIOObject::set_expiring(uint64_t t, bool live, bool graced)
+void RadosFSIOObject::set_expiring(uint64_t t, bool live, bool graced,
+				   uint64_t last_handle)
 {
   expiring = true;
   target = t;
   target_live = live;
   target_graced = graced;
+  target_last = last_handle;
   /* never opened:  the prefix open() sets for the calls that take no dpp
    * (preadv(), through the publish's ETag read;  instance_obj()) */
   ndp.emplace(store->ctx(), dout_subsys);
@@ -4196,7 +4235,7 @@ int RadosFSIOObject::judge(const DoutPrefixProvider* dpp,
     spared = std::any_of(
       d.chunk_sets.begin(), d.chunk_sets.end(), [this](const auto& c) {
 	return c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
-	  c.publishing->publisher.incarnation == target &&
+	  of_target(c.publishing->publisher) &&
 	  !c.publishing->instance.empty();
       });
     judged = std::move(bl);
@@ -4292,7 +4331,7 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
     } else if (int r = read_header(dpp, &h2); r == 0) {
       for (const auto& c : h2.chunk_sets) {
 	if (c.state == cls_rgw_fsio_cs_state::CONSTRUCTING && c.shadow &&
-	    c.shadow->constructor.incarnation == target) {
+	    of_target(c.shadow->constructor)) {
 	  if (int a = abandon_own(dpp, c.id, c.shadow->extent, c.shadow->base);
 	      a < 0) {
 	    return a;
@@ -4329,6 +4368,7 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
   }
   cls_rgw_fsio_drop_seqs_op dop;
   dop.incarnation = target;
+  dop.last_handle = target_last;
   neorados::WriteOp dw;
   dw.exec(neorados::cls::rgw_fsio::drop_seqs(dop));
   if (int r = exec_head(head_oid, head_ioc, std::move(dw));
@@ -4479,8 +4519,8 @@ int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp)
 int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
 				  const LockClient& client,
 				  const std::string& owner,
-				  std::set<uint64_t>* from,
-				  std::set<uint64_t>* recorded)
+				  boost::container::flat_map<uint64_t, uint64_t>* from,
+				  boost::container::flat_set<uint64_t>* recorded)
 {
   auto* rados = store->getRados();
   auto co = rados->fsio_lock_coordinator;
@@ -4520,9 +4560,11 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
       held.insert(inc_of[k]);
     }
   }
-  /* its open-owner's denies held by a dead incarnation */
+  /* its open-owner's denies held by a dead incarnation, and the handles
+   * each has open here, read before reclaim_authority() finds it dead */
   std::optional<cls_rgw_fsio_lockf> read;	// as lock()'s reclaim
-  if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
+  std::map<uint64_t, cls_rgw_fsio_opens> opens;
+  if (int r = read_lockf(store, head_oid, head_ioc, &read, &opens); r < 0) {
     return r;
   }
   auto its = [&](const cls_rgw_fsio_lockf& rec,
@@ -4550,7 +4592,7 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
   }
   /* its recorded open:  its hint, retired once the open is made
    * (retire_client_open), so a reclaim retried after -EAGAIN finds it */
-  std::set<uint64_t> rec;
+  boost::container::flat_set<uint64_t> rec;
   for (const auto i : auth) {
     if (held.contains(i)) {
       rec.insert(i);
@@ -4590,7 +4632,12 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
   if (!found) {
     return -ESRCH;
   }
-  *from = std::move(auth);
+  from->clear();
+  for (const auto i : auth) {
+    const auto o = opens.find(i);
+    (*from)[i] = o == opens.end() || o->second.handles.empty() ? 0 :
+      o->second.handles.rbegin()->first;
+  }
   *recorded = std::move(rec);
   return 0;
 }
@@ -4660,6 +4707,34 @@ int RadosFSIOObject::drop_dead_read_delegs(const DoutPrefixProvider* dpp,
     "the read delegations of incarnations {}", fmt::join(dead, ",")));
 }
 
+/* the record to plan a removal from.  A pass's:  with the target's opens
+ * in the same read;  one past the last handle the pass knew, and the
+ * target has rearmed:  the rows there may be its new ones, taken under it,
+ * and nothing is removed (`rearmed`).  None past it, and every row read is
+ * a dead generation's, named by its own id */
+int RadosFSIOObject::read_dead(const DoutPrefixProvider* dpp,
+			       std::optional<cls_rgw_fsio_lockf>* rec,
+			       bool* rearmed)
+{
+  *rearmed = false;
+  if (!expiring || target_last == cls_rgw_fsio_expired::EVERY) {
+    return read_lockf(store, head_oid, head_ioc, rec);
+  }
+  std::map<uint64_t, cls_rgw_fsio_opens> opens;
+  if (int r = read_lockf(store, head_oid, head_ioc, rec, &opens); r < 0) {
+    return r;
+  }
+  const auto o = opens.find(target);
+  *rearmed = o != opens.end() && !o->second.handles.empty() &&
+    o->second.handles.rbegin()->first > target_last;
+  if (*rearmed) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {} has rearmed:  its handle {} "
+		  "on {} is past {}, its lock state kept", target,
+		  o->second.handles.rbegin()->first, head_oid, target_last);
+  }
+  return 0;
+}
+
 int RadosFSIOObject::remove_dead(
   const DoutPrefixProvider* dpp,
   fu2::function_view<rgw::fsio::LockPlanned(
@@ -4671,7 +4746,8 @@ int RadosFSIOObject::remove_dead(
     /* planned from the record as read:  the copy here holds only this
      * gateway's own rows, never a dead incarnation's */
     std::optional<cls_rgw_fsio_lockf> read;
-    if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
+    bool rearmed;
+    if (int r = read_dead(dpp, &read, &rearmed); r < 0 || rearmed) {
       return r;
     }
     size_t rows = 0;
@@ -4701,7 +4777,8 @@ int RadosFSIOObject::remove_dead(
    * mutex, as the class takes a lower number than the head's last from
    * this incarnation for a resend;  removals only, so never refused */
   std::optional<cls_rgw_fsio_lockf> rec;
-  if (int r = read_lockf(store, head_oid, head_ioc, &rec); r < 0) {
+  bool rearmed;
+  if (int r = read_dead(dpp, &rec, &rearmed); r < 0 || rearmed) {
     return r;
   }
   auto p = plan(rec);
@@ -8208,8 +8285,8 @@ int RadosFSIODriver::reclaim_open(const DoutPrefixProvider* dpp,
 				  const rgw_obj_key& key,
 				  const Object::FSIOObject::LockClient& client,
 				  const std::string& owner,
-				  std::set<uint64_t>* from,
-				  std::set<uint64_t>* recorded)
+				  boost::container::flat_map<uint64_t, uint64_t>* from,
+				  boost::container::flat_set<uint64_t>* recorded)
 {
   auto* rados = store->getRados();
   const auto& info = bucket->get_info();
@@ -8230,7 +8307,7 @@ int RadosFSIODriver::reclaim_open(const DoutPrefixProvider* dpp,
 int RadosFSIODriver::retire_client_open(
   const DoutPrefixProvider* dpp, const rgw_obj_key& key,
   const Object::FSIOObject::LockClient& client, const std::string& owner,
-  const std::set<uint64_t>& incs)
+  const boost::container::flat_set<uint64_t>& incs)
 {
   auto* rados = store->getRados();
   const auto& info = bucket->get_info();
