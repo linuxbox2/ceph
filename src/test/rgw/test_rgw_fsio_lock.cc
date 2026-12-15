@@ -250,7 +250,7 @@ TEST_F(FsioLock, AKeptReleaseGoesFirst)
 }
 
 /* (k1), R4 round 13's review H1:  a kept release that removes a dead
- * incarnation's rows (a drop's, a deny rebind's) keeps the `expired` that
+ * incarnation's rows (a drop's) keeps the `expired` that
  * let the class take it:  the next write carrying it applies, never EPERM
  * for rows not the caller's */
 TEST_F(FsioLock, AKeptDropKeepsItsExpired)
@@ -278,6 +278,69 @@ TEST_F(FsioLock, AKeptDropKeepsItsExpired)
   ASSERT_TRUE(rec);
   EXPECT_FALSE(rec->table.clients.contains({B, 1})) << "the kept drop";
   EXPECT_TRUE(rec->table.clients.contains({A, 1})) << "the later grant";
+}
+
+/* §9 (R6), R4 round 15's review H1:  a deny reclaim's removal ends
+ * whatever became of the dead deny, and never spins on ESTALE */
+TEST_F(FsioLock, ADenyRebindEnds)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id(), B = nb->instance_id();
+  auto held = grant(1, B);
+  held.add_delegs.clear();
+  held.add_denies.push_back({{B, 1}, 7, rgw::fsio::lock_deny::READ});
+  cls_rgw_fsio_lockf_delta drop;
+  drop.remove_clients = {{B, 1}};
+  enum { KEPT_DROP, WINDOW_ENDS, FAILS };
+  for (const int c : {KEPT_DROP, WINDOW_ENDS, FAILS}) {
+    SCOPED_TRACE(c);
+    const auto head = make_head();
+    rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+    rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", held));
+    if (c == KEPT_DROP) {
+      ca.inject_write_error = -EIO;
+      EXPECT_EQ(-EIO, ca.update(
+	&dpp, ioc, head, "zone.4125.1",
+	[&](const std::optional<cls_rgw_fsio_lockf>&) {
+	  rgw::fsio::LockPlanned p{drop};
+	  p.expired = {B};
+	  return p;
+	}, true));
+      ASSERT_EQ(1u, ca.unreleased());
+    }
+    size_t removed = 0;
+    bool ended = false;
+    auto rebind = [&] {
+      return ca.update(
+	&dpp, ioc, head, "zone.4125.1",
+	[&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+	  auto p = rgw::fsio::plan_deny_rebind(
+	    rec, [&](const auto&, const auto& n) {
+	      return n.incarnation() == B;
+	    });
+	  removed = p.delta ? p.delta->remove_denies.size() : 0;
+	  if (c == WINDOW_ENDS && removed && !ended) {
+	    ended = true;		// between the plan and its write
+	    EXPECT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", drop));
+	  }
+	  return p;
+	});
+    };
+    if (c == FAILS) {
+      ca.inject_write_error = -EIO;
+      EXPECT_EQ(-EIO, rebind());
+      EXPECT_EQ(0u, ca.unreleased()) << "a rebind kept";
+    }
+    EXPECT_EQ(0, rebind());
+    EXPECT_EQ(c == WINDOW_ENDS, ended);
+    EXPECT_EQ(c == FAILS ? 1u : 0u, removed)
+      << "the client's to rebind only while the dead deny stands";
+    EXPECT_EQ(0u, ca.unreleased()) << "the kept drop landed";
+    std::optional<cls_rgw_fsio_lockf> rec;
+    ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+    EXPECT_TRUE(!rec || rec->table.denies.empty());
+  }
 }
 
 /* §4 (semantic writes):  another gateway's write between the plan and

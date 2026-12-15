@@ -40,6 +40,8 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "neorados/cls/version.h"
 #include "rgw/driver/rados/rgw_fsio_state_index.h"
+#include "rgw/driver/rados/rgw_fsio_incarnations.h"
+#include "rgw/driver/rados/rgw_fsio_lock.h"
 #include "rgw/driver/rados/rgw_fsio_node.h"
 #include "rgw/driver/rados/rgw_fsio_reclaim_window.h"
 #include "rgw/driver/rados/rgw_fsio_object.h"
@@ -1661,6 +1663,225 @@ TEST_F(FSIORados, ReclaimWindowLifecycle)
   ASSERT_EQ(0, rgw::fsio::window_take_over(dpp, neo, control, dead, 41));
   EXPECT_EQ(-EEXIST, rgw::fsio::window_open(dpp, neo, control, dead, 13));
   ASSERT_EQ(0, rgw::fsio::window_remove(dpp, neo, control, dead));
+}
+
+/* §9 (R6), R4 round 15's review H1:  a client's reclaims here of what it
+ * held at a dead incarnation, its window open -- a lock, a delegation, an
+ * open's deny, the same with its open recorded (its CLIENT_OPEN hint) --
+ * each end, whatever becomes of the dead rows:  this
+ * gateway's own drop of them failed and kept;  its window ended between
+ * the plan and its write;  the write failed unsent, or applied and its
+ * reply lost, and the client's retry */
+TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
+{
+  using rgw::sal::Object;
+  using t = rgw::fsio::lock_owner_type;
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  const auto* dpp = env->dpp.get();
+  const uint64_t self = rados->fsio_incarnation();
+  /* a second RADOS client is the dead incarnation:  the class takes a
+   * call's incarnation only from that client */
+  librados::Rados cluster;
+  ASSERT_EQ(0, cluster.init_with_context(g_ceph_context));
+  ASSERT_EQ(0, cluster.connect());
+  auto other = neorados::RADOS::make_with_librados(cluster);
+  const uint64_t dead = other.instance_id();
+  ASSERT_NE(dead, self);
+  auto control = rgw::init_iocontext(
+    dpp, neo(), env->site.get_zone_params().control_pool, rgw::create,
+    ceph::async::use_blocked);
+  /* the harness starts no present protocol:  the control pool and a
+   * coordinator of the test's own */
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::optional<neorados::IOContext> control;
+    ~Restore() {
+      r->fsio_lock_coordinator = std::move(co);
+      r->fsio_control_ioc = std::move(control);
+    }
+  } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc};
+  rados->fsio_control_ioc = control;
+  (void)rgw::fsio::window_remove(dpp, neo(), control, dead);
+  ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), control, dead, self));
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, dead,
+					  {ceph::real_clock::now(), ""}));
+  const auto shards = static_cast<uint32_t>(
+    g_conf().get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
+
+  Object::FSIOObject::LockClient client;
+  client.owner_type = static_cast<uint32_t>(t::NFS4_CLIENT);
+  client.client_id = 32;		// new since the failover
+  client.client_owner = "host";
+  Object::FSIOObject::LockOwner lo;
+  lo.client = client;
+  lo.open_id = 9;
+  lo.owner = "lo";
+  lo.reclaim = true;
+  const rgw::fsio::lock_range range{0, 10, false};
+
+  enum Call { LOCK, DELEG, DENY, RECORDED };
+  enum Fault { KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST };
+  int n = 0;
+  for (const auto call : {LOCK, DELEG, DENY, RECORDED}) {
+    for (const auto fault : {KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST}) {
+      SCOPED_TRACE(fmt::format("call {} fault {}", static_cast<int>(call),
+			       static_cast<int>(fault)));
+      const auto key = fmt::format("f{}", n++);
+      ASSERT_EQ(0, put(key, "data"));
+      const auto head = head_of(key);
+      const auto ioc = ioc_of(head.pool);
+      /* the dead incarnation's own write of its rows */
+      uint64_t seq = 0;
+      auto as_dead = [&](const cls_rgw_fsio_lockf_delta& d) {
+	cls_rgw_fsio_lockf_op in;
+	in.incarnation = dead;
+	in.seq = ++seq;
+	in.delta = d;
+	in.marker = bucket->get_marker();
+	neorados::WriteOp op;
+	op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
+	boost::system::error_code ec;
+	other.execute(neorados::Object{head.oid}, ioc, std::move(op),
+		      ceph::async::use_blocked[ec]);
+	return ceph::from_error_code(ec);
+      };
+      bool ends = false;		// at the next write, once
+      auto co = std::make_shared<rgw::fsio::LockCoordinator>(
+	neo(), [&](uint64_t inc) { return inc != dead; },
+	[&](const DoutPrefixProvider*) {
+	  if (std::exchange(ends, false)) {
+	    cls_rgw_fsio_lockf_delta d;
+	    d.remove_clients = {{dead, 1}};
+	    EXPECT_EQ(0, as_dead(d));
+	  }
+	  return 0;
+	});
+      rados->fsio_lock_coordinator = co;
+      auto table = [&] {
+	std::optional<cls_rgw_fsio_lockf> l;
+	EXPECT_EQ(0, co->read(dpp, ioc, head.oid, &l));
+	return l ? l->table : rgw::fsio::lock_table{};
+      };
+      /* a deny is reclaimed before its open is made */
+      std::unique_ptr<Object::FSIOObject> fh;
+      if (call == LOCK || call == DELEG) {
+	fh = open(key, false);
+	ASSERT_TRUE(fh);
+      }
+      {
+	cls_rgw_fsio_lockf_delta d;
+	rgw::fsio::lock_client c;
+	c.owner_type = client.owner_type;
+	c.incarnation = dead;
+	c.client_id = 31;
+	c.client_owner = client.client_owner;
+	d.add_clients[{dead, 1}] = c;
+	if (call == LOCK) {
+	  d.add_owners[{dead, 2}] =
+	    rgw::fsio::lock_owner{{dead, 1}, 1, 0, "lo", false, false};
+	  d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {dead, 2},
+				rgw::fsio::lock_type::WRITE, range});
+	} else if (call == DELEG) {
+	  d.add_delegs.push_back({{dead, 1}, rgw::fsio::lock_deleg::READ});
+	} else {
+	  d.add_denies.push_back({{dead, 1}, 7, rgw::fsio::lock_deny::READ,
+				  "oo"});
+	}
+	ASSERT_EQ(0, as_dead(d));
+      }
+      if (call == RECORDED) {
+	cls_rgw_fsio_hint_op in;
+	in.hint.kind = cls_rgw_fsio_hint_kind::CLIENT_OPEN;
+	in.hint.bucket = bucket->get_key();
+	in.hint.key = rgw_obj_key(key);
+	in.hint.incarnation = dead;
+	in.hint.client = client.client_owner;
+	in.hint.owner = "oo";
+	in.oid = head.oid;
+	neorados::WriteOp op;
+	op.exec(neorados::cls::rgw_fsio::state_index_add(in));
+	boost::system::error_code ec;
+	neo().execute(
+	  neorados::Object{rgw::fsio::state_index_shard_oid(
+	    rgw::fsio::state_index_shard(head.oid, shards))},
+	  rados->fsio_state_index_ioc(), std::move(op),
+	  ceph::async::use_blocked[ec]);
+	ASSERT_FALSE(ec) << ec.message();
+      }
+      auto reclaim = [&] {
+	if (call == LOCK) {
+	  return fh->lock(dpp, lo,
+			  static_cast<uint8_t>(rgw::fsio::lock_type::WRITE),
+			  range, 0, false, {}, nullptr);
+	}
+	if (call == DELEG) {
+	  return fh->deleg(dpp, client, rgw::fsio::lock_deleg::READ);
+	}
+	std::set<uint64_t> from, recorded;
+	return bucket->fsio()->reclaim_open(dpp, rgw_obj_key(key), client,
+					    "oo", &from, &recorded);
+      };
+      /* a delegation is granted afresh, and a recorded open found by its
+       * hint;  a lock or a deny alone is the client's only while the dead
+       * incarnation holds it */
+      const int gone = call == DELEG || call == RECORDED ? 0 : -ESRCH;
+      switch (fault) {
+      case KEPT_DROP:
+	co->inject_write_error = -EIO;
+	ASSERT_EQ(-EIO, co->update(
+	  dpp, ioc, head.oid, bucket->get_marker(),
+	  [&](const std::optional<cls_rgw_fsio_lockf>&) {
+	    rgw::fsio::LockPlanned p;
+	    p.delta.emplace().remove_clients = {{dead, 1}};
+	    p.expired = {dead};
+	    return p;
+	  }, true));
+	ASSERT_EQ(1u, co->unreleased());
+	EXPECT_EQ(gone, reclaim());
+	break;
+      case WINDOW_ENDS:
+	ends = true;
+	EXPECT_EQ(gone, reclaim());
+	EXPECT_FALSE(ends) << "no write was made";
+	break;
+      case UNSENT:
+	co->inject_write_error = -EIO;
+	EXPECT_EQ(-EIO, reclaim());
+	EXPECT_EQ(0u, co->unreleased()) << "a reclaim kept as a release";
+	EXPECT_EQ(0, reclaim()) << "the retry, the dead rows still there";
+	break;
+      case REPLY_LOST:
+	co->inject_reply_lost = -EIO;
+	EXPECT_EQ(-EIO, reclaim());
+	EXPECT_EQ(0u, co->unreleased()) << "a reclaim kept as a release";
+	/* a lock or a deny already moved is not found again:  a false
+	 * loss, never a false grant */
+	EXPECT_EQ(gone, reclaim()) << "the retry of one that applied";
+	break;
+      }
+      EXPECT_EQ(0u, co->unreleased()) << "the kept drop did not land";
+      const auto now = table();
+      EXPECT_TRUE(std::none_of(
+	now.clients.begin(), now.clients.end(),
+	[&](const auto& c) { return c.first.incarnation == dead; }))
+	<< "a dead row left";
+      const bool moved = fault == UNSENT || fault == REPLY_LOST;
+      EXPECT_EQ(call == LOCK && moved ? 1u : 0u, now.owners().size());
+      EXPECT_EQ(call == DELEG ? 1u : 0u, now.delegs.size());
+      EXPECT_TRUE(now.denies.empty());
+      if (fh) {
+	ASSERT_EQ(0, fh->close(dpp, 0));
+      }
+      if (call == RECORDED) {
+	EXPECT_EQ(0, bucket->fsio()->retire_client_open(
+		    dpp, rgw_obj_key(key), client, "oo", {dead}));
+      }
+    }
+  }
+  EXPECT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, dead));
+  EXPECT_EQ(0, rgw::fsio::window_remove(dpp, neo(), control, dead));
 }
 
 /* rgw_sal.h:  a handle destroyed while still open is closed, which

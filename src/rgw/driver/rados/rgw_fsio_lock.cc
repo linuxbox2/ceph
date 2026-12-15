@@ -275,6 +275,29 @@ LockPlanned plan_lock_call(const std::optional<cls_rgw_fsio_lockf>& rec,
   return d;
 }
 
+LockPlanned plan_deny_rebind(
+  const std::optional<cls_rgw_fsio_lockf>& rec,
+  fu2::function_view<bool(const cls_rgw_fsio_lockf&, const lock_deny&)> its)
+{
+  LockPlanned p;
+  p.conflict = true;			// read before it is sent
+  if (!rec) {
+    return p;
+  }
+  cls_rgw_fsio_lockf_delta d;
+  for (const auto& n : rec->table.denies) {
+    if (its(*rec, n)) {
+      d.remove_denies.push_back(n);
+      p.expired.insert(n.incarnation());
+    }
+  }
+  if (!d.remove_denies.empty()) {
+    d.rebind = true;
+    p.delta = std::move(d);
+  }
+  return p;
+}
+
 int LockCoordinator::apply(const DoutPrefixProvider* dpp,
 			   const neorados::IOContext& ioc,
 			   const std::string& oid, const std::string& marker,
@@ -545,6 +568,9 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
     rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
 		  ceph::async::use_blocked[ec]);
   }
+  if (int ie = inject_reply_lost.exchange(0); ie < 0) {
+    ec = sys::error_code(-ie, sys::system_category());	// a test's
+  }
   l.lock();
   const int e = ceph::from_error_code(ec);
   if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ESTALE) {
@@ -731,6 +757,9 @@ int LockCoordinator::write(
     } else {
       rados.execute(neorados::Object{oid}, f.ioc, std::move(op),
 		    ceph::async::use_blocked[ec]);
+    }
+    if (int ie = inject_reply_lost.exchange(0); ie < 0) {
+      ec = sys::error_code(-ie, sys::system_category());	// a test's
     }
     l.lock();
     int e = ceph::from_error_code(ec);

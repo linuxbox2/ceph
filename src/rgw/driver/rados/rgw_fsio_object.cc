@@ -3687,10 +3687,17 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
       [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
 	auto p = rgw::fsio::planned(rgw::fsio::plan_deleg(
 	  rec ? rec->table : lock_table{}, me, want));
-	if (move && p.delta) {
-	  p.delta->remove_delegs.push_back(*moved);
-	  p.delta->rebind = true;
-	  p.expired.insert(moved->row.incarnation);
+	if (move) {
+	  /* planned from the record as the write read it, this gateway's
+	   * kept releases applied:  the delegation gone there, a grant */
+	  p.conflict = true;
+	  if (p.delta && rec &&
+	      std::find(rec->table.delegs.begin(), rec->table.delegs.end(),
+			*moved) != rec->table.delegs.end()) {
+	    p.delta->remove_delegs.push_back(*moved);
+	    p.delta->rebind = true;
+	    p.expired.insert(moved->row.incarnation);
+	  }
 	}
 	return p;
       }, want == 0);
@@ -3746,10 +3753,11 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   cls_rgw_fsio_lockf_ret ret;
-  /* §9 (R3, R6):  a reclaim plans from the record as read:  the copy
-   * here holds only this gateway's own rows (absent for a file it holds
-   * nothing on), never a dead incarnation's.  `preds`:  the dead
-   * incarnations it may reclaim from (reclaim_authority) */
+  /* §9 (R3, R6):  a reclaim's candidates come from the record as read:
+   * the copy here holds only this gateway's own rows (absent for a file it
+   * holds nothing on), never a dead incarnation's.  Its plan has the write
+   * read the record again (`conflict`).  `preds`:  the dead incarnations
+   * it may reclaim from (reclaim_authority) */
   std::set<uint64_t> preds;
   std::optional<cls_rgw_fsio_lockf> read;
   if (o.reclaim) {
@@ -3784,8 +3792,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * lock comes under broke it (fsio_join recalls one, D1b), and while
        * the open stands none is granted.  The record's re-check keeps
        * the state, whatever the order */
-      const auto& src = read ? read : rec;
-      if (preds.empty() || !src) {
+      if (preds.empty()) {
 	return rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
 					 h.incarnation, &p);
       }
@@ -3797,7 +3804,8 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * until reclaimed or its window ends.  No such owner holds the
        * range:  nothing to reclaim (-ESRCH, librgw's RGW_ERR_NO_GRACE),
        * never a fresh grant */
-      auto mine = src;
+      auto mine = rec ? rec : std::make_optional<cls_rgw_fsio_lockf>();
+      const auto src = mine;
       std::vector<rgw::fsio::lock_row> dead;
       std::set<uint64_t> gone;
       std::map<uint64_t, bool> live;	// presence's verdict, once each
@@ -3840,8 +3848,11 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	}
       }
       if (holding.empty()) {
+	p = {};
 	p.result = -ESRCH;
-	return rgw::fsio::LockPlanned{};
+	rgw::fsio::LockPlanned none;
+	none.conflict = true;		// read before concluding so
+	return none;
       }
       for (const auto& row : holding) {
 	(void)mine->table.posix_unlock(row, q.range);
@@ -3880,6 +3891,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 				  unlocks.end());
 	lp.expired = gone;
       }
+      lp.conflict = true;
       return lp;
     }, false, &ret,
     [&](int e) {
@@ -4513,18 +4525,19 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
   if (int r = read_lockf(store, head_oid, head_ioc, &read); r < 0) {
     return r;
   }
-  auto its = [&](const rgw::fsio::lock_deny& n) {
-    if (!read || n.incarnation() == h.incarnation || n.owner != owner) {
+  auto its = [&](const cls_rgw_fsio_lockf& rec,
+		 const rgw::fsio::lock_deny& n) {
+    if (n.incarnation() == h.incarnation || n.owner != owner) {
       return false;
     }
-    const auto c = read->table.clients.find(n.row);
-    return c != read->table.clients.end() &&
+    const auto c = rec.table.clients.find(n.row);
+    return c != rec.table.clients.end() &&
       reclaims(c->second, {}, want, {});
   };
   std::set<uint64_t> denied;
   if (read) {
     for (const auto& n : read->table.denies) {
-      if (its(n)) {
+      if (its(*read, n)) {
 	denied.insert(n.incarnation());
       }
     }
@@ -4551,24 +4564,16 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
 		  [&](uint64_t i) { return denied.contains(i); })) {
     r = co->update(
       dpp, head_ioc, head_oid, info.bucket.marker,
-      [&](const std::optional<cls_rgw_fsio_lockf>&) {
-	rgw::fsio::LockPlanned p;
-	cls_rgw_fsio_lockf_delta d;
-	std::set<uint64_t> gone;
-	for (const auto& n : read->table.denies) {
-	  if (its(n) && auth.contains(n.incarnation())) {
-	    d.remove_denies.push_back(n);
-	    gone.insert(n.incarnation());
-	  }
-	}
-	removed = d.remove_denies.size();
-	if (!d.remove_denies.empty()) {
-	  d.rebind = true;
-	  p.delta = std::move(d);
-	  p.expired = std::move(gone);
-	}
+      [&](const std::optional<cls_rgw_fsio_lockf>& now) {
+	auto p = rgw::fsio::plan_deny_rebind(
+	  now, [&](const cls_rgw_fsio_lockf& rec,
+		   const rgw::fsio::lock_deny& n) {
+	    return its(rec, n) && auth.contains(n.incarnation());
+	  });
+	removed = p.delta ? p.delta->remove_denies.size() : 0;
 	return p;
-      }, true);
+      });	/* not a release:  failed, it is not kept, and the client's
+		 * retry finds the deny still there to rebind */
     if (r == -ESTALE) {
       r = -ESRCH;		// the window ended meanwhile
     } else if (r == 0 && removed) {

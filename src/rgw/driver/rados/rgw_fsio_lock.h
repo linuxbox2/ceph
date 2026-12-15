@@ -123,6 +123,13 @@ LockPlanned planned(const lock_plan& p);
 LockPlanned plan_lock_call(const std::optional<cls_rgw_fsio_lockf>& rec,
 			   const lock_waits& waits, const lock_request& q,
 			   uint64_t incarnation, lock_plan* p);
+/* §9 (R6):  the denies `its` names, each a dead incarnation's, removed for
+ * their client's open reclaim.  Planned from the record as the write read
+ * it (`conflict`), this gateway's kept releases applied:  never from a read
+ * made before the call, whose denies may be gone since */
+LockPlanned plan_deny_rebind(
+  const std::optional<cls_rgw_fsio_lockf>& rec,
+  fu2::function_view<bool(const cls_rgw_fsio_lockf&, const lock_deny&)> its);
 
 class LockCoordinator {
 public:
@@ -190,6 +197,9 @@ public:
   bool holds_rows() const;
   /* for a test:  the next lock write fails with this error, unsent */
   std::atomic<int> inject_write_error{0};
+  /* for a test:  the next lock write is sent, and its reply lost:  this
+   * error in its place */
+  std::atomic<int> inject_reply_lost{0};
 
   /* §5, §7.2:  a queued lock request's callback:  at its grant, or,
    * `notify`, when it could be granted (nothing taken) */
@@ -262,9 +272,9 @@ private:
      * again is always safe.  In memory:  an abend leaves them to recovery,
      * whose window's end drops the rows no client reclaims */
     std::vector<cls_rgw_fsio_lockf_delta> unreleased;
-    /* the incarnations presumed dead whose rows they remove (a drop's or a
-     * deny rebind's `expired`), sent with every write carrying them:  a
-     * dead incarnation stays dead, so the set never goes stale */
+    /* the incarnations presumed dead whose rows they remove (a drop's
+     * `expired`), sent with every write carrying them:  a dead incarnation
+     * stays dead, so the set never goes stale */
     std::set<uint64_t> unreleased_expired;
   };
   /* a failed release's removals, kept on its file */
