@@ -3874,13 +3874,13 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
       }
       matched = dead.size();
       /* the matched owners holding the whole range */
-      const auto [first, last] = q.range.posix_interval();
+      const auto [start, len] = q.range.posix_interval();
       std::vector<rgw::fsio::lock_row> holding;
       for (const auto& row : dead) {
 	const auto& ol = src->table.owners().at(row);
 	auto held = ol.read;
 	held.union_of(ol.write);
-	if (held.contains(first, last - first)) {
+	if (held.contains(start, len)) {
 	  holding.push_back(row);
 	}
       }

@@ -2055,7 +2055,8 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
   lo.open_id = 9;
   lo.owner = "lo";
   lo.reclaim = true;
-  const rgw::fsio::lock_range range{0, 10, false};
+  /* not at 0:  a reclaim's range is compared by its start and length */
+  const rgw::fsio::lock_range range{100, 10, false};
 
   enum Call { LOCK, DELEG, DENY, RECORDED };
   enum Fault { KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST };
@@ -2184,6 +2185,18 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	EXPECT_FALSE(ends) << "no write was made";
 	break;
       case UNSENT:
+	if (call == LOCK) {
+	  for (const auto& part : {rgw::fsio::lock_range{105, 10, false},
+				   rgw::fsio::lock_range{95, 10, false},
+				   rgw::fsio::lock_range{100, 200, false}}) {
+	    EXPECT_EQ(-ESRCH, fh->lock(
+			dpp, lo,
+			static_cast<uint8_t>(rgw::fsio::lock_type::WRITE), part,
+			0, false, {}, nullptr))
+	      << "a range the dead gateway holds only part of, at "
+	      << part.offset;
+	  }
+	}
 	co->inject_write_error = -EIO;
 	EXPECT_EQ(-EIO, reclaim());
 	EXPECT_EQ(0u, co->unreleased()) << "a reclaim kept as a release";
