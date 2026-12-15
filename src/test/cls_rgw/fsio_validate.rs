@@ -38,14 +38,15 @@ edition = "2021"
 //! lines read `harness@fastec`.  `clone-to` selects its tests' own pool
 //! parameters by kind.  On an EC kind, `cls` runs the CLS head test and
 //! the neorados CLS test on the kind's pool (`FSIO_TEST_POOL`, which
-//! they otherwise make for themselves), not the core's or the content
-//! oracle's unit tests or the `nm` check, which take no pool;  `cluster-tier` runs on it
+//! they otherwise make for themselves), not the unit tests or the `nm`
+//! check, which take no pool;  `cluster-tier` runs on it
 //! (`FSIO_MODEL_POOL`).  `model` and `nsfs-librgw` take no pool.
 //!
 //! Steps:
-//!   cls            the core's and the content oracle's unit tests (no
-//!                  cluster), the CLS head test and the neorados CLS
-//!                  test, and libcls_rgw calling no RGW symbol (RADOS)
+//!   cls            the unit tests of the core, the attribute core, the
+//!                  two oracles and the notifier (no cluster), the CLS
+//!                  head test and the neorados CLS test, and libcls_rgw
+//!                  calling no RGW symbol                     (RADOS)
 //!   librgw-rados   ceph_test_librgw_file_fsio_put, then
 //!                  ceph_test_librgw_file_lock (FSIO locking's
 //!                  events on a mount)                        (RADOS)
@@ -337,7 +338,9 @@ fn main() {
         let mut targets = vec!["vstart-base", "erasure_code_plugins", "ceph-conf"];
         for s in &o.steps {
             targets.extend(match *s {
-                "cls" => &["cls_rgw", "unittest_cls_rgw_fsio", "unittest_fsio_content_oracle",
+                "cls" => &["cls_rgw", "unittest_cls_rgw_fsio", "unittest_cls_rgw_fsio_attrs",
+                           "unittest_fsio_attr_oracle", "unittest_fsio_content_oracle",
+                           "unittest_rgw_fsio_notify",
                            "ceph_test_cls_rgw_fsio_head", "ceph_test_neorados_cls_rgw_fsio"][..],
                 "librgw-rados" => &["rgw", "ceph_test_librgw_file_fsio_put",
                                     "ceph_test_librgw_file_lock"][..],
@@ -494,7 +497,10 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                     sh("cls", "libcls_rgw calls no RGW symbol",
                        "! nm -D --undefined-only lib/libcls_rgw.so | c++filt | grep ' rgw_'".into()),
                     sh("cls", "the core's unit tests", format!("bin/unittest_cls_rgw_fsio{gf}")),
+                    sh("cls", "the attribute core against its oracle", format!("bin/unittest_cls_rgw_fsio_attrs{gf}")),
+                    sh("cls", "the attribute oracle's unit tests", format!("bin/unittest_fsio_attr_oracle{gf}")),
                     sh("cls", "the content oracle's unit tests", format!("bin/unittest_fsio_content_oracle{gf}")),
+                    sh("cls", "the notifier's unit tests", format!("bin/unittest_rgw_fsio_notify{gf}")),
                     sh("cls", "the CLS head test", format!("env CEPH_CONF={conf} bin/ceph_test_cls_rgw_fsio_head{gf}")),
                     sh("cls", "the neorados CLS test", format!("env CEPH_CONF={conf} bin/ceph_test_neorados_cls_rgw_fsio{gf}")),
                     /* §4.2:  link_olh's expectation of the current version, in

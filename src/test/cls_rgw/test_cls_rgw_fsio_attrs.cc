@@ -18,6 +18,8 @@
 
 #include <sys/stat.h>
 
+#include <set>
+
 #include <gtest/gtest.h>
 
 using namespace cls_rgw_fsio;
@@ -48,6 +50,7 @@ std::vector<attrs_published> run(const o::Log& log)
   std::vector<attrs_published> out;
   uint64_t tags = 0;
   auto fresh = [&] { return fmt::format("lt{}", ++tags); };
+  std::set<o::SessionId> written;	// the sessions with a data write
 
   for (size_t i = 0; i < log.size(); ++i) {
     SCOPED_TRACE(fmt::format("event {}", i));
@@ -62,6 +65,12 @@ std::vector<attrs_published> run(const o::Log& log)
 	begin_session(s, sid(j->session));
       }
     } else if (const auto* w = std::get_if<o::DataWrite>(&e)) {
+      /* D1, D4:  a writer's first data write constructs from the current
+       * content, if the name has any, whatever it joined (fsio_construct) */
+      if (written.insert(w->session).second && s.object) {
+	s.sessions.at(sid(w->session)).parent_lineage_tag = s.lineage_tag;
+	attrs_prune(s);
+      }
       attrs_data_write(s, sid(w->session), w->privileged, rt(w->now));
     } else if (const auto* c = std::get_if<o::RgwFileChange>(&e)) {
       attrs_setattrs(s, to_core(*c), c->creation, rt(c->now));
@@ -345,6 +354,7 @@ TEST(FSIOAttrCore, CreatedThenPutThenDelete)
 TEST(FSIOAttrCore, AnotherPublishReplaces)
 {
   auto log = begin();
+  log.push_back(o::DataWrite{1, 1, true, 12});
   log.push_back(o::Join{2, 2, true});
   log.push_back(chmod(0600, 15));
   log.push_back(o::DataWrite{2, 2, true, 20});
@@ -356,6 +366,24 @@ TEST(FSIOAttrCore, AnotherPublishReplaces)
   ASSERT_EQ(2u, p.size());
   EXPECT_FALSE(p[0].replaced);
   EXPECT_TRUE(p[1].replaced);
+}
+
+/* D1, D4:  a session with no data written when another publishes moves to
+ * that content at its first write, so its publish replaces nothing */
+TEST(FSIOAttrCore, UnwrittenSessionMovesToAnotherPublish)
+{
+  auto log = begin();
+  log.push_back(o::Join{2, 2, true});
+  log.push_back(chmod(0600, 15));
+  log.push_back(o::DataWrite{2, 2, true, 20});
+  log.push_back(o::Publish{2, "alice", 30});
+  log.push_back(chmod(0640, 35));
+  log.push_back(o::DataWrite{1, 1, true, 40});
+  log.push_back(o::Publish{1, "alice", 900});
+  auto p = run(log);
+  ASSERT_EQ(2u, p.size());
+  EXPECT_FALSE(p[0].replaced);
+  EXPECT_FALSE(p[1].replaced);
 }
 
 TEST(FSIOAttrCore, DiscardThenPublish)
