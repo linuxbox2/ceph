@@ -4122,7 +4122,7 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
     const auto& obj = target->get_obj();
     /* §9 (R6, DECISIONS 2026-12-12):  a holder not live is not waited on:
      * its read delegation removed by the retry */
-    if (std::set<uint64_t> dead;
+    if (bc::flat_set<uint64_t> dead;
 	store->fsio_dead_read_holders(rctx.dpp, bucket_info, obj, &dead) == 0 &&
 	!dead.empty() && dead != target->fsio_drop_read_delegs) {
       target->fsio_drop_read_delegs = std::move(dead);
@@ -14037,7 +14037,7 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
     fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
       driver->get_neorados(),
       [this, cioc, n](uint64_t incarnation) {
-	std::set<uint64_t> live;
+	bc::flat_set<uint64_t> live;
 	NoDoutPrefix ndp(cct, dout_subsys);
 	/* unknown counts as live:  a reader not confirming a mandatory
 	 * lock is passed over only on presence's verdict (§6.2) */
@@ -14217,7 +14217,7 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
     /* §9 (R6):  a holder not live is neither recalled nor waited on;
      * its read delegation removed before the link, as an unversioned PUT
      * removes it in its replace (DECISIONS 2026-12-12 (b)) */
-    std::set<uint64_t> dead;
+    bc::flat_set<uint64_t> dead;
     (void)fsio_dead_read_holders(dpp, bucket_info, olh_obj, &dead);
     if (!dropped && !dead.empty()) {
       dropped = true;
@@ -14269,7 +14269,7 @@ void RGWRados::fsio_recall_reads_before(const DoutPrefixProvider* dpp,
 int RGWRados::fsio_drop_dead_read_delegs(const DoutPrefixProvider* dpp,
 					 const RGWBucketInfo& bucket_info,
 					 const rgw_obj& obj,
-					 const std::set<uint64_t>& dead)
+					 const bc::flat_set<uint64_t>& dead)
 {
   rgw_raw_obj head;
   obj_to_raw(bucket_info.placement_rule, obj, &head);
@@ -14287,7 +14287,8 @@ int RGWRados::fsio_drop_dead_read_delegs(const DoutPrefixProvider* dpp,
 
 int RGWRados::fsio_dead_read_holders(const DoutPrefixProvider* dpp,
 				     const RGWBucketInfo& bucket_info,
-				     const rgw_obj& obj, std::set<uint64_t>* dead)
+				     const rgw_obj& obj,
+				     bc::flat_set<uint64_t>* dead)
 {
   if (!fsio_control_ioc) {
     return -ENOTSUP;
@@ -14311,7 +14312,7 @@ int RGWRados::fsio_dead_read_holders(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return -EIO;
   }
-  std::set<uint64_t> holders;
+  bc::flat_set<uint64_t> holders;
   for (const auto& d : l.table.delegs) {
     if (d.type == rgw::fsio::lock_deleg::READ) {
       holders.insert(d.row.incarnation);
@@ -14320,7 +14321,7 @@ int RGWRados::fsio_dead_read_holders(const DoutPrefixProvider* dpp,
   if (holders.empty()) {
     return 0;
   }
-  std::set<uint64_t> live;
+  bc::flat_set<uint64_t> live;
   if (int r = rgw::fsio::live_incarnations(
 	dpp, driver->get_neorados(), *fsio_control_ioc,
 	cct->_conf->rgw_num_control_oids, &live); r < 0) {
@@ -14357,7 +14358,7 @@ int RGWRados::fsio_recall_delegs(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return -EIO;
   }
-  std::set<uint64_t> dead;	// §9 (R6):  not recalled
+  bc::flat_set<uint64_t> dead;	// §9 (R6):  not recalled
   (void)fsio_dead_read_holders(dpp, bucket_info, obj, &dead);
   for (const auto& d : l.table.delegs) {
     if (d.type != rgw::fsio::lock_deleg::READ ||
@@ -14518,7 +14519,7 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
     return 0;
   }
   auto& neo = driver->get_neorados();
-  std::set<uint64_t> live;
+  bc::flat_set<uint64_t> live;
   if (int r = rgw::fsio::live_incarnations(
 	dpp, neo, *fsio_control_ioc, cct->_conf->rgw_num_control_oids, &live);
       r < 0) {
@@ -14566,7 +14567,7 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
 }
 
 int RGWRados::fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
-				      std::set<uint64_t>* incs)
+				      bc::flat_set<uint64_t>* incs)
 {
   incs->clear();
   if (fsio_control_ioc) {
@@ -14592,7 +14593,7 @@ int RGWRados::fsio_window_heads(
   std::vector<std::pair<rgw_bucket, std::string>>* heads)
 {
   heads->clear();
-  std::set<uint64_t> incs;
+  bc::flat_set<uint64_t> incs;
   if (int r = fsio_reclaim_candidates(dpp, &incs); r < 0) {
     return r;
   }
@@ -14627,8 +14628,8 @@ int RGWRados::fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
 }
 
 void RGWRados::fsio_reclaim_windows(const DoutPrefixProvider* dpp,
-				    const std::set<uint64_t>& dead,
-				    const std::set<uint64_t>& live)
+				    const bc::flat_set<uint64_t>& dead,
+				    const bc::flat_set<uint64_t>& live)
 {
   if (!fsio_control_ioc) {
     return;
@@ -14946,7 +14947,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
   const int n = cct->_conf->rgw_num_control_oids;
   auto& neo = driver->get_neorados();
-  auto listing = [&](std::set<uint64_t>* live) {
+  auto listing = [&](bc::flat_set<uint64_t>* live) {
     live->clear();
     if (int r = rgw::fsio::live_incarnations(dpp, neo, *cioc, n, live);
 	r < 0) {
@@ -14965,7 +14966,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   /* the split:  shard i falls to the live incarnation at position
    * i mod |live|, sorted;  while the live set changes, a shard may be
    * passed twice (harmless) or by none (the next interval's) */
-  std::set<uint64_t> live;
+  bc::flat_set<uint64_t> live;
   if (int r = listing(&live); r < 0) {
     return r;
   }
@@ -14990,7 +14991,8 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   fsio_expirer_last_live = live;
   fsio_expirer_listed = true;
   size_t done = 0;
-  std::set<uint64_t> seen;		// incarnations with hints, presumed dead
+  /* incarnations with hints, presumed dead */
+  bc::flat_set<uint64_t> seen;
   /* one shard's hints of a listing (`lop`), then a listing taken after
    * them (X29), each acted on by its rule */
   auto pass_shard = [&](const std::string& shard,
@@ -15031,7 +15033,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     if (opens.empty() && publishes.empty() && uncompleted.empty()) {
       return 0;
     }
-    std::set<uint64_t> after;
+    bc::flat_set<uint64_t> after;
     if (int r = listing(&after); r < 0) {
       return r;
     }
@@ -15140,14 +15142,14 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   /* R6:  the dead past their grace, whose hints or key remain (a held
    * lock row keeps a hint, step 10) */
   {
-    std::set<uint64_t> graced;
+    bc::flat_set<uint64_t> graced;
     const auto now = ceph::mono_clock::now();
     for (const auto& [inc, p] : fsio_presumed) {
       if (now - p.since >= grace) {
 	graced.insert(inc);
       }
     }
-    std::set<uint64_t> after;
+    bc::flat_set<uint64_t> after;
     if (listing(&after) == 0) {
       fsio_reclaim_windows(dpp, graced, after);
     }

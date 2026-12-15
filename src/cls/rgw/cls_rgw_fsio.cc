@@ -113,7 +113,8 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
    * while the record links them they are one session, `to`'s, so a
    * zombie's unprivileged write to `from`, which the reclone publishes,
    * still masks the publish's mode */
-  std::map<cls_rgw_fsio_id, cls_rgw_fsio_id> continued;	// from -> to
+  /* from -> to */
+  boost::container::flat_map<cls_rgw_fsio_id, cls_rgw_fsio_id> continued;
   for (const auto& ff : h.hdr->fenced_finalizes) {
     if (const auto* t = h.hdr->find(ff.to); t && t->is_shadow()) {
       continued[ff.from] = ff.to;
@@ -275,9 +276,9 @@ cls_rgw_fsio_chunk_set* head_chunk_set(cls_rgw_fsio_hdr& hdr)
 
 /* §3.6:  the chunk sets tail-keeping writes retired that still have
  * readers:  they share the head's tail */
-std::set<cls_rgw_fsio_id> tail_sharers(const cls_rgw_fsio_head& h)
+boost::container::flat_set<cls_rgw_fsio_id> tail_sharers(const cls_rgw_fsio_head& h)
 {
-  std::set<cls_rgw_fsio_id> s;
+  boost::container::flat_set<cls_rgw_fsio_id> s;
   for (const auto& cs : h.hdr->chunk_sets) {
     if (cs.shares_tail && !cs.drained) {
       auto b = h.bound(cs.id);
@@ -325,6 +326,15 @@ cls_rgw_fsio_chunk_set* live_session(const cls_rgw_fsio_head& h,
 {
   auto* sh = current_shadow(hdr);
   return !h.olh && sh && sh->shadow && sh->shadow->data_written ? sh : nullptr;
+}
+
+/* std::erase_if() for a boost flat container */
+template <typename C, typename Pred>
+void erase_where(C& c, Pred pred)
+{
+  for (auto i = c.begin(); i != c.end(); ) {
+    i = pred(*i) ? c.erase(i) : std::next(i);
+  }
 }
 
 /* whether `expired` means this handle */
@@ -462,7 +472,7 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
 void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired)
 {
   if (h.hdr) {
-    std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
+    erase_where(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
       return presumed_dead(expired, c);
     });
   }
@@ -875,11 +885,12 @@ void move_writers(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& from,
       if (i == ho.chunk_sets.end() || i->second.writers == 0) {
 	continue;
       }
-      auto& d = ho.chunk_sets[to];
-      d.writers += i->second.writers;
-      d.writer_identity = i->second.writer_identity;
-      d.joined_seq = i->second.joined_seq;
+      const auto c = i->second;		// the insert below moves it
       i->second.writers = 0;
+      auto& d = ho.chunk_sets[to];
+      d.writers += c.writers;
+      d.writer_identity = c.writer_identity;
+      d.joined_seq = c.joined_seq;
       /* the gateway reads what it joined until its next sequenced call:
        * a writer moved again before then keeps its hold there, which a
        * move after an abandon to new content (D4) would otherwise drop */
@@ -2243,7 +2254,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       cls_rgw_fsio_clone{in.r, 'G', record_of_head(h)});
     /* §3.6:  the record holding the head's tail waits on its sharers */
     const auto sharers = FSIO_SKIP_CHECK(SHARED_TAIL_AFTER_LAST_READER) ?
-      std::set<cls_rgw_fsio_id>{} : tail_sharers(h);
+      boost::container::flat_set<cls_rgw_fsio_id>{} : tail_sharers(h);
     if (prev && prev->id != sh_id &&
 	(h.bound(prev->id).readers || h.bound(prev->id).writers)) {
       prev->state = state::RETIRED;
@@ -2362,7 +2373,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   /* §3.6:  a replacement that does not keep the tail ends the sharing;
    * the record holding the tail waits on the sharers */
   const auto sharers = keeps || FSIO_SKIP_CHECK(SHARED_TAIL_AFTER_LAST_READER) ?
-    std::set<cls_rgw_fsio_id>{} : tail_sharers(h);
+    boost::container::flat_set<cls_rgw_fsio_id>{} : tail_sharers(h);
   if (p && (h.bound(p->id).readers || h.bound(p->id).writers)) {
     /* §3.6, Y2:  an append or a copy onto itself reuses the tail;  the
      * record names none, so the drain collects the clone only */
@@ -3094,7 +3105,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   if (clear && h.hdr) {
     clear_constructing(h, *clear);
     /* the writers it released that are presumed dead:  no close comes */
-    std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
+    erase_where(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
       return presumed_dead(expired, c);
     });
   }
@@ -3205,7 +3216,7 @@ namespace {
  * may an UNLOCK, a reclaim rebinding one range from a dead owner:
  * undoing a dead incarnation's state, never adding to it */
 bool own_rows(const cls_rgw_fsio_lockf_delta& d, uint64_t inc,
-	      const std::set<uint64_t>& expired)
+	      const boost::container::flat_set<uint64_t>& expired)
 {
   auto mine = [inc](const rgw::fsio::lock_row& r) {
     return r.incarnation == inc;
@@ -3508,7 +3519,7 @@ int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
   if (h.hdr) {
     /* §3.8:  and any of its writers an abandon released, whose record
      * may already be gone */
-    std::erase_if(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
+    erase_where(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
       return presumed_dead(meant, c);
     });
   }
@@ -3518,7 +3529,7 @@ int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
     settle(h, drained, fx);              // the header goes if now empty
     return 0;
   }
-  std::erase_if(i->second.seqs, [&](const auto& s) {
+  erase_where(i->second.seqs, [&](const auto& s) {
     return presumed_dead(meant, {incarnation, s.first});
   });
   std::vector<cls_rgw_fsio_id> drained;
@@ -3594,7 +3605,7 @@ int ocnt_expire(cls_rgw_fsio_instance_head& ih, const expired_t& expired,
     return 0;
   }
   /* each handle meant of an expired incarnation's (Z4) */
-  std::erase_if(ih.ocnt->holders, [&](const cls_rgw_fsio_handle& c) {
+  erase_where(ih.ocnt->holders, [&](const cls_rgw_fsio_handle& c) {
     return presumed_dead(expired, c);
   });
   ocnt_settle(ih, out);

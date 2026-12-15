@@ -44,13 +44,13 @@ public:
   int reclaim_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		   const Object::FSIOObject::LockClient& client,
 		   const std::string& owner,
-		   boost::container::flat_map<uint64_t, uint64_t>* from,
-		   boost::container::flat_set<uint64_t>* recorded) override;
+		   bc::flat_map<uint64_t, uint64_t>* from,
+		   bc::flat_set<uint64_t>* recorded) override;
   int retire_client_open(const DoutPrefixProvider* dpp,
 			 const rgw_obj_key& key,
 			 const Object::FSIOObject::LockClient& client,
 			 const std::string& owner,
-			 const boost::container::flat_set<uint64_t>& incs) override;
+			 const bc::flat_set<uint64_t>& incs) override;
   void client_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		   const Object::FSIOObject::LockClient& client,
 		   const std::string& owner, bool add) override;
@@ -303,13 +303,13 @@ public:
    * `dead` incarnations, removed by a write naming them dead:  a change of
    * the current version outranks them (the versioned link) */
   int drop_dead_read_delegs(const DoutPrefixProvider* dpp,
-			    const std::set<uint64_t>& dead);
+			    const bc::flat_set<uint64_t>& dead);
   /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
    * (RadosFSIODriver::reclaim_open) */
   int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,
 		   const std::string& owner,
-		   boost::container::flat_map<uint64_t, uint64_t>* from,
-		   boost::container::flat_set<uint64_t>* recorded);
+		   bc::flat_map<uint64_t, uint64_t>* from,
+		   bc::flat_set<uint64_t>* recorded);
   /* R6 (M2):  -EBUSY while the head holds a row of a dead incarnation
    * whose reclaim window has not ended (none yet included) */
   int reclaim_hold(const DoutPrefixProvider* dpp);
@@ -320,7 +320,8 @@ public:
    * -EBUSY, reclaimed again later.  Ended, or another's successor's:  left
    * out */
   int reclaim_authority(const DoutPrefixProvider* dpp,
-			const std::set<uint64_t>& cands, std::set<uint64_t>* auth);
+			const bc::flat_set<uint64_t>& cands,
+			bc::flat_set<uint64_t>* auth);
   /* a open hint on an instance head:  fsio_ocnt_expire for the
    * incarnation, and what drained sent and forgotten (H2) */
   int expire_own_instance(const DoutPrefixProvider* dpp,
@@ -634,7 +635,7 @@ private:
 		    const cls_rgw_fsio_handle& who);
   /* §4.2 step 3:  the handles with readers bound to a shadow */
   int shadow_readers(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
-		     std::set<cls_rgw_fsio_handle>* readers);
+		     bc::flat_set<cls_rgw_fsio_handle>* readers);
   /* §4.2 step 1:  an instance id and a token, the publish hint naming the
    * instance head, and its placeholder holding the claim */
   int place(const DoutPrefixProvider* dpp, cls_rgw_fsio_intent* intent);
@@ -684,12 +685,12 @@ private:
    * released, then the cleanup */
   int release_versioned(const DoutPrefixProvider* dpp,
 			const cls_rgw_fsio_intent& intent,
-			const std::set<cls_rgw_fsio_handle>& readers);
+			const bc::flat_set<cls_rgw_fsio_handle>& readers);
   /* §4.2, V4, H3f:  once no chunk-set entry names the instance, the
    * readers' hints, the aborted placeholder and the publish hint */
   void cleanup_versioned(const DoutPrefixProvider* dpp,
 			 const cls_rgw_fsio_intent& intent,
-			 const std::set<cls_rgw_fsio_handle>& readers);
+			 const bc::flat_set<cls_rgw_fsio_handle>& readers);
   /* §2.5, W7:  a reader off the count of the version its leave returned,
    * when it is not the one it counted itself on */
   int leave_count(const DoutPrefixProvider* dpp, const std::string& instance);

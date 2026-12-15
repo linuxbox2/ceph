@@ -408,7 +408,7 @@ bool holds(const lock_range& r, uint64_t b)
 /* the bytes a window's ranges can reach, and the last byte */
 std::vector<uint64_t> window_bytes(uint64_t base)
 {
-  std::set<uint64_t> s{MAX};
+  boost::container::flat_set<uint64_t> s{MAX};
   for (u128 b = base; b < static_cast<u128>(base) + K + L && b < TOP; ++b) {
     s.insert(static_cast<uint64_t>(b));
   }

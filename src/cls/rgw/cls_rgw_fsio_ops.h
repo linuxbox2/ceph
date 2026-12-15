@@ -1344,7 +1344,7 @@ struct cls_rgw_fsio_replace_op {
   bool over_read_delegs = false;
   /* supersede:  incarnations not live whose held read delegations the PUT
    * removes and passes (§9, R6, DECISIONS 2026-12-12) */
-  std::set<uint64_t> drop_read_delegs;
+  boost::container::flat_set<uint64_t> drop_read_delegs;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(2, 1, bl);
@@ -1615,7 +1615,7 @@ struct cls_rgw_fsio_lockf_op {
                                  // newer than its last applied is a resend
   /* §9 (R1):  incarnations the caller presumes dead:  the delta may remove
    * their rows, and they leave the waiting set */
-  std::set<uint64_t> expired;
+  boost::container::flat_set<uint64_t> expired;
   /* (k1), R4:  deltas applied first, in order, each against the table the
    * ones before it left:  the caller's unapplied releases (failed writes'
    * removals and unlocks, oldest first);  `delta`, the call's own, last.

@@ -21,9 +21,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
+
+#include <boost/container/flat_set.hpp>
 
 #include "include/function2.hpp"
 #include "include/neorados/RADOS.hpp"
@@ -111,7 +112,7 @@ struct LockPlanned {
   const lock_waits* waits = nullptr;
   /* §9 (R1):  incarnations presumed dead whose rows the delta removes
    * (the takeover's);  such a write goes alone, never merged */
-  std::set<uint64_t> expired;
+  boost::container::flat_set<uint64_t> expired;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
 LockPlanned planned(const lock_plan& p);
@@ -275,11 +276,11 @@ private:
     /* the incarnations presumed dead whose rows they remove (a drop's
      * `expired`), sent with every write carrying them:  a dead incarnation
      * stays dead, so the set never goes stale */
-    std::set<uint64_t> unreleased_expired;
+    boost::container::flat_set<uint64_t> unreleased_expired;
   };
   /* a failed release's removals, kept on its file */
   static void keep_unreleased(File& f, const cls_rgw_fsio_lockf_delta& d,
-			      const std::set<uint64_t>& expired);
+			  const boost::container::flat_set<uint64_t>& expired);
 
   neorados::RADOS& rados;
   Live live;
@@ -334,6 +335,6 @@ private:
  * §4.3):  the incarnations watching any of fsio.live.0 .. n-1 */
 int live_incarnations(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		      const neorados::IOContext& control_ioc, int n,
-		      std::set<uint64_t>* out);
+		      boost::container::flat_set<uint64_t>* out);
 
 } // namespace rgw::fsio

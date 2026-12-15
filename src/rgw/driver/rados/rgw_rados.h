@@ -860,7 +860,7 @@ public:
      * delegations (FSIO_LOCKING_DESIGN.md §6.3) */
     bool fsio_over_read_delegs = false;
     /* §9 (R6):  holders not live whose read delegations it removes */
-    std::set<uint64_t> fsio_drop_read_delegs;
+    bc::flat_set<uint64_t> fsio_drop_read_delegs;
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
@@ -2060,7 +2060,7 @@ private:
   /* step 10, by departures:  the live set of the last pass, and whether
    * one has run;  a change, or the first, reads this gateway's whole
    * share */
-  std::set<uint64_t> fsio_expirer_last_live;
+  bc::flat_set<uint64_t> fsio_expirer_last_live;
   bool fsio_expirer_listed = false;
 public:
   /* a test's (the fsio-expirer driver hint):  the timer's passes held,
@@ -2084,11 +2084,11 @@ public:
    * joined:  its predecessors, whose held lock state its clients may
    * reclaim;  none without a node id */
   std::string fsio_node;
-  std::set<uint64_t> fsio_predecessors;	// under fsio_pred_mtx
+  bc::flat_set<uint64_t> fsio_predecessors;	// under fsio_pred_mtx
   mutable std::mutex fsio_pred_mtx;
   /* the caller's grace has ended:  the FSIO expirer sweeps what it kept */
   std::atomic<bool> fsio_grace_over{false};
-  std::set<uint64_t> fsio_preds() const {
+  bc::flat_set<uint64_t> fsio_preds() const {
     std::lock_guard l{fsio_pred_mtx};
     return fsio_predecessors;
   }
@@ -2121,7 +2121,7 @@ public:
    * on every reclaim, and its predecessors -- one still listed among
    * them, so the reclaim waits (-EBUSY) rather than NO_GRACE */
   int fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
-			      std::set<uint64_t>* incs);
+			      bc::flat_set<uint64_t>* incs);
   /* R6:  `incarnation`'s reclaim-window record;  none, -ENOENT */
   int fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
 		  rgw::fsio::reclaim_window* w);
@@ -2133,8 +2133,8 @@ public:
    * adopt a dead runner's, end those run here once their length has
    * passed (the end retiring the key and its node's record entry) */
   void fsio_reclaim_windows(const DoutPrefixProvider* dpp,
-			    const std::set<uint64_t>& dead,
-			    const std::set<uint64_t>& live);
+			    const bc::flat_set<uint64_t>& dead,
+			    const bc::flat_set<uint64_t>& live);
   /* §9 (R3, provisional):  the heads the predecessors' open hints
    * list */
   int fsio_predecessor_heads(
@@ -2186,10 +2186,10 @@ public:
   int fsio_drop_dead_read_delegs(const DoutPrefixProvider* dpp,
 				 const RGWBucketInfo& bucket_info,
 				 const rgw_obj& obj,
-				 const std::set<uint64_t>& dead);
+				 const bc::flat_set<uint64_t>& dead);
   int fsio_dead_read_holders(const DoutPrefixProvider* dpp,
 			     const RGWBucketInfo& bucket_info,
-			     const rgw_obj& obj, std::set<uint64_t>* dead);
+			     const rgw_obj& obj, bc::flat_set<uint64_t>* dead);
   void fsio_recall_reads_before(const DoutPrefixProvider* dpp,
 				const RGWBucketInfo& bucket_info,
 				const rgw_obj& olh_obj, optional_yield y);

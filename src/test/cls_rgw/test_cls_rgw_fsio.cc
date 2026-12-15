@@ -5370,7 +5370,7 @@ int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
 	  std::optional<cls_rgw_fsio_lockf_queue> queue = std::nullopt,
-	  int8_t waiting = 0, std::set<uint64_t> expired = {})
+	  int8_t waiting = 0, boost::container::flat_set<uint64_t> expired = {})
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
@@ -5811,7 +5811,7 @@ void lockf_removes_dead_rows()
   ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
   ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, std::nullopt, 1));
   ASSERT_TRUE(h.lockf->waiting.contains(I1));
-  const std::set<uint64_t> dead{I1};
+  const boost::container::flat_set<uint64_t> dead{I1};
   /* the rebind:  I1's lock, reclaimed into I2's own rows, in one write */
   auto rebind = owner_ops(1, 2, false, {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}},
 			  I2);
@@ -5878,7 +5878,7 @@ void lockf_rebind_finds_dead()
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
 				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
-  const std::set<uint64_t> dead{I1};
+  const boost::container::flat_set<uint64_t> dead{I1};
   auto first = owner_ops(1, 2, false,
 			 {{lock_op::UNLOCK, {I1, 2}, LW, {0, 5}},
 			  {lock_op::LOCK, {I2, 2}, LW, {0, 5}}}, I2);

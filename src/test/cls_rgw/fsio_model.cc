@@ -244,9 +244,9 @@ bool ocnt_holds(const cls_rgw_fsio_ocnt& n, uint64_t inc)
 		       return c.incarnation == inc;
 		     });
 }
-std::set<uint64_t> ocnt_incs(const cls_rgw_fsio_ocnt& n)
+boost::container::flat_set<uint64_t> ocnt_incs(const cls_rgw_fsio_ocnt& n)
 {
-  std::set<uint64_t> s;
+  boost::container::flat_set<uint64_t> s;
   for (const auto& c : n.holders) {
     s.insert(c.incarnation);
   }
@@ -498,13 +498,13 @@ struct LkWrite {
   std::optional<rgw::fsio::lock_request> req;   // a lock call's request
   /* a mandatory grant's reply:  who had the file open as it applied (none:
    * a resend's reply, which does not list them) */
-  std::optional<std::set<uint64_t>> opens_listed;
+  std::optional<boost::container::flat_set<uint64_t>> opens_listed;
   uint8_t tries = 0;             // plans sent
   uint8_t applied = 0;           // ghost:  a send applied, its reply lost
   /* §9 (R1):  a reclaim, rebinding a dead incarnation's rows, named in
    * `expired`, into its own */
   bool reclaims = false;
-  std::set<uint64_t> expired;
+  boost::container::flat_set<uint64_t> expired;
   /* a write the coordinator sends as a release (update(..., true)):  the
    * deny rebind's (RadosFSIOObject::reclaim_deny), kept on a failure */
   bool releases = false;
@@ -523,7 +523,7 @@ struct LkConfirm {
   std::array<uint8_t, LOCK_BYTES> unknown{};   // the client's, before it
   bool own = false;              // this gateway's own I/O asked about
   bool listed = false;           // who has the file open, read
-  std::set<uint64_t> ask;        // incarnations not yet told
+  boost::container::flat_set<uint64_t> ask;        // incarnations not yet told
   /* told:  its clients whose write was admitted before it read the locks */
   std::map<uint64_t, std::set<uint32_t>> owed;
   void encode(ceph::buffer::list& bl) const {
@@ -619,7 +619,7 @@ struct Lk {
    * failures made */
   std::vector<cls_rgw_fsio_lockf_delta> unreleased;
   /* File::unreleased_expired:  their `expired`, sent with them */
-  std::set<uint64_t> unreleased_expired;
+  boost::container::flat_set<uint64_t> unreleased_expired;
   /* ghost:  the dead incarnations whose grace-end drop is among them
    * (not a deny rebind's removal) */
   std::map<uint64_t, uint32_t> kept_drops;   // and each one's bound
@@ -687,7 +687,7 @@ struct Gw {
   std::string step_inst;         // V_OCNT_SEND:  that instance
   std::string pub_instance;      // the publish's new version
   std::string pub_token;         // its claim (§4.2 step 1)
-  std::set<cls_rgw_fsio_handle> pub_incs;   // the handles it read (§4.2 step 3)
+  boost::container::flat_set<cls_rgw_fsio_handle> pub_incs;   // the handles it read (§4.2 step 3)
   uint64_t pub_epoch = 0;
   bool pub_began_suspended = false;  // the bucket's state when the publish began
   uint8_t released = 0;          // released once:  a bound, else release and
@@ -1805,7 +1805,7 @@ int counted_join(cls_rgw_fsio_head& h, Gw& g, fsio::join_in& in,
   return r;
 }
 int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
-		  const std::set<uint64_t>& expired, fsio::leave_out& out,
+		  const boost::container::flat_set<uint64_t>& expired, fsio::leave_out& out,
 		  cls_rgw_fsio_effects& fx,
 		  const fsio::publish_intent* intent = nullptr,
 		  bool handoff = false, bool discard = false,
@@ -1958,7 +1958,7 @@ struct Recov {
   /* FSIO_MODEL_PASSES:  whether it has passed, the listing its last pass
    * took, and the incarnations its passes presumed dead */
   uint8_t passed = 0;
-  std::set<uint64_t> last_live, presumed;
+  boost::container::flat_set<uint64_t> last_live, presumed;
   /* FSIO_MODEL_R4:  each presumed incarnation's key `rearms`, read by the
    * pass before its listing (X29) */
   std::map<uint64_t, uint32_t> pass_rearms, pass_gen;
@@ -2036,12 +2036,12 @@ struct World {
   /* FSIO_MODEL_PASSES:  the incarnations the watchers list (a crashed
    * one until its watch lapses), and fsio.incarnations' keys
    * (DECISIONS 2026-12-13) */
-  std::set<uint64_t> watches, incs;
+  boost::container::flat_set<uint64_t> watches, incs;
   /* FSIO_MODEL_R4:  the keys' values, by incarnation (`incs` their set) */
   std::map<uint64_t, R4Key> r4keys;
   /* FSIO_MODEL_PASSES:  incarnations a window's end removed from their
    * node's record (DECISIONS 2026-12-13, (a)) */
-  std::set<uint64_t> swept;
+  boost::container::flat_set<uint64_t> swept;
   std::map<std::string, int> acked;              // shadow -> writes acked
   /* D6:  the shadows with an acknowledged data write (acked counts a
    * create's acknowledgement too) */
@@ -2074,7 +2074,7 @@ struct World {
   std::map<std::string, Version> versions;       // "I<n>"
   std::string olh_cur;                           // "" a delete marker
   std::set<Hint> hints;                          // the FSIO state index (§2.7)
-  std::set<uint64_t> graced;                     // incarnations past their grace (§4.3)
+  boost::container::flat_set<uint64_t> graced;                     // incarnations past their grace (§4.3)
   std::set<std::string> creates;                 // shadows a create made (Z24)
   bool suspended = false;                        // versioning suspended (§2.5a)
   uint64_t olh_epoch = 0, next_i = 2, next_epoch = 1;
@@ -2105,7 +2105,7 @@ struct World {
   std::map<fid_t, std::string> drain_origin;
   /* ghost (A.5):  per shadow, the handles a data write was acknowledged
    * to:  a publish's sole-writer bit holds only when no other is here */
-  std::map<fid_t, std::set<cls_rgw_fsio_handle>> data_writers;
+  std::map<fid_t, boost::container::flat_set<cls_rgw_fsio_handle>> data_writers;
   /* ghost (FSIO_MODEL_OVERWRITE):  per shadow, the parent size it was built
    * with, and the head's identity (the oracle's) when a call of the
    * session's first started below it */
@@ -2276,13 +2276,13 @@ struct World {
   /* a gateway's list of presumed-dead incarnations:  never its own, which
    * it cannot know (a partitioned gateway does not see itself presumed
    * dead;  one that reconnects is a new incarnation) */
-  std::set<uint64_t> dead_for(const Gw& g) const {
+  boost::container::flat_set<uint64_t> dead_for(const Gw& g) const {
     auto d = dead();
     d.erase(g.inc);
     return d;
   }
-  std::set<uint64_t> dead() const {
-    std::set<uint64_t> d;
+  boost::container::flat_set<uint64_t> dead() const {
+    boost::container::flat_set<uint64_t> d;
     for (auto& g : gws) {
       if (!g.alive || g.zombie) d.insert(g.inc);
       if (g.lk) {
@@ -2340,7 +2340,7 @@ bool holds_head(const Gw& g)
 /* the dead incarnations whose hints lead the expirer to the head:  any on
  * the head, and publish hints on instance heads, whose rule runs
  * fsio_expire on the OLH first (§4.3) */
-bool head_reached(const World& w, const std::set<uint64_t>& dead)
+bool head_reached(const World& w, const boost::container::flat_set<uint64_t>& dead)
 {
   for (const auto& h : w.hints) {
     if (dead.count(h.incarnation) &&
@@ -4796,7 +4796,7 @@ void ocnt_send(World& w, const std::string& inst)
  * takeover), rewrite and link, on objects the takeover does not touch,
  * land after the expirer's;  it waits for grace, when the lease has
  * stopped the zombie (DECISIONS 2026-12-08, the lease and grace) */
-std::set<uint64_t> expirable(const World& w, std::set<uint64_t> dead)
+boost::container::flat_set<uint64_t> expirable(const World& w, boost::container::flat_set<uint64_t> dead)
 {
   if (!w.head.hdr) {
     return dead;
@@ -9980,7 +9980,7 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
     /* §6.2:  a mandatory grant's reply lists who has the file open as it
      * applied;  a resend's does not */
     if (!out.already_applied && cfg.lock_mandatory && wr.type) {
-      std::set<uint64_t> ask;
+      boost::container::flat_set<uint64_t> ask;
       for (const auto& o : w.gws) {
 	if (o.inc != g.inc &&
 	    std::any_of(o.lk->clients.begin(), o.lk->clients.end(),
@@ -10362,7 +10362,7 @@ bool lk_has_hints(const World& w, uint64_t inc)
  * listed nor presumed, reads its whole share and presumes dead every
  * unlisted incarnation it finds;  any other reads only what it presumed.
  * An incarnation it presumed with nothing left is done (out of its set) */
-std::set<uint64_t> lk_pass_presumes(const World& w, size_t r)
+boost::container::flat_set<uint64_t> lk_pass_presumes(const World& w, size_t r)
 {
   const auto& rc = w.recovs[r];
   const auto& cur = w.watches;
@@ -10372,7 +10372,7 @@ std::set<uint64_t> lk_pass_presumes(const World& w, size_t r)
     full |= !cur.contains(k) && !rc.presumed.contains(k);
   }
   if (full) {
-    std::set<uint64_t> found(w.incs.begin(), w.incs.end());
+    boost::container::flat_set<uint64_t> found(w.incs.begin(), w.incs.end());
     for (const auto& g : w.gws) {
       found.insert(g.inc);
       found.insert(g.lk->preds.begin(), g.lk->preds.end());
@@ -10383,10 +10383,10 @@ std::set<uint64_t> lk_pass_presumes(const World& w, size_t r)
       }
     }
   }
-  std::erase_if(presumed, [&w](uint64_t inc) {
-    return !lk_has_hints(w, inc) && !w.incs.contains(inc) &&
-      !w.rwins.contains(inc);
-  });
+  for (auto i = presumed.begin(); i != presumed.end(); ) {
+    i = !lk_has_hints(w, *i) && !w.incs.contains(*i) && !w.rwins.contains(*i) ?
+      presumed.erase(i) : std::next(i);
+  }
   return presumed;
 }
 
@@ -13083,7 +13083,7 @@ std::optional<std::string> check_state(const World& w)
    * handle with FSIO state there, an open counted or its last sequence
    * number kept, has its open hint on the head */
   for (const auto& [inc, rec] : w.head.opens) {
-    std::set<uint64_t> handles;
+    boost::container::flat_set<uint64_t> handles;
     for (const auto& [k, ho] : rec.handles) {
       handles.insert(k);
     }

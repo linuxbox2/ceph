@@ -4,9 +4,9 @@
 #pragma once
 
 #include <cstdint>
-#include <set>
 #include <string>
 
+#include <boost/container/flat_set.hpp>
 #include <fmt/format.h>
 
 #include "include/neorados/RADOS.hpp"
@@ -32,7 +32,8 @@ inline std::string node_oid(const std::string& node)
  * the incarnations it listed before */
 int node_join(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 	      const neorados::IOContext& control, const std::string& node,
-	      uint64_t incarnation, std::set<uint64_t>* predecessors);
+	      uint64_t incarnation,
+	      boost::container::flat_set<uint64_t>* predecessors);
 
 /* removes `incarnation` from `node`'s record:  swept;  absent, 0 */
 int node_swept(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
@@ -42,6 +43,6 @@ int node_swept(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 /* the record's incarnations, as read;  absent, none */
 int node_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 	      const neorados::IOContext& control, const std::string& node,
-	      std::set<uint64_t>* incarnations);
+	      boost::container::flat_set<uint64_t>* incarnations);
 
 } // namespace rgw::fsio

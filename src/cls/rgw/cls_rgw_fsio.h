@@ -173,7 +173,9 @@ struct cls_rgw_fsio_head {
   std::string tail_tag;                // RGW_ATTR_TAIL_TAG, when set
   ceph::buffer::list manifest;         // RGW_ATTR_MANIFEST, opaque
   std::optional<cls_rgw_fsio_hdr> hdr;
-  std::map<uint64_t, cls_rgw_fsio_opens> opens;  // by incarnation
+  /* by incarnation.  Flat, as the records in it are:  small, and decoded
+   * and encoded with each op, but an insert or erase moves the others */
+  boost::container::flat_map<uint64_t, cls_rgw_fsio_opens> opens;
   bool olh = false;                    // carries RGW_ATTR_OLH_INFO (versioned)
   /* what the OLH names (RGWOLHInfo, decoded by the op layer):  the
    * current version's instance, or a delete marker (`olh_removed`) */
@@ -668,7 +670,8 @@ struct replace_in {
   std::string owner;
   ceph::real_time now;
   bool over_read_delegs = false;    // SUPERSEDE:  an S3 PUT's last retry (§6.3)
-  std::set<uint64_t> drop_read_delegs;  // SUPERSEDE:  dead holders' (R6)
+  /* SUPERSEDE:  dead holders' (R6) */
+  boost::container::flat_set<uint64_t> drop_read_delegs;
 };
 struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain
@@ -796,7 +799,8 @@ struct lockf_in {
   int8_t waiting = 0;               // cls_rgw_fsio_lockf_op's
   std::optional<cls_rgw_fsio_lockf_queue> queue;
   uint64_t seq = 0;                 // the caller's sequenced call
-  std::set<uint64_t> expired;       // presumed dead:  their rows removable
+  /* presumed dead:  their rows removable */
+  boost::container::flat_set<uint64_t> expired;
   /* cls_rgw_fsio_lockf_op's:  applied first, in order;  `delta` last */
   std::vector<cls_rgw_fsio_lockf_delta> earlier;
 };

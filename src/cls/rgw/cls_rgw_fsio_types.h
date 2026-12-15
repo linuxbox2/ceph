@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 #include <boost/container/flat_map.hpp>
+#include <boost/container/flat_set.hpp>
 
 #include <fmt/format.h>
 
@@ -147,7 +148,7 @@ struct cls_rgw_fsio_expired {
       add(i);
     }
   }
-  cls_rgw_fsio_expired(const std::set<uint64_t>& incs) {
+  cls_rgw_fsio_expired(const boost::container::flat_set<uint64_t>& incs) {
     for (const auto i : incs) {
       add(i);
     }
@@ -384,7 +385,8 @@ struct cls_rgw_fsio_chunk_set {
   /* §3.6, D6 amended:  an NFS unlink retired it:  a session built from it
    * is deferred, never joinable, and publishes at its close */
   bool unlinked = false;
-  std::set<cls_rgw_fsio_id> after;       // drains only after these have (§3.6)
+  /* drains only after these have (§3.6) */
+  boost::container::flat_set<cls_rgw_fsio_id> after;
   /* §2.2, §4.2:  a hand-off left the last writer's publish uncompleted,
    * nobody holding it:  that writer's identity (8j) */
   std::optional<std::string> uncompleted_publish;
@@ -476,7 +478,7 @@ struct cls_rgw_fsio_hdr {
   bool created = false;
   /* §3.8:  the writers an abandon removed, their generation gone:  each
    * one's close ends its last sequence number */
-  std::set<cls_rgw_fsio_handle> released;
+  boost::container::flat_set<cls_rgw_fsio_handle> released;
   /* stage 4 (§4.6), versioned:  bumped by every identity change to the
    * current version (the second fsio_setattrs), which a construct's read
    * of that version's identity is guarded on */
@@ -557,7 +559,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_counts)
 /* one handle's FSIO opens on the head */
 struct cls_rgw_fsio_handle_opens {
   uint64_t last_seq = 0;       // the newest sequenced call applied (Z22)
-  std::map<cls_rgw_fsio_id, cls_rgw_fsio_counts> chunk_sets;
+  boost::container::flat_map<cls_rgw_fsio_id, cls_rgw_fsio_counts> chunk_sets;
   /* §4.1, S1 (a):  moved by another writer's construction before its own
    * first write, the chunk set it joined, on which it holds one reader
    * count until its next sequenced call:  its gateway still reads there */
@@ -595,11 +597,11 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_handle_opens)
 /* user.rgw.fsio.m.<incarnation>:  one gateway incarnation's FSIO opens,
  * by handle (Z4) */
 struct cls_rgw_fsio_opens {
-  std::map<uint64_t, cls_rgw_fsio_handle_opens> handles;
+  boost::container::flat_map<uint64_t, cls_rgw_fsio_handle_opens> handles;
   /* a presumed-dead incarnation's handles whose counts expiry removed:
    * each one's last_seq, kept until its grace has elapsed, so a resend
    * still in flight is answered already applied (§3, Z22) */
-  std::map<uint64_t, uint64_t> seqs;
+  boost::container::flat_map<uint64_t, uint64_t> seqs;
   /* FSIO_LOCKING_DESIGN.md §4:  the newest fsio_lockf the incarnation
    * applied.  Here, not in the lock record, so that a resend is answered
    * already applied whoever claims the record now, or if it has gone */
@@ -675,7 +677,8 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_replaced)
 
 /* user.rgw.fsio.ocnt:  the instance-head open count (§2.5) */
 struct cls_rgw_fsio_ocnt {
-  std::set<cls_rgw_fsio_handle> holders;  // handles with FSIO opens bound here (Z4)
+  /* handles with FSIO opens bound here (Z4) */
+  boost::container::flat_set<cls_rgw_fsio_handle> holders;
   std::vector<cls_rgw_fsio_replaced> deferred;
   bool removed = false;                // the version itself is gone
 

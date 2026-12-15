@@ -1016,7 +1016,7 @@ TEST_F(FsioLock, LiveIncarnationsAreTheWatchers)
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   auto w = std::make_shared<rgw::fsio::Watch>(*na);
   ASSERT_EQ(0, w->start(&dpp, rgw_pool(pool), 2));
-  std::set<uint64_t> live;
+  boost::container::flat_set<uint64_t> live;
   ASSERT_EQ(0, rgw::fsio::live_incarnations(&dpp, *nb, ioc, 2, &live));
   EXPECT_TRUE(live.count(na->instance_id()));
   EXPECT_FALSE(live.count(nb->instance_id()));

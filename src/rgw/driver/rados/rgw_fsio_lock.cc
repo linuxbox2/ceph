@@ -928,7 +928,7 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
 
 void LockCoordinator::keep_unreleased(File& f,
 				      const cls_rgw_fsio_lockf_delta& d,
-				      const std::set<uint64_t>& expired)
+			   const boost::container::flat_set<uint64_t>& expired)
 {
   cls_rgw_fsio_lockf_delta r;
   r.remove_clients = d.remove_clients;
@@ -1079,7 +1079,7 @@ int LockCoordinator::read(const DoutPrefixProvider* dpp,
 
 int live_incarnations(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		      const neorados::IOContext& control_ioc, int n,
-		      std::set<uint64_t>* out)
+		      boost::container::flat_set<uint64_t>* out)
 {
   for (int i = 0; i < n; ++i) {
     std::vector<neorados::ObjWatcher> watchers;

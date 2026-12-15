@@ -154,7 +154,7 @@ void Presence::refresh()
 		  cpp_strerror(-r));
     return;
   }
-  const std::set<uint64_t> watching(ids.begin(), ids.end());
+  const boost::container::flat_set<uint64_t> watching(ids.begin(), ids.end());
   std::lock_guard l{mtx};
   std::erase_if(gateways, [&](const auto& g) {
     return !watching.contains(g.second);

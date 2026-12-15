@@ -22,14 +22,16 @@ namespace {
 constexpr std::string_view NODE_XATTR = "fsio.node";
 
 /* the record's stored form:  its incarnations, versioned */
-void encode_record(const std::set<uint64_t>& s, ceph::buffer::list& bl)
+void encode_record(const boost::container::flat_set<uint64_t>& s,
+		   ceph::buffer::list& bl)
 {
   ENCODE_START(1, 1, bl);
   encode(s, bl);
   ENCODE_FINISH(bl);
 }
 
-int decode_record(const ceph::buffer::list& bl, std::set<uint64_t>* s)
+int decode_record(const ceph::buffer::list& bl,
+		  boost::container::flat_set<uint64_t>* s)
 {
   try {
     auto it = bl.cbegin();
@@ -44,7 +46,8 @@ int decode_record(const ceph::buffer::list& bl, std::set<uint64_t>* s)
 
 /* the record and the object's version;  `exists` false:  no object */
 int read_versioned(neorados::RADOS& rados, const neorados::IOContext& control,
-		   const std::string& oid, std::set<uint64_t>* s,
+		   const std::string& oid,
+		   boost::container::flat_set<uint64_t>* s,
 		   uint64_t* ver, bool* exists)
 {
   s->clear();
@@ -77,7 +80,7 @@ int update(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 {
   const auto oid = node_oid(node);
   for (int t = 0; t < 100; ++t) {
-    std::set<uint64_t> s;
+    boost::container::flat_set<uint64_t> s;
     uint64_t ver = 0;
     bool exists = false;
     if (int r = read_versioned(rados, control, oid, &s, &ver, &exists); r < 0) {
@@ -116,9 +119,10 @@ int update(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 
 int node_join(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 	      const neorados::IOContext& control, const std::string& node,
-	      uint64_t incarnation, std::set<uint64_t>* predecessors)
+	      uint64_t incarnation,
+	      boost::container::flat_set<uint64_t>* predecessors)
 {
-  return update(dpp, rados, control, node, [&](std::set<uint64_t>& s) {
+  return update(dpp, rados, control, node, [&](auto& s) {
     *predecessors = s;
     predecessors->erase(incarnation);
     return s.insert(incarnation).second;
@@ -129,14 +133,14 @@ int node_swept(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 	       const neorados::IOContext& control, const std::string& node,
 	       uint64_t incarnation)
 {
-  return update(dpp, rados, control, node, [&](std::set<uint64_t>& s) {
+  return update(dpp, rados, control, node, [&](auto& s) {
     return s.erase(incarnation) > 0;
   });
 }
 
 int node_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 	      const neorados::IOContext& control, const std::string& node,
-	      std::set<uint64_t>* incarnations)
+	      boost::container::flat_set<uint64_t>* incarnations)
 {
   uint64_t ver = 0;
   bool exists = false;

@@ -1935,22 +1935,22 @@ TEST_F(FSIORados, NodeRecordListsPredecessors)
   const auto node = "test-node-" + gen_rand_alphanumeric_lower(g_ceph_context,
 							     8);
   const auto* dpp = env->dpp.get();
-  std::set<uint64_t> preds, all;
+  boost::container::flat_set<uint64_t> preds, all;
   ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 101, &preds));
   EXPECT_TRUE(preds.empty()) << "a first incarnation has none";
   ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 102, &preds));
-  EXPECT_EQ((std::set<uint64_t>{101}), preds);
+  EXPECT_EQ((boost::container::flat_set<uint64_t>{101}), preds);
   ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 103, &preds));
-  EXPECT_EQ((std::set<uint64_t>{101, 102}), preds);
+  EXPECT_EQ((boost::container::flat_set<uint64_t>{101, 102}), preds);
   ASSERT_EQ(0, rgw::fsio::node_swept(dpp, neo, control, node, 101));
   ASSERT_EQ(0, rgw::fsio::node_read(dpp, neo, control, node, &all));
-  EXPECT_EQ((std::set<uint64_t>{102, 103}), all);
+  EXPECT_EQ((boost::container::flat_set<uint64_t>{102, 103}), all);
   ASSERT_EQ(0, rgw::fsio::node_join(dpp, neo, control, node, 103, &preds));
-  EXPECT_EQ((std::set<uint64_t>{102}), preds) << "joining again";
+  EXPECT_EQ((boost::container::flat_set<uint64_t>{102}), preds) << "joining again";
   ASSERT_EQ(0, rgw::fsio::node_swept(dpp, neo, control, node, 999))
     << "sweeping one absent";
   ASSERT_EQ(0, rgw::fsio::node_read(dpp, neo, control, node, &all));
-  EXPECT_EQ((std::set<uint64_t>{102, 103}), all);
+  EXPECT_EQ((boost::container::flat_set<uint64_t>{102, 103}), all);
 }
 
 /* §9 (R6, DECISIONS 2026-12-12):  a dead incarnation's reclaim window:
