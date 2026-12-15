@@ -508,6 +508,12 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-r4-nlm-failover-succ", "11", "1", &[ZOMBIE, R4, NLM, FAILOVER]),
         ("quick-locks-11-r4-late-nlm-failover-succ", "11", "1",
          &[ZOMBIE, R4, NLM, FAILOVER, LATE]),
+        /* M3 and item 24:  the carry's write, or a reclaim's, fails, applied
+         * or not or later, and is tried again */
+        ("quick-locks-11-r4-nlm-failover-fails", "11", "1",
+         &[ZOMBIE, NO_RESTART, R4, NLM, FAILOVER, FAILS]),
+        ("quick-locks-11-r4-late-nlm-failover-fails", "11", "1",
+         &[ZOMBIE, R4, NLM, FAILOVER, FAILS, LATE]),
     ];
     configs
         .iter()
@@ -607,6 +613,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-failover", "quick-locks-11-r4-failover-succ",
     "quick-locks-11-r4-late-failover-succ", "quick-locks-11-r4-nlm-failover",
     "quick-locks-11-r4-nlm-failover-succ", "quick-locks-11-r4-late-nlm-failover-succ",
+    "quick-locks-11-r4-nlm-failover-fails", "quick-locks-11-r4-late-nlm-failover-fails",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -839,6 +846,12 @@ const R4_NLM_FAILOVER_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRA
                                     ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                                     ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
                                     ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1")];
+const R4_NLM_FAILOVER_FAILS_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+                                    ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
+                                    ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                                    ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
+                                    ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1"),
+                                    ("FSIO_MODEL_LOCK_FAILS", "1")];
 const R4_LATE_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
                                 ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
                                 ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
@@ -1166,6 +1179,8 @@ fn skip_table() -> Vec<Check> {
         /* R4 round 15, M2 (kept as a vector) */
         ("R4_CARRY_CHECKS_RANGES", locks, R4_NLM_FAILOVER_SKIP, true),
         ("R4_NLM_RECLAIM_FROM_LIVE", locks, R4_NLM_FAILOVER_SKIP, true),
+        ("R4_CARRY_COUNTS_CARRIED", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
+        ("RECLAIM_FINDS_OWN", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
         /* R4 round 15, M1 and item 25:  an op that names an incarnation which
          * rearmed since (each kept as a vector) */
         ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),

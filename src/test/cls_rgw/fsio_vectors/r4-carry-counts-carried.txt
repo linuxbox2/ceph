@@ -1,0 +1,17 @@
+# skip: R4_CARRY_COUNTS_CARRIED
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 15, M3:  gw1 rearms, and its carry's write fails with an op
+# error though it applied.  Tried again, it finds nothing left under the
+# revoked generation.  Skipped, it takes that for a peer's drop and revokes
+# every NLM lock it holds, the record holding them all.  In force, a range
+# already under its live generation is carried.
+gw1 client1 open
+gw1 client1 lock W[1,3)
+gw1 client1 lock W[1,3):  fsio_lockf
+gw1 presumed dead, still running
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps and serves
+gw1 carries its NLM locks, fails, applied
+gw1 carries its NLM locks

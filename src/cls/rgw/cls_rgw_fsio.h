@@ -152,6 +152,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_CARRY_HELD_CHECK,                 // the model:  the kept-state carry applies only over rows still held (R4)
   R4_CARRY_CHECKS_RANGES,              // the model:  and over each range of them (R4)
   R4_NLM_RECLAIM_FROM_LIVE,            // the model:  an NLM client's reclaim takes its lock from a gateway listed again (R4)
+  R4_CARRY_COUNTS_CARRIED,             // the model:  a carry tried again finds what its first try carried (R4)
+  RECLAIM_FINDS_OWN,                   // the model:  a reclaim tried again finds the range under its client's own row
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

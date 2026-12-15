@@ -9159,6 +9159,11 @@ bool lk_dead_left(const World& w, const LkClient& c)
   if (!c.from_inc || !w.head.lockf) {
     return false;
   }
+  for (size_t i = 0; i < LOCK_BYTES; ++i) {
+    if (c.told[i] && c.retry[i]) {
+      return true;			// asked, not answered (item 24)
+    }
+  }
   const auto& t = w.head.lockf->table;
   const auto b = lk_held_at(t, c.from_inc, c.from_ci);
   for (size_t i = 0; i < LOCK_BYTES; ++i) {
@@ -9235,6 +9240,12 @@ rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
     }
   }
   if (!dead) {
+    /* item 24, round 15:  its own row here holds it:  an earlier try
+     * applied, its reply lost */
+    if (cfg.r4 && !FSIO_SKIP_CHECK(RECLAIM_FINDS_OWN) &&
+	lk_held_gen(t, inc, ci, gen)[b] >= type) {
+      return p;
+    }
     p.result = -ESRCH;
     return p;
   }
@@ -9510,6 +9521,12 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
     if (wr.plan.result == -ESRCH) {
       /* one it retried:  lost to it;  applied before, its row stays under
        * this gateway, unknown to it (round 15, item 24) */
+      if (cfg.r4 && wr.takes && w.head.lockf &&
+	  lk_held_gen(w.head.lockf->table, g.inc, wr.client,
+		      g.lk->gen)[*wr.takes]) {
+	return fmt::format("a reclaim returned NO_GRACE for a range held here "
+			   "for its client:  {}", who);
+      }
       if (wr.takes && c.retry[*wr.takes]) {
 	const auto b = *wr.takes;
 	c.retry[b] = 0;
@@ -10984,6 +11001,12 @@ R4Carry r4_carry_plan(const cls_rgw_fsio_head& h, uint64_t inc,
       }
       /* per range (round 15, M2):  a failover's reclaims take a row's
        * ranges one by one;  skipped, the row alone is checked */
+      /* or carried already:  an earlier try applied, its reply lost
+       * (round 15, M3) */
+      if (!FSIO_SKIP_CHECK(R4_CARRY_COUNTS_CARRIED) &&
+	  lk_held_gen(t, inc, ci, gen)[b] >= c.told[b]) {
+	continue;
+      }
       p.missing |= FSIO_SKIP_CHECK(R4_CARRY_CHECKS_RANGES) ? !row :
 	held < c.told[b];
     }
@@ -10997,6 +11020,11 @@ R4Carry r4_carry_plan(const cls_rgw_fsio_head& h, uint64_t inc,
   p.deltas = unreleased;
   for (size_t ci = 0; ci < clients.size(); ++ci) {
     const auto c = here(clients[ci]);
+    /* carried by that earlier try, whole (one exec) */
+    const auto live = lk_held_gen(t, inc, ci, gen);
+    if (std::any_of(live.begin(), live.end(), [](auto b) { return b; })) {
+      continue;
+    }
     if (FSIO_SKIP_CHECK(R4_KEPT_STATE_CARRY)) {
       continue;
     }
@@ -12195,13 +12223,61 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
    * everything, NLM included, a new generation served.  Calls wait while
    * the carry is owed (a model limit:  no call's exec carries it) */
   if (cfg.r4 && lk0.nlm_locks_kept_at_revocation && !lk0.write && !lk0.confirm) {
-    add(fmt::format("gw{} carries its NLM locks", g0.inc),
-	[](World& w, Gw& g) -> std::optional<std::string> {
+    /* round 15, M3:  its exec fails with an op error, applied or not:  the
+     * carry stays owed, its kept releases kept, and it is tried again */
+    /* FSIO_MODEL_R4_LATE:  or applied later, after another try */
+    for (const int fails : {0, 1, 2, 3}) {
+    if ((fails && (!cfg.lock_fails || lk0.fails)) ||
+	(fails == 3 && !cfg.r4_late)) {
+      continue;
+    }
+    add(fmt::format("gw{} carries its NLM locks{}", g0.inc, !fails ? "" :
+		    fails == 1 ? ", fails, applied" :
+		    fails == 2 ? ", fails, not applied" :
+		    ", fails, still in flight"),
+	[fails](World& w, Gw& g) -> std::optional<std::string> {
       auto& lk = *g.lk;
+      if (fails) {
+	++lk.fails;
+      }
+      if (fails == 2) {
+	return std::nullopt;
+      }
+      if (fails == 3) {
+	LkLate l;
+	l.carry = true;
+	l.in.incarnation = g.inc;
+	l.in.seq = ++lk.seq;
+	l.in.expired = lk.unreleased_expired;
+	l.in.earlier = lk.unreleased;
+	l.clients = lk.clients;
+	l.gen = lk.gen;
+	l.kept_gen = lk.nlm_locks_kept_gen;
+	lk.late.push_back(std::move(l));
+	return std::nullopt;
+      }
       auto plan = r4_carry_plan(w.head, g.inc, lk.clients, lk.gen,
 				lk.nlm_locks_kept_gen, lk.unreleased);
       if (plan.error) {
 	return plan.error;
+      }
+      if (plan.missing && fails) {
+	return std::nullopt;		// refused, the refusal lost too
+      }
+      if (plan.missing && cfg.lock_failover && w.head.lockf) {
+	/* a revocation the record gives no cause for (M3) */
+	bool all = true;
+	for (size_t ci = 0; ci < lk.clients.size(); ++ci) {
+	  const auto& c = lk.clients[ci];
+	  const auto held = lk_held_at(w.head.lockf->table, g.inc, ci, lk.gen);
+	  for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	    all &= held[b] >= c.kept[b];
+	  }
+	}
+	if (all && lk.unreleased.empty()) {
+	  return fmt::format("gw{} revokes NLM locks the record holds for it",
+			     g.inc);
+	}
       }
       if (plan.missing) {
 	/* nothing applied, its kept releases included:  they stay kept,
@@ -12235,12 +12311,18 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	if (std::any_of(in.earlier.begin(), in.earlier.end(),
 			[](const auto& d) { return d.shrinks(); })) {
 	  for (auto& o : w.gws) {
-	    if (o.inc != g.inc && o.alive && out.waiting.contains(o.inc)) {
+	    if (fails) {
+	      o.lk->wake_lost = 1;	// the reply that names them lost
+	    } else if (o.inc != g.inc && o.alive &&
+		       out.waiting.contains(o.inc)) {
 	      o.lk->wake = 1;
 	      o.lk->wake_deltas.push_back(cls_rgw_fsio_lockf_delta{});
 	    }
 	  }
 	}
+      }
+      if (fails) {
+	return std::nullopt;
       }
       const bool released = !lk.unreleased.empty();
       lk.unreleased.clear();
@@ -12255,7 +12337,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	lk.wake_bare = 1;
       }
       return std::nullopt;
-    });
+    }, fails != 0);
+    }
   }
   /* FSIO_MODEL_R4:  its grace ends in steps (round 12, 3.4, and the
    * re-read chosen 2026-12-14):  it re-lists and re-reads the
@@ -12507,6 +12590,57 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	});
       }
     }
+    /* round 15, item 24:  a failed-over client's reclaim fails with an op
+     * error, applied or not:  DELAY, and the client reclaims again */
+    if (cfg.r4 && cfg.lock_fails && !lk0.fails && lk0.write->takes &&
+	lk0.write->plan.changes) {
+      for (const int landed : {1, 0, 2}) {
+	if (landed == 2 && !cfg.r4_late) {
+	  continue;
+	}
+	add(who + (landed == 1 ? ":  fsio_lockf fails, applied" :
+		   landed == 0 ? ":  fsio_lockf fails, not applied" :
+		   ":  fsio_lockf fails, still in flight"),
+	    [landed](World& w, Gw& g) -> std::optional<std::string> {
+	  auto& lk = *g.lk;
+	  const auto& wr = *lk.write;
+	  if (landed) {
+	    fsio::lockf_in in;
+	    in.incarnation = g.inc;
+	    in.delta = cls_rgw_fsio_lockf_delta{*wr.plan.changes};
+	    in.seq = lk.seq;
+	    in.expired = wr.expired;
+	    if (landed == 2) {		// lands after another try, or never
+	      LkLate l;
+	      l.handle = g.handle;
+	      l.in = std::move(in);
+	      lk.late.push_back(std::move(l));
+	      lk_unknown(w, g, wr);
+	      ++lk.fails;
+	      lk.cached = false;
+	      lk.write.reset();
+	      return std::nullopt;
+	    }
+	    fsio::lockf_out out;
+	    cls_rgw_fsio_effects fx;
+	    const auto before = w.head;
+	    if (fsio::lockf_apply(w.head, in, out, fx) < 0 || out.refused) {
+	      w.head = before;
+	    } else {
+	      apply_remove_head(w, fx);
+	      for (auto& o : w.gws) {
+		o.lk->wake_lost = 1;
+	      }
+	    }
+	  }
+	  lk_unknown(w, g, wr);
+	  ++lk.fails;
+	  lk.cached = false;
+	  lk.write.reset();
+	  return std::nullopt;
+	}, true);
+      }
+    }
     if (lk0.lost < cfg.resends) {
       add(who + ":  fsio_lockf, reply lost", [](World& w, Gw& g) {
 	return lk_send(w, g, true);
@@ -12744,7 +12878,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       }
       const auto dead_b = lk_held_at(t, c0.from_inc, c0.from_ci);
       for (size_t b = 0; b < LOCK_BYTES; ++b) {
-	if (!dead_b[b] || !c0.told[b] || (c0.unknown[b] && !c0.retry[b])) {
+	if ((!dead_b[b] && !c0.retry[b]) || !c0.told[b] || (c0.unknown[b] && !c0.retry[b])) {
 	  continue;
 	}
 	add(fmt::format("{} reclaims [{}]", who, b), [ci, b](World& w, Gw& g) {
@@ -14509,6 +14643,9 @@ TEST(FSIOModel, Explore)
       {"R4_DROP_AFTER_OPENS", cls_rgw_fsio_check::R4_DROP_AFTER_OPENS},
       {"R4_CARRY_HELD_CHECK", cls_rgw_fsio_check::R4_CARRY_HELD_CHECK},
       {"R4_CARRY_CHECKS_RANGES", cls_rgw_fsio_check::R4_CARRY_CHECKS_RANGES},
+      {"R4_CARRY_COUNTS_CARRIED",
+       cls_rgw_fsio_check::R4_CARRY_COUNTS_CARRIED},
+      {"RECLAIM_FINDS_OWN", cls_rgw_fsio_check::RECLAIM_FINDS_OWN},
       {"R4_NLM_RECLAIM_FROM_LIVE",
        cls_rgw_fsio_check::R4_NLM_RECLAIM_FROM_LIVE},
       {"LOCKF_WAITING_FOLLOWS_OPENS",

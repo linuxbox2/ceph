@@ -3797,6 +3797,31 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
    * it may reclaim from (reclaim_authority) */
   bc::flat_set<uint64_t> preds;
   std::optional<cls_rgw_fsio_lockf> read;
+  /* a reclaim tried again after an error finds the range under its own
+   * row here, as strongly held:  the first try applied, its reply lost,
+   * and it is reclaimed (R4 round 15, (r1)) */
+  auto held_here = [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+    if (!rec) {
+      return false;
+    }
+    const auto [start, len] = q.range.posix_interval();
+    for (const auto& [row, ol] : rec->table.owners()) {
+      const auto c = rec->table.clients.find(ol.key.row);
+      if (row.incarnation != h.incarnation ||
+	  ol.key.open_id != q.key.open_id || c == rec->table.clients.end() ||
+	  !reclaims(c->second, ol.key, q.client, q.key)) {
+	continue;
+      }
+      auto held = ol.write;
+      if (q.type == rgw::fsio::lock_type::READ) {
+	held.union_of(ol.read);
+      }
+      if (held.contains(start, len)) {
+	return true;
+      }
+    }
+    return false;
+  };
   if (o.reclaim) {
     if (int e = read_lockf(store, head_oid, head_ioc, &read); e < 0) {
       return e;
@@ -3811,13 +3836,13 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	}
       }
     }
-    if (int e = reclaim_authority(dpp, cands, &preds); e < 0) {
-      return e;
-    }
-    if (preds.empty()) {
-      ldpp_dout_fmt(dpp, 10, "FSIO:  reclaim on {}:  nothing of its to "
-		    "reclaim:  -ESRCH", head_oid);
-      return -ESRCH;
+    if (int e = reclaim_authority(dpp, cands, &preds);
+	e < 0 || preds.empty()) {
+      const int r = held_here(read) ? 0 : e < 0 ? e : -ESRCH;
+      ldpp_dout_fmt(dpp, 10, "FSIO:  reclaim on {}:  {}", head_oid,
+		    r == 0 ? "reclaimed already" : r == -ESRCH ?
+		    "nothing of its to reclaim:  -ESRCH" : "not yet");
+      return r;
     }
   }
   size_t pred_owners = 0, matched = 0;	// the reclaim's, for its log
@@ -3886,7 +3911,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
       }
       if (holding.empty()) {
 	p = {};
-	p.result = -ESRCH;
+	p.result = held_here(src) ? 0 : -ESRCH;
 	rgw::fsio::LockPlanned none;
 	none.conflict = true;		// read before concluding so
 	return none;

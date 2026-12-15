@@ -2206,9 +2206,23 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	co->inject_reply_lost = -EIO;
 	EXPECT_EQ(-EIO, reclaim());
 	EXPECT_EQ(0u, co->unreleased()) << "a reclaim kept as a release";
-	/* a lock or a deny already moved is not found again:  a false
-	 * loss, never a false grant */
-	EXPECT_EQ(gone, reclaim()) << "the retry of one that applied";
+	/* a lock already moved is found under its own row here (R4 round
+	 * 15, (r1));  a deny alone, removed before its open is made, is
+	 * not:  a false loss, never a false grant */
+	EXPECT_EQ(call == LOCK ? 0 : gone, reclaim())
+	  << "the retry of one that applied";
+	if (call == LOCK) {
+	  EXPECT_EQ(-ESRCH, fh->lock(
+		      dpp, lo, static_cast<uint8_t>(rgw::fsio::lock_type::WRITE),
+		      {105, 10, false}, 0, false, {}, nullptr))
+	    << "a range it holds only part of";
+	  auto another = lo;
+	  another.owner = "another";
+	  EXPECT_EQ(-ESRCH, fh->lock(
+		      dpp, another,
+		      static_cast<uint8_t>(rgw::fsio::lock_type::WRITE), range,
+		      0, false, {}, nullptr)) << "another owner's";
+	}
 	break;
       }
       EXPECT_EQ(0u, co->unreleased()) << "the kept drop did not land";

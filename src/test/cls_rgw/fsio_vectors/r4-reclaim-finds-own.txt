@@ -1,0 +1,19 @@
+# skip: RECLAIM_FINDS_OWN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 15, item 24 (in today's driver too):  a client failed over to
+# gw2 reclaims a range, and the write fails with an op error though it
+# applied.  It reclaims again.  Skipped, the dead gateway's row no longer
+# holds the range and the answer is NO_GRACE, the lock left here with
+# nobody told of it.  In force, the range under the client's own row here
+# answers it.
+gw1 client1 open
+gw1 client1 lock W[1,3)
+gw1 client1 lock W[1,3):  fsio_lockf
+gw1 presumed dead, still running
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw1 client1 fails over to gw2
+gw2 client2 reclaims [1]
+gw2 client2 reclaim [1]:  fsio_lockf fails, applied
+gw2 client2 reclaims [1]
