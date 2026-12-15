@@ -11607,23 +11607,35 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  });
     }
   }
-  /* FSIO_MODEL_R4 stage 3:  the kept-state carry (3.3 step 5, K2c), the
-   * head's next lockf exec before any new call:  its NLM clients' kept
-   * locks rebound from the revoked generation to the live one, only what
-   * each knows it holds;  a held row found missing (a peer acted):
-   * everything revoked, NLM included, a new generation served */
+  /* FSIO_MODEL_R4 stage 3, stage 5 ((x1), 2026-12-14):  the kept-state
+   * carry (3.3 step 5, K2c), one lockf exec on the head before any new
+   * call:  its kept releases first (`earlier`, with their `expired`), then
+   * the carry, its NLM clients' kept locks rebound from the revoked
+   * generation to the live one, only what each knows it holds.  The class
+   * (a stand-in until R4's build:  `carry` is a field of the op there)
+   * checks each carried row is held under the revoked generation in the
+   * table the kept releases leave;  one not held (a peer acted):  nothing
+   * applied, not counted, the row named, and the gateway revokes
+   * everything, NLM included, a new generation served.  Calls wait while
+   * the carry is owed (a model limit:  no call's exec carries it) */
   if (cfg.r4 && lk0.nlm_locks_kept_at_revocation && !lk0.write && !lk0.confirm) {
     add(fmt::format("gw{} carries its NLM locks", g0.inc),
 	[](World& w, Gw& g) -> std::optional<std::string> {
       auto& lk = *g.lk;
-      static const rgw::fsio::lock_table none;
+      /* the table as the exec's kept releases leave it */
+      rgw::fsio::lock_table t = w.head.lockf ? w.head.lockf->table :
+	rgw::fsio::lock_table{};
+      for (const auto& d : lk.unreleased) {
+	if (d.apply_to(t) < 0) {
+	  return fmt::format("gw{}'s carry:  a kept release failed", g.inc);
+	}
+      }
       bool missing = false;
       for (size_t ci = 0; ci < lk.clients.size(); ++ci) {
 	const auto& c = lk.clients[ci];
 	if (c.moved) {
 	  continue;
 	}
-	const auto& t = w.head.lockf ? w.head.lockf->table : none;
 	const auto row = lk_row_at(t, g.inc, ci, lk.nlm_locks_kept_gen);
 	for (size_t b = 0; b < LOCK_BYTES; ++b) {
 	  if (!c.told[b] || c.unknown[b]) {
@@ -11645,6 +11657,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}
       }
       if (missing) {
+	/* nothing applied, its kept releases included:  they stay kept,
+	 * for the re-check's retry */
 	r4_revoke_nlm(g);
 	r4_revoke_all(g);		// v4 state too, the next generation
 	lk.nlm_locks_kept_at_revocation = 0;
@@ -11656,13 +11670,18 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	r4_own_window(w, g);
 	return std::nullopt;
       }
+      fsio::lockf_in in;
+      in.incarnation = g.inc;
+      in.seq = ++lk.seq;
+      in.earlier = lk.unreleased;
+      in.expired = lk.unreleased_expired;
       for (size_t ci = 0; ci < lk.clients.size(); ++ci) {
 	const auto& c = lk.clients[ci];
-	if (c.moved || !w.head.lockf || FSIO_SKIP_CHECK(R4_KEPT_STATE_CARRY)) {
+	if (c.moved || FSIO_SKIP_CHECK(R4_KEPT_STATE_CARRY)) {
 	  continue;
 	}
-	auto p = lk_reclaim_plan(w.head.lockf->table, g.inc, g.inc, ci, c,
-				 lk.gen, lk.nlm_locks_kept_gen);
+	auto p = lk_reclaim_plan(t, g.inc, g.inc, ci, c, lk.gen,
+				 lk.nlm_locks_kept_gen);
 	if (p.result < 0) {
 	  return fmt::format("gw{}'s carry for client{} returned {}", g.inc,
 			     ci + 1, p.result);
@@ -11670,13 +11689,45 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	if (!p.changes) {
 	  continue;
 	}
-	if (auto e = lk_drop_apply(w, g.inc, ++lk.seq, g.inc,
-				   cls_rgw_fsio_lockf_delta{*p.changes})) {
-	  return e;
+	cls_rgw_fsio_lockf_delta d{*p.changes};
+	if (d.apply_to(t) < 0) {
+	  return fmt::format("gw{}'s carry for client{} does not apply",
+			     g.inc, ci + 1);
+	}
+	in.earlier.push_back(std::move(d));
+      }
+      if (!in.earlier.empty() && w.head.lockf) {
+	fsio::lockf_out out;
+	cls_rgw_fsio_effects fx;
+	const auto before = w.head;
+	if (int r = fsio::lockf_apply(w.head, in, out, fx); r < 0) {
+	  w.head = before;
+	  return fmt::format("gw{}'s carry exec returned {}", g.inc, r);
+	}
+	lk_kept_landed(w, before, lk.kept_drops);
+	apply_remove_head(w, fx);
+	if (std::any_of(in.earlier.begin(), in.earlier.end(),
+			[](const auto& d) { return d.shrinks(); })) {
+	  for (auto& o : w.gws) {
+	    if (o.inc != g.inc && o.alive && out.waiting.contains(o.inc)) {
+	      o.lk->wake = 1;
+	      o.lk->wake_deltas.push_back(cls_rgw_fsio_lockf_delta{});
+	    }
+	  }
 	}
       }
+      const bool released = !lk.unreleased.empty();
+      lk.unreleased.clear();
+      lk.unreleased_expired.clear();
+      lk.kept_drops.clear();
       lk.nlm_locks_kept_at_revocation = 0;
       lk.cached = false;
+      /* its own waiters re-checked after its kept releases, as recheck()'s
+       * wake(oid) */
+      if (released && !lk.waits.empty()) {
+	lk.wake = 1;
+	lk.wake_bare = 1;
+      }
       return std::nullopt;
     });
   }
