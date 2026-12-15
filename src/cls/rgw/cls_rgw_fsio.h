@@ -145,6 +145,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   INCARNATIONS_LISTED,                 // the model:  an incarnation adds itself to fsio.incarnations as FSIO starts (R6)
   R4_KEPT_STATE_CARRY,                 // the model:  a rearm's carry rebinds the NLM locks a revocation kept (R4)
   R4_NLM_RELEASED_WHEN_PEER_ACTED,     // the model:  a rearm finding a peer acted releases kept NLM locks (R4)
+  R4_GRANT_UNDER_OPEN,                 // the model:  a grant applies only while its handle is open on the head (R4)
+  R4_DROP_AFTER_OPENS,                 // the model:  a dead incarnation's rows dropped only once its opens are gone (R4)
+  R4_CARRY_HELD_CHECK,                 // the model:  the kept-state carry applies only over rows still held (R4)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

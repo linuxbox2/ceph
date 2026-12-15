@@ -407,6 +407,7 @@ fn quick_locks() -> Vec<Run> {
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
     const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
+    const LATE: Env = &[("FSIO_MODEL_R4_LATE", "1")];
     const FAILS: Env = &[("FSIO_MODEL_LOCK_FAILS", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
@@ -486,6 +487,16 @@ fn quick_locks() -> Vec<Run> {
          &[RESTART, DENIES, EXPIRERS2, FAILOVER, RECORDS, FAILS]),
         ("quick-locks-11-r4-fails", "11", "1", &[ZOMBIE, R4, FAILS]),
         ("quick-locks-11-r4-nlm-fails", "11", "1", &[ZOMBIE, R4, NLM, FAILS]),
+        /* R4 round 15, H2:  a lock write in flight when its gateway is
+         * presumed or stops lands at any later time, no grace bounding it:
+         * a grant applies only under its open handle */
+        ("quick-locks-11-r4-late-deleg", "11", "1", &[ZOMBIE, NO_RESTART, DELEGS, R4, LATE]),
+        ("quick-locks-11-r4-late-denies", "11", "1", &[ZOMBIE, NO_RESTART, DENIES, R4, LATE]),
+        ("quick-locks-11-r4-late-restart", "11", "1",
+         &[&[("FSIO_MODEL_RESENDS", "0")], R4, LATE]),
+        ("quick-locks-11-r4-late-succ", "11", "1", &[ZOMBIE, R4, LATE]),
+        ("quick-locks-11-r4-late-nlm-succ", "11", "1", &[ZOMBIE, R4, NLM, LATE]),
+        ("quick-locks-11-r4-late-nlm-fails", "11", "1", &[ZOMBIE, R4, NLM, FAILS, LATE]),
     ];
     configs
         .iter()
@@ -577,6 +588,10 @@ const QUICK_LONG: &[&str] = &[
     /* R4 round 13's review (2026-12-14) */
     "quick-locks-11-fails-failover-denies", "quick-locks-11-r4-fails",
     "quick-locks-11-r4-nlm-fails",
+    /* R4 round 15, H2 (2026-12-15) */
+    "quick-locks-11-r4-late-deleg", "quick-locks-11-r4-late-denies",
+    "quick-locks-11-r4-late-restart", "quick-locks-11-r4-late-succ",
+    "quick-locks-11-r4-late-nlm-succ", "quick-locks-11-r4-late-nlm-fails",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -798,6 +813,17 @@ const R4_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0
                            ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                            ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1"),
                            ("FSIO_MODEL_R4_NLM", "1")];
+
+/* R4 round 15's:  writes in flight that no grace bounds */
+const R4_LATE_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+                            ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                            ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                            ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1")];
+const R4_LATE_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+                                ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                                ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                                ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
+                                ("FSIO_MODEL_R4_NLM", "1")];
 
 fn skip_table() -> Vec<Check> {
     let unv: Env = &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1")];
@@ -1112,6 +1138,11 @@ fn skip_table() -> Vec<Check> {
          * peer acted */
         ("R4_KEPT_STATE_CARRY", locks, R4_NLM_SKIP, true),
         ("R4_NLM_RELEASED_WHEN_PEER_ACTED", locks, R4_NLM_SKIP, true),
+        /* R4 round 15, H2:  a write in flight past every grace (each kept
+         * as a vector) */
+        ("R4_GRANT_UNDER_OPEN", locks, R4_LATE_SKIP, true),
+        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_SKIP, true),
+        ("R4_CARRY_HELD_CHECK", locks, R4_LATE_NLM_SKIP, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

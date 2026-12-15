@@ -1,0 +1,38 @@
+# skip: R4_DROP_AFTER_OPENS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# R4 round 15, H2 ((g3)), the order it needs:  a peer ends gw1's window and
+# drops its rows while gw1's opens are still on the head;  gw1's write in
+# flight then lands under its open handle.  Skipped, its row stays with no
+# key or window.  In force, the opens are expired before the rows go.
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 presumed dead, still running
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+recoverer1 decides gw1's window ends
+recoverer1: gw1 writes ended_by
+recoverer1: gw1 window ends
+gw1's write in flight lands late
+recoverer1: gw1 key removed
+recoverer1 passes
+gw1 rearms:  increment
+gw1 restarts beside its zombie, its clients staying
+gw2 client1 open
+gw2 client1 lock W[1,3) notify
+gw2 client1 lock W[1,3) notify:  fsio_lockf
+recoverer2 passes
+gw2 client1 cancel 1
+recoverer1 passes
+gw2 presumed dead, still running
+recoverer2 passes
+gw2 rearms:  increment
+gw2 rearms:  reads its node's record
+gw2 rearms:  swaps and serves
+gw2 client1 open
+gw2 client1 close
+gw2 opens its own window
+gw1 rearms:  reads its node's record
+gw2's own window ends
+recoverer2 passes
+recoverer1 passes

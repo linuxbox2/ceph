@@ -1,0 +1,46 @@
+# skip: R4_GRANT_UNDER_OPEN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# R4 round 15, H2 ((g3)):  gw1, superseded, stops with a lock write in
+# flight ((b3));  its successor expires gw1's opens, drops its rows and
+# removes its key;  then the write lands, however late, its handle no
+# longer open on the head.  Skipped, its row stays with no hint, key or
+# window to find it.  No grace bounds the write here.
+gw1 presumed dead, still running
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 restarts beside its zombie, its clients staying
+gw11 reads gw1's key
+gw1 rearms:  swaps and serves
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 superseded, stops
+gw11's grace ends:  re-lists, reads gw1's key
+gw11's grace ends:  ended_by
+gw11's grace ends:  gw1's opens expired first
+gw11's grace ends:  drops
+gw11's grace ends:  key removed
+gw1's write in flight lands late
+gw2 presumed dead, still running
+recoverer1 passes
+gw2 rearms:  increment
+gw2 restarts beside its zombie
+gw12 reads gw2's key
+gw2 rearms:  reads its node's record
+recoverer1 passes
+gw12 client1 open
+gw12 client1 close
+recoverer2 passes
+gw12's grace ends:  re-lists, reads gw2's key
+gw12's grace ends:  ended_by
+gw12's grace ends:  drops
+recoverer1 opens gw2's reclaim window
+recoverer1 decides gw2's window ends
+gw12's grace ends:  key removed
+recoverer1 passes
+recoverer1: gw2 writes ended_by
+recoverer2 passes
+recoverer1: gw2 window ends
+recoverer2 passes
+recoverer1: gw2 key removed
+recoverer1 passes

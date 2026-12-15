@@ -1,0 +1,45 @@
+# skip: R4_CARRY_HELD_CHECK
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 15, H2 and M2 ((x1)):  gw1 rearms and sends its NLM carry, which
+# comes under no open;  a successor supersedes it, drops its rows and
+# removes its key;  then the carry lands.  The held-row check refuses it.
+# Skipped, it grants the dropped lock again, held for nobody.
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 presumed dead, still running
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps and serves
+gw1 restarts beside its zombie, its clients staying
+gw11 reads gw1's key
+gw1 superseded, stops
+gw11's grace ends:  re-lists, reads gw1's key
+gw11's grace ends:  ended_by
+gw11's grace ends:  drops
+gw11's grace ends:  key removed
+gw1's carry in flight lands late
+gw2 presumed dead, still running
+recoverer1 passes
+gw2 rearms:  increment
+gw2 restarts beside its zombie
+gw12 reads gw2's key
+gw2 rearms:  reads its node's record
+recoverer1 passes
+gw12 client1 open
+gw12 client1 close
+recoverer2 passes
+gw12's grace ends:  re-lists, reads gw2's key
+gw12's grace ends:  ended_by
+gw12's grace ends:  drops
+recoverer1 opens gw2's reclaim window
+recoverer1 decides gw2's window ends
+gw12's grace ends:  key removed
+recoverer1 passes
+recoverer1: gw2 writes ended_by
+recoverer2 passes
+recoverer1: gw2 window ends
+recoverer2 passes
+recoverer1: gw2 key removed
+recoverer1 passes
