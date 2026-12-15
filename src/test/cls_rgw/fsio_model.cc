@@ -10865,7 +10865,10 @@ void r4_revoke_all(const World& w, Gw& g)
       const auto owed = c.from_inc && w.head.lockf ?
 	lk_held_at(w.head.lockf->table, c.from_inc, c.from_ci) : lock_bytes{};
       for (size_t b = 0; b < LOCK_BYTES; ++b) {
-	c.kept[b] = c.unknown[b] || owed[b] ? 0 : c.told[b];
+	/* a reclaim not answered:  the client still believes in the lock;
+	 * an NLM gateway keeps only what it knows it granted */
+	c.kept[b] = owed[b] || (c.unknown[b] && (nlm || !c.retry[b])) ? 0 :
+	  c.told[b];
       }
     }
     if (nlm) {
@@ -11236,9 +11239,11 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		    lk_held_at(w.head.lockf->table, from.inc, ci) :
 		    lock_bytes{};
 		  for (size_t b = 0; b < LOCK_BYTES; ++b) {
-		    c.told[b] = held[b] ? c.kept[b] : 0;
+		    const auto believed = c.retry[b] ? c.told[b] : c.kept[b];
+		    c.told[b] = held[b] ? believed : 0;
 		  }
 		  c.unknown.fill(0);
+		  c.retry.fill(0);
 		}
 		c.kept.fill(0);
 		c.home_inc = from.inc;
