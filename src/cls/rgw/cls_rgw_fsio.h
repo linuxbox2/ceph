@@ -150,6 +150,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_WAITING_FOLLOWS_OPENS,         // lockf, settle:  a waiting entry goes with its incarnation's opens, never by name alone
   EXPIRE_NAMES_HANDLES,                // an expiry:  past the last handle its caller saw of an incarnation, nothing goes
   R4_CARRY_HELD_CHECK,                 // the model:  the kept-state carry applies only over rows still held (R4)
+  R4_CARRY_CHECKS_RANGES,              // the model:  and over each range of them (R4)
+  R4_NLM_RECLAIM_FROM_LIVE,            // the model:  an NLM client's reclaim takes its lock from a gateway listed again (R4)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

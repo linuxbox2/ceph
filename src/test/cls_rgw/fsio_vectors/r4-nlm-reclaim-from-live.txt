@@ -1,0 +1,33 @@
+# skip: R4_NLM_RECLAIM_FROM_LIVE
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 15, (q1):  an NLM client of gw1, presumed dead and still
+# running, fails over to gw2;  gw1 rearms and carries its lock before it has
+# reclaimed.  Skipped, its reclaim is answered EBUSY while gw1 is listed:
+# it cannot have the lock, and nobody can release it.  In force, its
+# reclaim takes the lock from gw1 in one write, and gw1 is told.
+gw1 client1 open
+gw1 client1 lock W[1,3)
+gw1 client1 lock W[1,3):  fsio_lockf
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps and serves
+gw1 carries its NLM locks
+gw2 presumed dead, still running
+recoverer1 passes
+gw2 rearms:  increment
+recoverer2 passes
+gw2 rearms:  reads its node's record
+gw1 opens its own window
+recoverer1 passes
+gw2 rearms:  swaps and serves
+gw2 client1 open
+recoverer1 passes
+gw2 client1 lock W[0,eof) notify
+gw2 client1 lock W[0,eof) notify:  fsio_lockf
+gw2 opens its own window
+gw2's own window ends
+gw2 client1 close
+gw1's own window ends
