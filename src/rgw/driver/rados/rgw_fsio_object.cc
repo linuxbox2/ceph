@@ -3847,7 +3847,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   }
   size_t pred_owners = 0, matched = 0;	// the reclaim's, for its log
   std::vector<std::string> seen;
-  const int rr = co->update(
+  auto call = [&] { return co->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       /* §6:  no other gateway's write delegation is here:  the open this
@@ -3964,7 +3964,17 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
 	co->add_waiter(wait_id, std::move(granted));
       }
       grants = co->take_granted(head_oid, p);
-    });
+    }); };
+  int rr = call();
+  /* a reclaim whose write failed, applied or not, is planned again from the
+   * record before it is answered:  ganesha ends a failed LOCK's new lock
+   * state, whose close would release what the write took, and the client's
+   * next try comes under another open */
+  if (o.reclaim && rr < 0 && rr != -EAGAIN && rr != -EBUSY && rr != -ESTALE) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  its write returned {}:  "
+		  "once more, from the record", head_oid, cpp_strerror(-rr));
+    rr = call();
+  }
   if (conflict && rr == -EAGAIN && ret.conflict) {
     *conflict = *ret.conflict;		// the class's refusal's
   } else if (conflict && p.conflict) {

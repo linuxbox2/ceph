@@ -2059,10 +2059,14 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
   const rgw::fsio::lock_range range{100, 10, false};
 
   enum Call { LOCK, DELEG, DENY, RECORDED };
-  enum Fault { KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST };
+  enum Fault { KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST, REOPENED };
   int n = 0;
   for (const auto call : {LOCK, DELEG, DENY, RECORDED}) {
-    for (const auto fault : {KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST}) {
+    for (const auto fault : {KEPT_DROP, WINDOW_ENDS, UNSENT, REPLY_LOST,
+			     REOPENED}) {
+      if (fault == REOPENED && call != LOCK) {
+	continue;
+      }
       SCOPED_TRACE(fmt::format("call {} fault {}", static_cast<int>(call),
 			       static_cast<int>(fault)));
       const auto key = fmt::format("f{}", n++);
@@ -2085,6 +2089,7 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	return ceph::from_error_code(ec);
       };
       bool ends = false;		// at the next write, once
+      bool down = false;		// each write fails, unsent
       auto co = std::make_shared<rgw::fsio::LockCoordinator>(
 	neo(), [&](uint64_t inc) { return inc != dead; },
 	[&](const DoutPrefixProvider*) {
@@ -2092,6 +2097,9 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	    cls_rgw_fsio_lockf_delta d;
 	    d.remove_clients = {{dead, 1}};
 	    EXPECT_EQ(0, as_dead(d));
+	  }
+	  if (down) {
+	    rados->fsio_lock_coordinator->inject_write_error = -EIO;
 	  }
 	  return 0;
 	});
@@ -2197,14 +2205,20 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	      << part.offset;
 	  }
 	}
+	if (call == LOCK) {
+	  /* planned again once, then answered */
+	  down = true;
+	  EXPECT_EQ(-EIO, reclaim());
+	  down = false;
+	}
 	co->inject_write_error = -EIO;
-	EXPECT_EQ(-EIO, reclaim());
+	EXPECT_EQ(call == LOCK ? 0 : -EIO, reclaim());
 	EXPECT_EQ(0u, co->unreleased()) << "a reclaim kept as a release";
 	EXPECT_EQ(0, reclaim()) << "the retry, the dead rows still there";
 	break;
       case REPLY_LOST:
 	co->inject_reply_lost = -EIO;
-	EXPECT_EQ(-EIO, reclaim());
+	EXPECT_EQ(call == LOCK ? 0 : -EIO, reclaim());
 	EXPECT_EQ(0u, co->unreleased()) << "a reclaim kept as a release";
 	/* a lock already moved is found under its own row here (R4 round
 	 * 15, (r1));  a deny alone, removed before its open is made, is
@@ -2224,6 +2238,20 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 		      0, false, {}, nullptr)) << "another owner's";
 	}
 	break;
+      case REOPENED: {
+	/* as ganesha does:  a failed LOCK's new lock state is deleted, its
+	 * open closed with what it locked, and the client's next try comes
+	 * under another */
+	co->inject_reply_lost = -EIO;
+	int r = reclaim();
+	if (r < 0) {
+	  EXPECT_EQ(0, fh->lock_release(dpp, lo.open_id));
+	  ++lo.open_id;
+	  r = reclaim();
+	}
+	EXPECT_EQ(0, r) << "its lock lost to a reply";
+	break;
+      }
       }
       EXPECT_EQ(0u, co->unreleased()) << "the kept drop did not land";
       const auto now = table();
@@ -2231,7 +2259,8 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	now.clients.begin(), now.clients.end(),
 	[&](const auto& c) { return c.first.incarnation == dead; }))
 	<< "a dead row left";
-      const bool moved = fault == UNSENT || fault == REPLY_LOST;
+      const bool moved = fault == UNSENT || fault == REPLY_LOST ||
+	fault == REOPENED;
       EXPECT_EQ(call == LOCK && moved ? 1u : 0u, now.owners().size());
       EXPECT_EQ(call == DELEG ? 1u : 0u, now.delegs.size());
       EXPECT_TRUE(now.denies.empty());
