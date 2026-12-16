@@ -79,7 +79,8 @@
 #              client holds [60, 70) and reclaims it as soon as A is back,
 #              while A's predecessor is still listed, as the Linux client
 #              does:  sent again when unanswered, given up at any refusal
-#              (nlmclnt_call()).  It speaks RPC itself, its output in
+#              (nlmclnt_call()).  Reclaimed once more, librgw must answer,
+#              not ganesha's own lock list.  It speaks RPC itself, its output in
 #              LOGDIR/restart-nlm.out:  a kernel NLM client on this host
 #              would register its lockd with rpcbind over the gateway's
 #   failover   a client's reclaim at a gateway that is not the dead one's
@@ -780,6 +781,10 @@ t = time.time()
 st, silent = nm_lock(c, 1, wait=2, resends=60)
 print("unanswered %d times, in %.0f s" % (silent, time.time() - t), flush=True)
 print("reclaim %s" % STATS.get(st, st), flush=True)
+# again, ganesha having it in its own lock list now
+wait_for(".again")
+st, _ = nm_lock(c, 1)
+print("again %s" % STATS.get(st, st), flush=True)
 wait_for(".end")
 r, _ = c.call(NLM, 4, opaque(b"c") + lock)
 print("unlock %s" % STATS.get(status(r)), flush=True)
@@ -893,6 +898,19 @@ print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
 		grep -aq '^unanswered [1-9]' "$OUT/restart-nlm.out"
 	check "the NLM client's reclaim granted" \
 		grep -aq '^reclaim GRANTED' "$OUT/restart-nlm.out"
+	already() { grep -ac 'FSIO:  reclaim on .*:  reclaimed already' "$ALOG" 2>/dev/null || true; }
+	abefore="$(already)"
+	: > "$SYNC/nlm.again"
+	for _ in $(seq 100); do
+		grep -aq '^again' "$OUT/restart-nlm.out" && break
+		kill -0 "$NLM_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	check "the same reclaim again:  granted" \
+		grep -aq '^again GRANTED' "$OUT/restart-nlm.out"
+	# not from ganesha's own lock list (fso_grace_reclaim_always)
+	check "the same reclaim again:  by librgw" \
+		test "$(already)" -gt "$abefore"
 	got="$(try "$B/$BKT/f" 60 10)"
 	check "after A's grace, [60, 70) held:  reclaimed by NLM (got $got)" \
 		test "$got" = EAGAIN
