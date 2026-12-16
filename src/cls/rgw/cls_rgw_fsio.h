@@ -155,6 +155,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_NLM_RECLAIM_FROM_LIVE,            // the model:  an NLM client's reclaim takes its lock from a gateway listed again (R4)
   R4_SENT_ROWS_ARE_USED,               // the model:  a row number is used once its write is sent (R4)
   R4_RECLAIM_ASKS_LIBRGW,              // the model:  a reclaim is answered by librgw, never from ganesha's own lock list (R4)
+  R4_LOCK_ASKS_LIBRGW,                 // the model:  and so is a new lock (R4)
   R4_REARM_REJOINS,                    // the model:  a rearm takes up every open its gateway has (R4)
   R4_DEADLINE_TAKES_UP,                // the model:  and so does a revocation with no rearm (R4)
   R4_UNDO_LEAVES_HELD_WRITE,           // the model:  a kept undo leaves a write lock held before its call (R4)

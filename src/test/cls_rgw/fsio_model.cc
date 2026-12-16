@@ -12748,8 +12748,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   /* FSIO_MODEL_R4_NLM:  a client whose gateway died comes back to the one
    * it came from, which rearmed and carried its locks, and reclaims what it
    * believes it holds.  ganesha asks librgw though its own lock list covers
-   * the range (fso_grace_reclaim_always);  librgw finds it under the
-   * client's own row here (held_here), or under the dead gateway's */
+   * the range (fso_lock_ask_always);  librgw finds it under the client's
+   * own row here (held_here), or under the dead gateway's.  Or, having
+   * released them all there, it comes back to lock anew:  ganesha's entry
+   * is stale, and only librgw can say whether the range is free */
   for (size_t ci = 0; cfg.r4_nlm && !lk0.write && !lk0.confirm &&
 	 !lk0.nlm_locks_kept_at_revocation && !r4_superseded(w0, g0) &&
 	 ci < lk0.clients.size(); ++ci) {
@@ -12764,15 +12766,25 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	if (d0.moved || d0.gone ||
 	    !((d0.home_inc == g0.inc && d0.home_ci == ci) ||
 	      (!d0.home_inc && di == ci &&
-	       std::find(ps.begin(), ps.end(), g0.inc) != ps.end())) ||
-	    std::none_of(d0.told.begin(), d0.told.end(),
-			 [](auto b) { return b; })) {
+	       std::find(ps.begin(), ps.end(), g0.inc) != ps.end()))) {
 	  continue;
 	}
-	if (lk_partly_lost(w0, y, di)) {
+	auto any = [](const auto& v) {
+	  return std::any_of(v.begin(), v.end(), [](auto b) { return b; });
+	};
+	const bool anew = !any(d0.told);
+	if (anew) {
+	  const auto& t = w0.head.lockf;
+	  if (any(d0.unknown) || any(d0.retry) ||
+	      (t && (any(lk_held_gen(t->table, g0.inc, ci, lk0.gen)) ||
+		     any(lk_held_at(t->table, y.inc, di))))) {
+	    continue;
+	  }
+	} else if (lk_partly_lost(w0, y, di)) {
 	  continue;
 	}
-	add(fmt::format("{} comes back to gw{}", lk_name(y, di), g0.inc),
+	add(fmt::format("{} comes back to gw{}{}", lk_name(y, di), g0.inc,
+			anew ? ", to lock anew" : ""),
 	    [ci, yi, di](World& w, Gw& g) -> std::optional<std::string> {
 	      auto& y = w.gws[yi];
 	      auto c = y.lk->clients[di];
@@ -12783,8 +12795,15 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		there = lk_held_at(w.head.lockf->table, y.inc, di);
 	      }
 	      bool left = false;
+	      const bool anew = std::none_of(c.told.begin(), c.told.end(),
+					     [](auto b) { return b; });
 	      for (size_t b = 0; b < LOCK_BYTES; ++b) {
-		if (entry[b] && here[b] < entry[b] &&
+		if (anew && entry[b] && FSIO_SKIP_CHECK(R4_LOCK_ASKS_LIBRGW)) {
+		  return fmt::format("gw{}'s ganesha grants {} a new lock from "
+				     "an entry released elsewhere, byte {}",
+				     g.inc, lk_name(y, di), b);
+		}
+		if (!anew && entry[b] && here[b] < entry[b] &&
 		    FSIO_SKIP_CHECK(R4_RECLAIM_ASKS_LIBRGW)) {
 		  return fmt::format("gw{}'s ganesha answers {} from an entry "
 				     "the record no longer holds, byte {}",
@@ -15542,6 +15561,7 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::R4_DROP_WAKES_ITS_OWN},
       {"R4_RECLAIM_ASKS_LIBRGW",
        cls_rgw_fsio_check::R4_RECLAIM_ASKS_LIBRGW},
+      {"R4_LOCK_ASKS_LIBRGW", cls_rgw_fsio_check::R4_LOCK_ASKS_LIBRGW},
       {"R4_REARM_REJOINS", cls_rgw_fsio_check::R4_REARM_REJOINS},
       {"R4_UNDO_LEAVES_HELD_WRITE",
        cls_rgw_fsio_check::R4_UNDO_LEAVES_HELD_WRITE},

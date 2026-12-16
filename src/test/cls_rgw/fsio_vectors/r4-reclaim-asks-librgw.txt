@@ -5,7 +5,7 @@
 # first not told yet, or never;  the second dies and the client comes back.
 # Skipped, the first's ganesha grants the reclaim from its own lock list,
 # and the record has the row under the dead gateway, whose window's end
-# drops it.  In force, librgw is asked (ganesha's fso_grace_reclaim_always).
+# drops it.  In force, librgw is asked (ganesha's fso_lock_ask_always).
 gw1 client1 open
 gw1 client1 lock W[0,2)
 gw1 client1 lock W[0,2):  fsio_lockf

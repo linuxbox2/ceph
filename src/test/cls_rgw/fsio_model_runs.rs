@@ -1250,6 +1250,7 @@ fn skip_table() -> Vec<Check> {
         /* R4 round 17:  a client back at the gateway it left (kept as a
          * vector) */
         ("R4_RECLAIM_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
+        ("R4_LOCK_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
         /* R4 round 16 (each kept as a vector, with its own bounds) */
         ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
         ("R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),
