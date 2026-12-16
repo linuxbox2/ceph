@@ -11,7 +11,8 @@ gw1 client1 lock W[0,2):  fsio_lockf
 gw1 presumed dead, still running
 gw1 rearms:  increment
 gw1 rearms:  reads its node's record
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 restarts beside its zombie, its clients staying
 gw11 reads gw1's key
 gw1 superseded, stops

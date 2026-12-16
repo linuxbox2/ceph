@@ -19,7 +19,8 @@ gw2 client1 lock W[0,2) notify:  fsio_lockf
 gw2 client1 close
 gw1 rearms:  reads its node's record
 recoverer2: gw1 writes ended_by
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 client1 open
 gw1 client1 lock W[1,3) notify
 gw1 client1 lock W[1,3) notify:  fsio_lockf

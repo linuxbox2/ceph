@@ -1,0 +1,21 @@
+# skip: R4_WRITER_JOINS_SAME_CONTENT
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=2 FSIO_MODEL_UNLINK=1
+# R4 round 17:  a writer that had written nothing, its open removed by a
+# peer, joins again only over the content it joined before.  Skipped, it
+# joins whatever holds the name after an NFS unlink of its file (§3.6).
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 partition
+s3 put
+s3 delete-read
+expirer grace 1
+gw1 rearms
+nfs unlink
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+gw21 takes up its opens
+expirer reclone S1.13
+expirer publish S1.13
+gw21 joins again for its write of S1.12
+gw21 construct S1.13

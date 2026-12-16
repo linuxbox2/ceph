@@ -6,9 +6,11 @@
 # for any open of gw1's, which its expiry cannot name.  In force, it waits
 # for those up to the last handle its pass saw.
 gw1's lease deadline passes:  revokes
+gw1 takes up its opens, serves
 recoverer2 passes
 gw1 opens its own window
 recoverer1 passes
+gw1's own window, reads the record
 gw1's own window ends
 gw1 client1 open
 gw1 client1 lock W[0,eof) notify
@@ -27,10 +29,11 @@ gw1 rearms:  reads its node's record
 recoverer2 passes
 recoverer1: gw1 writes ended_by
 gw1's opens' expiry in flight never lands
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw2 client1 lock R[0,2) wait:  fsio_lockf
 gw1 takes its window back
+gw1's own window, reads the record
 gw1's own window ends
 recoverer2 passes
-gw1 client1 open
 recoverer1: gw1's opens expired first

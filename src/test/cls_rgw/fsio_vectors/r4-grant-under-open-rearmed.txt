@@ -2,25 +2,32 @@
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_RESTART=0
 # replay: walk
 # R4 round 15, H2 ((g3)), the rearm:  gw1 is presumed with a lock write in
-# flight, rearms, and its own window drops its revoked rows;  its client
-# opens again, under a new handle;  then the old write lands under the old
-# one.  An open of the incarnation's would admit it:  the check is the
-# handle's.  Skipped, its row stays after the client closed.
-gw2 client1 open
-gw2 client1 lock W[1,3)
-gw2 client1 lock W[1,3):  fsio_lockf
+# flight, rearms, takes its open up under a new handle, and its own window
+# drops its revoked rows;  then the old write lands under the old one.  An open of the incarnation's would admit it:  the check is the
+# handle's.  Skipped, its row stays, its window gone.
+recoverer2 passes
 recoverer1 passes
-gw2 client1 close
-gw2 client1 close:  fsio_lockf
+gw2 client1 open
+gw2 client1 lock W[1,3) wait
 gw1 client1 open
-gw1 client1 lock R[0,eof)
+gw2's lease deadline passes:  revokes
+gw1 client1 lock W[0,eof) wait
 gw1 presumed dead, still running
 gw1 rearms:  increment
 gw1 rearms:  reads its node's record
-gw1 rearms:  swaps and serves
-gw1 opens its own window
-gw1's own window ends
-gw1 client1 open
-recoverer2 passes
+gw2's write in flight never lands
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 client1 close
+gw1 opens its own window
+gw2 takes up its opens, serves
+gw2 client1 close
+gw2 presumed dead, still running
+recoverer2 passes
+recoverer2 opens gw2's reclaim window
+gw2 rearms:  increment
+recoverer2 passes
+gw1's own window, reads the record
+gw1's own window ends
+gw2 rearms:  reads its node's record
 gw1's write in flight lands late

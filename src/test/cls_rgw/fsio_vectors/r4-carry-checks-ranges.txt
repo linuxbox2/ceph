@@ -18,5 +18,6 @@ gw2 client2 reclaims [1]
 gw2 client2 reclaim [1]:  fsio_lockf
 gw1 rearms:  increment
 gw1 rearms:  reads its node's record
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 carries its NLM locks

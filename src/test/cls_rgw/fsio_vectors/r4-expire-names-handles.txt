@@ -19,10 +19,10 @@ gw2 rearms:  increment
 gw2 rearms:  reads its node's record
 gw1 client1 open
 gw1 client1 lock W[1,3) wait
-gw2 rearms:  swaps and serves
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
 gw1 presumed dead, still running
 recoverer2 passes
-gw2 client1 open
 recoverer2: gw2 writes ended_by
 gw1 rearms:  increment
 recoverer1 passes

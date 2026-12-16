@@ -153,13 +153,19 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_CARRY_CHECKS_RANGES,              // the model:  and over each range of them (R4)
   R4_NLM_RECLAIM_FROM_LIVE,            // the model:  an NLM client's reclaim takes its lock from a gateway listed again (R4)
   R4_SENT_ROWS_ARE_USED,               // the model:  a row number is used once its write is sent (R4)
-  R4_REARM_REJOINS,                    // the model:  a rearm joins again for the fds NLM owners keep (R4)
-  R4_OWN_END_VISITS_OPENS,             // the model:  a gateway's own end writes every head it has open (R4)
+  R4_RECLAIM_ASKS_LIBRGW,              // the model:  a reclaim is answered by librgw, never from ganesha's own lock list (R4)
+  R4_REARM_REJOINS,                    // the model:  a rearm takes up every open its gateway has (R4)
+  R4_DEADLINE_TAKES_UP,                // the model:  and so does a revocation with no rearm (R4)
+  R4_UNDO_LEAVES_HELD_WRITE,           // the model:  a kept undo leaves a write lock held before its call (R4)
   R4_UNDO_ONLY_WEAKENS,                // the model:  a kept undo only weakens a write lock still held (R4)
   R4_DROP_WAKES_ITS_OWN,               // the model:  a peer's drop wakes the incarnation whose rows went (R4)
   R4_DROP_WAITS_FOR_NAMED,             // the model:  a peer's drop waits only for opens its expiry can name (R4)
   R4_CARRY_COUNTS_CARRIED,             // the model:  a carry tried again finds what its first try carried (R4)
   RECLAIM_FINDS_OWN,                   // the model:  a reclaim tried again finds the range under its client's own row
+  R4_RESUME_NEW_HANDLE,                // the model:  a rearm takes its opens up under a new handle (R4)
+  R4_WRITER_RESUMES,                   // the model:  a writer that has written resumes its own session at a rearm, never the view (R4)
+  R4_RESUME_KEEPS_REPORT,              // the model:  a session resumed at a rearm still owes the size report it owed (R4)
+  R4_WRITER_JOINS_SAME_CONTENT,        // the model:  a writer joining again at a rearm does so only over the content it joined (R4)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

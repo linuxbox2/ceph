@@ -1,0 +1,27 @@
+# R4 round 17:  a take-up whose reply was lost:  found by
+# commit-walks-ff-rearm (walk 4338 of seed 1797441338).  Before gw21 sends
+# it again, gw2 moves gw21's unwritten writer into its session and abandons
+# it, the content it came from deleted.  As after a lost fsio_join (Z22),
+# gw21's writer is still open on what it joined, and its close releases the
+# reader count the move left.
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=1
+gw2 open-write
+gw2 resend fsio_join
+gw1 open-read
+gw1 resend fsio_join
+gw1 close-read C0
+s3 delete-read
+gw1 partition
+gw1 open-write
+expirer grace 1
+gw1 rearms
+gw21 takes up its opens (reply lost)
+gw2 construct C0
+gw2 construct-gc S1.13
+gc S1.13
+s3 delete
+expirer drop-hint 1
+gw2 construct-leave S1.13
+gw21 takes up its opens
+gw2 partition
+gw21 close-write C0

@@ -1,9 +1,11 @@
-# skip: R4_SENT_ROWS_ARE_USED
+# skip: R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
 # replay: walk
 # R4 round 16:  a write abandoned in flight adds a row;  the gateway's next
 # draws the same number, the first lands, and the next, a valid call,
-# returns EEXIST.  In force, a number is used once its write is sent.
+# returns EEXIST.  In force, a number is used once its write is sent.  Since
+# round 17 the abandoned write is refused as well, its handle no longer open:
+# so the take-up is skipped too.
 gw2 client1 open
 gw2 client1 close
 recoverer1 passes

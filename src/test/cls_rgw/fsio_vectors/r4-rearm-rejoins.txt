@@ -16,7 +16,8 @@ gw1 rearms:  reads its node's record
 gw2 presumed dead, still running
 gw2's write in flight lands late
 gw2 stops, its grace elapsed
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 opens its own window
 gw1 carries its NLM locks
 gw1 client1 lock W[0,eof) notify

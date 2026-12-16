@@ -16,7 +16,8 @@ gw2 client1 lock R[0,2) wait
 gw1 rearms:  reads its node's record
 gw1 restarts beside its zombie, its clients staying
 gw11 reads gw1's key
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 recoverer1 passes
 gw1 client1 open
 gw1 client1 lock R[0,2) notify

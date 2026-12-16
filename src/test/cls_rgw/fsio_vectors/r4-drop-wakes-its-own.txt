@@ -18,9 +18,9 @@ recoverer2 passes
 recoverer1 passes
 recoverer1: gw2 writes ended_by
 gw2 rearms:  reads its node's record
-gw2 rearms:  swaps and serves
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
 gw1 stops, its grace elapsed
 recoverer1 passes
-gw2 client1 open
 gw2 client1 lock W[0,2) wait
 recoverer1: gw2 window ends

@@ -1,0 +1,23 @@
+# skip: R4_WRITER_RESUMES
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1
+# R4 round 17 (DECISIONS 2026-12-16):  a writer that has written resumes its
+# own session at a rearm, or its open ends with an error.  Skipped, it joins
+# the view, an S3 PUT made since, and its next write makes a file without its
+# earlier ones.
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 write S1.12
+gw1 partition
+expirer grace 1
+gw1 rearms
+gw21 takes up its opens
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+expirer reclone S1.13
+expirer publish S1.13
+s3 put
+gw21 joins again for its write of S1.12
+gw21 construct C1
+gw21 ready S2.12
+gw21 write S2.12

@@ -13,7 +13,8 @@ gw1 presumed dead, still running
 gw1 client1 fails over to gw2
 gw1 rearms:  increment
 gw1 rearms:  reads its node's record
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 carries its NLM locks
 gw2 presumed dead, still running
 recoverer1 passes
@@ -22,12 +23,15 @@ recoverer2 passes
 gw2 rearms:  reads its node's record
 gw1 opens its own window
 recoverer1 passes
-gw2 rearms:  swaps and serves
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
 gw2 client1 open
 recoverer1 passes
 gw2 client1 lock W[0,eof) notify
 gw2 client1 lock W[0,eof) notify:  fsio_lockf
 gw2 opens its own window
+gw2's own window, reads the record
 gw2's own window ends
 gw2 client1 close
+gw1's own window, reads the record
 gw1's own window ends

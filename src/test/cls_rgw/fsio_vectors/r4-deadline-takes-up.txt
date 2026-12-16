@@ -1,0 +1,15 @@
+# skip: R4_DEADLINE_TAKES_UP
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# R4 round 17:  a gateway that revokes at its lease's deadline, its watches
+# never dropped, takes its opens up under a new handle, as a rearm does.
+# Skipped, a write of the ended generation lands under the handle still open,
+# between its own end's read of the record and the removal (round 16's
+# review, M2), and its row stays, its window gone.  In force, (g3) refuses it.
+gw2 client1 open
+gw2 client1 lock R[0,eof)
+gw2's lease deadline passes:  revokes
+gw2 opens its own window
+gw2's own window, reads the record
+gw2's write in flight lands late
+gw2's own window ends

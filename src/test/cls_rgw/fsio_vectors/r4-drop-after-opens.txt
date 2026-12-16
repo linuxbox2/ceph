@@ -28,11 +28,12 @@ gw2 presumed dead, still running
 recoverer2 passes
 gw2 rearms:  increment
 gw2 rearms:  reads its node's record
-gw2 rearms:  swaps and serves
-gw2 client1 open
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
 gw2 client1 close
 gw2 opens its own window
 gw1 rearms:  reads its node's record
+gw2's own window, reads the record
 gw2's own window ends
 recoverer2 passes
 recoverer1 passes

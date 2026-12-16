@@ -18,7 +18,8 @@ gw1 rearms:  increment
 recoverer1 passes
 gw2 client1 close
 gw1 rearms:  reads its node's record
-gw1 rearms:  swaps and serves
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
 gw1 client1 open
 gw1 client1 lock R[0,eof) notify
 gw1 client1 lock R[0,eof) notify:  fsio_lockf

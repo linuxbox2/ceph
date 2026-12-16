@@ -1,0 +1,22 @@
+# skip: R4_RECLAIM_ASKS_LIBRGW
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 17:  an NLM client reclaims its lock at a second gateway, the
+# first not told yet, or never;  the second dies and the client comes back.
+# Skipped, the first's ganesha grants the reclaim from its own lock list,
+# and the record has the row under the dead gateway, whose window's end
+# drops it.  In force, librgw is asked (ganesha's fso_grace_reclaim_always).
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+gw1 carries its NLM locks
+gw2 client2 reclaims [0]
+gw2 client2 reclaim [0]:  fsio_lockf
+gw2 crash
+gw2 client2 comes back to gw1

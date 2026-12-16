@@ -351,6 +351,13 @@ fn quick() -> Vec<Run> {
                                     ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_RESENDS", "0"),
                                     ("FSIO_MODEL_ZOMBIES", "0"),
                                     ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
+    /* R4 round 17 (DECISIONS 2026-12-16):  a gateway presumed dead rearms
+     * and takes its opens up again (FSIO_MODEL_REARM, off elsewhere) */
+    for (name, env) in REARM_RUNS {
+        let mut r = run(name, &[("FSIO_MODEL_REARM", "1")]);
+        r.env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        v.push(r);
+    }
     /* stage 3:  versioned rgw_file changes (FSIO_MODEL_ATTRS with
      * FSIO_MODEL_VERSIONED):  each gateway's instance call and OLH call,
      * over a session an S3 PUT's version replaced */
@@ -520,6 +527,14 @@ fn quick_locks() -> Vec<Run> {
          &[ZOMBIE, NO_RESTART, R4, NLM, FAILS, LATE]),
         ("quick-locks-11-r4-late-ops2-fails", "11", "2",
          &[ZOMBIE, NO_RESTART, R4, FAILS, LATE]),
+        /* R4 round 17:  NLM with a gateway's death:  a client whose second
+         * gateway, or whose gateway's successor, dies comes back */
+        ("quick-locks-11-r4-nlm-failover-crash", "11", "1",
+         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER]),
+        ("quick-locks-11-r4-late-nlm-failover-crash", "11", "1",
+         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE]),
+        ("quick-locks-11-r4-late-nlm-crash", "11", "1",
+         &[&[("FSIO_MODEL_RESENDS", "0")], R4, NLM, LATE]),
     ];
     configs
         .iter()
@@ -564,6 +579,35 @@ const V_ATTRS_NULL: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART",
 
 const V_ATTRS_W_ZOMBIE: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                 ("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1")];
+
+/* R4 round 17:  the rearm in the session half.  One gateway searched, two
+ * walked */
+const REARM_RUNS: &[(&str, Env)] = &[
+    ("quick-w-rearm", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1")]),
+    ("quick-f-rearm", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"),
+                        ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                        ("FSIO_MODEL_RESENDS", "0")]),
+    ("quick-w-rearm-unlink", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
+                               ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                               ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                               ("FSIO_MODEL_RESENDS", "0")]),
+    ("quick-f-rearm-create", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"),
+                               ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_UNLINK", "1"),
+                               ("FSIO_MODEL_CRASHES", "0"),
+                               ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                               ("FSIO_MODEL_RESENDS", "0")]),
+    ("quick-ff-rearm", &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "1")]),
+    ("quick-fw-rearm-expirers2", &[("FSIO_MODEL_ROLES", "fw"), ("FSIO_MODEL_S3_OPS", "2"),
+                                   ("FSIO_MODEL_EXPIRERS", "2")]),
+    ("quick-ff-rearm-unlink", &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2"),
+                                ("FSIO_MODEL_UNLINK", "1")]),
+    ("quick-ff-rearm-attrs", &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "1"),
+                               ("FSIO_MODEL_ATTRS", "1")]),
+    ("quick-ww-rearm-sizes", &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0"),
+                               ("FSIO_MODEL_SIZES", "1"), ("FSIO_MODEL_RESENDS", "0")]),
+    ("quick-ww-rearm-handoff", &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+                                 ("FSIO_MODEL_HANDOFF", "1"), ("FSIO_MODEL_DISCARD", "1")]),
+];
 
 /* dev:  one cheap run per mechanism, picked by their times (2026-12-02,
  * Matt:  "I'd really like to define a more compact set of model runs for
@@ -621,6 +665,12 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-nlm-failover-succ", "quick-locks-11-r4-late-nlm-failover-succ",
     "quick-locks-11-r4-nlm-failover-fails", "quick-locks-11-r4-late-nlm-failover-fails",
     "quick-locks-11-r4-late-nlm-ops2-fails", "quick-locks-11-r4-late-ops2-fails",
+    /* R4 round 17 (2026-12-16) */
+    "quick-w-rearm", "quick-f-rearm", "quick-ff-rearm", "quick-fw-rearm-expirers2",
+    "quick-ff-rearm-unlink", "quick-ff-rearm-attrs", "quick-ww-rearm-sizes",
+    "quick-ww-rearm-handoff",
+    "quick-locks-11-r4-nlm-failover-crash", "quick-locks-11-r4-late-nlm-failover-crash",
+    "quick-locks-11-r4-late-nlm-crash",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -859,11 +909,20 @@ const R4_NLM_FAILOVER_FAILS_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MOD
                                     ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
                                     ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1"),
                                     ("FSIO_MODEL_LOCK_FAILS", "1")];
+const R4_NLM_CRASH_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "1"),
+                                 ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
+                                 ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                                 ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
+                                 ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1")];
 const R4_LATE_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
                                 ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
                                 ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
                                 ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
                                 ("FSIO_MODEL_R4_NLM", "1")];
+
+const REARM_SKIP: Env = &[("FSIO_MODEL_REARM", "1"), ("FSIO_MODEL_ROLES", "w"),
+                          ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                          ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 
 fn skip_table() -> Vec<Check> {
     let unv: Env = &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1")];
@@ -1188,13 +1247,26 @@ fn skip_table() -> Vec<Check> {
         ("R4_NLM_RECLAIM_FROM_LIVE", locks, R4_NLM_FAILOVER_SKIP, true),
         ("R4_CARRY_COUNTS_CARRIED", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
         ("RECLAIM_FINDS_OWN", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
+        /* R4 round 17:  a client back at the gateway it left (kept as a
+         * vector) */
+        ("R4_RECLAIM_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
         /* R4 round 16 (each kept as a vector, with its own bounds) */
         ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
-        ("R4_SENT_ROWS_ARE_USED", locks, R4_LATE_SKIP, true),
+        ("R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),
         ("R4_REARM_REJOINS", locks, R4_LATE_NLM_SKIP, true),
-        ("R4_OWN_END_VISITS_OPENS", locks, R4_LATE_SKIP, true),
         ("R4_UNDO_ONLY_WEAKENS", locks, R4_LATE_SKIP, true),
+        /* R4 round 17, the lock half (each kept as a vector) */
+        ("R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),
+        ("R4_UNDO_LEAVES_HELD_WRITE", locks, R4_LATE_SKIP, true),
         ("R4_DROP_WAKES_ITS_OWN", locks, R4_LATE_NLM_SKIP, true),
+        /* R4 round 17, the session half's rearm (each kept as a vector) */
+        ("R4_RESUME_NEW_HANDLE", REARM_SKIP, none, true),
+        ("R4_WRITER_RESUMES", REARM_SKIP, none, true),
+        ("R4_WRITER_JOINS_SAME_CONTENT", REARM_SKIP,
+         &[("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_UNLINK", "1")], true),
+        ("R4_RESUME_KEEPS_REPORT", REARM_SKIP,
+         &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0"),
+           ("FSIO_MODEL_SIZES", "1")], true),
         /* R4 round 15, M1 and item 25:  an op that names an incarnation which
          * rearmed since (each kept as a vector) */
         ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),

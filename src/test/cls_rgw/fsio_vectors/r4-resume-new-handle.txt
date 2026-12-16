@@ -1,0 +1,16 @@
+# skip: R4_RESUME_NEW_HANDLE
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0
+# R4 round 17 (DECISIONS 2026-12-16):  a rearmed gateway takes its opens up
+# again under a new handle.  Skipped, it goes on with the one it had, which a
+# peer presumed dead, and that peer's finalize, decided before, lands on the
+# session in use.  In force, the new handle is past every one a peer can
+# name, and the finalize finds a live writer.
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 write S1.12
+gw1 partition
+expirer grace 1
+expirer decide-finalize S1.12
+gw1 rearms
+expirer fenced-finalize S1.12

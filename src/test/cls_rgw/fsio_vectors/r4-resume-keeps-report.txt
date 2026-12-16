@@ -1,0 +1,19 @@
+# skip: R4_RESUME_KEEPS_REPORT
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=0 FSIO_MODEL_SIZES=1
+# R4 round 17:  a session resumed at a rearm still owes the size report it
+# owed.  Skipped, the head never learns that its writer wrote, and another's
+# publish says it was the only one.
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 write S1.12
+gw1 partition
+gw2 open-write
+gw2 write S1.12
+expirer grace 1
+gw1 rearms
+gw21 takes up its opens
+gw21 close-write S1.12
+gw2 close-write S1.12
+gw2 publish-hint
+gw2 publish S1.12
