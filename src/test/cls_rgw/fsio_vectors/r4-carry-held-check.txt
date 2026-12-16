@@ -1,8 +1,8 @@
 # skip: R4_CARRY_HELD_CHECK
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_R4_NLM=1
 # replay: walk
-# R4 round 15, H2 and M2 ((x1)):  gw1 rearms and sends its NLM carry, which
-# comes under no open;  a successor supersedes it, drops its rows and
+# R4 round 15, H2 and M2 ((x1)):  gw1 rearms, joins again and sends its NLM
+# carry;  a successor supersedes it, expires its opens, drops its rows and
 # removes its key;  then the carry lands.  The held-row check refuses it.
 # Skipped, it grants the dropped lock again, held for nobody.
 gw1 client1 open
@@ -17,6 +17,7 @@ gw11 reads gw1's key
 gw1 superseded, stops
 gw11's grace ends:  re-lists, reads gw1's key
 gw11's grace ends:  ended_by
+gw11's grace ends:  gw1's opens expired first
 gw11's grace ends:  drops
 gw11's grace ends:  key removed
 gw1's carry in flight lands late

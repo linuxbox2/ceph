@@ -1,0 +1,24 @@
+# skip: R4_SENT_ROWS_ARE_USED
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# R4 round 16:  a write abandoned in flight adds a row;  the gateway's next
+# draws the same number, the first lands, and the next, a valid call,
+# returns EEXIST.  In force, a number is used once its write is sent.
+gw2 client1 open
+gw2 client1 close
+recoverer1 passes
+gw1 client1 open
+gw2 presumed dead, still running
+recoverer1 passes
+gw1 client1 lock W[1,3)
+gw1's lease deadline passes:  revokes
+gw1 client1 lock R[0,2)
+gw2 stops, its grace elapsed
+recoverer2 passes
+gw1 opens its own window
+recoverer1 opens gw2's reclaim window
+gw1's write in flight lands late
+recoverer1 decides gw2's window ends
+recoverer1: gw2 writes ended_by
+recoverer1: gw2 window ends
+gw1 client1 lock R[0,2):  fsio_lockf

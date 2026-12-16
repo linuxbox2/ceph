@@ -1,0 +1,26 @@
+# skip: R4_DROP_WAKES_ITS_OWN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 16:  a peer's drop of a rearmed gateway's ended rows frees that
+# gateway's own queued request.  Skipped, nobody tells it.  In force, the
+# drop wakes the incarnation whose rows it removed.
+gw2 client1 open
+gw2 client1 lock W[0,eof) notify
+gw2 client1 lock W[0,eof) notify:  fsio_lockf
+gw2 presumed dead, still running
+gw1 presumed dead, still running
+recoverer1 passes
+recoverer1 opens gw2's reclaim window
+recoverer1 opens gw1's reclaim window
+recoverer1 decides gw2's window ends
+gw2 rearms:  increment
+recoverer2 passes
+recoverer1 passes
+recoverer1: gw2 writes ended_by
+gw2 rearms:  reads its node's record
+gw2 rearms:  swaps and serves
+gw1 stops, its grace elapsed
+recoverer1 passes
+gw2 client1 open
+gw2 client1 lock W[0,2) wait
+recoverer1: gw2 window ends

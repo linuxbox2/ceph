@@ -1,0 +1,36 @@
+# skip: R4_DROP_WAITS_FOR_NAMED
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# R4 round 16, H3:  a peer ends gw1's window after gw1 rearmed and its
+# client opened the file again.  Skipped (round 15's text), its drop waits
+# for any open of gw1's, which its expiry cannot name.  In force, it waits
+# for those up to the last handle its pass saw.
+gw1's lease deadline passes:  revokes
+recoverer2 passes
+gw1 opens its own window
+recoverer1 passes
+gw1's own window ends
+gw1 client1 open
+gw1 client1 lock W[0,eof) notify
+gw2 client1 open
+gw2 client1 lock R[0,2) wait
+gw1 presumed dead, still running
+recoverer2 passes
+recoverer2 sends gw1's opens' expiry
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw1's write in flight never lands
+recoverer1 decides gw1's window ends
+gw1 rearms:  increment
+recoverer1 passes
+gw1 rearms:  reads its node's record
+recoverer2 passes
+recoverer1: gw1 writes ended_by
+gw1's opens' expiry in flight never lands
+gw1 rearms:  swaps and serves
+gw2 client1 lock R[0,2) wait:  fsio_lockf
+gw1 takes its window back
+gw1's own window ends
+recoverer2 passes
+gw1 client1 open
+recoverer1: gw1's opens expired first

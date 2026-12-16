@@ -1,0 +1,23 @@
+# skip: R4_REARM_REJOINS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 round 16, H2:  an NLM owner keeps its fd across a rearm, and no client
+# reopens it.  Skipped, its next lock comes under the handle the
+# self-expiry took off the head, which (g3) refuses.  In force, the rearm
+# joins again, under a new handle, for each fd an NLM owner keeps.
+gw1 client1 open
+gw1 client1 lock R[1,3) notify
+gw1 client1 lock R[1,3) notify:  fsio_lockf
+gw1 presumed dead, still running
+gw2 client1 open
+gw2 client1 lock R[1,3) notify
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw2 presumed dead, still running
+gw2's write in flight lands late
+gw2 stops, its grace elapsed
+gw1 rearms:  swaps and serves
+gw1 opens its own window
+gw1 carries its NLM locks
+gw1 client1 lock W[0,eof) notify
+gw1 client1 lock W[0,eof) notify:  fsio_lockf

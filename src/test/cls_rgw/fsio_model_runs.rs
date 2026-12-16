@@ -514,6 +514,12 @@ fn quick_locks() -> Vec<Run> {
          &[ZOMBIE, NO_RESTART, R4, NLM, FAILOVER, FAILS]),
         ("quick-locks-11-r4-late-nlm-failover-fails", "11", "1",
          &[ZOMBIE, R4, NLM, FAILOVER, FAILS, LATE]),
+        /* R4 round 16:  two lock calls a client:  a lock after a rearm, an
+         * upgrade and its undo */
+        ("quick-locks-11-r4-late-nlm-ops2-fails", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, NLM, FAILS, LATE]),
+        ("quick-locks-11-r4-late-ops2-fails", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILS, LATE]),
     ];
     configs
         .iter()
@@ -614,6 +620,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-late-failover-succ", "quick-locks-11-r4-nlm-failover",
     "quick-locks-11-r4-nlm-failover-succ", "quick-locks-11-r4-late-nlm-failover-succ",
     "quick-locks-11-r4-nlm-failover-fails", "quick-locks-11-r4-late-nlm-failover-fails",
+    "quick-locks-11-r4-late-nlm-ops2-fails", "quick-locks-11-r4-late-ops2-fails",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1181,6 +1188,13 @@ fn skip_table() -> Vec<Check> {
         ("R4_NLM_RECLAIM_FROM_LIVE", locks, R4_NLM_FAILOVER_SKIP, true),
         ("R4_CARRY_COUNTS_CARRIED", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
         ("RECLAIM_FINDS_OWN", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
+        /* R4 round 16 (each kept as a vector, with its own bounds) */
+        ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
+        ("R4_SENT_ROWS_ARE_USED", locks, R4_LATE_SKIP, true),
+        ("R4_REARM_REJOINS", locks, R4_LATE_NLM_SKIP, true),
+        ("R4_OWN_END_VISITS_OPENS", locks, R4_LATE_SKIP, true),
+        ("R4_UNDO_ONLY_WEAKENS", locks, R4_LATE_SKIP, true),
+        ("R4_DROP_WAKES_ITS_OWN", locks, R4_LATE_NLM_SKIP, true),
         /* R4 round 15, M1 and item 25:  an op that names an incarnation which
          * rearmed since (each kept as a vector) */
         ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),
