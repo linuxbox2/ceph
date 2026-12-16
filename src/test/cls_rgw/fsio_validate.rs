@@ -89,7 +89,9 @@ edition = "2021"
 //!                  relaxed, the conflicting-exports rule, FSAL_RGW's
 //!                  xattr permission checks, with ganesha's gtest
 //!                  test_xattr_access, and MDCACHE's access restriction
-//!                  (gtest test_access_restriction), NFSv4 delegations
+//!                  (gtest test_access_restriction), a lock in ganesha's
+//!                  own list asked of librgw (test_lock_ask_always), NFSv4
+//!                  delegations
 //!                  recalled by the other gateway's opens and an S3 PUT
 //!                  (deleg), from --ganesha-build DIR (an
 //!                  nfs-ganesha build configured USE_GTEST=ON, apart from
@@ -603,6 +605,13 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         sh("ganesha", "MDCACHE's access restriction", format!(
                             "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh access-restriction \
                              {}/ganesha-access-restriction",
+                            o.ganesha_build.as_ref().expect("checked by parse_args").display(),
+                            run_dir.display())),
+                        /* a lock in ganesha's own list, stale against
+                         * librgw's record, in process */
+                        sh("ganesha", "a lock in ganesha's list asked of librgw", format!(
+                            "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh lock-ask \
+                             {}/ganesha-lock-ask",
                             o.ganesha_build.as_ref().expect("checked by parse_args").display(),
                             run_dir.display())),
                         /* FSIO_LOCKING_DESIGN.md §7.2, §8:  byte-range locks */

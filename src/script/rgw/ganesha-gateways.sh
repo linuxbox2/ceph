@@ -10,6 +10,7 @@
 #   sudo ../src/script/rgw/ganesha-gateways.sh MODE [LOGDIR]
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh xattr-access [LOGDIR]
 #   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh access-restriction [LOGDIR]
+#   sudo GANESHA_BUILD=DIR ../src/script/rgw/ganesha-gateways.sh lock-ask [LOGDIR]
 #   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh locks [LOGDIR]
 #   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh restart [LOGDIR]
 #   sudo PYNFS=DIR ../src/script/rgw/ganesha-gateways.sh failover [LOGDIR]
@@ -27,6 +28,10 @@
 #   access-restriction  MDCACHE's access restriction (FSIO design §4.6,
 #              the overwrite access check), ganesha's gtest
 #              test_access_restriction in process, from GANESHA_BUILD
+#   lock-ask   a lock that ganesha's own list has, released or taken since
+#              in librgw:  asked of librgw, and, the capability
+#              fso_lock_ask_always cleared, granted from the list;
+#              ganesha's gtest test_lock_ask_always, from GANESHA_BUILD
 #   deleg      NFSv4 delegations across gateways (FSIO_LOCKING_DESIGN.md
 #              §6, §6.3, §7.4):  A grants delegations (Delegations = RW),
 #              B none, both reliable.  Client A's read delegation, then
@@ -79,8 +84,9 @@
 #              client holds [60, 70) and reclaims it as soon as A is back,
 #              while A's predecessor is still listed, as the Linux client
 #              does:  sent again when unanswered, given up at any refusal
-#              (nlmclnt_call()).  Reclaimed once more, librgw must answer,
-#              not ganesha's own lock list.  It speaks RPC itself, its output in
+#              (nlmclnt_call()).  Reclaimed once more, then locked anew,
+#              librgw must answer, not ganesha's own lock list.  It speaks
+#              RPC itself, its output in
 #              LOGDIR/restart-nlm.out:  a kernel NLM client on this host
 #              would register its lockd with rpcbind over the gateway's
 #   failover   a client's reclaim at a gateway that is not the dead one's
@@ -134,8 +140,8 @@ set -uo pipefail
 MODE="${1:-}"
 LOGDIR="${2:-}"
 case "$MODE" in
-	reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart|failover) ;;
-	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|deleg|locks|locks-gateways|restart|failover [LOGDIR]" >&2; exit 2 ;;
+	reliable|relaxed|conflict|xattr-access|access-restriction|lock-ask|deleg|locks|locks-gateways|restart|failover) ;;
+	*) echo "usage: $0 reliable|relaxed|conflict|xattr-access|access-restriction|lock-ask|deleg|locks|locks-gateways|restart|failover [LOGDIR]" >&2; exit 2 ;;
 esac
 if [[ $(id -u) -ne 0 ]]; then
 	echo "error: run as root (sudo)" >&2
@@ -312,6 +318,14 @@ run_gtest() {
 # access-restriction:  MDCACHE's intersection, in process
 if [[ "$MODE" == access-restriction ]]; then
 	run_gtest test_access_restriction "MDCACHE's access restriction in process"
+	echo "$passed of $checks checks as expected"
+	[[ $passed -eq $checks ]]
+	exit
+fi
+
+# lock-ask:  SAL's lock list against librgw's record, in process
+if [[ "$MODE" == lock-ask ]]; then
+	run_gtest test_lock_ask_always "a lock in ganesha's list asked of librgw, in process"
 	echo "$passed of $checks checks as expected"
 	[[ $passed -eq $checks ]]
 	exit
@@ -785,6 +799,10 @@ print("reclaim %s" % STATS.get(st, st), flush=True)
 wait_for(".again")
 st, _ = nm_lock(c, 1)
 print("again %s" % STATS.get(st, st), flush=True)
+# and as a new lock
+wait_for(".relock")
+st, _ = nm_lock(c, 0)
+print("relock %s" % STATS.get(st, st), flush=True)
 wait_for(".end")
 r, _ = c.call(NLM, 4, opaque(b"c") + lock)
 print("unlock %s" % STATS.get(status(r)), flush=True)
@@ -908,9 +926,21 @@ print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
 	done
 	check "the same reclaim again:  granted" \
 		grep -aq '^again GRANTED' "$OUT/restart-nlm.out"
-	# not from ganesha's own lock list (fso_grace_reclaim_always)
+	# not from ganesha's own lock list (fso_lock_ask_always)
 	check "the same reclaim again:  by librgw" \
 		test "$(already)" -gt "$abefore"
+	relocked() { grep -ac 'FSIO:  lock [^ ]* \[60, +10) .*:  0$' "$ALOG" 2>/dev/null || true; }
+	rbefore="$(relocked)"
+	: > "$SYNC/nlm.relock"
+	for _ in $(seq 100); do
+		grep -aq '^relock' "$OUT/restart-nlm.out" && break
+		kill -0 "$NLM_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	check "the same range locked anew:  granted" \
+		grep -aq '^relock GRANTED' "$OUT/restart-nlm.out"
+	check "the same range locked anew:  by librgw" \
+		test "$(relocked)" -gt "$rbefore"
 	got="$(try "$B/$BKT/f" 60 10)"
 	check "after A's grace, [60, 70) held:  reclaimed by NLM (got $got)" \
 		test "$got" = EAGAIN
