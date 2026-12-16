@@ -75,7 +75,13 @@
 #              A died, reclaims its open in A's grace, sends a global
 #              RECLAIM_COMPLETE, then a LOCK reclaim:  NFS4ERR_NO_GRACE
 #              (RFC 8881 18.51.3).  The pynfs clients' output goes to
-#              LOGDIR/restart-pynfs.out and restart-recc.out
+#              LOGDIR/restart-pynfs.out and restart-recc.out.  An NLM
+#              client holds [60, 70) and reclaims it as soon as A is back,
+#              while A's predecessor is still listed, as the Linux client
+#              does:  sent again when unanswered, given up at any refusal
+#              (nlmclnt_call()).  It speaks RPC itself, its output in
+#              LOGDIR/restart-nlm.out:  a kernel NLM client on this host
+#              would register its lockd with rpcbind over the gateway's
 #   failover   a client's reclaim at a gateway that is not the dead one's
 #              successor (FSIO_LOCKING_DESIGN.md §9, R6), both graceless
 #              and reliable, FSAL_RGW handling grace:  a pynfs v4.1 client
@@ -675,17 +681,126 @@ while True:
 ' "$BKT") > "$OUT/restart-recc.out" 2>&1 &
 	RECC_PID=$!
 
+	# the NLM client:  [60, 70) through A, reclaimed once SYNC/nlm.go is
+	# there, unlocked once SYNC/nlm.end is
+	python3 -c '
+import os, socket, struct, sys, time
+bkt, sync = sys.argv[1].encode(), sys.argv[2]
+HOST = "127.0.0.1"
+MOUNT, NFS, NLM = (100005, 3), (100003, 3), (100021, 4)
+GRANTED, DENIED_GRACE_PERIOD = 0, 4
+STATS = {0: "GRANTED", 1: "DENIED", 2: "DENIED_NOLOCKS", 3: "BLOCKED",
+         4: "DENIED_GRACE_PERIOD", 5: "DEADLCK", 6: "ROFS", 7: "STALE_FH",
+         8: "FBIG", 9: "FAILED"}
+xid = [int(time.time()) & 0xffffff]
+def u32(n): return struct.pack(">I", n)
+def opaque(b): return u32(len(b)) + b + bytes(-len(b) % 4)
+def get_opaque(b):
+    n = struct.unpack(">I", b[:4])[0]
+    return b[4:4 + n], b[4 + n + (-n % 4):]
+CRED = opaque(u32(0) + opaque(b"fsio-nlm") + u32(0) + u32(0) + u32(0))
+class Conn:
+    """one TCP connection;  a call sent again keeps its xid, as RPC has it"""
+    def __init__(self, port):
+        self.s = socket.create_connection((HOST, port), 5)
+    def read(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise ConnectionError("closed")
+            b += c
+        return b
+    def call(self, prog, proc, args, wait=10, resends=0):
+        """the results, and how often it went unanswered;  None, never"""
+        xid[0] += 1
+        m = (u32(xid[0]) + u32(0) + u32(2) + u32(prog[0]) + u32(prog[1]) +
+             u32(proc) + u32(1) + CRED + u32(0) + u32(0) + args)
+        for silent in range(resends + 1):
+            self.s.sendall(u32(0x80000000 | len(m)) + m)
+            self.s.settimeout(wait)
+            try:
+                while True:
+                    r, last = b"", False
+                    while not last:
+                        h = struct.unpack(">I", self.read(4))[0]
+                        last = bool(h & 0x80000000)
+                        r += self.read(h & 0x7fffffff)
+                    if struct.unpack(">I", r[:4])[0] == xid[0]:
+                        break
+            except socket.timeout:
+                continue
+            kind, accepted = struct.unpack(">II", r[4:12])
+            _, rest = get_opaque(r[16:])
+            if kind != 1 or accepted != 0 or rest[:4] != u32(0):
+                raise RuntimeError("the RPC was not accepted")
+            return rest[4:], silent
+        return None, resends + 1
+def connect(prog):
+    """its port from the portmapper, once it answers there"""
+    for _ in range(300):
+        try:
+            r, _ = Conn(111).call((100000, 2), 3, u32(prog[0]) + u32(prog[1]) +
+                                  u32(6) + u32(0))
+            port = struct.unpack(">I", r[:4])[0]
+            if port:
+                c = Conn(port)
+                c.call(prog, 0, b"")
+                return c
+        except (OSError, RuntimeError, TypeError):
+            pass
+        time.sleep(0.2)
+    sys.exit("no port answers for program %d" % prog[0])
+def ok(r, what):
+    if r is None or r[:4] != u32(0):
+        sys.exit("%s:  %s" % (what, r and struct.unpack(">I", r[:4])[0]))
+    return get_opaque(r[4:])[0]
+fh = ok(connect(MOUNT).call(MOUNT, 1, opaque(b"/"))[0], "MNT")
+nfs = connect(NFS)
+for name in (bkt, b"f"):
+    fh = ok(nfs.call(NFS, 3, opaque(fh) + opaque(name))[0], "LOOKUP")
+# caller, file, owner, svid:  as Linux names the first lock owner of a server
+lock = (opaque(b"fsio-nlm") + opaque(fh) + opaque(b"0@fsio-nlm") + u32(0) +
+        struct.pack(">QQ", 60, 10))
+def status(r): return struct.unpack(">I", get_opaque(r)[1][:4])[0]
+def nm_lock(c, reclaim, **kw):
+    # NM_LOCK, LOCK not monitored:  no statd asked to watch the client
+    r, silent = c.call(NLM, 22, opaque(b"c") + u32(0) + u32(1) + lock +
+                       u32(reclaim) + u32(1), **kw)
+    return (None if r is None else status(r)), silent
+def wait_for(f):
+    while not os.path.exists(sync + f):
+        time.sleep(0.05)
+c = connect(NLM)
+st, _ = nm_lock(c, 0)
+print("locked" if st == GRANTED else "lock %s" % STATS.get(st, st), flush=True)
+wait_for(".go")
+c = connect(NLM)
+t = time.time()
+st, silent = nm_lock(c, 1, wait=2, resends=60)
+print("unanswered %d times, in %.0f s" % (silent, time.time() - t), flush=True)
+print("reclaim %s" % STATS.get(st, st), flush=True)
+wait_for(".end")
+r, _ = c.call(NLM, 4, opaque(b"c") + lock)
+print("unlock %s" % STATS.get(status(r)), flush=True)
+' "$BKT" "$SYNC/nlm" > "$OUT/restart-nlm.out" 2>&1 &
+	NLM_PID=$!
+
 	for _ in $(seq 900); do
 		[[ -s "$SYNC/a.out" ]] && grep -aq '^locked' "$OUT/restart-pynfs.out" &&
+			grep -aq '^lock' "$OUT/restart-nlm.out" &&
 			grep -aq '^registered' "$OUT/restart-recc.out" && break
 		sleep 0.1
 	done
 	check "A's kernel client holds [0, 10)" test -s "$SYNC/a.out"
 	check "the pynfs client holds [20, 30)" grep -aq '^locked' "$OUT/restart-pynfs.out"
+	check "the NLM client holds [60, 70)" grep -aq '^locked' "$OUT/restart-nlm.out"
 	got="$(try "$B/$BKT/f" 0 10)"
 	check "B's client's lock of [0, 10):  a conflict (got $got)" test "$got" = EAGAIN
 	got="$(try "$B/$BKT/f" 20 10)"
 	check "B's client's lock of [20, 30):  a conflict (got $got)" test "$got" = EAGAIN
+	got="$(try "$B/$BKT/f" 60 10)"
+	check "B's client's lock of [60, 70):  a conflict (got $got)" test "$got" = EAGAIN
 
 	# A dies;  the pynfs client with it, never to reclaim
 	before="$(swept)"
@@ -701,6 +816,7 @@ while True:
 	rm -f "$BUILD_DIR/out/ganesha/ganesha.pid"
 	"$VSTART" "${GANESHA_ARGS[@]}" --fsio-delivery reliable --grace --daemon > /dev/null ||
 		{ echo "error: gateway A did not start again" >&2; exit 1; }
+	: > "$SYNC/nlm.go"		# the NLM client reclaims, beside what follows
 	check "A's librgw looked up its predecessor's heads at mount" \
 		test "$(warmed)" -gt "$wbefore"
 	check "the reclaimer registered before A died" \
@@ -765,6 +881,22 @@ print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
 	check "after A's grace, [20, 30) free:  dropped (got $got)" test "$got" = ok
 	got="$(try "$B/$BKT/f" 0 10)"
 	check "after A's grace, [0, 10) held:  reclaimed (got $got)" test "$got" = EAGAIN
+	# the NLM reclaim:  sent while A's predecessor was listed, so it had to
+	# wait;  any answer but GRANTED ends it, as Linux does
+	for _ in $(seq 100); do
+		grep -aq '^reclaim' "$OUT/restart-nlm.out" && break
+		kill -0 "$NLM_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	nlm="$(grep -a '^reclaim\|^unanswered' "$OUT/restart-nlm.out" | tr '\n' ' ')"
+	check "the NLM client's reclaim waited unanswered (${nlm:-no reclaim})" \
+		grep -aq '^unanswered [1-9]' "$OUT/restart-nlm.out"
+	check "the NLM client's reclaim granted" \
+		grep -aq '^reclaim GRANTED' "$OUT/restart-nlm.out"
+	got="$(try "$B/$BKT/f" 60 10)"
+	check "after A's grace, [60, 70) held:  reclaimed by NLM (got $got)" \
+		test "$got" = EAGAIN
+	: > "$SYNC/nlm.end"
 
 	timeout 10 sh -c "echo > '$SYNC/a.close'" || echo "FAIL  no helper read $SYNC/a.close"
 	wait
