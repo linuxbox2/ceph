@@ -5925,7 +5925,7 @@ void lockf_deny_is_its_clients()
   auto h = head("C0");
   cls_rgw_fsio_lockf_delta bare;
   bare.add_denies.push_back({{I1, 1}, 7, deny::WRITE});
-  EXPECT_EQ(-EINVAL, lockf(h, I1, bare)) << "a deny with no client row";
+  EXPECT_EQ(-ESTALE, lockf(h, I1, bare)) << "a deny with no client row";
   EXPECT_FALSE(h.lockf);
   auto with = bare;
   with.add_clients[{I1, 1}] = nfs4_client(I1, 1);
@@ -6041,7 +6041,7 @@ void lockf_owners()
   EXPECT_EQ(-EINVAL, lockf(h, I1, bad)) << "below next_row";
   bad.add_owners.clear();
   bad.add_owners[{I1, 9}] = lock_owner{{I1, 7}, 1, 0, "x", false};
-  EXPECT_EQ(-EINVAL, lockf(h, I1, bad)) << "no such client";
+  EXPECT_EQ(-ESTALE, lockf(h, I1, bad)) << "no such client";
   bad.add_owners.clear();
   bad.add_owners[{I1, 2}] = lock_owner{{I1, 1}, 1, 0, "other", false};
   EXPECT_EQ(-EEXIST, lockf(h, I1, bad)) << "a held row, another owner";
@@ -6077,6 +6077,43 @@ void lockf_owners()
   rm.remove_clients.push_back({I1, 1});
   ASSERT_EQ(0, lockf(g, I1, rm));
   EXPECT_FALSE(g.lockf);
+}
+
+/* §4.3:  a write planned from a copy whose rows have gone since (the
+ * gateway presumed dead, its rows dropped, and rearmed):  ESTALE, nothing
+ * applied, for the caller to read and plan again;  ENOENT is the head's */
+void lockf_rows_held()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, lockf(h, I1,
+		     owner_ops(1, 2, false,
+			       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  const auto held = h.lockf->table;
+  cls_rgw_fsio_lockf_delta d;
+  d.lock_ops = {{lock_op::LOCK, {I1, 9}, LW, {20, 10}}};
+  EXPECT_EQ(-ESTALE, lockf(h, I1, d)) << "no such owner";
+  /* a release beside it is not lost:  planned again with it */
+  d.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}},
+		{lock_op::LOCK, {I1, 9}, LW, {0, 10}}};
+  EXPECT_EQ(-ESTALE, lockf(h, I1, d)) << "an unlock granting it";
+  d = {};
+  d.add_owners[{I1, 9}] = lock_owner{{I1, 7}, 1, 0, "x", false};
+  d.lock_ops = {{lock_op::LOCK, {I1, 9}, LW, {20, 10}}};
+  EXPECT_EQ(-ESTALE, lockf(h, I1, d)) << "a new owner, no such client";
+  d = {};
+  d.add_delegs.push_back({{I1, 7}, deleg::READ});
+  EXPECT_EQ(-ESTALE, lockf(h, I1, d)) << "a delegation, no such client";
+  d = {};
+  d.add_denies.push_back({{I1, 7}, 7, deny::WRITE});
+  EXPECT_EQ(-ESTALE, lockf(h, I1, d)) << "a deny, no such client";
+  EXPECT_EQ(held, h.lockf->table) << "nothing applied";
+  /* a removal of what has gone stays a no-op */
+  d = {};
+  d.lock_ops = {{lock_op::UNLOCK, {I1, 9}, LR, {0, 10}}};
+  d.remove_owners = {{I1, 9}};
+  d.remove_clients = {{I1, 7}};
+  EXPECT_EQ(0, lockf(h, I1, d));
+  EXPECT_EQ(held, h.lockf->table);
 }
 
 /* §5, (a):  one write releases a lock and grants to two new clients, each
@@ -6193,6 +6230,7 @@ void lockf_cap()
 
 TEST(cls_rgw_fsio, lockf_sequenced) { lockf_sequenced(); }
 TEST(cls_rgw_fsio, lockf_owners) { lockf_owners(); }
+TEST(cls_rgw_fsio, lockf_rows_held) { lockf_rows_held(); }
 TEST(cls_rgw_fsio, lockf_grants_two_new_clients) {
   lockf_grants_two_new_clients();
 }
@@ -6253,6 +6291,7 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_WAITING_FOLLOWS_OPENS,
      lockf_waiting_follows_opens},
     {cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD, lockf_rebind_finds_dead},
+    {cls_rgw_fsio_check::LOCKF_ROWS_HELD, lockf_rows_held},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_sequenced},

@@ -15522,6 +15522,7 @@ TEST(FSIOModel, Explore)
       {"LOCKF_QUEUE_BLOCKED", cls_rgw_fsio_check::LOCKF_QUEUE_BLOCKED},
       {"LOCKF_OWN_ROWS", cls_rgw_fsio_check::LOCKF_OWN_ROWS},
       {"LOCKF_REBIND_FINDS_DEAD", cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD},
+      {"LOCKF_ROWS_HELD", cls_rgw_fsio_check::LOCKF_ROWS_HELD},
       {"LOCKF_RANGE_RECHECK", cls_rgw_fsio_check::LOCKF_RANGE_RECHECK},
       {"MANDATORY_CONFIRM_AFTER_IO",
        cls_rgw_fsio_check::MANDATORY_CONFIRM_AFTER_IO},

@@ -3279,6 +3279,26 @@ bool holds_rows(const rgw::fsio::lock_table& t, uint64_t inc)
 		     [inc](const auto& c) { return c.first.incarnation == inc; });
 }
 
+/* whether every row `d` adds under, or locks for, is in the table or its
+ * own to add.  Its removals need none */
+bool rows_held(const rgw::fsio::lock_table& t,
+	       const cls_rgw_fsio_lockf_delta& d)
+{
+  auto client = [&](const rgw::fsio::lock_row& row) {
+    return t.clients.contains(row) || d.add_clients.contains(row);
+  };
+  return std::all_of(d.add_owners.begin(), d.add_owners.end(),
+		     [&](const auto& o) { return client(o.second.row); }) &&
+    std::all_of(d.add_delegs.begin(), d.add_delegs.end(),
+		[&](const auto& e) { return client(e.row); }) &&
+    std::all_of(d.add_denies.begin(), d.add_denies.end(),
+		[&](const auto& e) { return client(e.row); }) &&
+    std::all_of(d.lock_ops.begin(), d.lock_ops.end(), [&](const auto& op) {
+      return op.op != rgw::fsio::lock_op::LOCK ||
+	t.owners().contains(op.owner) || d.add_owners.contains(op.owner);
+    });
+}
+
 /* a refused grant's conflict:  one lock the first of its LOCKs conflicts
  * with, in the record as the write found it */
 std::optional<rgw::fsio::lock_conflict> grant_conflict(
@@ -3398,6 +3418,13 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 	}
       }
     }
+  }
+  /* planned from a copy whose rows have gone since, its incarnation having
+   * been presumed dead:  the caller reads, and plans again.  ESTALE here is
+   * the class's word to the gateway, never its client's;  ENOENT is the
+   * head's, on which a release is not kept */
+  if (!FSIO_SKIP_CHECK(LOCKF_ROWS_HELD) && !rows_held(l.table, in.delta)) {
+    return -ESTALE;
   }
   l.version = {in.incarnation, in.seq};
   if (in.waiting > 0) {

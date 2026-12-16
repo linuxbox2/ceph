@@ -664,7 +664,208 @@ int bench_unlock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
   return r < 0 ? r : p.result;
 }
 
+/* another gateway's pass, having presumed the row's incarnation dead,
+ * drops one client with everything under it */
+int drop_client(rgw::fsio::LockCoordinator& by, const DoutPrefixProvider* dpp,
+		const neorados::IOContext& ioc, const std::string& head,
+		const rgw::fsio::lock_row& row)
+{
+  return by.update(dpp, ioc, head, "zone.4125.1",
+		   [&row](const std::optional<cls_rgw_fsio_lockf>&) {
+		     rgw::fsio::LockPlanned p;
+		     p.delta.emplace();
+		     p.delta->remove_clients = {row};
+		     p.expired = {row.incarnation};
+		     return p;
+		   });
+}
+
+int drop_client_of(rgw::fsio::LockCoordinator& by,
+		   const DoutPrefixProvider* dpp,
+		   const neorados::IOContext& ioc, const std::string& head,
+		   const rgw::fsio::lock_client& client)
+{
+  std::optional<cls_rgw_fsio_lockf> rec;
+  if (int r = by.read(dpp, ioc, head, &rec); r < 0 || !rec) {
+    return r < 0 ? r : -ENODATA;
+  }
+  for (const auto& [row, c] : rec->table.clients) {
+    if (c == client) {
+      return drop_client(by, dpp, ioc, head, row);
+    }
+  }
+  return -ENODATA;
+}
+
 } // anonymous namespace
+
+/* this gateway presumed dead, its rows dropped by another, and rearmed:
+ * its kept copy names rows the record no longer has.  A lock planned from
+ * it is planned again from the record:  granted under new rows, or the
+ * conflict;  never an error of the write's */
+TEST_F(FsioLock, AStaleCopyIsReadAgain)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id(), B = nb->instance_id();
+  const auto c = nlm_client(A, 1), other = nlm_client(B, 2);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  const rgw::fsio::lock_owner key2{{}, 1, 2, "", false, false};
+  enum { SAME_OWNER, NEW_OWNER, HELD_ELSEWHERE };
+  for (const int how : {SAME_OWNER, NEW_OWNER, HELD_ELSEWHERE}) {
+    SCOPED_TRACE(how);
+    const auto head = make_head();
+    rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+    rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+    ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
+    std::optional<cls_rgw_fsio_lockf> rec;
+    ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+    ASSERT_TRUE(rec);
+    ASSERT_EQ(0, drop_client(cb, &dpp, ioc, head,
+			     rec->table.clients.begin()->first));
+    if (how == HELD_ELSEWHERE) {
+      ASSERT_EQ(0, bench_lock(cb, &dpp, ioc, head, other, key, 0, 10));
+    }
+    const auto reads = ca.reads();
+    EXPECT_EQ(how == HELD_ELSEWHERE ? -EAGAIN : 0,
+	      bench_lock(ca, &dpp, ioc, head, c,
+			 how == NEW_OWNER ? key2 : key, 0, 10));
+    EXPECT_EQ(reads + 1, ca.reads())
+      << "planned first from the stale copy, then from the record";
+    ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+    ASSERT_TRUE(rec);
+    ASSERT_EQ(1u, rec->table.owners().size());
+    EXPECT_EQ(how == HELD_ELSEWHERE ? B : A,
+	      rec->table.owners().begin()->first.incarnation);
+  }
+}
+
+/* an unlock that grants a waiter whose rows have gone since:  the unlock
+ * is applied and the waiter granted under new rows, neither lost */
+TEST_F(FsioLock, AReleaseOutlivesAStaleGrant)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id();
+  const auto head = make_head();
+  const auto c1 = nlm_client(A, 1), c2 = nlm_client(A, 2);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c1, key, 0, 10));
+  ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c2, key, 100, 10));
+  bool granted = false;
+  ASSERT_EQ(-EINPROGRESS, bench_lock(ca, &dpp, ioc, head, c2, key, 0, 10, 7,
+				     [&granted] { granted = true; }));
+  ASSERT_EQ(0, drop_client_of(cb, &dpp, ioc, head, c2));
+  EXPECT_EQ(0, bench_unlock(ca, &dpp, ioc, head, c1, key, 0, 10));
+  EXPECT_EQ(0u, ca.unreleased());
+  EXPECT_TRUE(granted);
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  ASSERT_EQ(1u, rec->table.clients.size()) << "the unlocked lock left behind";
+  EXPECT_EQ(c2.client, rec->table.clients.begin()->second.client);
+}
+
+/* why the class answers such a write ESTALE, not ENOENT, as it did:  ENOENT
+ * is the head's, its state gone with it, so the release is not kept, and
+ * its lock stays on a head that is there */
+TEST_F(FsioLock, AReleaseAnsweredNoentIsNotKept)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id();
+  const auto c = nlm_client(A, 1);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  for (const int e : {-ENOENT, -ESTALE}) {
+    SCOPED_TRACE(e);
+    const auto head = make_head();
+    rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+    ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
+    ca.inject_write_error = e;
+    EXPECT_EQ(e == -ESTALE ? 0 : e,
+	      bench_unlock(ca, &dpp, ioc, head, c, key, 0, 10));
+    EXPECT_EQ(0u, ca.unreleased());
+    ca.recheck(&dpp);
+    std::optional<cls_rgw_fsio_lockf> rec;
+    ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
+    EXPECT_EQ(e == -ENOENT, rec.has_value());
+  }
+}
+
+/* calls sharing a write (the group commit), one of them planned from rows
+ * gone since:  each answered for itself, the unlock beside it applied */
+TEST_F(FsioLock, AStaleCallFailsNoOther)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id();
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  const auto c1 = nlm_client(A, 1), c2 = nlm_client(A, 2),
+    c3 = nlm_client(A, 3);
+  int shared = 0;
+  for (int i = 0; i < 100 && shared < 3; ++i) {
+    SCOPED_TRACE(i);
+    const auto head = make_head();
+    rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+    rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+    ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c1, key, 0, 10));
+    ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c2, key, 100, 10));
+    ASSERT_EQ(0, drop_client_of(cb, &dpp, ioc, head, c2));
+    /* the last two arriving while the first's write is out go together:
+     * seen by the stale call planned for the shared write, then alone,
+     * then from the record read again */
+    int lead = -1, unlock = -1, stale = -1, plans = 0;
+    std::thread t0([&] {
+      lead = bench_lock(ca, &dpp, ioc, head, c3, key, 300, 10);
+    });
+    std::thread t1([&] {
+      unlock = bench_unlock(ca, &dpp, ioc, head, c1, key, 0, 10);
+    });
+    std::thread t2([&] {
+      rgw::fsio::lock_plan p;
+      const int r = ca.update(
+	&dpp, ioc, head, "zone.4125.1",
+	[&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+	  ++plans;
+	  return rgw::fsio::plan_lock_call(
+	    rec, ca.waits_of(head),
+	    {0, key, rgw::fsio::lock_type::WRITE, {200, 10}, {}, c2}, A, &p);
+	});
+      stale = r < 0 ? r : p.result;
+    });
+    t0.join();
+    t1.join();
+    t2.join();
+    EXPECT_EQ(0, lead);
+    EXPECT_EQ(0, unlock);
+    EXPECT_EQ(0, stale);
+    EXPECT_EQ(0u, ca.unreleased());
+    std::optional<cls_rgw_fsio_lockf> rec;
+    ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+    ASSERT_TRUE(rec);
+    std::set<std::string> held;
+    for (const auto& [row, cl] : rec->table.clients) {
+      held.insert(cl.client);
+    }
+    EXPECT_EQ((std::set<std::string>{c2.client, c3.client}), held)
+      << "the unlocked lock left behind, or a grant lost";
+    shared += plans > 2;
+  }
+  EXPECT_LT(0, shared) << "no calls shared a write";
+}
+
+/* a write stale each time it is planned:  EBUSY after a few, which a
+ * client retries;  ESTALE, the class's word to the gateway, goes no
+ * further */
+TEST_F(FsioLock, AlwaysStaleIsBusy)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id();
+  const auto head = make_head();
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  cls_rgw_fsio_lockf_delta d;
+  d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {A, 900},
+			rgw::fsio::lock_type::WRITE, {0, 10}});
+  EXPECT_EQ(-EBUSY, ca.apply(&dpp, ioc, head, "zone.4125.1", d));
+}
 
 /* §8, case 1:  one gateway, uncontended:  a lock and an unlock per
  * iteration;  and a read of the record, what each call cost before L5

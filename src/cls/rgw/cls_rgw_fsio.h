@@ -139,6 +139,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_CAP,                           // lockf_apply:  the record's encoded size cap
   LOCKF_OWN_ROWS,                      // lockf_apply:  a gateway changes only its own clients' rows
   LOCKF_REBIND_FINDS_DEAD,             // lockf_apply:  an UNLOCK of a dead owner finds it (R6)
+  LOCKF_ROWS_HELD,                     // lockf_apply:  a write planned from rows gone since
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
   MANDATORY_OPEN_READS_LOCKS,          // the gateway:  an open that finds a lock record reads it before I/O
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation

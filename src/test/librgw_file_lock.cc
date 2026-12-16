@@ -31,6 +31,7 @@
 #include "rgw_file_int.h"
 #include "driver/rados/rgw_sal_rados.h"
 #include "driver/rados/rgw_fsio_inbox.h"
+#include "driver/rados/rgw_fsio_lock.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "neorados/cls/rgw_fsio.h"
 #include "global/global_context.h"
@@ -1219,6 +1220,61 @@ TEST(FsioLock, AnotherGatewaysReleaseWakesAWaiter) {
     EXPECT_EQ(1u, grants_for(cookie));
     EXPECT_EQ(-EAGAIN, lk(f.fds[0], f.fh, c, RGW_LOCK_OP_TEST, RGW_LOCK_READ,
 			  0, 1)) << "the waiter holds its write";
+    drop_file(&f);
+  }
+}
+
+/* this gateway's rows dropped by another that presumed it dead, its kept
+ * copy naming them still:  a lock is granted, or the conflict reported;
+ * the write's ESTALE never reaches rgw_lock()'s caller */
+TEST(FsioLock, RowsDroppedElsewhere) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const Locker a{RGW_STATE_OWNER_NFS4_LOCK, 411, "a"};
+  const Locker a2{RGW_STATE_OWNER_NFS4_LOCK, 411, "a2"};
+  enum { SAME_OWNER, NEW_OWNER, HELD_ELSEWHERE };
+  for (const int how : {SAME_OWNER, NEW_OWNER, HELD_ELSEWHERE}) {
+    SCOPED_TRACE(how);
+    const std::string name = fmt::format("rows-dropped-{}", how);
+    File f;
+    make_file(name, &f, 1);
+    Head hd;
+    ASSERT_EQ(0, head_of(name, &hd));
+    ASSERT_EQ(0, lk(f.fds[0], f.fh, a, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+		    0, 10));
+    {
+      ceph::buffer::list bl;
+      boost::system::error_code ec;
+      sender->execute(neorados::Object{hd.oid}, hd.ioc,
+		      neorados::ReadOp{}.get_xattr("user.rgw.fsio.lockf", &bl),
+		      nullptr, ceph::async::use_blocked[ec]);
+      ASSERT_FALSE(ec);
+      cls_rgw_fsio_lockf l;
+      auto it = bl.cbegin();
+      decode(l, it);
+      cls_rgw_fsio_lockf_op in;
+      for (const auto& [row, c] : l.table.clients) {
+	in.delta.remove_clients.push_back(row);
+      }
+      ASSERT_EQ(1u, in.delta.remove_clients.size());
+      in.expired = {incarnation()};
+      ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
+    }
+    if (how == HELD_ELSEWHERE) {
+      ASSERT_EQ(0, foreign_lock(hd, true));
+    }
+    const auto co = static_cast<rgw::sal::RadosStore*>(
+      rgw::g_rgwlib->get_driver())->getRados()->fsio_lock_coordinator;
+    const auto reads = co->reads();
+    EXPECT_EQ(how == HELD_ELSEWHERE ? -EAGAIN : 0,
+	      lk(f.fds[0], f.fh, how == NEW_OWNER ? a2 : a, RGW_LOCK_OP_LOCK,
+		 RGW_LOCK_WRITE, 0, 10));
+    EXPECT_LT(reads, co->reads())
+      << "planned from the record, its copy not stale as the test needs";
+    if (how == HELD_ELSEWHERE) {
+      ASSERT_EQ(0, foreign_lock(hd, false));
+    }
     drop_file(&f);
   }
 }
