@@ -874,6 +874,7 @@ struct Config {
    * applied or not, once per gateway;  its removals kept for the re-check
    * (LockCoordinator::keep_unreleased) */
   bool lock_fails = false;
+  bool lock_lost = false;        // FSIO_MODEL_LOCK_LOST:  a close's forgotten
   bool lock_delegs = false;      // FSIO_MODEL_LOCK_DELEGS:  and delegations
   bool lock_mandatory = false;   // FSIO_MODEL_LOCK_MANDATORY:  and writes
   bool r4_nlm = false;           // FSIO_MODEL_R4_NLM:  node 1's clients are NLM (K2c)
@@ -9640,7 +9641,7 @@ rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
   rgw::fsio::lock_changes ch;
   /* only a lock to the end of file holds the last byte modelled:  its tail
    * goes with it */
-  const auto r = cfg.r4 && b == LOCK_BYTES - 1 ?
+  const auto r = b == LOCK_BYTES - 1 ?
     rgw::fsio::lock_range{b, 0, true} : rgw::fsio::lock_range{b, 1, false};
   /* the dead owner no longer holds it:  its window ended, the residue
    * dropped -- refused (NO_GRACE), never granted afresh */
@@ -9892,6 +9893,105 @@ std::set<uint32_t> lk_admitted(const Gw& g)
 bool r4_undo_refused(World& w, const Gw& g,
 		     const std::vector<cls_rgw_fsio_lockf_delta>& earlier);
 
+/* a stand-in for the class's fsio_leave:  a gateway's last open on the head
+ * takes with it what its locks, denies and delegations left there, however
+ * they were left.  Its live generation's alone (R4):  an ended one's may be
+ * a client's gone elsewhere, yet to reclaim them.  By the gateway's own
+ * leave, never by an expiry.  The leave names nobody to wake:  the periodic
+ * re-checks find what it unblocks */
+void lk_last_leave(World& w, Gw& g)
+{
+  if (!w.head.lockf || lk_holds_opens(w.head, g.inc) ||
+      FSIO_SKIP_CHECK(LOCKS_END_WITH_LAST_OPEN)) {
+    return;
+  }
+  /* an NLM client gone to another gateway, this one not told, or come back
+   * since:  ganesha has its lock listed, and its file open with it */
+  for (size_t ci = 0; ci < g.lk->clients.size(); ++ci) {
+    const auto& c = g.lk->clients[ci];
+    const auto held = lk_held_gen(w.head.lockf->table, g.inc, ci, g.lk->gen);
+    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+      if (c.moved ? c.kept[b] : c.open == 0 && held[b] && c.told[b]) {
+	return;
+      }
+    }
+  }
+  auto& t = w.head.lockf->table;
+  std::vector<rgw::fsio::lock_row> rows;
+  for (const auto& [row, c] : t.clients) {
+    bool its = row.incarnation == g.inc;
+    /* the model's limit:  it reclaims a deny in one step, its row there
+     * before its open;  the driver's removes the dead one, opens, then
+     * sets its own */
+    its &= !(cfg.lock_denies && c.client_id <= g.lk->clients.size() &&
+	     g.lk->clients[c.client_id - 1].open == 0);
+    if (its && cfg.r4 && !FSIO_SKIP_CHECK(R4_LAST_OPEN_ITS_GENERATION)) {
+      its = lk_gen_of(c) == g.lk->gen;
+    }
+    if (its) {
+      rows.push_back(row);
+    }
+  }
+  if (rows.empty()) {
+    return;
+  }
+  for (const auto& row : rows) {
+    t.remove_client(row);
+  }
+  t.drop_unused();
+  for (auto& o : w.gws) {
+    o.lk->wake_lost = 1;
+  }
+  if (w.head.lockf->empty()) {
+    w.head.lockf.reset();
+    cls_rgw_fsio_effects fx;
+    fx.remove_head = !w.head.hdr && !w.head.holds_opens() &&
+      w.head.tracking_only() && w.head.opens.empty();
+    apply_remove_head(w, fx);
+  }
+}
+
+/* ganesha's open for an NLM client gone from `g`, or come back:  one more
+ * on the head than its other clients have */
+std::optional<fid_t> lk_open_kept_for(World& w, const Gw& g, size_t ci)
+{
+  const auto* ho = w.head.find(hd(g));
+  if (!ho) {
+    return std::nullopt;
+  }
+  uint32_t theirs = 0;
+  for (size_t oi = 0; oi < g.lk->clients.size(); ++oi) {
+    const auto& o = g.lk->clients[oi];
+    theirs += oi != ci && (o.open == 1 || o.open == 3);
+  }
+  for (const auto& [cs, n] : ho->chunk_sets) {
+    if (n.readers > theirs) {
+      return cs;
+    }
+  }
+  return std::nullopt;
+}
+
+/* the last of a gone NLM client's entries dropped from ganesha's list:  its
+ * open closed, the gateway's last there or not */
+void lk_entries_end(World& w, Gw& g, size_t ci)
+{
+  const auto& c = g.lk->clients[ci];
+  if (g.zombie || std::any_of(c.kept.begin(), c.kept.end(),
+			      [](auto b) { return b; })) {
+    return;
+  }
+  if (const auto cs = lk_open_kept_for(w, g, ci)) {
+    fsio::leave_out out;
+    cls_rgw_fsio_effects fx;
+    if (counted_leave(w.head, g, *cs, false, w.dead_for(g), out, fx) < 0) {
+      return;
+    }
+    apply_remove_head(w, fx);
+  }
+  lk_last_leave(w, g);
+}
+
 std::optional<std::string> lk_done(World& w, Gw& g, int r)
 {
   const bool closes = g.lk->write->closes;
@@ -9917,17 +10017,23 @@ std::optional<std::string> lk_done(World& w, Gw& g, int r)
   if (closes && opened) {
     fsio::leave_out out;
     cls_rgw_fsio_effects fx;
-    if (int e = counted_leave(w.head, g, g.lk->clients[ci].cs, false,
-			      w.dead_for(g), out, fx); e < 0 && !g.zombie) {
+    const int e = counted_leave(w.head, g, g.lk->clients[ci].cs, false,
+				w.dead_for(g), out, fx);
+    if (e < 0 && !g.zombie) {
       return fmt::format("a leave returned {}:  {}", e, lk_name(g, ci));
     }
     apply_remove_head(w, fx);
+    /* it gave up an open, its last or not;  its lease lapsed, it sends no
+     * leave, and its locks stay for their clients' reclaims */
+    if (e == 0 && !g.zombie) {
+      lk_last_leave(w, g);
+    }
     if (std::none_of(g.lk->clients.begin(), g.lk->clients.end(),
 		     [](const auto& c) { return c.open == 1 || c.open == 3; })) {
       g.lk->copy.reset();		// with the file's last handle here
       g.lk->cached = false;
       g.lk->rec.reset();
-      if (cfg.r4_late) {
+      if (cfg.r4_late && !lk_holds_opens(w.head, g.inc)) {
 	++g.handle;			// the next open draws a new one
       }
     }
@@ -10028,6 +10134,9 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
 	if (o.inc == c.from_inc && o.alive &&
 	    o.lk->clients[c.from_ci].kept[*wr.takes]) {
 	  o.lk->clients[c.from_ci].forget[*wr.takes] = 1;
+	  /* its own waiters there were behind that lock, so not listed:
+	   * re-checked once it is told, or by its periodic re-check */
+	  o.lk->wake_lost = 1;
 	}
       }
     }
@@ -12902,6 +13011,11 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      c.home_inc = 0;
 	      c.home_ci = 0;
 	      c.open = 0;
+	      /* ganesha's open for it goes on, if the head still has it */
+	      if (const auto cs = lk_open_kept_for(w, g, ci)) {
+		c.open = 1;
+		c.cs = *cs;
+	      }
 	      c.waiting.clear();
 	      c.kept.fill(0);
 	      c.forget.fill(0);
@@ -12932,7 +13046,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       for (const bool heard : {true, false}) {
 	add(fmt::format("gw{} {} client{}'s reclaim elsewhere", g0.inc,
 			heard ? "hears of" : "never hears of", ci + 1),
-	    [ci, heard](World&, Gw& g) {
+	    [ci, heard](World& w, Gw& g) {
 	      auto& c = g.lk->clients[ci];
 	      for (size_t b = 0; b < LOCK_BYTES && heard; ++b) {
 		if (c.forget[b]) {
@@ -12940,6 +13054,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		}
 	      }
 	      c.forget.fill(0);
+	      if (heard) {
+		lk_entries_end(w, g, ci);
+	      }
 	      return std::optional<std::string>{};
 	    }, !heard);
       }
@@ -12968,11 +13085,13 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.lk->clients[ci].kept.fill(0);
 	    g.lk->clients[ci].forget.fill(0);
 	    if (d.remove_clients.empty()) {
+	      lk_entries_end(w, g, ci);
 	      return std::nullopt;
 	    }
 	    if (auto e = lk_drop_apply(w, g.inc, ++g.lk->seq, g.inc, d)) {
 	      return e;
 	    }
+	    lk_entries_end(w, g, ci);
 	    g.lk->cached = false;
 	    if (!g.lk->waits.empty()) {
 	      g.lk->wake = 1;
@@ -13399,6 +13518,22 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     add(who + ":  fsio_lockf", [](World& w, Gw& g) {
       return lk_send(w, g, false);
     });
+    /* FSIO_MODEL_LOCK_LOST:  a close's release, or a delegation's return,
+     * neither written nor kept, by whatever fault:  nobody asks again */
+    if (cfg.lock_lost && !lk0.fails && lk0.write->plan.changes &&
+	(lk0.write->closes || lk0.write->deleg == 0)) {
+      add(who + ":  lost, not kept", [](World& w, Gw& g) {
+	++g.lk->fails;
+	g.lk->cached = false;
+	if (g.lk->write->applied) {	// an earlier send landed:  no WAKE
+	  for (auto& o : w.gws) {
+	    o.lk->wake_lost = 1;
+	  }
+	}
+	lk_unknown(w, g, *g.lk->write);
+	return lk_done(w, g, -EBUSY);
+      }, true);
+    }
     /* FSIO_MODEL_LOCK_FAILS:  a release's exec fails with an op error,
      * landed or not:  the copy not known, the call answered with the error
      * (its outcome unknown to the client), its removals kept for the
@@ -13838,7 +13973,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
      * write -- the authority its dead incarnation's open reclaim window --
      * and nothing else until its dead rows hold nothing it knows of */
     if (c0.from_inc && lk_dead_left(w0, c0) &&
-	!(cfg.r4_late && c0.open == 0)) {	// (g3):  under its open
+	/* a lock call comes under an open, a reclaim's too;  a deny's
+	 * reclaim alone comes before it */
+	!(c0.open == 0 && !(c0.deny && cfg.lock_denies && !cfg.r4_late))) {
       auto rw = w0.rwins.find(c0.from_inc);
       const bool listed = cfg.r4 && w0.watches.contains(c0.from_inc);
       /* (q1), round 15:  an NLM client's reclaim takes the range from its
@@ -13960,7 +14097,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     /* a successor's, once it has read its predecessor's key:  the rows are
      * of any generation up to the one it names */
     if (lk0.pred && c0.reclaim && !lk0.start_read &&
-	(cfg.r4_late ? c0.open == 1 : c0.open != 2)) {
+	(cfg.r4_late || !cfg.lock_denies ? c0.open == 1 : c0.open != 2)) {
       add(who + " reclaims", [ci](World& w, Gw& g) {
 	LkWrite wr;
 	wr.client = ci;
@@ -14469,7 +14606,21 @@ std::optional<std::string> lock_check_end(const World& w)
     return fmt::format("an open record left at the end:  gw{}'s client {}",
 		       inc, ci);
   }
-  if (w.head.lockf) {
+  /* a lost release's lock stays while its gateway has the file open:  here
+   * for an NLM client gone elsewhere, the gateway never told */
+  const bool open_for_gone = cfg.lock_lost && w.head.lockf &&
+    std::all_of(w.head.lockf->table.clients.begin(),
+		w.head.lockf->table.clients.end(), [&w](const auto& row) {
+      return std::any_of(w.gws.begin(), w.gws.end(), [&row](const Gw& g) {
+	return g.alive && g.inc == row.first.incarnation && g.lk->fails &&
+	  std::any_of(g.lk->clients.begin(), g.lk->clients.end(),
+		      [](const auto& c) {
+	    return c.moved && std::any_of(c.kept.begin(), c.kept.end(),
+					  [](auto b) { return b; });
+	  });
+      });
+    });
+  if (w.head.lockf && !open_for_gone) {
     const auto& t = w.head.lockf->table;
     return fmt::format("the lock record left at the end:  {} clients, {} "
 		       "owners, {} delegations, waiting {}", t.clients.size(),
@@ -15736,6 +15887,10 @@ TEST(FSIOModel, Explore)
       {"R4_DOWNGRADE_BY_RECORD", cls_rgw_fsio_check::R4_DOWNGRADE_BY_RECORD},
       {"R4_RECLAIM_TAKES_EVERY_ROW",
        cls_rgw_fsio_check::R4_RECLAIM_TAKES_EVERY_ROW},
+      {"LOCKS_END_WITH_LAST_OPEN",
+       cls_rgw_fsio_check::LOCKS_END_WITH_LAST_OPEN},
+      {"R4_LAST_OPEN_ITS_GENERATION",
+       cls_rgw_fsio_check::R4_LAST_OPEN_ITS_GENERATION},
       {"DOWNGRADE_ASKED_AGAIN", cls_rgw_fsio_check::DOWNGRADE_ASKED_AGAIN},
       {"R4_REARM_REJOINS", cls_rgw_fsio_check::R4_REARM_REJOINS},
       {"R4_UNDO_LEAVES_HELD_WRITE",
@@ -15795,6 +15950,7 @@ TEST(FSIOModel, Explore)
   cfg.locks = env_int("FSIO_MODEL_LOCKS", 0) != 0;
   cfg.lock_ops = env_int("FSIO_MODEL_LOCK_OPS", 2);
   cfg.lock_fails = env_int("FSIO_MODEL_LOCK_FAILS", 0) != 0;
+  cfg.lock_lost = env_int("FSIO_MODEL_LOCK_LOST", 0) != 0;
   cfg.lock_windows = env_int("FSIO_MODEL_LOCK_WINDOWS", 0) != 0;
   cfg.lock_delegs = env_int("FSIO_MODEL_LOCK_DELEGS", 0) != 0;
   cfg.lock_mandatory = env_int("FSIO_MODEL_LOCK_MANDATORY", 0) != 0;

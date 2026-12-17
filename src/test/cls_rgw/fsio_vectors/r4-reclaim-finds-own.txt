@@ -14,6 +14,7 @@ gw1 presumed dead, still running
 recoverer1 passes
 recoverer1 opens gw1's reclaim window
 gw1 client1 fails over to gw2
+gw2 client2 open
 gw2 client2 reclaims [1]
 gw2 client2 reclaim [1]:  fsio_lockf fails, applied
 gw2 client2 reclaims [1]

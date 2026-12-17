@@ -416,6 +416,7 @@ fn quick_locks() -> Vec<Run> {
     const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
     const LATE: Env = &[("FSIO_MODEL_R4_LATE", "1")];
     const FAILS: Env = &[("FSIO_MODEL_LOCK_FAILS", "1")];
+    const LOST: Env = &[("FSIO_MODEL_LOCK_LOST", "1")];
     let configs: &[(&str, &str, &str, &[Env])] = &[
         ("quick-locks-3-deleg", "3", "1", &[QUIET, DELEGS]),
         ("quick-locks-3-windows", "3", "1", &[QUIET, WINDOWS]),
@@ -543,6 +544,13 @@ fn quick_locks() -> Vec<Run> {
          &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE]),
         ("quick-locks-11-r4-late-nlm-failover-ops2-fails", "11", "2",
          &[ZOMBIE, NO_RESTART, R4, NLM, FAILOVER, FAILS, LATE]),
+        /* a close's release lost:  the gateway's last open takes it */
+        ("quick-locks-21-lost", "21", "1", &[QUIET, NO_RESTART, LOST]),
+        ("quick-locks-21-lost-failover", "21", "1",
+         &[EXPIRERS2, FAILOVER, NO_RESTART, LOST, &[("FSIO_MODEL_RESENDS", "0"),
+                                              ("FSIO_MODEL_PASSES", "1")]]),
+        ("quick-locks-21-lost-r4-late-nlm-failover", "21", "1",
+         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE, LOST]),
     ];
     configs
         .iter()
@@ -681,6 +689,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-late-nlm-crash", "quick-locks-11-r4-late-failover-crash-ops2",
     "quick-locks-11-r4-late-nlm-failover-crash-ops2",
     "quick-locks-11-r4-late-nlm-failover-ops2-fails",
+    "quick-locks-21-lost", "quick-locks-21-lost-failover",
+    "quick-locks-21-lost-r4-late-nlm-failover",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1267,6 +1277,8 @@ fn skip_table() -> Vec<Check> {
         ("R4_DOWNGRADE_BY_RECORD", locks, R4_LATE_NLM_SKIP, true),
         ("R4_RECLAIM_TAKES_EVERY_ROW", locks, R4_LATE_NLM_SKIP, true),
         ("DOWNGRADE_ASKED_AGAIN", locks, none, true),
+        ("LOCKS_END_WITH_LAST_OPEN", locks, none, true),
+        ("R4_LAST_OPEN_ITS_GENERATION", locks, R4_LATE_SKIP, true),
         /* R4 round 16 (each kept as a vector, with its own bounds) */
         ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
         ("R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),

@@ -11,6 +11,7 @@ gw2 client1 lock R[0,eof):  fsio_lockf
 gw2 crash
 gw2 client1 fails over to gw1
 recoverer1 opens gw2's reclaim window
+gw1 client2 open
 gw1 client2 reclaims [0]
 gw1 client2 reclaim [0]:  fsio_lockf
 gw1 client2 reclaims [1]

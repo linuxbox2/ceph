@@ -1,9 +1,9 @@
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1 FSIO_MODEL_SECONDS=60
-# R6 (C2;  DECISIONS 2026-12-12 (B′)):  gw1's client1 queues a read lock
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_SECONDS=60
+# R6 (C2;  DECISIONS 2026-12-12):  gw1's client1 queues a read lock
 # behind dead gw2's write lock;  gw2's client fails over to gw1 and
 # rebinds byte 1 to its own owner there, which re-checks the queued
-# request, now behind that owner;  its open reclaim then gets NO_GRACE
-# and its close releases byte 1, which wakes the request.  Before the
+# request, now behind that owner;  its close then releases byte 1, which
+# wakes the request.  Before the
 # rebind re-checked waiters (wake_into on the dead owner), the request
 # stayed queued behind the dead row with nothing in its way until the
 # window's end.
@@ -16,7 +16,10 @@ gw1 client1 lock R[0,2) notify
 recoverer1 opens gw2's reclaim window
 gw2 client1 fails over to gw1
 gw1 client1 lock R[0,2) notify:  fsio_lockf
+gw1 client2 open
 gw1 client2 reclaims [1]
 gw1 client2 reclaim [1]:  fsio_lockf
-gw1 client2 open reclaim:  NO_GRACE
-gw1 client2 close, NO_GRACE:  fsio_lockf
+gw1 client2 reclaims [2]
+gw1 client2 reclaim [2]:  fsio_lockf
+gw1 client2 close
+gw1 client2 close:  fsio_lockf
