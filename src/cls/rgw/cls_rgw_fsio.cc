@@ -2723,6 +2723,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     t.shadow->parent_lineage_tag = f->shadow->parent_lineage_tag;
     t.shadow->data_written = f->shadow->data_written;
     t.shadow->unpriv_written = f->shadow->unpriv_written;
+    t.shadow->trunc_low = f->shadow->trunc_low;	// what a publish may miss
   }
   if (FSIO_SKIP_CHECK(W3_FINALIZE_CREATES_TO_PUBLISHING)) {
     t.state = state::CONSTRUCTING;

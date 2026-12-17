@@ -275,6 +275,11 @@ public:
   /* test only:  called by a fenced finalize once its call has removed the
    * dead writers' opens, before it fences a chunk (§3.7) */
   void on_finalizing(fu2::unique_function<void()> f) { finalize_hook = std::move(f); }
+  /* the most bytes of a manifest its holes may take (a test sets it less) */
+  static inline std::atomic<size_t> holes_max_bytes{16 * 1024};
+  /* for a test:  the last publish's count of stripes its source had and its
+   * shadow did not, with no truncate on record (Scan::lost) */
+  uint64_t lost_stripes() const { return n_lost; }
   /* §4.3 (DECISIONS 2026-12-08;  self-expiry, increment 2;  step 10):
    * the FSIO expirer's pass over `target`'s hints, through the expirer's
    * own handle 0 (§3.7) for the hint's head, which this object is made
@@ -498,10 +503,10 @@ private:
    * (fsio_rejoin);  the caller holds the quiesce */
   int rejoin(const DoutPrefixProvider* dpp);
   /* every chunk of g's source but skip_oid, its head's, cloned to
-   * f(anchor, id);  n, the source's chunk count */
+   * f(anchor, id);  runs, the source's chunks less its holes (§2.7) */
   int clone_chunks(const DoutPrefixProvider* dpp, const FSIOGeometry& g,
 		   const std::string& skip_oid, const cls_rgw_fsio_id& id,
-		   uint64_t* n);
+		   std::vector<cls_rgw_fsio_run>* runs);
   /* the geometry of a manifest (§2.7);  -ENXIO when it has none (§6.2) */
   int make_geometry(const DoutPrefixProvider* dpp,
 		    const ceph::buffer::list& manifest, FSIOGeometry* g);
@@ -509,7 +514,7 @@ private:
   /* §3.7:  the chunk at index is in a run this writer knows is reserved,
    * or fsio_extend reserves ahead to cover it */
   int reserve(const DoutPrefixProvider* dpp, uint64_t index);
-  void know(const cls_rgw_fsio_run& run);
+  void know(const std::vector<cls_rgw_fsio_run>& runs);
 
   /* a pool's IOContext, cached, keyed with the object's locator */
   int ioc_for(const DoutPrefixProvider* dpp, const rgw_raw_obj& raw,
@@ -583,8 +588,24 @@ private:
    * tail to GC from the clone's record, then the clone */
   int collect_leaf(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& r);
   /* §2.7:  the size from the chunks:  the highest existing chunk in the
-   * shadow's extent that is not a fenced hole, scanned down */
-  int scan_size(const DoutPrefixProvider* dpp, uint64_t* size);
+   * shadow's extent that is not a fenced hole */
+  struct Scan {
+    uint64_t size = 0;
+    RGWObjHoles holes;		// below it, the stripes with no chunk
+    /* chunks to make whole:  found short of their stripe's end, though not
+     * the last */
+    std::vector<FSIOChunk> cut;
+    /* the holes wholly within the extent, where alone a chunk may be made */
+    std::vector<RGWObjHoles::hole> inside;
+    uint64_t lost = 0;		// holes the source had a chunk at
+  };
+  int scan_chunks(const DoutPrefixProvider* dpp, Scan* scan);
+  /* the manifest's record of them too large:  the shortest of `inside` to be
+   * chunks of no data, added to `cut` */
+  void fill_holes(const DoutPrefixProvider* dpp, Scan* scan);
+  /* each a whole stripe, made if absent;  nothing is written */
+  int make_whole(const DoutPrefixProvider* dpp,
+		 const std::vector<FSIOChunk>& chunks);
 
   /* §4.1, W15:  a shadow's chunks and attribute clone to GC;  in a
    * versioned bucket its clones are beside `base`, the version it was
@@ -903,6 +924,7 @@ private:
   fu2::unique_function<void()> linked;	// test only
   fu2::unique_function<void()> quiesce_hook;	// test only
   fu2::unique_function<void()> finalize_hook;	// test only
+  uint64_t n_lost = 0;		// test only
   std::string placed;		// test only:  placed_instance()
   std::string identity;		// the writer open's, as the join records it
   uint8_t create = 0;		// a create-open's cls_rgw_fsio::create_mode

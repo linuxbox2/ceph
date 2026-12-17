@@ -188,6 +188,12 @@ void RGWObjManifest::obj_iterator::update_explicit_pos()
 
 void RGWObjManifest::obj_iterator::update_location()
 {
+  /* not for obj_end(), which loops build every time round */
+  if (const auto& h = manifest->fsio_holes();
+      !h.empty() && ofs < manifest->obj_size) {
+    cur_hole = h.find(ofs, cur_hole);
+  }
+
   if (manifest->explicit_objs) {
     if (manifest->empty()) {
       location = rgw_obj_select{};

@@ -313,8 +313,14 @@ protected:
     ceph::buffer::list bl;
     neorados::ReadOp op;
     op.get_xattr(RGW_ATTR_MANIFEST, &bl, nullptr);
+    boost::system::error_code ec;
     neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
-		  std::move(op), nullptr, ceph::async::use_blocked);
+		  std::move(op), nullptr, ceph::async::use_blocked[ec]);
+    EXPECT_FALSE(ec) << "the manifest of " << head.oid << ":  "
+		     << ec.message();
+    if (ec) {
+      return {};
+    }
     RGWObjManifest m;
     auto it = bl.cbegin();
     decode(m, it);
@@ -516,8 +522,11 @@ protected:
     }
     neorados::WriteOp op;
     op.remove();
+    boost::system::error_code ec;
     neo().execute(neorados::Object{raw.oid}, ioc, std::move(op),
-		  ceph::async::use_blocked);
+		  ceph::async::use_blocked[ec]);
+    EXPECT_FALSE(ec) << "removing " << raw.oid << " (" << raw.loc << "):  "
+		     << ec.message();
   }
 
   static const cls_rgw_fsio_chunk_set* entry_of(const cls_rgw_fsio_hdr& hdr,
@@ -2799,8 +2808,8 @@ TEST_F(FSIORados, MissingShadowChunkReadsAsZeros)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
-/* a published stripe missing is a fault, not a hole:  no published object
- * is sparse until the publish sets RGW_ATTR_SPARSE (design §2.7) */
+/* a published stripe missing is a fault, not a hole, which its manifest
+ * would name */
 TEST_F(FSIORados, MissingPublishedStripeFails)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -4135,6 +4144,243 @@ TEST_F(FSIORadosGC, GrownPastItsHeadSizeIteratesAndCopies)
   ASSERT_EQ(0, get_iterate("obj", &got));
   EXPECT_EQ(want, got) << "the copy onto itself";
 }
+
+/* files with holes (inflight/fsio-published-holes.md), published, each way
+ * of making one */
+class FSIORadosHoles : public FSIORadosGC {
+protected:
+  struct Case {
+    const char* name;
+    uint64_t start;				// the object's first size
+    std::optional<uint64_t> truncate;
+    std::optional<uint64_t> write_at;
+    std::vector<RGWObjHoles::hole> holes;
+  };
+  const std::vector<Case> cases{
+    {"written-past-a-gap", 10, {}, 12 * MiB + 5, {{4 * MiB, 8 * MiB}}},
+    {"short-in-the-middle", 4 * MiB + 10, {}, 8 * MiB, {}},
+    {"cut-then-written", 9 * MiB, MiB, 12 * MiB, {{4 * MiB, 8 * MiB}}},
+    {"grown", 10, 12 * MiB + 5, {}, {{4 * MiB, 8 * MiB}}}};
+
+  RGWObjManifest manifest_of(const std::string& key) {
+    ceph::buffer::list bl;
+    neorados::ReadOp op;
+    op.get_xattr(RGW_ATTR_MANIFEST, &bl, nullptr);
+    const auto head = head_of(key);
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		  std::move(op), nullptr, ceph::async::use_blocked[ec]);
+    RGWObjManifest m;
+    EXPECT_FALSE(ec) << "the manifest of " << head.oid << ":  "
+		     << ec.message();
+    if (!ec) {
+      auto it = bl.cbegin();
+      decode(m, it);
+    }
+    return m;
+  }
+  /* an FSIO read of the whole, and its size */
+  void fsio_reads(const std::string& key, const std::string& want) {
+    std::string got;
+    auto r = open(key, false);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(int64_t(want.size()), size_of(r));
+    const int e = read(r, 0, {want.size()}, &got);
+    EXPECT_EQ(0, e) << "an FSIO read";
+    if (e == 0) {
+      EXPECT_EQ("same", diff(got, want, want)) << "an FSIO read";
+    }
+    EXPECT_EQ(0, r->close(env->dpp.get(), 0));
+  }
+  void s3_reads(const std::string& key, const std::string& want) {
+    std::string got;
+    const int g = get(key, &got);
+    EXPECT_EQ(0, g) << "an S3 read";
+    if (g == 0) {
+      EXPECT_EQ("same", diff(got, want, want)) << "an S3 read";
+    }
+    const int t = get_iterate(key, &got);
+    EXPECT_EQ(0, t) << "a GET";
+    if (t == 0) {
+      EXPECT_EQ("same", diff(got, want, want)) << "a GET";
+    }
+  }
+  int copy(const std::string& from, const std::string& to) {
+    RGWObjectCtx sctx(env->driver), dctx(env->driver);
+    auto info = bucket->get_info();
+    const rgw_obj s(bucket->get_key(), rgw_obj_key(from));
+    const rgw_obj d(bucket->get_key(), rgw_obj_key(to));
+    sctx.set_atomic(s, true);		// as every S3 request's are
+    dctx.set_atomic(d, true);
+    std::map<std::string, ceph::buffer::list> attrs;
+    jspan_context trace(false, false);
+    ceph::real_time mtime;
+    return rados()->copy_obj(sctx, dctx, owner, rgw_user(), nullptr,
+			     rgw_zone_id(), d, s, info, info,
+			     info.placement_rule, nullptr, &mtime, nullptr,
+			     nullptr, false, nullptr, nullptr,
+			     RGWRados::ATTRSMOD_NONE, false, attrs,
+			     RGWObjCategory::Main, 0, ceph::real_time(),
+			     nullptr, nullptr, nullptr, nullptr, nullptr,
+			     nullptr, env->dpp.get(), null_yield, trace);
+  }
+  /* the case's file made and published;  its content */
+  void publish_case(const Case& c, std::string* want) {
+    const auto* dpp = env->dpp.get();
+    *want = pattern(c.start, 1);
+    ASSERT_EQ(0, put(c.name, *want));
+    auto w = open(c.name, true);
+    ASSERT_TRUE(w);
+    if (c.truncate) {
+      EXPECT_EQ(0, w->ftruncate(dpp, *c.truncate, 0));
+      want->resize(*c.truncate, '\0');
+    }
+    if (c.write_at) {
+      EXPECT_EQ(0, write(w, *c.write_at, {"far"}));
+      want->resize(*c.write_at, '\0');
+      *want += "far";
+    }
+    std::string got;
+    EXPECT_EQ(0, read(w, 0, {want->size()}, &got));
+    EXPECT_EQ("same", diff(got, *want, *want)) << "its writer's read";
+    EXPECT_EQ(0, w->close(dpp, 0));
+  }
+};
+
+/* the manifest names the holes, and another session on the file reads,
+ * writes and publishes it;  with none left, a chunk missing is a fault */
+TEST_F(FSIORadosHoles, PublishedAndWrittenAgain)
+{
+  const auto* dpp = env->dpp.get();
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::string key = c.name;
+    std::string want;
+    ASSERT_NO_FATAL_FAILURE(publish_case(c, &want));
+    EXPECT_EQ(c.holes, manifest_of(key).fsio_holes().holes);
+    fsio_reads(key, want);
+    {
+      SCOPED_TRACE("written again");
+      auto w = open(key, true);
+      ASSERT_TRUE(w);
+      construct(w);
+      /* its holes are not its shadow's to reserve */
+      const auto id = rados_fsio(w)->writing_to();
+      EXPECT_EQ(c.holes.empty() ? 1u : 2u, extent_of(key, id).size());
+      EXPECT_EQ(0, write(w, 5 * MiB, {"in the gap"}));
+      want.replace(5 * MiB, 10, "in the gap");
+      EXPECT_EQ(0, w->close(dpp, 0));
+      EXPECT_EQ(0u, rados_fsio(w)->lost_stripes());
+      const std::vector<RGWObjHoles::hole> left{{8 * MiB, 4 * MiB}};
+      EXPECT_EQ(c.holes.empty() ? c.holes : left,
+		manifest_of(key).fsio_holes().holes);
+      fsio_reads(key, want);
+    }
+    {
+      SCOPED_TRACE("filled");
+      auto w = open(key, true);
+      ASSERT_TRUE(w);
+      want = pattern(want.size(), 2);
+      EXPECT_EQ(0, write(w, 0, {want}));
+      EXPECT_EQ(0, w->close(dpp, 0));
+      EXPECT_TRUE(manifest_of(key).fsio_holes().empty());
+      fsio_reads(key, want);
+    }
+    {
+      SCOPED_TRACE("a chunk lost");
+      const auto chunks = chunks_of(key);
+      ASSERT_LT(1u, chunks.size());
+      remove_raw(chunks[1]);
+      auto r = open(key, false);
+      ASSERT_TRUE(r);
+      std::string got;
+      EXPECT_EQ(-EIO, read(r, 4 * MiB, {10}, &got));
+      EXPECT_EQ(0, r->close(dpp, 0));
+    }
+  }
+}
+
+/* a chunk lost from a file with holes is a fault too, not another hole;
+ * one lost from the shadow before its publish is not told from a truncate
+ * that stopped halfway:  zeros, and counted */
+TEST_F(FSIORadosHoles, ALostChunkIsNotAHole)
+{
+  const auto* dpp = env->dpp.get();
+  const auto a = pattern(9 * MiB, 1);
+  ASSERT_EQ(0, put("obj", a));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 16 * MiB, {"far"}));
+  const auto source = chunks_of("obj");
+  remove_raw(clone_of(source[1], rados_fsio(w)->writing_to()));
+  ASSERT_EQ(0, w->close(dpp, 0));
+  EXPECT_EQ(1u, rados_fsio(w)->lost_stripes());
+  const std::vector<RGWObjHoles::hole> holes{{4 * MiB, 4 * MiB},
+					     {12 * MiB, 4 * MiB}};
+  EXPECT_EQ(holes, manifest_of("obj").fsio_holes().holes);
+  auto want = a;
+  want.replace(4 * MiB, 4 * MiB, 4 * MiB, '\0');
+  want.resize(16 * MiB, '\0');
+  want += "far";
+  fsio_reads("obj", want);
+  const auto now = chunks_of("obj");
+  ASSERT_EQ(5u, now.size());
+  remove_raw(now[2]);
+  auto r = open("obj", false);
+  ASSERT_TRUE(r);
+  std::string got;
+  EXPECT_EQ(-EIO, read(r, 8 * MiB, {10}, &got));
+  EXPECT_EQ(0, read(r, 4 * MiB, {10}, &got)) << "the hole beside it";
+  EXPECT_EQ(std::string(10, '\0'), got);
+  EXPECT_EQ(0, r->close(dpp, 0));
+}
+
+/* past the manifest's room, the shortest holes within the reserved runs are
+ * made chunks of no data;  those outside stay holes */
+TEST_F(FSIORadosHoles, PastTheCapTheShortestAreMade)
+{
+  using F = rgw::sal::RadosFSIOObject;
+  struct Restore {
+    size_t was = F::holes_max_bytes;
+    ~Restore() { F::holes_max_bytes = was; }
+  } restore;
+  const auto* dpp = env->dpp.get();
+  ASSERT_EQ(0, put("obj", pattern(60 * MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  /* within the runs of its source, two holes, of one chunk and of three;
+   * then one outside them */
+  construct(w);
+  const auto id = rados_fsio(w)->writing_to();
+  const auto chunks = chunks_of("obj");
+  ASSERT_EQ(15u, chunks.size());
+  for (const int i : {2, 6, 7, 8}) {
+    remove_raw(clone_of(chunks[i], id));
+  }
+  ASSERT_EQ(0, write(w, 512 * MiB, {"far"}));
+  F::holes_max_bytes = 6;		// the unit's four, and one hole
+  ASSERT_EQ(0, w->close(dpp, 0));
+  const auto m = manifest_of("obj");
+  ASSERT_FALSE(m.fsio_holes().empty());
+  const auto far = m.fsio_holes().holes.back();
+  EXPECT_EQ(512 * MiB, far.end());
+  EXPECT_EQ(1u, m.fsio_holes().holes.size());
+  for (const int i : {2, 6, 7, 8}) {
+    const auto bytes = bytes_of(clone_of(chunks[i], id));
+    ASSERT_TRUE(bytes) << i;
+    EXPECT_EQ(4 * MiB, bytes->size()) << i;
+  }
+  auto r = open("obj", false);
+  ASSERT_TRUE(r);
+  auto want = pattern(60 * MiB, 1);
+  want.replace(8 * MiB, 4 * MiB, 4 * MiB, '\0');
+  want.replace(24 * MiB, 12 * MiB, 12 * MiB, '\0');
+  EXPECT_EQ("same", diff(read(r, 0, 60 * MiB), want, want));
+  EXPECT_EQ("far", read(r, 512 * MiB, 10));
+  EXPECT_EQ(std::string(10, '\0'), read(r, 256 * MiB, 10));
+  EXPECT_EQ(0, r->close(dpp, 0));
+}
+
 
 /* §2.7:  the publish takes its size from the chunks */
 TEST_F(FSIORadosGC, TruncatedThenPublished)

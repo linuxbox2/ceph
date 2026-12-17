@@ -27,6 +27,8 @@ struct FSIOChunk {
   /* the content's id, when its rule carries one:  a published FSIO
    * object's chunk is f(anchor, content) (plan §6.4) */
   std::optional<cls_rgw_fsio_id> content;
+  /* the content has no such chunk, which reads as zeros */
+  bool hole = false;
 };
 
 /* Where each chunk of an object lives, from its manifest.  Chunks past the
@@ -60,6 +62,7 @@ private:
   /* each rule's content id, by its first part */
   std::vector<std::pair<uint32_t, std::optional<cls_rgw_fsio_id>>> ids;
   bool head_separate = false;	// the head segment is f(head, id) too
+  RGWObjHoles holes;		// the content's
   uint64_t obj_size = 0;
   const RGWZoneGroup* zg = nullptr;
   const RGWZoneParams* zp = nullptr;

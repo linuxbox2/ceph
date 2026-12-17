@@ -757,7 +757,8 @@ int RadosFSIOObject::make_geometry(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::clone_chunks(const DoutPrefixProvider* dpp,
 				  const FSIOGeometry& g,
 				  const std::string& skip_oid,
-				  const cls_rgw_fsio_id& id, uint64_t* n)
+				  const cls_rgw_fsio_id& id,
+				  std::vector<cls_rgw_fsio_run>* runs)
 {
   /* §4.1:  the clones in flight together, rgw_fsio_clone_window of them;
    * EEXIST is a resend's, done */
@@ -780,8 +781,15 @@ int RadosFSIOObject::clone_chunks(const DoutPrefixProvider* dpp,
   uint64_t ofs = 0;
   do {
     const FSIOChunk c = g.locate(dpp, ofs);
-    *n = c.index + 1;
     ofs = c.ofs + c.capacity;
+    if (c.hole) {
+      continue;				// the shadow's too, and not reserved
+    }
+    if (!runs->empty() && runs->back().last + 1 == c.index) {
+      runs->back().last = c.index;
+    } else {
+      runs->push_back({c.index, c.index});
+    }
     /* the content's chunk, f(anchor, its id) when published (§6.4) */
     const rgw_raw_obj raw = FSIOGeometry::named(c, info.bucket.marker,
 						std::nullopt);
@@ -880,15 +888,15 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
       return r;
     }
   }
-  uint64_t n = 1;
-  if (int r = clone_chunks(dpp, *g, counted ? inst_oid : head_oid, id, &n);
+  std::vector<cls_rgw_fsio_run> runs;
+  if (int r = clone_chunks(dpp, *g, counted ? inst_oid : head_oid, id, &runs);
       r < 0) {
     return r;
   }
   cls_rgw_fsio_runs_op in;
   in.caller = h;
   in.cs = id;
-  in.runs = {cls_rgw_fsio_run{0, n - 1}};
+  in.runs = runs;
   in.size = size;
   in.mtime = src.mtime;
   neorados::WriteOp op;
@@ -901,7 +909,7 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   }
   if (r == 0) {
     wsize = size;		// the join saw the shadow before fsio_ready set it
-    know({0, n - 1});
+    know(runs);
     if (rret.drained) {
       drain(dpp, *rret.drained);	// §4.1, F5:  a parent no longer held
     }
@@ -1534,6 +1542,9 @@ int RadosFSIOObject::read_from(const DoutPrefixProvider* dpp,
       in_turn.push_back(&p);
       continue;
     }
+    if (!shadow && p.c.hole) {
+      continue;				// zeros, below
+    }
     neorados::IOContext ioc;
     if (p.r = ioc_for(dpp, raw, &ioc); p.r < 0) {
       continue;
@@ -1558,8 +1569,8 @@ int RadosFSIOObject::read_from(const DoutPrefixProvider* dpp,
     const uint64_t len = p.len;
     auto& bl = p.bl;
     const int r = p.r;
-    if (r == -ENOENT && shadow) {
-      bl.clear();		// a hole in the shadow:  zeros (Z11)
+    if (shadow ? r == -ENOENT : c.hole) {
+      bl.clear();		// zeros:  the content's manifest says so (Z11)
     } else if (r < 0 || (!shadow && bl.length() < len)) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  reading chunk {} ({}) of {}:  {}",
 		    c.index, c.anchor.oid, head_oid,
@@ -1575,9 +1586,9 @@ int RadosFSIOObject::read_from(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-void RadosFSIOObject::know(const cls_rgw_fsio_run& run)
+void RadosFSIOObject::know(const std::vector<cls_rgw_fsio_run>& runs)
 {
-  known.push_back(run);
+  known.insert(known.end(), runs.begin(), runs.end());
   std::sort(known.begin(), known.end());
   std::vector<cls_rgw_fsio_run> merged;
   for (const auto& r : known) {
@@ -1651,7 +1662,7 @@ int RadosFSIOObject::reserve(const DoutPrefixProvider* dpp, uint64_t index)
   }
   std::lock_guard l{state_lock};
   ++n_extends;
-  know(run);
+  know({run});
   return 0;
 }
 
@@ -2178,7 +2189,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   wsize = ret.size_hint;
   known.clear();
   if (ret.last_run) {
-    know(*ret.last_run);
+    know({*ret.last_run});
   }
   trunc_epoch = ret.trunc_epoch;
   others = ret.others;
@@ -2308,7 +2319,7 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
   }
   wsize = 0;
   std::lock_guard l{state_lock};
-  know(in.runs.front());
+  know(in.runs);
   return 0;
 }
 
@@ -2417,14 +2428,14 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
     return e;
   }
   /* its chunks, the head's excepted:  that is the leaf clone, cloned above */
-  uint64_t n = 1;
-  if (int e = clone_chunks(dpp, wgeo, head_oid, id, &n); e < 0) {
+  std::vector<cls_rgw_fsio_run> runs;
+  if (int e = clone_chunks(dpp, wgeo, head_oid, id, &runs); e < 0) {
     return e;
   }
   cls_rgw_fsio_runs_op in;
   in.caller = h;
   in.cs = id;
-  in.runs = {cls_rgw_fsio_run{0, n - 1}};
+  in.runs = runs;
   in.size = src->size;
   in.mtime = src->mtime;
   neorados::WriteOp rop;
@@ -2441,7 +2452,7 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
     return rr;
   }
   wsize = src->size;
-  know({0, n - 1});
+  know(runs);
   if (rret.drained) {
     drain(dpp, *rret.drained);		// §4.1, F5:  its parent, no longer held
   }
@@ -2720,7 +2731,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     wsize = ret.size_hint;
     wmtime_hint = ret.mtime_hint;
     if (ret.last_run) {
-      know(*ret.last_run);
+      know({*ret.last_run});
     }
   }
   {
@@ -2986,7 +2997,7 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 	wmtime_hint = ret.mtime_hint;
 	known.clear();
 	if (ret.last_run) {
-	  know(*ret.last_run);
+	  know({*ret.last_run});
 	}
 	trunc_epoch = ret.trunc_epoch;
 	others = ret.others;
@@ -5836,9 +5847,12 @@ int RadosFSIOObject::collect_leaf(const DoutPrefixProvider* dpp,
     null_yield);
 }
 
-int RadosFSIOObject::scan_size(const DoutPrefixProvider* dpp, uint64_t* size)
+int RadosFSIOObject::scan_chunks(const DoutPrefixProvider* dpp, Scan* scan)
 {
-  *size = 0;
+  *scan = {};
+  const FSIOChunk* top = nullptr;	// the last chunk
+  std::vector<uint64_t> below;		// the indexes found under it, descending
+  std::optional<uint64_t> trunc_low;
   cls_rgw_fsio_hdr hdr;
   if (int r = read_header(dpp, &hdr); r < 0) {
     return r;
@@ -5847,20 +5861,23 @@ int RadosFSIOObject::scan_size(const DoutPrefixProvider* dpp, uint64_t* size)
   for (const auto& e : hdr.chunk_sets) {
     if (e.id == wcs && e.shadow) {
       extent = e.shadow->extent;
+      trunc_low = e.shadow->trunc_low;
     }
   }
   uint64_t last = 0;
   for (const auto& run : extent) {
     last = std::max(last, run.last);
   }
+  auto reserved = [&extent](uint64_t i) {
+    return std::any_of(extent.begin(), extent.end(), [i](const auto& run) {
+      return run.first <= i && i <= run.last;
+    });
+  };
   std::vector<FSIOChunk> chunks;
   for (FSIOChunk c = wgeo.locate(dpp, 0); c.index <= last;
        c = wgeo.locate(dpp, c.ofs + c.capacity)) {
-    for (const auto& run : extent) {
-      if (run.first <= c.index && c.index <= run.last) {
-	chunks.push_back(c);
-	break;
-      }
+    if (reserved(c.index)) {
+      chunks.push_back(c);
     }
   }
   /* plan 9g:  every candidate chunk's stat in flight together, as a
@@ -5920,8 +5937,130 @@ int RadosFSIOObject::scan_size(const DoutPrefixProvider* dpp, uint64_t* size)
 	continue;
       }
     }
-    *size = c->ofs + len;
+    if (!top) {
+      top = c;
+      scan->size = c->ofs + len;
+      continue;
+    }
+    below.push_back(c->index);
+    if (len < c->capacity) {
+      scan->cut.push_back(*c);
+    }
+  }
+  if (!top || below.size() == top->index) {
     return 0;
+  }
+  /* the rest below the last are holes */
+  bool inside = true;
+  auto ends = [&] {
+    if (inside && !scan->holes.empty()) {
+      scan->inside.push_back(scan->holes.holes.back());
+    }
+    inside = true;
+  };
+  bool open = false;
+  for (FSIOChunk c = wgeo.locate(dpp, 0); c.index < top->index;
+       c = wgeo.locate(dpp, c.ofs + c.capacity)) {
+    if (!below.empty() && below.back() == c.index) {
+      below.pop_back();
+      if (std::exchange(open, false)) {
+	ends();
+      }
+      continue;
+    }
+    scan->holes.add(c.ofs, c.capacity);
+    open = true;
+    inside = inside && reserved(c.index);
+    /* its source had one, and no truncate on record removed it:  lost, or a
+     * truncate stopped before its record.  Not told apart, so not failed */
+    if (!c.hole && c.ofs < wgeo.size() &&
+	(!trunc_low || c.ofs < *trunc_low)) {
+      ++scan->lost;
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  chunk {} of {} on {}, which its "
+		    "source had, is missing:  published as zeros", c.index,
+		    wcs.to_str(), head_oid);
+    }
+  }
+  if (open) {
+    ends();
+  }
+  return 0;
+}
+
+void RadosFSIOObject::fill_holes(const DoutPrefixProvider* dpp, Scan* scan)
+{
+  const size_t most = holes_max_bytes;
+  size_t bytes = scan->holes.encoded().size();
+  if (bytes <= most) {
+    return;
+  }
+  auto& in = scan->inside;
+  std::stable_sort(in.begin(), in.end(), [](const auto& a, const auto& b) {
+    return a.len > b.len;			// the shortest last
+  });
+  while (bytes > most && !in.empty()) {
+    /* as many as the excess is worth, at what a hole takes now */
+    const size_t each = std::max<size_t>(bytes / scan->holes.holes.size(), 1);
+    std::vector<uint64_t> gone;
+    for (size_t n = (bytes - most) / each + 1; n && !in.empty(); --n) {
+      const auto h = in.back();
+      in.pop_back();
+      gone.push_back(h.ofs);
+      for (uint64_t ofs = h.ofs; ofs < h.end(); ) {
+	scan->cut.push_back(wgeo.locate(dpp, ofs));
+	ofs = scan->cut.back().ofs + scan->cut.back().capacity;
+      }
+    }
+    std::sort(gone.begin(), gone.end());
+    std::erase_if(scan->holes.holes, [&gone](const auto& h) {
+      return std::binary_search(gone.begin(), gone.end(), h.ofs);
+    });
+    bytes = scan->holes.encoded().size();
+  }
+  ldpp_dout_fmt(dpp, 5, "FSIO:  {} on {}:  its holes past {} bytes of its "
+		"manifest, the shortest made chunks:  {} left, {} chunks to make "
+		"whole", wcs.to_str(), head_oid, most, scan->holes.holes.size(),
+		scan->cut.size());
+}
+
+int RadosFSIOObject::make_whole(const DoutPrefixProvider* dpp,
+				const std::vector<FSIOChunk>& cut)
+{
+  rgw_cls_obj_check_attrs_prefix fence;
+  fence.check_prefix = "user.rgw.fsio.fence";
+  fence.fail_if_exist = true;
+  ceph::buffer::list fence_bl;
+  encode(fence, fence_bl);
+  const uint64_t window = dpp->get_cct()->_conf.get_val<uint64_t>(
+    "rgw_fsio_io_window");
+  std::vector<int> res(cut.size(), 0);
+  auto b = std::make_shared<IoBatch>();
+  for (size_t i = 0; i < cut.size(); ++i) {
+    const auto& c = cut[i];
+    const rgw_raw_obj raw = FSIOGeometry::named(c, info.bucket.marker, wcs);
+    neorados::IOContext ioc;
+    if (res[i] = ioc_for(dpp, raw, &ioc); res[i] < 0) {
+      continue;
+    }
+    neorados::WriteOp op;
+    op.exec(::cls::rgw::method::obj_check_attrs_prefix, fence_bl);
+    op.create(false);
+    op.truncate(c.capacity);
+    b->start(window);
+    store->get_neorados().execute(
+      neorados::Object{raw.oid}, ioc, std::move(op),
+      [b, ofs = c.ofs, r = &res[i]] (sys::error_code ec) {
+	*r = ceph::from_error_code(ec);
+	b->done(ofs, *r);
+      });
+  }
+  b->wait();
+  for (size_t i = 0; i < cut.size(); ++i) {
+    if (res[i] < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  making chunk {} of {} whole:  {}",
+		    cut[i].index, wcs.to_str(), cpp_strerror(-res[i]));
+      return res[i];
+    }
   }
   return 0;
 }
@@ -6326,10 +6465,16 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   /* 2:  the size from the chunks, final while the shadow is publishing;
    * the attributes and the pseudo-manifest from its attribute clone, the
    * source instance's in a versioned bucket (§4.1) */
-  uint64_t size = 0;
-  if (int e = scan_size(dpp, &size); e < 0) {
+  Scan scan;
+  if (int e = scan_chunks(dpp, &scan); e < 0) {
     return e;
   }
+  n_lost = scan.lost;
+  fill_holes(dpp, &scan);
+  if (int e = make_whole(dpp, scan.cut); e < 0) {
+    return e;
+  }
+  const uint64_t size = scan.size;
   boost::container::flat_map<std::string, ceph::buffer::list> xattrs;
   if (int r = attr_clone(dpp, nullptr, nullptr, &xattrs); r < 0) {
     return r;
@@ -6342,7 +6487,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return -EIO;
   }
-  m.set_fsio(wcs);
+  m.set_fsio(wcs, std::move(scan.holes));
   m.set_obj_size(size);
   /* the head segment's chunk holds the object up to max_head_size, as a
    * PUT's head does:  the parent's head size, kept from the pseudo-

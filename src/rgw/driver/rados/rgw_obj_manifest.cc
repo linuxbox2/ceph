@@ -378,6 +378,16 @@ void RGWObjManifestRule::dump(Formatter *f) const
     if (fsio_head_anchor) {
       encode_json("fsio_head_anchor", *fsio_head_anchor, f);
     }
+    if (!fsio_holes.empty()) {
+      f->open_array_section("fsio_holes");
+      for (const auto& h : fsio_holes.holes) {
+        f->open_object_section("hole");
+        encode_json("ofs", h.ofs, f);
+        encode_json("len", h.len, f);
+        f->close_section();
+      }
+      f->close_section();
+    }
   }
 }
 
@@ -390,6 +400,9 @@ std::list<RGWObjManifestRule> RGWObjManifestRule::generate_test_instances()
   r.part_size = 512 * 1024;
   r.stripe_max_size = 512 * 1024 * 1024;
   r.override_prefix = "override_prefix";
+  o.push_back(r);
+  r.fsio = cls_rgw_fsio_id{1, 2};
+  r.fsio_holes.add(4 << 20, 8 << 20);
   o.push_back(std::move(r));
   o.emplace_back();
   return o;

@@ -23,6 +23,7 @@
 #include <optional>
 #include "rgw_zone_types.h"
 #include "rgw_bucket_types.h"
+#include "rgw_obj_holes.h"
 #include "rgw_obj_types.h"
 #include "rgw_placement_types.h"
 #include "cls/rgw/cls_rgw_fsio_id.h"
@@ -175,6 +176,9 @@ struct RGWObjManifestRule {
    * a versioned bucket (FSIO_RADOS_DESIGN.md §4.2 step 3), so RGW setting
    * the head to the object it read leaves the name as it was */
   std::optional<rgw_obj> fsio_head_anchor;
+  /* with fsio, on the first rule, for the whole object:  its holes.  A copy
+   * that shares the tail keeps them */
+  RGWObjHoles fsio_holes;
 
   RGWObjManifestRule() : start_part_num(0), start_ofs(0), part_size(0), stripe_max_size(0) {}
   RGWObjManifestRule(uint32_t _start_part_num, uint64_t _start_ofs, uint64_t _part_size, uint64_t _stripe_max_size) :
@@ -190,6 +194,9 @@ struct RGWObjManifestRule {
     encode(fsio, bl);
     encode(fsio_head, bl);
     encode(fsio_head_anchor, bl);
+    if (fsio) {
+      encode(fsio_holes, bl);
+    }
     ENCODE_FINISH(bl);
   }
 
@@ -205,6 +212,9 @@ struct RGWObjManifestRule {
       decode(fsio, bl);
       decode(fsio_head, bl);
       decode(fsio_head_anchor, bl);
+      if (fsio) {
+        decode(fsio_holes, bl);
+      }
     }
     DECODE_FINISH(bl);
   }
@@ -309,7 +319,13 @@ public:
       rule.fsio.reset();
       rule.fsio_head = false;
       rule.fsio_head_anchor.reset();
+      rule.fsio_holes = {};
     }
+  }
+  /* the stripes with no object, which read as zeros */
+  const RGWObjHoles& fsio_holes() const {
+    static const RGWObjHoles none;
+    return rules.empty() ? none : rules.begin()->second.fsio_holes;
   }
   /* the head segment is the separate chunk f(head, id), as a publish
    * leaves it:  the head object holds attributes only */
@@ -317,20 +333,25 @@ public:
     return !rules.empty() && rules.begin()->second.fsio &&
       rules.begin()->second.fsio_head;
   }
-  /* a copy or dedup put the head segment's data in the head object */
+  /* a copy or dedup put the head segment's data in the head object, zeros
+   * if it was a hole */
   void clear_fsio_head() {
     if (!rules.empty()) {
       rules.begin()->second.fsio_head = false;
       rules.begin()->second.fsio_head_anchor.reset();
+      rules.begin()->second.fsio_holes.fill_front(max_head_size);
     }
   }
   /* a publish's:  every rule's chunks are the shadow's, f(name, id), the
-   * head segment's too, named from the head as it is now */
-  void set_fsio(const cls_rgw_fsio_id& id) {
+   * head segment's too, named from the head as it is now;  but for its
+   * holes */
+  void set_fsio(const cls_rgw_fsio_id& id, RGWObjHoles holes = {}) {
     for (auto& [ofs, rule] : rules) {
       rule.fsio = id;
+      rule.fsio_holes = {};
     }
     if (!rules.empty()) {
+      rules.begin()->second.fsio_holes = std::move(holes);
       rules.begin()->second.fsio_head = true;
       rules.begin()->second.fsio_head_anchor = obj;
     }
@@ -627,6 +648,7 @@ public:
     int cur_part_id = 0;
     int cur_stripe = 0;
     std::string cur_override_prefix;
+    size_t cur_hole = 0;     /* the first hole that ends past ofs */
 
     rgw_obj_select location;
 
@@ -655,6 +677,18 @@ public:
     }
     const rgw_obj_select& get_location() {
       return location;
+    }
+
+    /* this stripe was never written:  it reads as zeros, and its location
+     * names no object */
+    bool is_hole() const {
+      const auto& h = manifest->fsio_holes().holes;
+      return !h.empty() && ofs < manifest->obj_size && cur_hole < h.size() &&
+        h[cur_hole].ofs <= ofs;
+    }
+    /* is_hole():  where it ends */
+    uint64_t hole_end() const {
+      return manifest->fsio_holes().holes[cur_hole].end();
     }
 
     /* where current part starts */

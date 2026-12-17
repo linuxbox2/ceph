@@ -39,6 +39,7 @@ int FSIOGeometry::make(const DoutPrefixProvider* dpp,
    * shadow's names never grow;  the ids name the content */
   g->ids.clear();
   g->head_separate = g->m.fsio_head_separate();
+  g->holes = g->m.fsio_holes();
   for (const auto& [ofs, rule] : g->m.get_rules()) {
     g->ids.emplace_back(rule.start_part_num, rule.fsio);
   }
@@ -90,6 +91,8 @@ FSIOChunk FSIOGeometry::locate(const DoutPrefixProvider* dpp,
   if (part == 0 && c.ofs < m.get_max_head_size() && !head_separate) {
     c.content.reset();
   }
+  const auto i = holes.find(c.ofs);
+  c.hole = i < holes.holes.size() && holes.holes[i].ofs <= c.ofs;
   return c;
 }
 

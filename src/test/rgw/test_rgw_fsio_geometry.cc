@@ -4,6 +4,9 @@
 /* FSIO_RADOS_WORK_PLAN.md, the driver's step 4, element 1:  FSIOGeometry
  * against RGW's own manifest iterator and generator, with no cluster */
 
+#include <chrono>
+#include <functional>
+
 #include <gtest/gtest.h>
 
 #include "common/ceph_argparse.h"
@@ -366,4 +369,211 @@ int main(int argc, char** argv)
   common_init_finish(g_ceph_context);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+/* a manifest's holes, through its encoding */
+RGWObjManifest recoded(const RGWObjManifest& m)
+{
+  ceph::buffer::list bl;
+  encode(m, bl);
+  RGWObjManifest d;
+  auto it = bl.cbegin();
+  decode(d, it);
+  EXPECT_TRUE(it.end());
+  return d;
+}
+
+/* every stripe is a hole where `missing` says so, by its position, however
+ * the iterator came to it;  the end is none */
+void holes_match(const RGWObjManifest& m,
+		 const std::function<bool(uint64_t)>& missing)
+{
+  uint64_t i = 0;
+  for (auto it = m.obj_begin(dpp()); it != m.obj_end(dpp()); ++it, ++i) {
+    SCOPED_TRACE(fmt::format("stripe {} at {}", i, it.get_stripe_ofs()));
+    ASSERT_EQ(missing(i), it.is_hole());
+    if (it.is_hole()) {
+      /* where it ends, the next stripe written begins */
+      const auto next = m.obj_find(dpp(), it.hole_end());
+      EXPECT_FALSE(next.is_hole());
+      EXPECT_EQ(it.hole_end(), next.get_ofs());
+    }
+    for (const uint64_t at : {uint64_t{0}, it.get_stripe_size() / 2,
+			      it.get_stripe_size() - 1}) {
+      ASSERT_EQ(missing(i),
+		m.obj_find(dpp(), it.get_stripe_ofs() + at).is_hole());
+    }
+  }
+  EXPECT_FALSE(m.obj_end(dpp()).is_hole());
+}
+
+/* m published, its stripes `missing` holes */
+RGWObjManifest with_holes(RGWObjManifest m,
+			  const std::function<bool(uint64_t)>& missing)
+{
+  RGWObjHoles h;
+  uint64_t i = 0;
+  for (auto it = m.obj_begin(dpp()); it != m.obj_end(dpp()); ++it, ++i) {
+    if (missing(i)) {
+      h.add(it.get_stripe_ofs(), it.get_stripe_size());
+    }
+  }
+  m.set_fsio(cls_rgw_fsio_id{7, 0xabc}, std::move(h));
+  return m;
+}
+
+TEST(FSIOHoles, IteratorFindsThem)
+{
+  test_rgw_env env;
+  const RGWObjManifest layouts[] = {
+    atomic(env, 41 * MiB, 4 * MiB, 4 * MiB),
+    atomic(env, 41 * MiB + 1000, 512 * 1024, 4 * MiB),
+    multipart(env, {10 * MiB, 10 * MiB, 6 * MiB}, 4 * MiB),
+    multipart(env, {5 * MiB, 5 * MiB, 5 * MiB, 3 * MiB}, 4 * MiB),
+    multipart(env, {10 * MiB + 1, 10 * MiB + 1, 7 * MiB}, 4 * MiB),
+    multipart(env, {10 * MiB, 7 * MiB + 3, 6 * MiB}, 4 * MiB)};
+  const std::function<bool(uint64_t)> patterns[] = {
+    [](uint64_t) { return false; },
+    [](uint64_t i) { return i == 0; },
+    [](uint64_t i) { return i == 1 || i == 2; },
+    [](uint64_t i) { return i % 2 == 0; },
+    [](uint64_t i) { return i % 2 == 1; },
+    [](uint64_t i) { return i >= 2 && i <= 5; }};
+  int n = 0;
+  for (const auto& l : layouts) {
+    uint64_t stripes = 0;
+    for (auto it = l.obj_begin(dpp()); it != l.obj_end(dpp()); ++it) {
+      ++stripes;
+    }
+    for (const auto& p : patterns) {
+      SCOPED_TRACE(n++);
+      /* the last stripe ends the file, so it was written */
+      const auto missing = [&](uint64_t i) { return i + 1 < stripes && p(i); };
+      const auto m = with_holes(l, missing);
+      holes_match(m, missing);
+      holes_match(recoded(m), missing);
+      EXPECT_EQ(m.fsio_holes(), recoded(m).fsio_holes());
+    }
+  }
+}
+
+/* a copy that shares the tail keeps them;  the first stripe's data put in
+ * its head, that stripe is data.  A new publish's replace them */
+TEST(FSIOHoles, FollowTheManifest)
+{
+  test_rgw_env env;
+  const auto m = with_holes(atomic(env, 41 * MiB, 4 * MiB, 4 * MiB),
+			    [](uint64_t i) { return i <= 1 || i == 5; });
+  RGWObjManifest copy;
+  copy = m;
+  copy.clear_fsio_head();
+  holes_match(recoded(copy), [](uint64_t i) { return i == 1 || i == 5; });
+  auto whole = m;
+  whole.set_fsio(cls_rgw_fsio_id{8, 0xabc});
+  EXPECT_TRUE(recoded(whole).fsio_holes().empty());
+  auto plain = m;
+  plain.clear_fsio();
+  EXPECT_TRUE(plain.fsio_holes().empty());
+}
+
+/* an object with no published id:  the bytes version 3 had */
+TEST(FSIOHoles, NothingForOtherObjects)
+{
+  RGWObjManifestRule r(0, 0, 0, 4 * MiB);
+  ceph::buffer::list bl;
+  encode(r, bl);
+  r.fsio = cls_rgw_fsio_id{7, 0xabc};
+  r.fsio_holes.add(4 * MiB, 4 * MiB);
+  ceph::buffer::list with;
+  encode(r, with);
+  ceph::buffer::list id;
+  encode(*r.fsio, id);
+  EXPECT_EQ(bl.length() + id.length() + 4 + r.fsio_holes.encoded().size(),
+	    with.length());
+}
+
+TEST(FSIOHoles, SizesAsDesigned)
+{
+  constexpr uint64_t stripe = 4 * MiB, TiB = 1ull << 40;
+  RGWObjHoles one;
+  one.add(stripe, TiB - 2 * stripe);
+  EXPECT_LT(one.encoded().size(), 10u);
+  /* n writes of a stripe, evenly over 1 TiB */
+  auto spread = [&](uint64_t n, uint64_t at) {
+    RGWObjHoles h;
+    const uint64_t step = TiB / stripe / n;
+    for (uint64_t i = 0; i < n; ++i) {
+      h.add(i * step * stripe + at, (step - 1) * stripe);
+    }
+    return h;
+  };
+  EXPECT_LE(spread(1000, stripe).encoded().size(), 3100u);
+  EXPECT_LE(spread(5000, stripe).encoded().size(), 16384u);
+  /* stripes of 5 MiB parts:  4 MiB, then 1 */
+  RGWObjHoles parts;
+  for (uint64_t i = 0; i < 1000; ++i) {
+    parts.add(i * 1005 * MiB + 4 * MiB, 1000 * MiB);
+  }
+  EXPECT_LE(parts.encoded().size(), 4100u);
+  /* one byte off:  longer, and whole */
+  const auto odd = spread(1000, stripe + 1);
+  ceph::buffer::list bl;
+  encode(odd, bl);
+  RGWObjHoles d;
+  auto it = bl.cbegin();
+  decode(d, it);
+  EXPECT_EQ(odd, d);
+  fmt::print("[ holes ] 1000 spread {}, 5000 {}, 5 MiB parts {}, odd {}\n",
+	     spread(1000, stripe).encoded().size(),
+	     spread(5000, stripe).encoded().size(), parts.encoded().size(),
+	     odd.encoded().size());
+}
+
+/* what no encoder makes is refused, never read past */
+TEST(FSIOHoles, MalformedIsRefused)
+{
+  auto bad = [](const std::string& s) {
+    ceph::buffer::list bl;
+    encode(s, bl);
+    RGWObjHoles h;
+    auto it = bl.cbegin();
+    EXPECT_THROW(decode(h, it), ceph::buffer::error) << s.size();
+  };
+  bad(std::string("\x01", 1));			// a unit, no hole
+  bad(std::string("\x01\x01", 2));		// a gap, no length
+  bad(std::string("\x01\x01\x00", 3));		// a hole of nothing
+  bad(std::string("\x00\x01\x01", 3));		// no unit
+  bad(std::string("\x01\x01\x80", 3));		// cut short
+  bad(std::string("\x01\x01\x01\x00\x01", 5));	// two that touch
+  bad(std::string(1, '\x01') + std::string(11, '\xff'));	// too long
+  bad(std::string("\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01\x01\x02", 12));
+}
+
+/* 1 TiB, as holed as the cap allows, walked as RGW's loops walk it */
+TEST(FSIOHoles, AWalkIsCheap)
+{
+  test_rgw_env env;
+  constexpr uint64_t stripe = 4 * MiB, stripes = 1ull << 18;
+  RGWObjManifest m = atomic(env, 9 * MiB, stripe, stripe);
+  m.set_obj_size(stripes * stripe);
+  auto walk = [&](const RGWObjManifest& x) {
+    uint64_t holes = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (auto it = x.obj_begin(dpp()); it != x.obj_end(dpp()); ++it) {
+      holes += it.is_hole();
+    }
+    return std::make_pair(holes, std::chrono::duration<double, std::milli>(
+				   std::chrono::steady_clock::now() - t0).count());
+  };
+  const auto none = walk(m);
+  RGWObjHoles h;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    h.add((i * 52 + 1) * stripe, 51 * stripe);
+  }
+  m.set_fsio(cls_rgw_fsio_id{7, 0xabc}, std::move(h));
+  const auto some = walk(m);
+  EXPECT_EQ(0u, none.first);
+  EXPECT_EQ(5000u * 51, some.first);
+  fmt::print("[ holes ] a walk of 1 TiB:  {:.0f} ms with none, {:.0f} ms with "
+	     "5000\n", none.second, some.second);
 }
