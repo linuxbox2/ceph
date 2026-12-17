@@ -1,0 +1,11 @@
+# skip: DOWNGRADE_ASKED_AGAIN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILS=1
+# replay: walk
+# DECISIONS 2026-12-16:  a downgrade whose write failed, though it applied.
+# Skipped, its client is answered with the failure, and relies on a write
+# lock the record no longer has.  In force it is tried again.
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  the downgrade fails, applied

@@ -1,0 +1,15 @@
+# skip: R4_KEEPS_UNDER_A_CALL
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_R4_NLM=1
+# replay: walk
+# R4 (DECISIONS 2026-12-16):  an NLM client holds a read lock, an upgrade of
+# part of it in flight as its gateway lapses.  Skipped, the kept-state carry
+# leaves that part out, and the client, its upgrade answered as failed, goes
+# on relying on a read lock the record no longer has.
+gw1 client1 open
+gw1 client1 lock R[0,eof) wait
+gw1 client1 lock R[0,eof) wait:  fsio_lockf
+gw1 client1 lock W[0,2) notify
+gw1's lease deadline passes:  revokes
+gw1 takes up its opens, serves
+gw1's write in flight never lands
+gw1 carries its NLM locks

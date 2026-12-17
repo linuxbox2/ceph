@@ -140,6 +140,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_OWN_ROWS,                      // lockf_apply:  a gateway changes only its own clients' rows
   LOCKF_REBIND_FINDS_DEAD,             // lockf_apply:  an UNLOCK of a dead owner finds it (R6)
   LOCKF_ROWS_HELD,                     // lockf_apply:  a write planned from rows gone since
+  DOWNGRADE_ASKED_AGAIN,               // the gateway:  a downgrade whose write failed is not answered so (model)
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
   MANDATORY_OPEN_READS_LOCKS,          // the gateway:  an open that finds a lock record reads it before I/O
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
@@ -156,6 +157,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_SENT_ROWS_ARE_USED,               // the model:  a row number is used once its write is sent (R4)
   R4_RECLAIM_ASKS_LIBRGW,              // the model:  a reclaim is answered by librgw, never from ganesha's own lock list (R4)
   R4_LOCK_ASKS_LIBRGW,                 // the model:  and so is a new lock (R4)
+  R4_KEEPS_UNDER_A_CALL,               // the model:  a kept lock stays kept with a call in flight over it (R4)
+  R4_DOWNGRADE_BY_RECORD,              // the model:  an unanswered downgrade is carried as the record has it (R4)
+  R4_RECLAIM_TAKES_EVERY_ROW,          // the model:  a reclaim takes its range from every generation's row (R4)
   R4_REARM_REJOINS,                    // the model:  a rearm takes up every open its gateway has (R4)
   R4_DEADLINE_TAKES_UP,                // the model:  and so does a revocation with no rearm (R4)
   R4_UNDO_LEAVES_HELD_WRITE,           // the model:  a kept undo leaves a write lock held before its call (R4)

@@ -436,6 +436,12 @@ struct LkClient {
    * not told (a call that failed after one of its sends applied) */
   lock_bytes told{};
   std::array<uint8_t, LOCK_BYTES> unknown{};
+  /* ghost, where `unknown`:  what it holds whichever way its call went, the
+   * weaker of what it held and what it asked for;  it relies on that */
+  lock_bytes sure{};
+  /* its gateway's:  in the range of an unanswered downgrade, whose client
+   * asks again.  A kept-state carry takes what the record has there */
+  lock_bytes asks_again{};
   /* ghost, [MS-FSA]:  the locks it was told it holds, one each */
   std::multiset<std::pair<uint8_t, rgw::fsio::lock_range>> stack;
   /* its queued requests:  id -> whether another gateway's lock blocked it */
@@ -499,6 +505,8 @@ struct LkClient {
     encode(retire, bl);
     for (auto b : told) encode(b, bl);
     for (auto b : unknown) encode(b, bl);
+    for (auto b : sure) encode(b, bl);
+    for (auto b : asks_again) encode(b, bl);
     encode(waiting, bl); encode(deleg, bl); encode(deleg_unknown, bl);
     encode(io, bl); encode(reclaim, bl); encode(deny, bl);
     encode(deny_unknown, bl);
@@ -9586,13 +9594,17 @@ void lk_lose_residue(World& w, uint64_t dead, uint32_t max_gen = R4_ALL_GENS)
   }
   const auto& t = w.head.lockf->table;
   for (auto& g : w.gws) {
-    for (auto& c : g.lk->clients) {
+    for (size_t ci = 0; ci < g.lk->clients.size(); ++ci) {
+      auto& c = g.lk->clients[ci];
       if (c.from_inc != dead) {
 	continue;
       }
       const auto b = lk_held_at(t, c.from_inc, c.from_ci, max_gen);
+      const auto own = lk_held_gen(
+	t, g.inc, ci, g.lk->nlm_locks_kept_at_revocation ?
+	g.lk->nlm_locks_kept_gen : g.lk->gen);
       for (size_t i = 0; i < LOCK_BYTES; ++i) {
-	if (b[i]) {
+	if (b[i] && !own[i]) {		// own:  rebound from another generation
 	  c.told[i] = 0;
 	  c.unknown[i] = 0;
 	}
@@ -9632,13 +9644,16 @@ rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
     rgw::fsio::lock_range{b, 0, true} : rgw::fsio::lock_range{b, 1, false};
   /* the dead owner no longer holds it:  its window ended, the residue
    * dropped -- refused (NO_GRACE), never granted afresh */
-  std::optional<rgw::fsio::lock_row> dead;
-  for (uint32_t gg = 0; gg <= (cfg.r4 ? R4_GEN_LIMIT : 0) && !dead; ++gg) {
-    if (lk_held_gen(t, from, fci, gg)[b]) {
-      dead = lk_row_at(t, from, fci, gg);
+  /* every generation's row of it, as the driver takes every matching one:
+   * one left there would be carried, or drop what was reclaimed */
+  std::vector<rgw::fsio::lock_row> dead;
+  for (uint32_t gg = 0; gg <= (cfg.r4 ? R4_GEN_LIMIT : 0); ++gg) {
+    if (lk_held_gen(t, from, fci, gg)[b] &&
+	(dead.empty() || !FSIO_SKIP_CHECK(R4_RECLAIM_TAKES_EVERY_ROW))) {
+      dead.push_back(*lk_row_at(t, from, fci, gg));
     }
   }
-  if (!dead) {
+  if (dead.empty()) {
     /* item 24, round 15:  its own row here holds it:  an earlier try
      * applied, its reply lost */
     if (cfg.r4 && !FSIO_SKIP_CHECK(RECLAIM_FINDS_OWN) &&
@@ -9648,8 +9663,10 @@ rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
     p.result = -ESRCH;
     return p;
   }
-  ch.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, *dead,
-			 rgw::fsio::lock_type::READ, r});
+  for (const auto& row : dead) {
+    ch.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, row,
+			   rgw::fsio::lock_type::READ, r});
+  }
   auto mine = lk_row_at(t, inc, ci, gen);
   if (!mine) {
     const auto cid = lk_client_at(inc, ci, gen);
@@ -9682,7 +9699,7 @@ rgw::fsio::lock_plan lk_rebind_plan(const rgw::fsio::lock_table& t,
   /* §5 (R6):  the requests queued behind the dead owner re-checked
    * against the table as the rebind leaves it (the driver's rebind) */
   auto w = waits;
-  rgw::fsio::lock_set<rgw::fsio::lock_row> blockers{*dead};
+  rgw::fsio::lock_set<rgw::fsio::lock_row> blockers(dead.begin(), dead.end());
   /* round 15, M2:  and those behind a row since replaced (a carry's), which
    * names a lock that is the dead owner's now */
   for (const auto& q : waits.requests()) {
@@ -9770,6 +9787,26 @@ void lk_unknown(World& w, Gw& g, const LkWrite& wr)
     cl[wr.client].unknown[*wr.takes] = 1;
     cl[wr.client].retry[*wr.takes] = 1;
   }
+  /* a lock call's:  over what it holds, what it can rely on since */
+  if (!cfg.lock_windows && !wr.takes && !wr.reclaims && !wr.wakes) {
+    constexpr auto W = static_cast<uint8_t>(rgw::fsio::lock_type::WRITE);
+    constexpr auto R = static_cast<uint8_t>(rgw::fsio::lock_type::READ);
+    auto& c = cl[wr.client];
+    const uint8_t asked = wr.closes ? 0 : wr.type;
+    bool downgrade = false;
+    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+      if (lk_covers(wr.range, b)) {
+	const auto had = c.unknown[b] ? c.sure[b] : c.told[b];
+	downgrade |= had && c.told[b] == W && asked == R;	// or again
+	c.sure[b] = std::min(had, asked);
+      }
+    }
+    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+      if (lk_covers(wr.range, b)) {
+	c.asks_again[b] = downgrade;
+      }
+    }
+  }
   for (size_t b = 0; b < LOCK_BYTES; ++b) {
     if (lk_covers(wr.range, b)) {
       cl[wr.client].unknown[b] = 1;
@@ -9818,6 +9855,8 @@ void lk_tell(LkClient& c, uint8_t type, const rgw::fsio::lock_range& r,
     if (lk_covers(r, b)) {
       c.told[b] = type;
       c.unknown[b] = 0;
+      c.sure[b] = 0;
+      c.asks_again[b] = 0;
     }
   }
 }
@@ -10972,6 +11011,8 @@ void lk_lose(LkClient& c, bool locks)
 {
   c.deleg = 0;
   c.deleg_unknown = 0;
+  c.sure.fill(0);
+  c.asks_again.fill(0);
   if (locks) {
     c.told.fill(0);
     c.stack.clear();
@@ -11368,6 +11409,8 @@ void r4_lose_granted(const World& w, LkClient& c)
       }
       c.unknown[b] = 0;
       c.retry[b] = 0;
+      c.sure[b] = 0;
+      c.asks_again[b] = 0;
     }
     return;
   }
@@ -11395,9 +11438,11 @@ void r4_revoke_all(const World& w, Gw& g)
 	lk_held_at(w.head.lockf->table, c.from_inc, c.from_ci) : lock_bytes{};
       for (size_t b = 0; b < LOCK_BYTES; ++b) {
 	/* a reclaim not answered:  the client still believes in the lock;
-	 * an NLM gateway keeps only what it knows it granted */
-	c.kept[b] = owed[b] || (c.unknown[b] && (nlm || !c.retry[b])) ? 0 :
-	  c.told[b];
+	 * an NLM gateway keeps what it knows it granted, a call in flight
+	 * over it or not */
+	c.kept[b] = owed[b] ? 0 :
+	  !c.unknown[b] || (!nlm && c.retry[b]) ? c.told[b] :
+	  FSIO_SKIP_CHECK(R4_KEEPS_UNDER_A_CALL) ? 0 : c.sure[b];
       }
     }
     if (nlm) {
@@ -11588,8 +11633,24 @@ R4Carry r4_carry_plan(const cls_rgw_fsio_head& h, uint64_t inc,
       return p;
     }
   }
+  /* an unanswered downgrade's range:  what the record has, its write
+   * applied whole or not at all and, its handle gone, never to come */
+  auto kept_of = [&](size_t ci) {
+    auto v = here(clients[ci]);
+    if (FSIO_SKIP_CHECK(R4_KEEPS_UNDER_A_CALL) ||
+	FSIO_SKIP_CHECK(R4_DOWNGRADE_BY_RECORD)) {
+      return v;
+    }
+    const auto held = lk_held_gen(t, inc, ci, kept_gen);
+    for (size_t b = 0; b < LOCK_BYTES; ++b) {
+      if (v.asks_again[b] && !clients[ci].moved) {
+	v.told[b] = std::max(v.told[b], held[b]);
+      }
+    }
+    return v;
+  };
   for (size_t ci = 0; ci < clients.size(); ++ci) {
-    const auto c = here(clients[ci]);
+    const auto c = kept_of(ci);
     const auto row = lk_row_at(t, inc, ci, kept_gen);
     for (size_t b = 0; b < LOCK_BYTES; ++b) {
       if (!c.told[b] || c.unknown[b]) {
@@ -11627,7 +11688,7 @@ R4Carry r4_carry_plan(const cls_rgw_fsio_head& h, uint64_t inc,
   }
   p.deltas = kept;
   for (size_t ci = 0; ci < clients.size(); ++ci) {
-    const auto c = here(clients[ci]);
+    const auto c = kept_of(ci);
     /* carried by that earlier try, whole (one exec) */
     const auto live = lk_held_gen(t, inc, ci, gen);
     if (std::any_of(live.begin(), live.end(), [](auto b) { return b; })) {
@@ -11855,9 +11916,20 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		  for (size_t b = 0; b < LOCK_BYTES; ++b) {
 		    const auto believed = c.retry[b] ? c.told[b] : c.kept[b];
 		    c.told[b] = held[b] ? believed : 0;
+		    /* under a call not answered, applied or not, or yet to
+		     * land:  more may be there than it reclaims */
+		    c.unknown[b] = c.told[b] && (held[b] != c.told[b] ||
+		      std::any_of(from.lk->late.begin(), from.lk->late.end(),
+				  [b](const LkLate& l) {
+			return !l.carry && !l.expire &&
+			  std::any_of(l.in.delta.lock_ops.begin(),
+				      l.in.delta.lock_ops.end(),
+				      [b](const auto& op) {
+					return lk_covers(op.range, b);
+				      });
+		      }));
+		    c.retry[b] = c.unknown[b];
 		  }
-		  c.unknown.fill(0);
-		  c.retry.fill(0);
 		} else if (cfg.r4_nlm) {
 		  /* or taken while its gateway ran on, dead since */
 		  const auto held = w.head.lockf ?
@@ -11870,6 +11942,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		  }
 		}
 		c.kept.fill(0);
+		c.sure.fill(0);		// its reclaims' from here
+		c.asks_again.fill(0);
 		c.home_inc = from.inc;
 		c.home_ci = static_cast<uint8_t>(ci);
 		c.from_inc = from.inc;
@@ -12357,7 +12431,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  continue;
 	}
 	/* what it knows it holds:  a lock whose call's reply it never had
-	 * (applied or not) it does not reclaim */
+	 * (applied or not) it does not reclaim (the model's limit:  Linux
+	 * reclaims what it held) */
+	c.sure.fill(0);
+	c.asks_again.fill(0);
 	bool known = false;
 	for (size_t b = 0; b < LOCK_BYTES; ++b) {
 	  known |= c.told[b] && !c.unknown[b];
@@ -13104,6 +13181,28 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       lk.unreleased_expired.clear();
       lk.kept_drops.clear();
       lk.nlm_locks_kept_at_revocation = 0;
+      /* the calls the lapse left unanswered:  answered as failed, the
+       * client holding what it held;  a downgrade, or a release, asked
+       * again, and answered by what was carried */
+      for (size_t ci = 0; ci < lk.clients.size(); ++ci) {
+	auto& c = lk.clients[ci];
+	if (c.moved) {
+	  continue;
+	}
+	const auto held = w.head.lockf ?
+	  lk_held_gen(w.head.lockf->table, g.inc, ci, lk.gen) : lock_bytes{};
+	for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	  if (c.unknown[b] && !c.retry[b]) {
+	    if (!c.sure[b] || (c.asks_again[b] &&
+			       !FSIO_SKIP_CHECK(R4_DOWNGRADE_BY_RECORD))) {
+	      c.told[b] = held[b];
+	    }
+	    c.unknown[b] = 0;
+	    c.sure[b] = 0;
+	    c.asks_again[b] = 0;
+	  }
+	}
+      }
       lk.cached = false;
       /* its own waiters re-checked after its kept releases, as recheck()'s
        * wake(oid) */
@@ -13366,6 +13465,61 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	});
       }
     }
+    /* a downgrade fails with an op error, applied or not:  never answered
+     * so, tried again from the record, or by its client (-EBUSY) */
+    if (cfg.lock_fails && !cfg.lock_windows && !lk0.fails &&
+	lk0.write->type == static_cast<uint8_t>(rgw::fsio::lock_type::READ) &&
+	!lk0.write->reclaims && !lk0.write->wakes && !lk0.write->deleg &&
+	!lk0.write->share && !lk0.write->closes && lk0.write->plan.changes &&
+	lk0.write->plan.result == 0) {
+      const auto& c = lk0.clients[lk0.write->client];
+      bool downgrade = false;
+      for (size_t b = 0; b < LOCK_BYTES; ++b) {
+	downgrade |= lk_covers(lk0.write->range, b) && !c.unknown[b] &&
+	  c.told[b] == static_cast<uint8_t>(rgw::fsio::lock_type::WRITE);
+      }
+      for (const bool landed : {true, false}) {
+	if (!downgrade) {
+	  break;
+	}
+	add(who + (landed ? ":  the downgrade fails, applied" :
+		   ":  the downgrade fails, not applied"),
+	    [landed](World& w, Gw& g) -> std::optional<std::string> {
+	  auto& lk = *g.lk;
+	  auto& wr = *lk.write;
+	  if (landed) {
+	    fsio::lockf_in in;
+	    in.incarnation = g.inc;
+	    in.delta = cls_rgw_fsio_lockf_delta{*wr.plan.changes};
+	    in.seq = lk.seq;
+	    in.expired = wr.expired;
+	    in.earlier = wr.earlier;
+	    fsio::lockf_out out;
+	    cls_rgw_fsio_effects fx;
+	    const auto before = w.head;
+	    if (lockf_exec(w.head, in, out, fx) < 0 || out.refused) {
+	      w.head = before;
+	    } else {
+	      apply_remove_head(w, fx);
+	      for (auto& o : w.gws) {
+		o.lk->wake_lost = 1;	// no WAKE on a failure
+	      }
+	    }
+	  }
+	  ++lk.fails;
+	  lk.cached = false;
+	  if (FSIO_SKIP_CHECK(DOWNGRADE_ASKED_AGAIN)) {
+	    lk.write.reset();		// answered as failed
+	    return std::nullopt;
+	  }
+	  lk_unknown(w, g, wr);
+	  wr.tries = 0;
+	  wr.applied = 0;
+	  wr.phase = LkPhase::REREAD;
+	  return std::nullopt;
+	}, true);
+      }
+    }
     /* round 16, H1:  an upgrade of a read lock fails with an op error,
      * applied or not:  the client answered with the error, its read lock
      * what it still holds, and the undo that restores it kept */
@@ -13432,6 +13586,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		 r});
 	      if (!held) {
 		c.unknown[b] = 1;	// until the undo lands
+		c.sure[b] = c.told[b];
 	      }
 	    }
 	    lk.unreleased.push_back(std::move(undo));
@@ -13751,6 +13906,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 							const auto& waits) {
 	    return lk_rebind_plan(t, waits, inc, ci, from, fci, b, type, gen);
 	  };
+	  g.lk->cached = false;		// the driver's reads the record first
 	  return lk_begin(w, g, std::move(wr));
 	});
       }
@@ -14199,6 +14355,20 @@ std::optional<std::string> lock_check_state(const World& w)
       }
     }
     for (size_t b = 0; b < LOCK_BYTES && !o.waived; ++b) {
+      /* a call not answered takes nothing it was told it holds, but what
+       * the call gives up */
+      if (c.unknown[b] && o.held[b] < c.sure[b]) {
+	return fmt::format("a lock lost under an unanswered call:  {} holds "
+			   "{} at least, the record has {}",
+			   lk_name(*o.g, o.ci), lk_show(c.sure),
+			   lk_show(o.held));
+      }
+      /* a row it left under the gateway it came from, its release not
+       * applied there before it moved:  its window's end drops it */
+      if (c.home_inc && !c.unknown[b] && !c.told[b] && o.held[b] &&
+	  !lk_held_gen(w.head.lockf->table, o.g->inc, o.ci, o.g->lk->gen)[b]) {
+	continue;
+      }
       /* I1:  what it was told it holds is in the record, and no more */
       if (!c.unknown[b] && c.told[b] != o.held[b]) {
 	return fmt::format("told and recorded locks differ:  {} was told {}, the "
@@ -15562,6 +15732,11 @@ TEST(FSIOModel, Explore)
       {"R4_RECLAIM_ASKS_LIBRGW",
        cls_rgw_fsio_check::R4_RECLAIM_ASKS_LIBRGW},
       {"R4_LOCK_ASKS_LIBRGW", cls_rgw_fsio_check::R4_LOCK_ASKS_LIBRGW},
+      {"R4_KEEPS_UNDER_A_CALL", cls_rgw_fsio_check::R4_KEEPS_UNDER_A_CALL},
+      {"R4_DOWNGRADE_BY_RECORD", cls_rgw_fsio_check::R4_DOWNGRADE_BY_RECORD},
+      {"R4_RECLAIM_TAKES_EVERY_ROW",
+       cls_rgw_fsio_check::R4_RECLAIM_TAKES_EVERY_ROW},
+      {"DOWNGRADE_ASKED_AGAIN", cls_rgw_fsio_check::DOWNGRADE_ASKED_AGAIN},
       {"R4_REARM_REJOINS", cls_rgw_fsio_check::R4_REARM_REJOINS},
       {"R4_UNDO_LEAVES_HELD_WRITE",
        cls_rgw_fsio_check::R4_UNDO_LEAVES_HELD_WRITE},

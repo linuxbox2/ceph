@@ -535,6 +535,14 @@ fn quick_locks() -> Vec<Run> {
          &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE]),
         ("quick-locks-11-r4-late-nlm-crash", "11", "1",
          &[&[("FSIO_MODEL_RESENDS", "0")], R4, NLM, LATE]),
+        /* two lock calls a client, the second in flight as its gateway
+         * lapses, with failover */
+        ("quick-locks-11-r4-late-failover-crash-ops2", "11", "2",
+         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, FAILOVER, LATE]),
+        ("quick-locks-11-r4-late-nlm-failover-crash-ops2", "11", "2",
+         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE]),
+        ("quick-locks-11-r4-late-nlm-failover-ops2-fails", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, NLM, FAILOVER, FAILS, LATE]),
     ];
     configs
         .iter()
@@ -670,7 +678,9 @@ const QUICK_LONG: &[&str] = &[
     "quick-ff-rearm-unlink", "quick-ff-rearm-attrs", "quick-ww-rearm-sizes",
     "quick-ww-rearm-handoff",
     "quick-locks-11-r4-nlm-failover-crash", "quick-locks-11-r4-late-nlm-failover-crash",
-    "quick-locks-11-r4-late-nlm-crash",
+    "quick-locks-11-r4-late-nlm-crash", "quick-locks-11-r4-late-failover-crash-ops2",
+    "quick-locks-11-r4-late-nlm-failover-crash-ops2",
+    "quick-locks-11-r4-late-nlm-failover-ops2-fails",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1251,6 +1261,12 @@ fn skip_table() -> Vec<Check> {
          * vector) */
         ("R4_RECLAIM_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
         ("R4_LOCK_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
+        /* a call in flight at a lapse, or whose write failed (each kept as
+         * a vector, with its own bounds) */
+        ("R4_KEEPS_UNDER_A_CALL", locks, R4_LATE_NLM_SKIP, true),
+        ("R4_DOWNGRADE_BY_RECORD", locks, R4_LATE_NLM_SKIP, true),
+        ("R4_RECLAIM_TAKES_EVERY_ROW", locks, R4_LATE_NLM_SKIP, true),
+        ("DOWNGRADE_ASKED_AGAIN", locks, none, true),
         /* R4 round 16 (each kept as a vector, with its own bounds) */
         ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
         ("R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),

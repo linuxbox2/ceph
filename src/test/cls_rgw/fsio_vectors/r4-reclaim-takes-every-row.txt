@@ -1,0 +1,43 @@
+# skip: R4_RECLAIM_TAKES_EVERY_ROW
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_FAILS=1
+# replay: walk
+# R4:  a gateway lapsed, then was presumed dead, leaving rows of two
+# generations over one byte.  Skipped, a reclaim takes the range from one
+# of them;  the client's new gateway lapses too, reads the row left as a
+# lock its client has yet to reclaim, and does not carry it.
+gw2 client1 open
+gw2 client1 lock R[0,2)
+gw2 client1 lock R[0,2):  fsio_lockf
+gw2's lease deadline passes:  revokes
+gw2 takes up its opens, serves
+gw2 client1 lock R[0,eof)
+recoverer2 passes
+recoverer1 passes
+gw2 opens its own window
+gw2 client1 lock R[0,eof):  fsio_lockf
+gw2 presumed dead, still running
+recoverer1 passes
+recoverer1 sends gw2's opens' expiry
+gw2 client1 fails over to gw1
+gw2's opens' expiry in flight never lands
+recoverer2 passes
+gw2 stops, its grace elapsed
+gw1 client2 open
+recoverer2 adopts gw2's reclaim window
+gw1 client2 reclaims [1]
+recoverer2 decides gw2's window ends
+gw1 client2 reclaim [1]:  fsio_lockf
+gw1 presumed dead, still running
+recoverer2 passes
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+recoverer2: gw2 writes ended_by
+gw1 rearms:  swaps
+recoverer2 passes
+recoverer2: gw2 window ends
+recoverer2: gw2 key removed
+gw1 takes up its opens, serves
+recoverer2 passes
+gw1 opens its own window
+recoverer1 passes
+gw1 carries its NLM locks
