@@ -48,6 +48,7 @@
 #include "rgw/driver/rados/rgw_fsio_watch.h"
 #include "rgw/driver/rados/rgw_obj_manifest.h"
 #include "rgw/driver/rados/rgw_bucket_index_neo.h"
+#include "rgw/driver/rados/rgw_etag_verifier.h"
 #include "rgw/driver/rados/rgw_rados.h"
 #include "rgw/driver/rados/rgw_sal_rados.h"
 #include "rgw/driver/rados/rgw_tools.h"
@@ -4496,6 +4497,179 @@ TEST_F(FSIORadosHoles, BucketRemovedBypassingGC)
   ASSERT_EQ(0, bucket->remove_bypass_gc(32, true, null_yield, env->dpp.get()));
   bucket.reset();
 }
+/* an object of a multipart upload's parts, as CompleteMultipartUpload
+ * makes it */
+int multipart_object(rgw::sal::Bucket& bucket, const ACLOwner& owner,
+		     const std::string& key, const std::vector<std::string>& parts)
+{
+  const auto* dpp = env->dpp.get();
+  auto up = bucket.get_multipart_upload(key, std::string{});
+  rgw::sal::Attrs attrs;
+  rgw_placement_rule rule = bucket.get_placement_rule();
+  ACLOwner o = owner;
+  if (int r = up->init(dpp, null_yield, o, rule, attrs); r < 0) {
+    return r;
+  }
+  std::map<int, std::string> etags;
+  auto obj = bucket.get_object(rgw_obj_key(key));
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const int n = i + 1;
+    auto w = up->get_writer(dpp, null_yield, obj.get(), owner, nullptr, n,
+			    std::to_string(n));
+    if (int r = w->prepare(null_yield); r < 0) {
+      return r;
+    }
+    ceph::buffer::list bl;
+    bl.append(parts[i]);
+    if (int r = w->process(std::move(bl), 0); r < 0) {
+      return r;
+    }
+    if (int r = w->process({}, parts[i].size()); r < 0) {
+      return r;
+    }
+    etags[n] = fmt::format("{:032x}", n);
+    ceph::real_time mtime;
+    rgw::sal::Attrs pattrs;
+    req_context rctx{dpp, null_yield, nullptr};
+    if (int r = w->complete(parts[i].size(), etags[n], &mtime,
+			    ceph::real_time(), pattrs, std::nullopt,
+			    ceph::real_time(), nullptr, nullptr, nullptr,
+			    nullptr, nullptr, rctx, 0); r < 0) {
+      return r;
+    }
+  }
+  std::list<rgw_obj_index_key> remove;
+  uint64_t accounted = 0;
+  bool compressed = false;
+  RGWCompressionInfo cs;
+  off_t ofs = 0;
+  std::string tag;
+  rgw::sal::MultipartUpload::prefix_map_t prefixes;
+  return up->complete(dpp, null_yield, g_ceph_context, etags, remove,
+		      accounted, compressed, cs, ofs, tag, o, 0, obj.get(),
+		      prefixes);
+}
+
+/* a multipart upload's object rewritten over FSIO is not a multipart object
+ * any longer:  its parts are its source's, gone with it.  A GET of part 1 is
+ * of the whole object, as for any object not multipart;  of another part,
+ * InvalidPart;  it has no parts count, lists no parts, and a fetch's ETag
+ * check takes its ETag as a whole object's */
+TEST_F(FSIORadosGC, RewrittenMultipartHasNoParts)
+{
+  const auto* dpp = env->dpp.get();
+  const std::vector<std::string> parts{pattern(5 * MiB, 1), pattern(5 * MiB, 2)};
+  ASSERT_EQ(0, multipart_object(*bucket, owner, "mp", parts));
+  auto w = open("mp", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 0, {"Z"}));
+  ASSERT_EQ(0, w->close(dpp, 0));
+  auto want = parts[0] + parts[1];
+  want[0] = 'Z';
+  auto part = [&](int n, std::string* got, std::optional<int>* count) {
+    auto obj = bucket->get_object(rgw_obj_key("mp"));
+    auto rop = obj->get_read_op();
+    rop->params.part_num = &n;
+    if (int r = rop->prepare(null_yield, dpp); r < 0) {
+      return r;
+    }
+    *count = rop->params.parts_count;
+    struct Collect : RGWGetDataCB {
+      std::string data;
+      int handle_data(ceph::buffer::list& bl, off_t ofs, off_t len) override {
+	data.append(bl.c_str() + ofs, len);
+	return 0;
+      }
+    } c;
+    const int r = rop->iterate(dpp, 0, obj->get_size() - 1, &c, null_yield);
+    *got = std::move(c.data);
+    return r;
+  };
+  std::string got;
+  std::optional<int> count;
+  ASSERT_EQ(0, part(1, &got, &count));
+  EXPECT_EQ("same", diff(got, want, parts[0])) << "part 1:  its source's";
+  EXPECT_FALSE(count) << "a parts count of " << count.value_or(0);
+  EXPECT_EQ(-ERR_INVALID_PART, part(2, &got, &count)) << "part 2:  its source's";
+  {
+    auto obj = bucket->get_object(rgw_obj_key("mp"));
+    auto rop = obj->get_read_op();
+    ASSERT_EQ(0, rop->prepare(null_yield, dpp));
+    EXPECT_FALSE(rop->params.parts_count) << "x-amz-mp-parts-count";
+    int listed = 0, next = 0;
+    bool truncated = false;
+    ASSERT_EQ(0, obj->load_obj_state(dpp, null_yield));	// as GetObjectAttributes
+    EXPECT_EQ(0, obj->list_parts(dpp, g_ceph_context, 100, 0, &next,
+				 &truncated,
+				 [&](const rgw::sal::Object::Part&) {
+				   ++listed;
+				   return 0;
+				 }, null_yield));
+    EXPECT_EQ(0, listed) << "GetObjectAttributes' parts";
+  }
+  {
+    ceph::buffer::list mbl;
+    const auto head = head_of("mp");
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		  neorados::ReadOp{}.get_xattr(RGW_ATTR_MANIFEST, &mbl), nullptr,
+		  ceph::async::use_blocked);
+    rgw::putobj::etag_verifier_ptr v;
+    ASSERT_EQ(0, rgw::putobj::create_etag_verifier(dpp, g_ceph_context,
+						    nullptr, mbl, std::nullopt,
+						    v));
+    EXPECT_TRUE(dynamic_cast<rgw::putobj::ETagVerifier_Atomic*>(v.get()))
+      << "a multipart ETag computed for a whole object's";
+  }
+}
+
+/* radosgw-admin's bucket radoslist names every object of a published
+ * object, its head among them, so rgw-orphan-list reports none of them;
+ * and not a hole, which rgw-gap-list would report missing */
+TEST_F(FSIORadosGC, RadosListNamesAPublishedObject)
+{
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 16 * MiB, {"far"}));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  const auto cmd = fmt::format("bin/radosgw-admin bucket radoslist --bucket={} "
+			       "2>/dev/null", bucket->get_name());
+  std::set<std::string> listed;
+  {
+    std::unique_ptr<FILE, decltype(&pclose)> p(popen(cmd.c_str(), "r"), pclose);
+    ASSERT_TRUE(p) << cmd;
+    char line[1024];
+    while (fgets(line, sizeof(line), p.get())) {
+      std::string l(line);
+      while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) {
+	l.pop_back();
+      }
+      listed.insert(l);
+    }
+  }
+  EXPECT_TRUE(listed.contains(head_of("obj").oid)) << "its head";
+  const auto m = [&] {
+    ceph::buffer::list bl;
+    const auto head = head_of("obj");
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		  neorados::ReadOp{}.get_xattr(RGW_ATTR_MANIFEST, &bl), nullptr,
+		  ceph::async::use_blocked);
+    RGWObjManifest x;
+    auto it = bl.cbegin();
+    decode(x, it);
+    return x;
+  }();
+  ASSERT_FALSE(m.fsio_holes().empty());
+  const auto chunks = chunks_of("obj");
+  ASSERT_EQ(5u, chunks.size());
+  size_t i = 0;
+  for (auto it = m.obj_begin(env->dpp.get()); it != m.obj_end(env->dpp.get());
+       ++it, ++i) {
+    EXPECT_EQ(!it.is_hole(), listed.contains(chunks[i].oid))
+      << "stripe " << i << (it.is_hole() ? ", a hole" : "");
+  }
+}
+
 
 /* §2.7:  the publish takes its size from the chunks */
 TEST_F(FSIORadosGC, TruncatedThenPublished)

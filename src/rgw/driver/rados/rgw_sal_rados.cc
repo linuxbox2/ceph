@@ -3139,7 +3139,7 @@ int RadosObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
   }
 
   RGWObjManifest::obj_iterator end = manifest->obj_end(dpp);
-  if (end.get_cur_part_id() == 0) { // not multipart
+  if (end.get_cur_part_id() == 0 || manifest->fsio_published()) { // not multipart
     ldpp_dout(dpp, 20) << __func__ << " object does not have a multipart manifest"
 		       << dendl;
     return 0;

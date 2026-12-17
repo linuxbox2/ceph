@@ -9459,7 +9459,7 @@ int RGWRados::get_part_obj_state(const DoutPrefixProvider* dpp, optional_yield y
   // navigate to the requested part in the manifest
   RGWObjManifest::obj_iterator end = manifest->obj_end(dpp);
   const int last_part_id = end.get_cur_part_id();
-  if (last_part_id == 0) { // not multipart
+  if (last_part_id == 0 || manifest->fsio_published()) { // not multipart
     ldpp_dout(dpp, 20) << "object does not have a multipart manifest" << dendl;
     return -ERR_INVALID_PART;
   }
@@ -9577,7 +9577,7 @@ int RGWRados::Object::Read::prepare(optional_yield y, const DoutPrefixProvider *
   if (r < 0)
     return r;
 
-  if (manifest /* params.parts_count */) {
+  if (manifest /* params.parts_count */ && !manifest->fsio_published()) {
       RGWObjManifest::obj_iterator end = manifest->obj_end(dpp);
       auto cur_part_id = end.get_cur_part_id();
       if (cur_part_id != 0 ) {

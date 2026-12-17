@@ -327,6 +327,12 @@ public:
     static const RGWObjHoles none;
     return rules.empty() ? none : rules.begin()->second.fsio_holes;
   }
+  /* a publish's:  an FSIO file's content, not a multipart upload's,
+   * whatever its rules' parts (FSIO keeps a source's layout) */
+  bool fsio_published() const {
+    return std::any_of(rules.begin(), rules.end(),
+                       [](const auto& r) { return r.second.fsio.has_value(); });
+  }
   /* the head segment is the separate chunk f(head, id), as a publish
    * leaves it:  the head object holds attributes only */
   bool fsio_head_separate() const {

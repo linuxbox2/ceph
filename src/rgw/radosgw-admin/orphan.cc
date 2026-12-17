@@ -1034,8 +1034,11 @@ int RGWRadosList::handle_stat_result(const DoutPrefixProvider *dpp,
     // in multipart, the head object contains no data and just has the
     // manifest AND empty objects have no manifest, but they're
     // realized as empty rados objects
+    // and a published FSIO file's head holds none either:  its head
+    // segment is a separate object, f(head, id)
     if (0 == manifest.get_max_head_size() ||
-	manifest.obj_begin(dpp) == manifest.obj_end(dpp)) {
+	manifest.obj_begin(dpp) == manifest.obj_end(dpp) ||
+	manifest.fsio_head_separate()) {
       obj_oids.insert(oid);
       // first_insert = true;
     }

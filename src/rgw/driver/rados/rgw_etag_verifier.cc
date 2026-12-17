@@ -31,8 +31,8 @@ int create_etag_verifier(const DoutPrefixProvider *dpp,
     return -EIO;
   }
 
-  if (rule.start_part_num == 0) {
-    /* Atomic object */
+  if (rule.start_part_num == 0 || manifest.fsio_published()) {
+    /* Atomic object, or an FSIO file's, whose ETag is its content's MD5 */
     verifier.emplace<ETagVerifier_Atomic>(cct, filter);
     return 0;
   }
