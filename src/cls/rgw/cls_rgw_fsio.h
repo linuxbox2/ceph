@@ -140,7 +140,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_OWN_ROWS,                      // lockf_apply:  a gateway changes only its own clients' rows
   LOCKF_REBIND_FINDS_DEAD,             // lockf_apply:  an UNLOCK of a dead owner finds it (R6)
   LOCKF_ROWS_HELD,                     // lockf_apply:  a write planned from rows gone since
-  LOCKS_END_WITH_LAST_OPEN,            // the model:  a gateway's last open on a head takes its lock rows
+  LOCKS_END_WITH_LAST_OPEN,            // fsio_leave:  a gateway's last open on a head takes its lock rows
   R4_LAST_OPEN_ITS_GENERATION,         // the model:  of its live generation alone (R4)
   DOWNGRADE_ASKED_AGAIN,               // the gateway:  a downgrade whose write failed is not answered so (model)
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done

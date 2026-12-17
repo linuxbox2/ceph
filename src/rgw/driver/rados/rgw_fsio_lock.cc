@@ -1055,6 +1055,10 @@ int LockCoordinator::read(const DoutPrefixProvider* dpp,
 			  std::optional<cls_rgw_fsio_lockf>* out)
 {
   ++reads_;
+  if (int ie = inject_read_error.exchange(0); ie < 0) {
+    out->reset();
+    return ie;				// a test's
+  }
   ceph::buffer::list bl;
   sys::error_code ec, xec;
   neorados::ReadOp op;

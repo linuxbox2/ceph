@@ -1888,15 +1888,15 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   /* its resend is answered already applied on the OSD too */
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
   EXPECT_TRUE(ret.already_applied);
-  /* a join reports the record */
-  const auto j = join(head, 1, false);
+  /* a join reports the record;  another gateway's, whose leave keeps it */
+  const auto j = join(head, 1, false, GW2);
   EXPECT_TRUE(j.lockf);
   cls_rgw_fsio_leave_op lop;
-  lop.caller = GW1;
+  lop.caller = GW2;
   lop.seq = 2;
   lop.cs = j.bound;
   cls_rgw_fsio_leave_ret lret;
-  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_leave, lop, &lret));
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_leave, lop, &lret, &ioctx2));
   /* an S3 DELETE:  the head stays, tracking-only, for the record */
   {
     ObjectWriteOperation w;
@@ -1921,6 +1921,38 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   uint64_t size;
   time_t mtime;
   EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
+}
+
+/* FSIO_LOCKING_DESIGN.md §4.3:  what a gateway still has in the record ends
+ * with its last open on the head, stored by the leave */
+TEST_F(FsioHead, LocksEndWithTheLastOpen)
+{
+  std::string key;
+  const auto head = make_head(key);
+  const auto j = join(head, 1, false);
+  cls_rgw_fsio_lockf_op op;
+  op.incarnation = GW1.incarnation;
+  op.marker = MARKER;
+  op.seq = 1;
+  rgw::fsio::lock_client c;
+  c.owner_type =
+    static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+  c.incarnation = GW1.incarnation;
+  c.client_id = 1;
+  op.delta.add_clients[{GW1.incarnation, 1}] = c;
+  op.delta.add_delegs.push_back({{GW1.incarnation, 1},
+				 rgw::fsio::lock_deleg::READ});
+  cls_rgw_fsio_lockf_ret ret;
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
+  ASSERT_LE(0, getxattr(head, "user.rgw.fsio.lockf"));
+  cls_rgw_fsio_leave_op lop;
+  lop.caller = GW1;
+  lop.seq = 2;
+  lop.cs = j.bound;
+  cls_rgw_fsio_leave_ret lret;
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_leave, lop, &lret));
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.fsio.lockf"));
+  EXPECT_LE(0, getxattr(head, "user.rgw.idtag")) << "the object stays";
 }
 
 /* FSIO_LOCKING_DESIGN.md §4:  a lock write's number is stored with its

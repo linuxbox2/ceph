@@ -5439,11 +5439,11 @@ void lockf_keeps_head()
   auto h = head("C0");
   /* a reader joins;  the object is then deleted (tracking-only, as an S3
    * DELETE leaves it under an open), and the reader leaves:  its leave's
-   * settle() must keep the head for the lock record */
+   * settle() must keep the head for another gateway's lock record */
   fsio::join_out jo;
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, fx));
-  ASSERT_EQ(0, lockf(h, I2, grant(1, I2, deleg::READ)));
+  ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
   h.id_tag.clear();
   ASSERT_TRUE(h.tracking_only());
   fsio::leave_out lo;
@@ -5452,10 +5452,10 @@ void lockf_keeps_head()
   EXPECT_FALSE(lfx.remove_head) << "the lock record keeps the head";
   ASSERT_TRUE(h.lockf);
   cls_rgw_fsio_lockf_delta rm;
-  rm.remove_clients.push_back({I2, 1});
+  rm.remove_clients.push_back({I1, 1});
   fsio::lockf_out out;
   cls_rgw_fsio_effects rfx;
-  ASSERT_EQ(0, lockf(h, I2, rm, &out, &rfx));
+  ASSERT_EQ(0, lockf(h, I1, rm, &out, &rfx));
   EXPECT_FALSE(out.present);
   EXPECT_FALSE(h.lockf);
   EXPECT_TRUE(rfx.remove_head) << "the last of it takes the head";
@@ -6079,6 +6079,59 @@ void lockf_owners()
   EXPECT_FALSE(g.lockf);
 }
 
+/* §4:  what rows a gateway still has when its own leave gives up its last
+ * open here go with it, however they were left;  not while it has another
+ * open, not another gateway's, and not by an expiry, whose incarnation's
+ * clients may yet reclaim them */
+void locks_end_with_last_open()
+{
+  auto h = head("C0");
+  const cls_rgw_fsio_handle again{I1, GW1.handle + 1};
+  const auto a = join_reader(h, GW1);
+  const auto b = join_reader(h, again);
+  const auto c = join_reader(h, GW2);
+  auto mine = owner_ops(1, 2, false, {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}});
+  mine.add_denies.push_back({{I1, 1}, 7, deny::WRITE_MAND});
+  ASSERT_EQ(0, lockf(h, I1, mine));
+  ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
+  ASSERT_EQ(0, lockf(h, I2, owner_ops(1, 2, false,
+				       {{lock_op::LOCK, {I2, 2}, LR, {20, 5}}},
+				       I2)));
+  const auto all = h.lockf->table;
+  auto its = [](const cls_rgw_fsio_head& x, uint64_t inc) {
+    return x.lockf && std::any_of(
+      x.lockf->table.clients.begin(), x.lockf->table.clients.end(),
+      [inc](const auto& r) { return r.first.incarnation == inc; });
+  };
+  fsio::leave_out out;
+  cls_rgw_fsio_effects fx;
+  /* presumed dead:  kept for its clients, its late leave taking nothing */
+  auto dead = h;
+  fsio::expire_out eout;
+  ASSERT_EQ(0, fsio::expire(dead, EXPIRER, {I1}, std::nullopt, eout, fx));
+  EXPECT_EQ(all, dead.lockf->table) << "taken by an expiry";
+  (void)fsio::leave(dead, GW1, next_seq(), a, false, {}, out, fx);
+  EXPECT_EQ(all, dead.lockf->table) << "taken by a leave of nothing";
+  /* one of two opens, then the last */
+  out = {};
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), a, false, {}, out, fx));
+  EXPECT_EQ(all, h.lockf->table) << "another open of its own is here";
+  const auto seq = next_seq();
+  ASSERT_EQ(0, fsio::leave(h, again, seq, b, false, {}, out, fx));
+  EXPECT_FALSE(its(h, I1)) << "left with its last open";
+  ASSERT_TRUE(its(h, I2)) << "another gateway's taken";
+  EXPECT_EQ(1u, h.lockf->table.owners().size());
+  EXPECT_TRUE(h.lockf->table.denies.empty());
+  EXPECT_TRUE(h.lockf->table.delegs.empty());
+  /* the last rows take the record, and a deleted object's head */
+  h.id_tag.clear();
+  cls_rgw_fsio_effects last;
+  out = {};
+  ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), c, false, {}, out, last));
+  EXPECT_FALSE(h.lockf);
+  EXPECT_TRUE(last.remove_head);
+}
+
 /* §4.3:  a write planned from a copy whose rows have gone since (the
  * gateway presumed dead, its rows dropped, and rearmed):  ESTALE, nothing
  * applied, for the caller to read and plan again;  ENOENT is the head's */
@@ -6231,6 +6284,7 @@ void lockf_cap()
 TEST(cls_rgw_fsio, lockf_sequenced) { lockf_sequenced(); }
 TEST(cls_rgw_fsio, lockf_owners) { lockf_owners(); }
 TEST(cls_rgw_fsio, lockf_rows_held) { lockf_rows_held(); }
+TEST(cls_rgw_fsio, locks_end_with_last_open) { locks_end_with_last_open(); }
 TEST(cls_rgw_fsio, lockf_grants_two_new_clients) {
   lockf_grants_two_new_clients();
 }
@@ -6292,6 +6346,7 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
      lockf_waiting_follows_opens},
     {cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD, lockf_rebind_finds_dead},
     {cls_rgw_fsio_check::LOCKF_ROWS_HELD, lockf_rows_held},
+    {cls_rgw_fsio_check::LOCKS_END_WITH_LAST_OPEN, locks_end_with_last_open},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_sequenced},

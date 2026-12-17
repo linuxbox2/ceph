@@ -697,6 +697,43 @@ int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
   return r;
 }
 
+namespace {
+
+/* FSIO_LOCKING_DESIGN.md §4:  a gateway's lock, deny and delegation rows
+ * left when its own leave gives up its last open here, however they were
+ * left:  a release lost has nobody else to repeat it.  Never an expiry's:
+ * its incarnation's clients may yet reclaim them.  The leave names nobody
+ * to wake;  the waiters' periodic re-checks find what this unblocks */
+void end_locks(cls_rgw_fsio_head& h, uint64_t inc, cls_rgw_fsio_effects& fx)
+{
+  if (!h.lockf) {
+    return;
+  }
+  auto& t = h.lockf->table;
+  std::vector<rgw::fsio::lock_row> rows;
+  for (const auto& [row, c] : t.clients) {
+    if (row.incarnation == inc) {
+      rows.push_back(row);
+    }
+  }
+  if (rows.empty()) {
+    return;
+  }
+  for (const auto& row : rows) {
+    t.remove_client(row);
+  }
+  if (!h.lockf->empty()) {
+    return;
+  }
+  h.lockf.reset();
+  /* settle()'s rule:  a tracking-only head with nothing else left goes */
+  if (!h.hdr && !h.holds_opens() && h.tracking_only() && h.opens.empty()) {
+    fx.remove_head = true;
+  }
+}
+
+} // anonymous namespace
+
 int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
 	  const expired_t& expired, leave_out& out, cls_rgw_fsio_effects& fx,
@@ -707,8 +744,13 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     out.already_applied = true;
     return 0;
   }
+  const bool held = holds_opens(h, caller.incarnation);
   int r = leave_once(h, caller, cs, writer, expired, out, fx, intent, handoff,
 		     discard, report, kept);
+  if (r == 0 && held && !holds_opens(h, caller.incarnation) &&
+      !FSIO_SKIP_CHECK(LOCKS_END_WITH_LAST_OPEN)) {
+    end_locks(h, caller.incarnation, fx);
+  }
   /* a stale report applied nothing, so the call takes no sequence number */
   if (r == 0 && !out.stale) {
     applied(h, caller, seq);

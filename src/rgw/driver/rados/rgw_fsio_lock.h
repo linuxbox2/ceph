@@ -201,6 +201,8 @@ public:
   /* for a test:  the next lock write is sent, and its reply lost:  this
    * error in its place */
   std::atomic<int> inject_reply_lost{0};
+  /* for a test:  the next read of a lock record fails with this error */
+  std::atomic<int> inject_read_error{0};
 
   /* §5, §7.2:  a queued lock request's callback:  at its grant, or,
    * `notify`, when it could be granted (nothing taken) */
