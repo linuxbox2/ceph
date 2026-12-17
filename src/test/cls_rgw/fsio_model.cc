@@ -9893,7 +9893,35 @@ std::set<uint32_t> lk_admitted(const Gw& g)
 bool r4_undo_refused(World& w, const Gw& g,
 		     const std::vector<cls_rgw_fsio_lockf_delta>& earlier);
 
-/* a stand-in for the class's fsio_leave:  a gateway's last open on the head
+/* where the class's own rule (fsio_leave, end_locks()) is not the one to
+ * check:  R4's, which is narrower, and the model's two limits below.  The
+ * class's is then skipped for the leave, and lk_last_leave() stands in */
+bool lk_stand_in(const Gw& g)
+{
+  return cfg.r4 || cfg.lock_denies || g.zombie;
+}
+
+int lk_leave(World& w, Gw& g, const fid_t& cs, fsio::leave_out& out,
+	     cls_rgw_fsio_effects& fx)
+{
+  const bool had = w.head.lockf.has_value();
+  const auto rows = had ? w.head.lockf->table.clients.size() : 0;
+  auto& also = cls_rgw_fsio::also_skipped_check;
+  const auto was = also;
+  if (lk_stand_in(g) && was == cls_rgw_fsio_check::NONE) {
+    also = cls_rgw_fsio_check::LOCKS_END_WITH_LAST_OPEN;
+  }
+  const int r = counted_leave(w.head, g, cs, false, w.dead_for(g), out, fx);
+  also = was;
+  if (had && (!w.head.lockf || w.head.lockf->table.clients.size() < rows)) {
+    for (auto& o : w.gws) {
+      o.lk->wake_lost = 1;		// the leave names nobody to wake
+    }
+  }
+  return r;
+}
+
+/* the stand-in:  a gateway's last open on the head
  * takes with it what its locks, denies and delegations left there, however
  * they were left.  Its live generation's alone (R4):  an ended one's may be
  * a client's gone elsewhere, yet to reclaim them.  By the gateway's own
@@ -9901,7 +9929,7 @@ bool r4_undo_refused(World& w, const Gw& g,
  * re-checks find what it unblocks */
 void lk_last_leave(World& w, Gw& g)
 {
-  if (!w.head.lockf || lk_holds_opens(w.head, g.inc) ||
+  if (!lk_stand_in(g) || !w.head.lockf || lk_holds_opens(w.head, g.inc) ||
       FSIO_SKIP_CHECK(LOCKS_END_WITH_LAST_OPEN)) {
     return;
   }
@@ -9984,7 +10012,7 @@ void lk_entries_end(World& w, Gw& g, size_t ci)
   if (const auto cs = lk_open_kept_for(w, g, ci)) {
     fsio::leave_out out;
     cls_rgw_fsio_effects fx;
-    if (counted_leave(w.head, g, *cs, false, w.dead_for(g), out, fx) < 0) {
+    if (lk_leave(w, g, *cs, out, fx) < 0) {
       return;
     }
     apply_remove_head(w, fx);
@@ -10017,8 +10045,7 @@ std::optional<std::string> lk_done(World& w, Gw& g, int r)
   if (closes && opened) {
     fsio::leave_out out;
     cls_rgw_fsio_effects fx;
-    const int e = counted_leave(w.head, g, g.lk->clients[ci].cs, false,
-				w.dead_for(g), out, fx);
+    const int e = lk_leave(w, g, g.lk->clients[ci].cs, out, fx);
     if (e < 0 && !g.zombie) {
       return fmt::format("a leave returned {}:  {}", e, lk_name(g, ci));
     }
@@ -11136,10 +11163,14 @@ void lk_lose(LkClient& c, bool locks)
  * once a window has ended:  nobody told it anything, so it loses only what
  * the record no longer holds under `inc`, the gateway it came from, which
  * may serve again with its locks carried */
-void lk_lose_dropped(const World& w, LkClient& c, uint64_t inc, size_t ci)
+void lk_lose_dropped(const World& w, LkClient& c, uint64_t inc, size_t ci,
+		     const lock_bytes& here = {})
 {
-  const auto held = cfg.r4_nlm && w.head.lockf ?
+  auto held = cfg.r4_nlm && w.head.lockf ?
     lk_held_at(w.head.lockf->table, inc, ci) : lock_bytes{};
+  for (size_t b = 0; b < LOCK_BYTES; ++b) {
+    held[b] = std::max(held[b], here[b]);
+  }
   if (std::none_of(held.begin(), held.end(), [](auto b) { return b; })) {
     lk_lose(c, true);
     return;
@@ -11432,10 +11463,13 @@ std::optional<std::string> r4_recov_step(World& w, size_t r)
     lk_holders_of(w, dead, [&w, dead, max_gen](Gw& g) {
       for (size_t ci = 0; ci < g.lk->clients.size(); ++ci) {
 	auto& cl = g.lk->clients[ci];
+	/* what it has at this gateway past the window's bound */
+	const auto here = w.head.lockf ?
+	  lk_held_at(w.head.lockf->table, g.inc, ci) : lock_bytes{};
 	/* not what a rearm since was granted, past the window's bound */
 	if ((g.inc == dead && g.lk->gen <= max_gen) || cl.reclaim) {
 	  if (cl.from_inc) {
-	    lk_lose_dropped(w, cl, cl.from_inc, cl.from_ci);
+	    lk_lose_dropped(w, cl, cl.from_inc, cl.from_ci, here);
 	  } else if (cl.reclaim && g.lk->pred) {
 	    lk_lose_dropped(w, cl, g.lk->pred, ci);
 	  } else {
@@ -11443,9 +11477,10 @@ std::optional<std::string> r4_recov_step(World& w, size_t r)
 	  }
 	} else if (cfg.r4_nlm && g.inc == dead && !cl.moved) {
 	  /* it died between its revocation and its key's swap:  its kept
-	   * locks' rows were of the generation dropped */
+	   * locks' rows were of the generation dropped.  Failed over here, it
+	   * keeps what it reclaimed since, and what is left to reclaim */
 	  if (cl.from_inc) {
-	    lk_lose_dropped(w, cl, cl.from_inc, cl.from_ci);
+	    lk_lose_dropped(w, cl, cl.from_inc, cl.from_ci, here);
 	  } else {
 	    lk_lose_dropped(w, cl, dead, ci);
 	  }
