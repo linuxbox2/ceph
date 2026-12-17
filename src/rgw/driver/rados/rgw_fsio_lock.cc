@@ -744,7 +744,7 @@ int LockCoordinator::write(
     in.seq = ++last_seq;
     if (lease) {
       if (int e = lease(dpp); e < 0) {
-	return e;
+	return e == -EAGAIN ? -EBUSY : e;	// no conflict:  asked again
       }
     }
     cls_rgw_fsio_lockf_ret r;

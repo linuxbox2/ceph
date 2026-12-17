@@ -3845,6 +3845,24 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
       return r;
     }
   }
+  /* a downgrade:  it gives up part of a write lock its owner holds */
+  bool downgrade = false;
+  auto plan = [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+    auto lp = rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
+					h.incarnation, &p);
+    if (rec && p.changes && !q.key.windows &&
+	q.type == rgw::fsio::lock_type::READ) {
+      const auto& owners = rec->table.owners();
+      const auto [start, len] = q.range.posix_interval();
+      if (auto i = owners.find(p.changes->lock_ops.front().owner);
+	  i != owners.end()) {
+	for (const auto& [ws, wl] : i->second.write) {
+	  downgrade |= ws < start + len && start < ws + wl;
+	}
+      }
+    }
+    return lp;
+  };
   size_t pred_owners = 0, matched = 0;	// the reclaim's, for its log
   std::vector<std::string> seen;
   auto call = [&] { return co->update(
@@ -3855,8 +3873,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
        * the open stands none is granted.  The record's re-check keeps
        * the state, whatever the order */
       if (preds.empty()) {
-	return rgw::fsio::plan_lock_call(rec, co->waits_of(head_oid), q,
-					 h.incarnation, &p);
+	return plan(rec);
       }
       /* §9 (R3, R6, DECISIONS 2026-12-12):  a reclaim rebinds one range:
        * the owner it held through a dead predecessor -- matched by the
@@ -3974,6 +3991,22 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
     ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  its write returned {}:  "
 		  "once more, from the record", head_oid, cpp_strerror(-rr));
     rr = call();
+  }
+  /* a downgrade whose write failed, applied or not, is never answered with
+   * the failure:  its client would go on relying on a write lock another's
+   * read may have followed.  Once more, from the record;  then -EBUSY, and
+   * the client asks again.  The class's own answers applied nothing */
+  auto unknown = [](int r) {
+    return r < 0 && r != -EAGAIN && r != -EBUSY && r != -ENOENT &&
+      r != -ENOLCK && r != -EINVAL && r != -EPERM && r != -EEXIST;
+  };
+  if (downgrade && unknown(rr)) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  downgrade on {}:  its write returned {}:  "
+		  "once more, from the record", head_oid, cpp_strerror(-rr));
+    rr = call();
+    if (unknown(rr)) {
+      rr = -EBUSY;
+    }
   }
   if (conflict && rr == -EAGAIN && ret.conflict) {
     *conflict = *ret.conflict;		// the class's refusal's

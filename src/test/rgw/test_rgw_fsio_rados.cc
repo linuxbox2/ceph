@@ -2001,6 +2001,117 @@ TEST_F(FSIORados, ReclaimWindowLifecycle)
   ASSERT_EQ(0, rgw::fsio::window_remove(dpp, neo, control, dead));
 }
 
+/* a downgrade whose write fails, unsent, or applied and its reply lost, is
+ * tried again from the record, and is never answered as failed:  granted,
+ * or -EBUSY, on which its client asks again.  The whole of a write lock
+ * given up, and a part of one with more taken beside it (MIXED), which can
+ * be refused, its write lock then whole */
+TEST_F(FSIORados, AFailedDowngradeIsAskedAgain)
+{
+  using rgw::sal::Object;
+  using rgw::fsio::lock_type;
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  const auto* dpp = env->dpp.get();
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    ~Restore() { r->fsio_lock_coordinator = std::move(co); }
+  } restore{rados, rados->fsio_lock_coordinator};
+
+  auto owner = [](const char* name, uint64_t open_id) {
+    Object::FSIOObject::LockOwner o;
+    o.client.owner_type = static_cast<uint32_t>(
+      rgw::fsio::lock_owner_type::NFS4_LOCK);
+    o.client.client_id = open_id;
+    o.client.client_owner = name;
+    o.open_id = open_id;
+    o.owner = name;
+    return o;
+  };
+  const auto a = owner("a", 1), b = owner("b", 2);
+  const auto W = static_cast<uint8_t>(lock_type::WRITE);
+  const auto R = static_cast<uint8_t>(lock_type::READ);
+  enum Fault { UNSENT, REPLY_LOST, LOST_THEN_DOWN, DOWN, LEASE };
+  int n = 0;
+  for (const bool mixed : {false, true}) {
+    for (const auto fault : {UNSENT, REPLY_LOST, LOST_THEN_DOWN, DOWN, LEASE}) {
+      SCOPED_TRACE(fmt::format("mixed {} fault {}", mixed,
+			       static_cast<int>(fault)));
+      const auto key = fmt::format("downgrade{}", n++);
+      ASSERT_EQ(0, put(key, "data"));
+      const auto head = head_of(key);
+      const auto ioc = ioc_of(head.pool);
+      int down = -1;		// writes left before each fails, unsent
+      bool lapsed = false;
+      rgw::fsio::LockCoordinator* cp = nullptr;
+      auto co = std::make_shared<rgw::fsio::LockCoordinator>(
+	neo(), [](uint64_t) { return true; },
+	[&](const DoutPrefixProvider*) {
+	  if (down == 0) {
+	    cp->inject_write_error = -EIO;
+	  } else if (down > 0) {
+	    --down;
+	  }
+	  return lapsed ? -EAGAIN : 0;
+	});
+      cp = co.get();
+      rados->fsio_lock_coordinator = co;
+      auto fh = open(key, false);
+      ASSERT_TRUE(fh);
+      auto lock = [&](const auto& o, uint8_t type,
+		      const rgw::fsio::lock_range& r) {
+	return fh->lock(dpp, o, type, r, 0, false, {}, nullptr);
+      };
+      const rgw::fsio::lock_range held{0, 10, false};
+      const auto asked = mixed ? rgw::fsio::lock_range{5, 10, false} : held;
+      ASSERT_EQ(0, lock(a, W, held));
+      switch (fault) {
+      case UNSENT:
+	co->inject_write_error = -EIO;
+	break;
+      case REPLY_LOST:
+	co->inject_reply_lost = -EIO;
+	break;
+      case LOST_THEN_DOWN:
+	co->inject_reply_lost = -EIO;
+	down = 1;
+	break;
+      case DOWN:
+	down = 0;
+	break;
+      case LEASE:
+	lapsed = true;
+	break;
+      }
+      const bool answered = fault == UNSENT || fault == REPLY_LOST;
+      EXPECT_EQ(answered ? 0 : -EBUSY, lock(a, R, asked));
+      down = -1;
+      lapsed = false;
+      co->inject_write_error = 0;
+      const bool applied = answered || fault == LOST_THEN_DOWN;
+      /* what it gave up is another's to read only once applied */
+      EXPECT_EQ(applied ? 0 : -EAGAIN, lock(b, R, {5, 5, false}));
+      ASSERT_EQ(0, fh->unlock(dpp, b, {0, 0, true}));
+      if (mixed && !applied) {
+	ASSERT_EQ(0, lock(b, W, {10, 5, false}));
+	EXPECT_EQ(-EAGAIN, lock(a, R, asked)) << "refused, asked again";
+	EXPECT_EQ(-EAGAIN, lock(b, R, held)) << "its write lock whole";
+	ASSERT_EQ(0, fh->unlock(dpp, b, {0, 0, true}));
+      }
+      EXPECT_EQ(0, lock(a, R, asked)) << "asked again";
+      EXPECT_EQ(0, lock(b, R, asked));
+      EXPECT_EQ(0u, co->unreleased());
+      /* a new lock's failure is answered as it was:  nothing relied on */
+      co->inject_write_error = -EIO;
+      EXPECT_EQ(-EIO, lock(a, W, {50, 10, false}));
+      EXPECT_EQ(0, fh->lock_release(dpp, a.open_id));
+      EXPECT_EQ(0, fh->lock_release(dpp, b.open_id));
+      EXPECT_EQ(0, fh->close(dpp, 0));
+    }
+  }
+}
+
 /* §9 (R6), R4 round 15's review H1:  a client's reclaims here of what it
  * held at a dead incarnation, its window open -- a lock, a delegation, an
  * open's deny, the same with its open recorded (its CLIENT_OPEN hint) --
