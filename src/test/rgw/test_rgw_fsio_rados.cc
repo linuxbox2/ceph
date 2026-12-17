@@ -2112,6 +2112,91 @@ TEST_F(FSIORados, AFailedDowngradeIsAskedAgain)
   }
 }
 
+/* a release made while the lease is expired, the gateway never presumed
+ * dead:  kept, and applied by the re-check once the lease is renewed, so
+ * nothing of it stays on the record with nobody left to release it.  An
+ * unlock, a close's locks, its share deny, a delegation's return */
+TEST_F(FSIORados, AReleaseOutlivesAnExpiredLease)
+{
+  using rgw::sal::Object;
+  using t = rgw::fsio::lock_owner_type;
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  const auto* dpp = env->dpp.get();
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    ~Restore() { r->fsio_lock_coordinator = std::move(co); }
+  } restore{rados, rados->fsio_lock_coordinator};
+  Object::FSIOObject::LockClient client;
+  client.owner_type = static_cast<uint32_t>(t::NFS4_CLIENT);
+  client.client_id = 1;
+  client.client_owner = "host";
+  Object::FSIOObject::LockOwner lo;
+  lo.client = client;
+  lo.open_id = 9;
+  lo.owner = "lo";
+  const auto W = static_cast<uint8_t>(rgw::fsio::lock_type::WRITE);
+  const rgw::fsio::lock_range range{0, 10, false};
+  enum Release { UNLOCK, CLOSE, DENY, DELEG };
+  for (const auto what : {UNLOCK, CLOSE, DENY, DELEG}) {
+    SCOPED_TRACE(static_cast<int>(what));
+    const auto key = fmt::format("expired-lease{}", static_cast<int>(what));
+    ASSERT_EQ(0, put(key, "data"));
+    const auto head = head_of(key);
+    const auto ioc = ioc_of(head.pool);
+    bool lapsed = false;
+    auto co = std::make_shared<rgw::fsio::LockCoordinator>(
+      neo(), [](uint64_t) { return true; },
+      [&lapsed](const DoutPrefixProvider*) { return lapsed ? -EAGAIN : 0; });
+    rados->fsio_lock_coordinator = co;
+    auto recorded = [&] {
+      std::optional<cls_rgw_fsio_lockf> l;
+      EXPECT_EQ(0, co->read(dpp, ioc, head.oid, &l));
+      return l.has_value();
+    };
+    auto fh = open(key, false);
+    ASSERT_TRUE(fh);
+    auto release = [&] {
+      switch (what) {
+      case UNLOCK:
+	return fh->unlock(dpp, lo, range);
+      case CLOSE:
+	return fh->lock_release(dpp, lo.open_id);
+      case DENY:
+	return fh->share(dpp, client, lo.open_id, 0, "oo");
+      case DELEG:
+	return fh->deleg(dpp, client, Object::FSIOObject::DELEG_NONE);
+      }
+      return -EINVAL;
+    };
+    switch (what) {
+    case UNLOCK:
+    case CLOSE:
+      ASSERT_EQ(0, fh->lock(dpp, lo, W, range, 0, false, {}, nullptr));
+      break;
+    case DENY:
+      ASSERT_EQ(0, fh->share(dpp, client, lo.open_id,
+			     rgw::fsio::lock_deny::WRITE, "oo"));
+      break;
+    case DELEG:
+      ASSERT_EQ(0, fh->deleg(dpp, client, Object::FSIOObject::DELEG_READ));
+      break;
+    }
+    ASSERT_TRUE(recorded());
+    lapsed = true;
+    EXPECT_EQ(-EBUSY, release());
+    EXPECT_EQ(1u, co->unreleased()) << "not kept";
+    co->recheck(dpp);
+    EXPECT_TRUE(recorded()) << "written under an expired lease";
+    lapsed = false;
+    co->recheck(dpp);
+    EXPECT_EQ(0u, co->unreleased());
+    EXPECT_FALSE(recorded()) << "left on the record, nobody to release it";
+    EXPECT_EQ(0, fh->close(dpp, 0));
+  }
+}
+
 /* §9 (R6), R4 round 15's review H1:  a client's reclaims here of what it
  * held at a dead incarnation, its window open -- a lock, a delegation, an
  * open's deny, the same with its open recorded (its CLIENT_OPEN hint) --

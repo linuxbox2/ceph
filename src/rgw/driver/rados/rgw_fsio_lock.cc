@@ -744,6 +744,10 @@ int LockCoordinator::write(
     in.seq = ++last_seq;
     if (lease) {
       if (int e = lease(dpp); e < 0) {
+	if (releases) {
+	  f.known = false;
+	  keep_unreleased(f, in.delta, in.expired);	// for the re-check
+	}
 	return e == -EAGAIN ? -EBUSY : e;	// no conflict:  asked again
       }
     }
