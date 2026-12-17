@@ -6169,6 +6169,38 @@ void lockf_rows_held()
   EXPECT_EQ(held, h.lockf->table);
 }
 
+/* §6.2, §3.7:  a fenced finalize removes the dead writers' opens before
+ * their chunks are fenced:  a mandatory lock granted meanwhile says so, its
+ * list of opens not naming them */
+void mandatory_grant_during_a_finalize()
+{
+  auto h = head("C0");
+  const auto s = construct(h, GW1);
+  auto take = [&](uint64_t row, bool mandatory) {
+    auto d = owner_ops(row, row + 1, false,
+		       {{lock_op::LOCK, {I2, row + 1}, LW, {0, 10}}}, I2);
+    d.add_owners.begin()->second.mandatory = mandatory;
+    fsio::lockf_out out;
+    EXPECT_EQ(0, lockf(h, I2, d, &out));
+    EXPECT_FALSE(out.refused);
+    cls_rgw_fsio_lockf_delta rm;
+    rm.remove_clients = {{I2, row}};
+    EXPECT_EQ(0, lockf(h, I2, rm));
+    return out;
+  };
+  auto out = take(1, true);
+  EXPECT_EQ(CLS_RGW_FSIO_OPEN_WRITER, out.opens[I1] & CLS_RGW_FSIO_OPEN_WRITER);
+  EXPECT_FALSE(out.finalizing) << "its writer is listed";
+  cls_rgw_fsio_id to;
+  ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
+  out = take(3, true);
+  EXPECT_FALSE(out.opens.contains(I1));
+  EXPECT_TRUE(out.finalizing);
+  EXPECT_FALSE(take(5, false).finalizing) << "an advisory lock blocks no I/O";
+  ASSERT_EQ(0, publish(h, EXPIRER, to));
+  EXPECT_FALSE(take(7, true).finalizing) << "every chunk fenced";
+}
+
 /* §5, (a):  one write releases a lock and grants to two new clients, each
  * client's row followed by its owner's, as the plan numbers them */
 void lockf_grants_two_new_clients()
@@ -6284,6 +6316,9 @@ void lockf_cap()
 TEST(cls_rgw_fsio, lockf_sequenced) { lockf_sequenced(); }
 TEST(cls_rgw_fsio, lockf_owners) { lockf_owners(); }
 TEST(cls_rgw_fsio, lockf_rows_held) { lockf_rows_held(); }
+TEST(cls_rgw_fsio, mandatory_grant_during_a_finalize) {
+  mandatory_grant_during_a_finalize();
+}
 TEST(cls_rgw_fsio, locks_end_with_last_open) { locks_end_with_last_open(); }
 TEST(cls_rgw_fsio, lockf_grants_two_new_clients) {
   lockf_grants_two_new_clients();
@@ -6347,6 +6382,8 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD, lockf_rebind_finds_dead},
     {cls_rgw_fsio_check::LOCKF_ROWS_HELD, lockf_rows_held},
     {cls_rgw_fsio_check::LOCKS_END_WITH_LAST_OPEN, locks_end_with_last_open},
+    {cls_rgw_fsio_check::MANDATORY_WAITS_FOR_FENCE,
+     mandatory_grant_during_a_finalize},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},
     {cls_rgw_fsio_check::LOCKF_KEEPS_HEAD, lockf_keeps_head},
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_sequenced},

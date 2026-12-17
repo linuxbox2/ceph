@@ -203,6 +203,9 @@ public:
   std::atomic<int> inject_reply_lost{0};
   /* for a test:  the next read of a lock record fails with this error */
   std::atomic<int> inject_read_error{0};
+  /* for a test:  the next mandatory grant reads who has the file open, as
+   * after a reply that does not list them */
+  std::atomic<bool> inject_opens_unlisted{false};
 
   /* §5, §7.2:  a queued lock request's callback:  at its grant, or,
    * `notify`, when it could be granted (nothing taken) */

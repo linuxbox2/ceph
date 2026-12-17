@@ -114,7 +114,8 @@
  * its gateway has the file open, the NFS server's check.
  * FSIO_MODEL_LOCK_MANDATORY=1 makes the locks mandatory (§6.2):  each client
  * also makes one write, admitted against its gateway's copy of the locks and
- * landing in a later step, even after its gateway's death;  a lock is told to
+ * landing in a later step, even after its gateway's death, until a takeover
+ * fences its chunks, a step after it removes its opens;  a lock is told to
  * its client once every gateway with the file open has confirmed it.  No
  * write may land on a byte whose conflicting lock its holder was told of.
  * Recovery and termination (§9, the plan's R, DECISIONS 2026-12-11):  a
@@ -2112,6 +2113,10 @@ struct World {
   /* FSIO_MODEL_PASSES:  incarnations a window's end removed from their
    * node's record (DECISIONS 2026-12-13, (a)) */
   boost::container::flat_set<uint64_t> swept;
+  /* FSIO_MODEL_LOCK_MANDATORY:  dead incarnations whose takeover removed
+   * their writer opens (fsio_fenced_finalize) and has yet to fence their
+   * chunks (finalize_own()):  until then a late write of theirs lands */
+  boost::container::flat_set<uint64_t> finalizing;
   std::map<std::string, int> acked;              // shadow -> writes acked
   /* D6:  the shadows with an acknowledged data write (acked counts a
    * create's acknowledgement too) */
@@ -2263,6 +2268,7 @@ struct World {
       encode(ci, bl);
     }
     encode(watches, bl); encode(incs, bl); encode(swept, bl);
+    encode(finalizing, bl);
     encode(static_cast<uint32_t>(r4keys.size()), bl);
     for (const auto& [inc, k] : r4keys) {
       encode(inc, bl);
@@ -9867,6 +9873,17 @@ bool lk_holds_opens(const cls_rgw_fsio_head& h, uint64_t inc);
 
 const rgw::fsio::lock_range IO_RANGE{0, 2, false};
 
+/* whose opens a lock client's open or close expires, as it passes.  With
+ * mandatory locks they stand for writers' opens, on a shadow, which only a
+ * takeover's fenced finalize removes (lazy_expire(), §3.7):  none */
+boost::container::flat_set<uint64_t> lk_dead_for(const World& w, const Gw& g)
+{
+  if (cfg.lock_mandatory) {
+    return {};
+  }
+  return w.dead_for(g);
+}
+
 /* a gateway reads the record into its copy */
 void lk_read(const World& w, Gw& g)
 {
@@ -9911,7 +9928,7 @@ int lk_leave(World& w, Gw& g, const fid_t& cs, fsio::leave_out& out,
   if (lk_stand_in(g) && was == cls_rgw_fsio_check::NONE) {
     also = cls_rgw_fsio_check::LOCKS_END_WITH_LAST_OPEN;
   }
-  const int r = counted_leave(w.head, g, cs, false, w.dead_for(g), out, fx);
+  const int r = counted_leave(w.head, g, cs, false, lk_dead_for(w, g), out, fx);
   also = was;
   if (had && (!w.head.lockf || w.head.lockf->table.clients.size() < rows)) {
     for (auto& o : w.gws) {
@@ -10571,6 +10588,16 @@ bool r4_undo_refused(World& w, const Gw& g,
     });
 }
 
+/* §6.2:  a takeover that has yet to fence its dead writer's chunks:  the
+ * lock is not confirmed, as if asked of one that never answers */
+void lk_ask_finalizing(const World& w,
+		       boost::container::flat_set<uint64_t>& ask)
+{
+  if (!FSIO_SKIP_CHECK(MANDATORY_WAITS_FOR_FENCE)) {
+    ask.insert(w.finalizing.begin(), w.finalizing.end());
+  }
+}
+
 /* one send of the call:  LockCoordinator::update()'s */
 std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
 {
@@ -10714,6 +10741,7 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
 	  ask.insert(o.inc);
 	}
       }
+      lk_ask_finalizing(w, ask);
       wr.opens_listed = std::move(ask);
     }
     /* the copy:  its own delta applied, as the object class applied it;
@@ -10809,8 +10837,7 @@ void confirm_actions(
       auto& cf = *g.lk->confirm;
       cf.listed = true;
       /* the clients' opens stand for writers':  a dead gateway's stay
-       * until its takeover, which fences its writes and is not modelled,
-       * where the read opens joined here would expire */
+       * until its takeover */
       for (const auto& o : w.gws) {
 	if (o.inc != g.inc &&
 	    std::any_of(o.lk->clients.begin(), o.lk->clients.end(),
@@ -10818,6 +10845,7 @@ void confirm_actions(
 	  cf.ask.insert(o.inc);
 	}
       }
+      lk_ask_finalizing(w, cf.ask);
       return std::nullopt;
     });
   }
@@ -11923,6 +11951,31 @@ std::optional<std::string> r4_late_lands(World& w, LkLate l)
   return std::nullopt;
 }
 
+/* a takeover's two steps, §3.7:  the dead writers' opens removed on the
+ * head, then their chunks fenced */
+void lk_finalizing(World& w, uint64_t dead)
+{
+  if (cfg.lock_mandatory) {
+    w.finalizing.insert(dead);
+  }
+}
+
+/* every chunk fenced:  its writes still in flight fail, -EIO */
+void lk_fence(World& w, uint64_t dead)
+{
+  w.finalizing.erase(dead);
+  for (auto& g : w.gws) {
+    if (g.inc != dead) {
+      continue;
+    }
+    for (auto& c : g.lk->clients) {
+      if (c.io == 1) {
+	c.io = 2;
+      }
+    }
+  }
+}
+
 void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g0 = w0.gws[gi];
@@ -11931,6 +11984,15 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     if (lk0.clients[ci].io == 1) {	// sent:  its gateway's death is no matter
       acts.push_back({fmt::format("{} write lands", lk_name(g0, ci)),
 	  [gi, ci](World& w) { return lk_land(w, w.gws[gi], ci); }});
+    }
+  }
+  for (auto dead : w0.finalizing) {
+    if (gi == 0) {
+      acts.push_back({fmt::format("gw{}'s chunks fenced", dead),
+	  [dead](World& w) {
+	    lk_fence(w, dead);
+	    return std::optional<std::string>{};
+	  }});
     }
   }
   /* §9 (R1):  a dead gateway's takeover drops its waiting listing;  its
@@ -11965,6 +12027,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		      fmt::format("gw{}'s opens' expiry returned {}", dead, r)};
 		  }
 		  apply_remove_head(w, fx);
+		  lk_finalizing(w, dead);
 		}
 		lk_holders_of(w, dead, [dead](Gw& g) {
 		  for (auto& c : g.lk->clients) {
@@ -12235,6 +12298,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		    fmt::format("gw{}'s opens' expiry returned {}", dead, e)};
 		}
 		apply_remove_head(w, fx);
+		lk_finalizing(w, dead);
 	      }
 	      lk_holders_of(w, dead, [dead, all](Gw& g) {
 		for (auto& cl : g.lk->clients) {
@@ -13981,7 +14045,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  add(who + " reclaims its open",
 	      [ci](World& w, Gw& g) -> std::optional<std::string> {
 	    fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
-			     w.dead_for(g)};
+			     lk_dead_for(w, g)};
 	    fsio::join_out out;
 	    cls_rgw_fsio_effects fx;
 	    const int r = counted_join(w.head, g, in, out, fx);
@@ -14167,7 +14231,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }
 	  fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
-			   w.dead_for(g)};
+			   lk_dead_for(w, g)};
 	  fsio::join_out out;
 	  cls_rgw_fsio_effects fx;
 	  const int r = counted_join(w.head, g, in, out, fx);
@@ -15903,6 +15967,8 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::MANDATORY_CONFIRM_AFTER_IO},
       {"MANDATORY_OPEN_READS_LOCKS",
        cls_rgw_fsio_check::MANDATORY_OPEN_READS_LOCKS},
+      {"MANDATORY_WAITS_FOR_FENCE",
+       cls_rgw_fsio_check::MANDATORY_WAITS_FOR_FENCE},
       {"INCARNATIONS_LISTED", cls_rgw_fsio_check::INCARNATIONS_LISTED},
       {"R4_KEPT_STATE_CARRY", cls_rgw_fsio_check::R4_KEPT_STATE_CARRY},
       {"R4_NLM_RELEASED_WHEN_PEER_ACTED",

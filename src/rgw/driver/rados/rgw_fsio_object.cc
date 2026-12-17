@@ -4072,8 +4072,13 @@ int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp,
    * the reply, or a resend's reply (answered already applied, before the
    * class lists them), read */
   rgw::fsio::lock_map<uint64_t, uint8_t> who;
-  if (ret && !ret->opens_overflow && !ret->already_applied) {
+  /* a fenced finalize under way has removed its dead writers' opens, and
+   * their late writes land until it has fenced every chunk (§3.7) */
+  bool finalizing = false;
+  if (ret && !ret->opens_overflow && !ret->already_applied &&
+      !rados->fsio_lock_coordinator->inject_opens_unlisted.exchange(false)) {
     who = ret->opens;
+    finalizing = ret->finalizing;
   } else {
     boost::container::flat_map<std::string, ceph::buffer::list> attrs;
     sys::error_code ec;
@@ -4085,6 +4090,17 @@ int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp,
     }
     static const std::string opens = "user.rgw.fsio.m.";
     for (const auto& [k, v] : attrs) {
+      if (k == "user.rgw.fsio.hdr") {
+	cls_rgw_fsio_hdr hdr;
+	try {
+	  auto it = v.cbegin();
+	  decode(hdr, it);
+	} catch (const ceph::buffer::error&) {
+	  return -EBUSY;
+	}
+	finalizing = !hdr.fenced_finalizes.empty();
+	continue;
+      }
       if (!k.starts_with(opens)) {
 	continue;
       }
@@ -4110,6 +4126,12 @@ int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp,
 	who[inc] = bits;
       }
     }
+  }
+  if (finalizing) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  a dead writer of {} is being taken over, "
+		  "its chunks not yet fenced:  a mandatory lock not confirmed",
+		  head_oid);
+    return -EBUSY;
   }
   for (const auto& [inc, bits] : who) {
     if (rados->fsio_send_mandatory(dpp, head_oid, inc) == 0) {
@@ -5431,6 +5453,9 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   }
   ldpp_dout_fmt(dpp, 1, "FSIO:  finalizing {} on {} as {}", from.to_str(),
 		head_oid, to.to_str());
+  if (finalize_hook) {
+    finalize_hook();
+  }
   /* the old shadow's geometry, from its attribute clone's pseudo-manifest,
    * and its extent, frozen by the call */
   const auto& marker = info.bucket.marker;

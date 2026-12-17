@@ -3559,6 +3559,8 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       return o != l.table.owners().end() && o->second.key.mandatory;
     });
   if (mandatory) {
+    out.finalizing = h.hdr && !h.hdr->fenced_finalizes.empty() &&
+      !FSIO_SKIP_CHECK(MANDATORY_WAITS_FOR_FENCE);
     for (const auto& [inc, op] : h.opens) {
       if (inc == in.incarnation) {
 	continue;

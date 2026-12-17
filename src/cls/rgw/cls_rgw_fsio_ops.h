@@ -1672,6 +1672,9 @@ struct cls_rgw_fsio_lockf_ret {
   static constexpr uint8_t OPEN_WRITER = CLS_RGW_FSIO_OPEN_WRITER;
   rgw::fsio::lock_map<uint64_t, uint8_t> opens;
   bool opens_overflow = false;
+  /* and a fenced finalize under way (§3.7):  the dead writers it removed
+   * are not among them, and may write until their chunks are fenced */
+  bool finalizing = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1684,6 +1687,7 @@ struct cls_rgw_fsio_lockf_ret {
     encode(waiting_overflow, bl);
     encode(opens, bl);
     encode(opens_overflow, bl);
+    encode(finalizing, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1697,6 +1701,7 @@ struct cls_rgw_fsio_lockf_ret {
     decode(waiting_overflow, bl);
     decode(opens, bl);
     decode(opens_overflow, bl);
+    decode(finalizing, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

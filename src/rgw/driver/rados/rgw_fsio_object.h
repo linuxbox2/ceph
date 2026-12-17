@@ -272,6 +272,9 @@ public:
   /* test only:  called by each binding change once it holds its Quiesce
    * (§4.7 open question 4) */
   void on_quiesced(fu2::unique_function<void()> f) { quiesce_hook = std::move(f); }
+  /* test only:  called by a fenced finalize once its call has removed the
+   * dead writers' opens, before it fences a chunk (§3.7) */
+  void on_finalizing(fu2::unique_function<void()> f) { finalize_hook = std::move(f); }
   /* §4.3 (DECISIONS 2026-12-08;  self-expiry, increment 2;  step 10):
    * the FSIO expirer's pass over `target`'s hints, through the expirer's
    * own handle 0 (§3.7) for the hint's head, which this object is made
@@ -899,6 +902,7 @@ private:
   fu2::unique_function<void()> instance_written;	// test only
   fu2::unique_function<void()> linked;	// test only
   fu2::unique_function<void()> quiesce_hook;	// test only
+  fu2::unique_function<void()> finalize_hook;	// test only
   std::string placed;		// test only:  placed_instance()
   std::string identity;		// the writer open's, as the join records it
   uint8_t create = 0;		// a create-open's cls_rgw_fsio::create_mode

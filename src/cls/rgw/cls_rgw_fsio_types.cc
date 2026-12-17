@@ -1699,6 +1699,7 @@ void cls_rgw_fsio_lockf_ret::dump(ceph::Formatter *f) const
   }
   f->close_section();
   encode_json("opens_overflow", opens_overflow, f);
+  encode_json("finalizing", finalizing, f);
 }
 
 void cls_rgw_fsio_lockf_queue::dump(ceph::Formatter *f) const
@@ -1729,6 +1730,7 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
   i.conflict = rgw::fsio::lock_conflict::generate_test_instances().front();
   i.waiting = {3};
   i.opens = {{4, cls_rgw_fsio_lockf_ret::OPEN_WRITER}};
+  i.finalizing = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

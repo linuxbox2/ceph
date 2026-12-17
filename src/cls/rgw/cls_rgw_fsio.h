@@ -145,6 +145,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   DOWNGRADE_ASKED_AGAIN,               // the gateway:  a downgrade whose write failed is not answered so (model)
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
   MANDATORY_OPEN_READS_LOCKS,          // the gateway:  an open that finds a lock record reads it before I/O
+  MANDATORY_WAITS_FOR_FENCE,           // lockf_apply:  a mandatory grant reports a fenced finalize under way
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
   INCARNATIONS_LISTED,                 // the model:  an incarnation adds itself to fsio.incarnations as FSIO starts (R6)
   R4_KEPT_STATE_CARRY,                 // the model:  a rearm's carry rebinds the NLM locks a revocation kept (R4)
@@ -838,6 +839,9 @@ struct lockf_out {
   /* a mandatory lock granted:  the other incarnations with the file open,
    * CLS_RGW_FSIO_OPEN_READER, _WRITER */
   rgw::fsio::lock_map<uint64_t, uint8_t> opens;
+  /* and a fenced finalize is under way:  the writers it removed, no longer
+   * listed, may write until it has fenced their chunks (§3.7) */
+  bool finalizing = false;
 };
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx);

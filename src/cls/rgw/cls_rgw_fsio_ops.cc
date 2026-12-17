@@ -1808,6 +1808,7 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.conflict = lout.conflict;
     ret.waiting = lout.waiting;
     ret.opens = lout.opens;
+    ret.finalizing = lout.finalizing;
     return r;
   });
   if (r < 0) {

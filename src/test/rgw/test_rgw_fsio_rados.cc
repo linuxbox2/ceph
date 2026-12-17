@@ -1834,6 +1834,141 @@ TEST_F(FSIORados, LateExpiryKeepsWhatARearmedGatewayMade)
   }
 }
 
+/* §6.2, §3.7:  a dead gateway's takeover removes its writer's open on the
+ * head, then fences its chunks.  A mandatory lock asked for between the two
+ * is not granted:  a write the dead gateway sent may still land.  Once the
+ * chunks are fenced it is granted, and such a write fails */
+TEST_F(FSIORados, AMandatoryLockWaitsForTheFence)
+{
+  using rgw::sal::Object;
+  using t = rgw::fsio::lock_owner_type;
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  const auto* dpp = env->dpp.get();
+  OtherGateway gw{*bucket};
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    ~Restore() { r->fsio_lock_coordinator = std::move(co); }
+  } restore{rados, rados->fsio_lock_coordinator};
+  Object::FSIOObject::LockOwner lo;
+  lo.client.owner_type = static_cast<uint32_t>(t::SMB);
+  lo.client.client_id = 1;
+  lo.open_id = 9;
+  lo.owner = "lo";
+  lo.windows = true;
+  lo.mandatory = true;
+  const auto W = static_cast<uint8_t>(rgw::fsio::lock_type::WRITE);
+  const rgw::fsio::lock_range range{4 * MiB, 100, false};
+  /* who has the file open from the grant's reply, or read after it */
+  for (const bool unlisted : {false, true}) {
+    SCOPED_TRACE(unlisted ? "opens read" : "opens listed");
+    auto co = std::make_shared<rgw::fsio::LockCoordinator>(
+      neo(), [&gw](uint64_t inc) { return inc != gw.inc; });
+    rados->fsio_lock_coordinator = co;
+    const std::string key = unlisted ? "fence-read" : "fence-listed";
+    ASSERT_EQ(0, put(key, pattern(9 * MiB, 1)));
+    const auto head = head_of(key);
+    const auto ioc = ioc_of(head.pool);
+    const auto chunks = chunks_of(key);
+    ASSERT_EQ(3u, chunks.size());
+    auto reader = open(key, false);
+    ASSERT_TRUE(reader);
+    /* the other gateway's writer, its shadow built */
+    const uint64_t wh = 5;
+    gw.hint(rgw_obj_key(key), head.oid, wh);
+    cls_rgw_fsio_join_ret jret;
+    ASSERT_EQ(0, gw.join(head, ioc, wh, true, &jret));
+    cls_rgw_fsio_construct_op cin;
+    cin.caller = {gw.inc, wh};
+    cin.seq = 2;
+    cin.cs = jret.bound;
+    cin.marker = gw.marker;
+    cls_rgw_fsio_construct_ret cret;
+    {
+      neorados::WriteOp op;
+      op.exec(neorados::cls::rgw_fsio::construct(cin, &cret));
+      ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+    }
+    auto at = [&](const rgw_raw_obj& raw) {
+      auto c = ioc_of(raw.pool);
+      c.set_key(raw.loc.empty() ? raw.oid : raw.loc);
+      return c;
+    };
+    for (size_t i = 1; i < chunks.size(); ++i) {
+      neorados::WriteOp op;
+      op.clone_to(clone_of(chunks[i], cret.bound).oid, {});
+      ASSERT_EQ(0, gw.run(std::move(op), chunks[i].oid, at(chunks[i])));
+    }
+    {
+      cls_rgw_fsio_runs_op rin;
+      rin.caller = cin.caller;
+      rin.cs = cret.bound;
+      rin.runs = {{0, 2}};
+      rin.size = 9 * MiB;
+      neorados::WriteOp op;
+      op.exec(neorados::cls::rgw_fsio::ready(rin));
+      ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+    }
+    /* a write it sent, reaching its OSD only now:  as send_chunk() has it */
+    const auto c1 = clone_of(chunks[1], cret.bound);
+    auto late_write = [&](const std::string& data) {
+      rgw_cls_obj_check_attrs_prefix fence;
+      fence.check_prefix = "user.rgw.fsio.fence";
+      fence.fail_if_exist = true;
+      ceph::buffer::list fence_bl, bl;
+      encode(fence, fence_bl);
+      bl.append(data);
+      neorados::WriteOp op;
+      op.exec(::cls::rgw::method::obj_check_attrs_prefix, fence_bl);
+      op.write(0, std::move(bl));
+      return gw.run(std::move(op), c1.oid, at(c1));
+    };
+    auto lock = [&] {
+      co->inject_opens_unlisted = unlisted;
+      const int r = reader->lock(dpp, lo, W, range, 0, false, {}, nullptr);
+      EXPECT_FALSE(co->inject_opens_unlisted.exchange(false));
+      return r;
+    };
+    auto recorded = [&] {
+      std::optional<cls_rgw_fsio_lockf> l;
+      EXPECT_EQ(0, co->read(dpp, ioc, head.oid, &l));
+      return l.has_value();
+    };
+    EXPECT_EQ(-EBUSY, lock()) << "its writer has the file open";
+    /* taken over, its grace passed */
+    bool between = false;
+    {
+      rgw::sal::RadosFSIOObject o(store, bucket->get_info(), rgw_obj_key(key),
+				  head.oid, ioc,
+				  {rados->fsio_incarnation(), 0});
+      o.set_expiring(gw.inc);
+      o.on_finalizing([&] {
+	between = true;
+	const int r = lock();
+	EXPECT_EQ(-EBUSY, r) << "granted before the chunks are fenced";
+	EXPECT_EQ(r == 0, recorded()) << "not taken back";
+	EXPECT_EQ(0, late_write("late")) << "fenced, as the test needs it not";
+	if (r == 0) {
+	  EXPECT_EQ(0, reader->unlock(dpp, lo, range));
+	}
+      });
+      bool cleared = false;
+      ASSERT_EQ(0, o.expire_own_head(dpp, &cleared));
+      EXPECT_TRUE(cleared);
+    }
+    ASSERT_TRUE(between) << "no finalize";
+    std::string back;
+    ASSERT_EQ(0, get(key, &back));
+    ASSERT_EQ(9 * MiB, back.size());
+    EXPECT_EQ("late", back.substr(4 * MiB, 4)) << "it landed, unpublished";
+    EXPECT_EQ(0, lock()) << "every chunk fenced";
+    EXPECT_EQ(-ECANCELED, late_write("no"));
+    EXPECT_EQ(0, reader->unlock(dpp, lo, range));
+    EXPECT_EQ(0, reader->close(dpp, 0));
+  }
+}
+
 /* an open reclaimed here from a gateway found dead, which rearms and opens
  * the file again before the reclaimed open joins:  its new open stays;
  * one that did not rearm has its old one expired by the join */

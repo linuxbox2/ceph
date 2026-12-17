@@ -464,6 +464,10 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-mandatory-resend", "11", "1",
          &[QUIET, &[("FSIO_MODEL_LOCK_MANDATORY", "1")]]),
         ("quick-locks-2-mandatory-windows", "2", "2", &[QUIET, MANDATORY, WINDOWS]),
+        /* §6.2, §3.7:  a gateway dead with a write in flight:  its opens
+         * removed, then its chunks fenced */
+        ("quick-locks-11-mandatory-dead", "11", "1", &[RESTART, EXPIRERS2, PASSES, MANDATORY]),
+        ("quick-locks-11-mandatory-zombie", "11", "1", &[ZOMBIE, EXPIRERS2, PASSES, MANDATORY]),
         /* R4 stage 1:  a zombie that rearms against the recoverers' ends;
          * with crashes and the restart;  with delegations;  with denies */
         ("quick-locks-11-r4", "11", "1", &[ZOMBIE, NO_RESTART, R4]),
@@ -644,6 +648,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-attrs-w-tags", "quick-overwrite-ww-sizes", "quick-overwrite-v-ww",
     "quick-locks-21-zombie", "quick-locks-11-zombie", "quick-locks-11-deleg",
     "quick-locks-11-mandatory-resend", "quick-locks-11-recovery",
+    /* 2026-12-17:  past 1,200,000 states in 90 s */
+    "quick-locks-11-mandatory-dead", "quick-locks-11-mandatory-zombie",
     /* 2026-12-11:  past two minutes each, after the locking efficiency
      * round and R1 */
     "quick-locks-21-resend", "quick-locks-11-windows-resend",
@@ -1239,6 +1245,9 @@ fn skip_table() -> Vec<Check> {
          * is done, and read by an open that finds a lock record */
         ("MANDATORY_CONFIRM_AFTER_IO", locks, LOCKS_MANDATORY, true),
         ("MANDATORY_OPEN_READS_LOCKS", locks, LOCKS_MANDATORY, true),
+        /* and not told while a takeover has yet to fence a dead writer's
+         * chunks (kept as a vector too) */
+        ("MANDATORY_WAITS_FOR_FENCE", locks, none, true),
         /* semantic writes:  a grant from a stale copy is refused by the
          * ranges' re-check alone (kept as a vector too) */
         ("LOCKF_RANGE_RECHECK", locks, LOCKS_QUIET, true),
