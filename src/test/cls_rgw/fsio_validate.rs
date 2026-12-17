@@ -8,11 +8,16 @@ edition = "2021"
 //! for the whole run.  `--dry-run` prints them.
 //!
 //!   fsio_validate.rs [--dry-run] [--no-build] [--build DIR]
-//!                    [--filter PATTERN] [--timeout SECS] [--reuse]
+//!                    [--filter PATTERN] [--s3-profile NAME] [--timeout SECS] [--reuse]
 //!                    [--tests] [--progress] [--debug-rgw LEVEL]
 //!                    [--clone-latency] [--lock-bench] [--ramdisk] [--no-vstart-debug]
 //!                    [--pool KIND[,KIND...]] [--ganesha-build DIR]
 //!                    [--pynfs DIR] STEP|PRESET...
+//!
+//! `--s3-profile NAME` runs one of s3-tests-rs's nextest profiles in
+//! `s3-rados`, `baseline` its pre-commit gate, with the features of RGW over
+//! RADOS (`fails_on_rados,rgw_admin`), in place of the subset and the races;
+//! its step's limit is then an hour.
 //!
 //! `--ramdisk` puts the RADOS cluster's mon and OSD data in
 //! `/dev/shm/fsio-validate-dev`, a 32G BlueStore block file, removed when
@@ -256,6 +261,8 @@ struct Opts {
     src: PathBuf,
     steps: Vec<&'static str>,
     filter: Option<String>,
+    /// s3-rados:  an s3-tests-rs nextest profile, such as `baseline`
+    s3_profile: Option<String>,
     timeout: Option<u64>,
     reuse: bool,
     tests: bool,
@@ -282,6 +289,9 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
     /* about two to three times what each has taken (2026-11-23) */
     if o.clone_latency && step == "harness" && o.timeout.is_none() {
         return 1200;
+    }
+    if o.s3_profile.is_some() && step == "s3-rados" && o.timeout.is_none() {
+        return 3600;
     }
     o.timeout.unwrap_or(match step {
         "build" => 1200,
@@ -656,13 +666,21 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         /* --filter:  the suite's tests whose names match,
                          * with rgw_admin, in place of the subset and the
                          * races */
-                        match &o.filter {
-                            Some(f) => Cmd { step: "s3-rados", what: format!("s3-tests-rs:  {f}"),
+                        match (&o.s3_profile, &o.filter) {
+                            /* --s3-profile:  one of the suite's profiles,
+                             * as its own validate.rs runs one, with the
+                             * features of RGW over RADOS */
+                            (Some(p), _) => Cmd { step: "s3-rados", what: format!("s3-tests-rs:  profile {p}"),
+                                tag: pool.tag(), cwd: suite.clone(), sudo: false,
+                                argv: vec!["sh".into(), "-c".into(), format!(
+                                    "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run -P {p} --no-fail-fast \
+                                     --features fails_on_rados,rgw_admin 2>&1 | tee /tmp/s3test-parallel.log")] },
+                            (None, Some(f)) => Cmd { step: "s3-rados", what: format!("s3-tests-rs:  {f}"),
                                 tag: pool.tag(), cwd: suite.clone(), sudo: false,
                                 argv: vec!["sh".into(), "-c".into(), format!(
                                     "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \
                                      --features rgw_admin -E 'test(/{f}/)' 2>&1 | tee /tmp/s3test-parallel.log")] },
-                            None => Cmd { step: "s3-rados", what: "s3-tests-rs:  tagging, acl, copy, object_lock".into(),
+                            (None, None) => Cmd { step: "s3-rados", what: "s3-tests-rs:  tagging, acl, copy, object_lock".into(),
                                 tag: pool.tag(), cwd: suite.clone(), sudo: false,
                                 argv: vec!["sh".into(), "-c".into(), format!(
                                     "set -o pipefail;  S3TEST_CONF={s3conf} cargo nextest run --no-fail-fast \
@@ -682,7 +700,7 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                              echo \"$n on the request's coroutine, $b blocking\"; \
                              [ \"$n\" -gt 0 ] && [ \"$b\" -eq 0 ]")),
                     ];
-                    if o.filter.is_some() {
+                    if o.filter.is_some() || o.s3_profile.is_some() {
                         v.retain(|c| c.what != "s3-tests-rs:  the guard sets raced");
                     }
                     v
@@ -1290,6 +1308,7 @@ fn parse_args() -> Opts {
     let mut pools: Vec<Pool> = Vec::new();
     let mut ganesha_build: Option<PathBuf> = None;
     let mut pynfs: Option<PathBuf> = None;
+    let mut s3_profile: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1322,6 +1341,7 @@ fn parse_args() -> Opts {
             "--no-build" => build = false,
             "--build" => build_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| die("--build needs a directory")))),
             "--filter" => filter = Some(args.next().unwrap_or_else(|| die("--filter needs a pattern"))),
+            "--s3-profile" => s3_profile = Some(args.next().unwrap_or_else(|| die("--s3-profile needs a profile"))),
             "--timeout" => timeout = Some(args.next().and_then(|v| v.parse().ok())
                                           .unwrap_or_else(|| die("--timeout needs a number of seconds"))),
             "driver" => steps.extend(["cls", "librgw-rados", "clone-to", "harness", "bench", "write2-rados",
@@ -1331,7 +1351,7 @@ fn parse_args() -> Opts {
              * named, never implied */
             "full" => steps.extend(STEPS.iter().filter(|s| !["ganesha", "s3-rados"].contains(*s))),
             "-h" | "--help" => {
-                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--lock-bench] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] [--pynfs DIR] STEP|PRESET...\n\
+                println!("usage:  fsio_validate.rs [--dry-run] [--no-build] [--build DIR] [--filter PATTERN] [--s3-profile NAME] [--timeout SECS] [--reuse] [--tests] [--progress] [--debug-rgw LEVEL] [--clone-latency] [--lock-bench] [--ramdisk] [--no-vstart-debug] [--pool KIND[,KIND...]] [--ganesha-build DIR] [--pynfs DIR] STEP|PRESET...\n\
                           steps:  {}\npresets:  driver core full", STEPS.join(" "));
                 std::process::exit(0);
             }
@@ -1370,6 +1390,9 @@ fn parse_args() -> Opts {
     if reuse && pools.len() > 1 {
         die("--reuse keeps one cluster:  name one pool kind");
     }
+    if s3_profile.is_some() && !ordered.contains(&"s3-rados") {
+        die("--s3-profile runs an s3-tests-rs profile in s3-rados:  name that step");
+    }
     let s3tests = if ordered.contains(&"s3-rados") {
         let suite = std::env::var("S3TESTS_RS").unwrap_or_else(|_| die(
             "s3-rados needs S3TESTS_RS, the s3-tests-rs directory (its Cargo.toml)"));
@@ -1405,7 +1428,7 @@ fn parse_args() -> Opts {
     }
     let ganesha_build = ganesha_build.map(|d| d.canonicalize().unwrap_or(d));
     let pynfs = pynfs.map(|d| d.canonicalize().unwrap_or(d));
-    Opts { dry_run, build, build_dir, src, steps: ordered, filter, timeout, reuse, tests, progress,
+    Opts { dry_run, build, build_dir, src, steps: ordered, filter, s3_profile, timeout, reuse, tests, progress,
            debug_rgw, clone_latency, lock_bench, ramdisk, vstart_debug, pools, s3tests, ganesha_build, pynfs }
 }
 

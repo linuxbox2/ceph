@@ -1042,6 +1042,9 @@ int RGWRadosList::handle_stat_result(const DoutPrefixProvider *dpp,
 
     RGWObjManifest::obj_iterator miter;
     for (miter = manifest.obj_begin(dpp); miter != manifest.obj_end(dpp); ++miter) {
+      if (miter.is_hole()) {
+	continue; // never written:  not a gap
+      }
       const rgw_raw_obj& loc =
 	miter.get_location().get_raw_obj(store->getRados());
       string s = loc.oid;

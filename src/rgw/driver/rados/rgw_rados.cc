@@ -4050,6 +4050,8 @@ done_cancel:
    */
   if (meta.if_match == NULL && meta.if_nomatch == NULL) {
     if (r == -ECANCELED || r == -ENOENT || r == -EEXIST) {
+      ldpp_dout_fmt(rctx.dpp, 20, "the head write of {} returned {}:  taken for "
+                    "a lost race, nothing written", target->get_obj().get_oid(), r);
       if (meta.mtime) {
         *meta.mtime = meta.set_mtime;
       }
@@ -5939,6 +5941,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     string ref_tag;
     const string src_tag = astate->tail_tag.to_str();
     for (; miter != amanifest->obj_end(dpp); ++miter) {
+      if (miter.is_hole()) {
+        continue; // no object;  the copy's manifest says so too
+      }
       ObjectWriteOperation op;
       ref_tag = tag + '\0';
       cls_refcount_get(op, ref_tag, true, src_tag);
@@ -7570,6 +7575,9 @@ int RGWRados::expand_gc_entry(const DoutPrefixProvider *dpp,
   if (!info.fsio.length()) {
     /* as update_gc_chain() */
     for (auto it = m.obj_begin(dpp); it != m.obj_end(dpp); ++it) {
+      if (it.is_hole()) {
+	continue;
+      }
       const rgw_raw_obj obj = it.get_location().get_raw_obj(this);
       if (obj == raw_head) {
 	continue;
@@ -9996,6 +10004,7 @@ int RGWRados::Object::Read::read(int64_t ofs, int64_t end,
   ObjectReadOperation op;
 
   bool merge_bl = false;
+  bool hole = false;
   bufferlist *pbl = &bl;
   bufferlist read_bl;
   uint64_t max_chunk_size;
@@ -10026,6 +10035,7 @@ int RGWRados::Object::Read::read(int64_t ofs, int64_t end,
     len = std::min(len, iter.get_stripe_size() - (ofs - stripe_ofs));
     read_ofs = iter.location_ofs() + (ofs - stripe_ofs);
     reading_from_head = (read_obj == state.head_obj);
+    hole = iter.is_hole();
   } else {
     read_obj = state.head_obj;
   }
@@ -10039,6 +10049,11 @@ int RGWRados::Object::Read::read(int64_t ofs, int64_t end,
   if (len > max_chunk_size)
     len = max_chunk_size;
 
+  if (hole) {
+    bl.clear();
+    bl.append_zero(len);
+    return len;
+  }
 
   read_len = len;
 
@@ -10125,7 +10140,8 @@ int get_obj_data::flush(rgw::AioResultList&& results) {
       return r;
     }
 
-    if (rgwrados->get_use_datacache()) {
+    /* a hole's zeros name no object, and are not cached */
+    if (rgwrados->get_use_datacache() && !completed.front().obj.oid.empty()) {
       const std::lock_guard l(d3n_get_data.d3n_lock);
       auto oid = completed.front().obj.oid;
       if (bl.length() <= g_conf()->rgw_get_obj_max_req_size && !d3n_bypass_cache_write) {
@@ -10138,6 +10154,53 @@ int get_obj_data::flush(rgw::AioResultList&& results) {
     completed.pop_front_and_dispose(std::default_delete<rgw::AioResultEntry>{});
   }
   return 0;
+}
+
+int get_obj_data::hole(uint64_t ofs, uint64_t len)
+{
+  /* each piece is this buffer, whole or in part, so none is copied to be
+   * contiguous when it is sent */
+  constexpr uint64_t piece = 64 * 1024;
+  if (!zeros.have_raw()) {
+    zeros = ceph::buffer::create(piece);
+    zeros.zero();
+  }
+  /* one the window holds:  finished results, so the reads around it go on
+   * together */
+  if (len <= rgwrados->ctx()->_conf->rgw_get_obj_window_size) {
+    rgw::AioResultList results;
+    for (uint64_t n = 0; len; ofs += n, len -= n) {
+      n = std::min(len, piece);
+      auto e = std::make_unique<rgw::AioResultEntry>();
+      e->id = ofs;
+      e->data.append(zeros, 0, n);
+      results.push_back(*e.release());
+    }
+    return flush(std::move(results));
+  }
+  /* a longer one:  the reads before it first, then the zeros, so that none
+   * wait in memory */
+  if (int r = drain(); r < 0) {
+    return r;
+  }
+  if (offset != ofs || !completed.empty()) {
+    return -EIO; // a read before it came back short
+  }
+  for (uint64_t n = 0; len; len -= n) {
+    n = std::min(len, piece);
+    ceph::buffer::list bl;
+    bl.append(zeros, 0, n);
+    if (int r = client_cb->handle_data(bl, 0, n); r < 0) {
+      return r;
+    }
+    offset += n;
+  }
+  return 0;
+}
+
+static int _get_obj_hole_cb(uint64_t ofs, uint64_t len, void *arg)
+{
+  return static_cast<struct get_obj_data*>(arg)->hole(ofs, len);
 }
 
 static int _get_obj_iterate_cb(const DoutPrefixProvider *dpp,
@@ -10219,7 +10282,8 @@ int RGWRados::Object::Read::iterate(const DoutPrefixProvider *dpp, int64_t ofs, 
   }
 
   int r = store->iterate_obj(dpp, source->get_ctx(), source->get_bucket_info(), state.obj,
-                             ofs, end, chunk_size, _get_obj_iterate_cb, &data, y);
+                             ofs, end, chunk_size, _get_obj_iterate_cb,
+                             _get_obj_hole_cb, &data, y);
   if (r < 0) {
     ldpp_dout(dpp, 0) << "iterate_obj() failed with " << r << dendl;
     data.cancel(); // drain completions without writing back to client
@@ -10232,7 +10296,8 @@ int RGWRados::Object::Read::iterate(const DoutPrefixProvider *dpp, int64_t ofs, 
 int RGWRados::iterate_obj(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
                           RGWBucketInfo& bucket_info, const rgw_obj& obj,
                           off_t ofs, off_t end, uint64_t max_chunk_size,
-                          iterate_obj_cb cb, void *arg, optional_yield y)
+                          iterate_obj_cb cb, iterate_hole_cb hole_cb,
+                          void *arg, optional_yield y)
 {
   rgw_raw_obj head_obj;
   rgw_raw_obj read_obj;
@@ -10261,6 +10326,20 @@ int RGWRados::iterate_obj(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
     RGWObjManifest::obj_iterator obj_end = manifest->obj_end(dpp);
 
     for (; iter != obj_end && ofs <= end; ++iter) {
+      if (iter.is_hole()) {
+        /* whole, or what the range has of it;  then on to the next stripe */
+        const uint64_t hole_len = std::min(len, iter.hole_end() - ofs);
+        r = hole_cb(ofs, hole_len, arg);
+        if (r < 0) {
+          return r;
+        }
+        len -= hole_len;
+        ofs += hole_len;
+        if (ofs > end) {
+          break;
+        }
+        iter.seek(ofs);
+      }
       off_t stripe_ofs = iter.get_stripe_ofs();
       off_t next_stripe_ofs = stripe_ofs + iter.get_stripe_size();
 

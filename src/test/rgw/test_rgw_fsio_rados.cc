@@ -4381,6 +4381,121 @@ TEST_F(FSIORadosHoles, PastTheCapTheShortestAreMade)
   EXPECT_EQ(0, r->close(dpp, 0));
 }
 
+/* what a GET of [ofs, end] delivers, piece by piece */
+struct Pieces : RGWGetDataCB {
+  std::string data;
+  size_t largest = 0;
+  int handle_data(ceph::buffer::list& bl, off_t ofs, off_t len) override {
+    largest = std::max<size_t>(largest, len);
+    data.append(bl.c_str() + ofs, len);
+    return 0;
+  }
+};
+
+/* S3's reads, whole and by range, and a copy, which shares the tail and so
+ * its holes;  the source removed and collected, the copy stays whole, and
+ * once it goes too nothing is left */
+TEST_F(FSIORadosHoles, S3ReadsCopiesAndRemoves)
+{
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::string key = c.name;
+    std::string want;
+    ASSERT_NO_FATAL_FAILURE(publish_case(c, &want));
+    s3_reads(key, want);
+    {
+      auto obj = bucket->get_object(rgw_obj_key(key));
+      auto rop = obj->get_read_op();
+      ASSERT_EQ(0, rop->prepare(null_yield, env->dpp.get()));
+      const uint64_t last = want.size() - 1;
+      for (const auto& [from, to] : std::vector<std::pair<uint64_t, uint64_t>>{
+	     {5 * MiB, 5 * MiB + 9}, {4 * MiB, 8 * MiB - 1},
+	     {4 * MiB - 3, 4 * MiB + 3}, {8 * MiB - 3, last},
+	     {3 * MiB, last}, {last, last}}) {
+	SCOPED_TRACE(fmt::format("[{}, {}]", from, to));
+	Pieces got;
+	ASSERT_EQ(0, rop->iterate(env->dpp.get(), from, to, &got, null_yield));
+	const auto part = want.substr(from, to - from + 1);
+	EXPECT_EQ("same", diff(got.data, part, part));
+      }
+    }
+    const auto to = key + "-copy";
+    ASSERT_EQ(0, copy(key, to));
+    EXPECT_EQ(c.holes, manifest_of(to).fsio_holes().holes);
+    s3_reads(to, want);
+    fsio_reads(to, want);
+    auto all = tail_of(key);
+    ASSERT_EQ(0, remove(key));
+    ASSERT_EQ(0, gc_pass());
+    {
+      SCOPED_TRACE("its source removed");
+      s3_reads(to, want);
+    }
+    ASSERT_EQ(0, remove(to));
+    ASSERT_EQ(0, gc_pass());
+    for (const auto& o : all) {
+      EXPECT_FALSE(bytes_of(o)) << o.oid << " left behind";
+    }
+  }
+}
+
+/* a hole longer than a GET's window:  delivered in pieces no larger than a
+ * read's;  after a chunk cut short, an error, never zeros out of place */
+TEST_F(FSIORadosHoles, ALongHole)
+{
+  auto& conf = g_ceph_context->_conf;
+  struct Restore {
+    ConfigProxy& conf;
+    std::string was;
+    ~Restore() { conf.set_val("rgw_get_obj_window_size", was); }
+  } restore{conf, std::to_string(conf->rgw_get_obj_window_size)};
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 64 * MiB, {"far"}));
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  auto want = pattern(9 * MiB, 1);
+  want.resize(64 * MiB, '\0');
+  want += "far";
+  auto iterate = [&](Pieces* got) {
+    auto obj = bucket->get_object(rgw_obj_key("obj"));
+    auto rop = obj->get_read_op();
+    EXPECT_EQ(0, rop->prepare(null_yield, env->dpp.get()));
+    return rop->iterate(env->dpp.get(), 0, want.size() - 1, got, null_yield);
+  };
+  /* sent once the reads before it are;  then, within the window, queued */
+  for (const auto window : {16 * MiB, 128 * MiB}) {
+    SCOPED_TRACE(window);
+    conf.set_val("rgw_get_obj_window_size", std::to_string(window));
+    Pieces got;
+    ASSERT_EQ(0, iterate(&got));
+    EXPECT_EQ("same", diff(got.data, want, want));
+    EXPECT_GE(conf->rgw_get_obj_max_req_size, got.largest);
+  }
+  /* the stripe before the hole cut short behind RGW's back */
+  const auto c2 = chunks_of("obj")[2];
+  {
+    auto ioc = ioc_of(c2.pool);
+    ioc.set_key(c2.loc.empty() ? c2.oid : c2.loc);
+    neorados::WriteOp op;
+    op.truncate(MiB);
+    neo().execute(neorados::Object{c2.oid}, ioc, std::move(op),
+		  ceph::async::use_blocked);
+  }
+  conf.set_val("rgw_get_obj_window_size", std::to_string(16 * MiB));
+  Pieces got;
+  EXPECT_EQ(-EIO, iterate(&got));
+  EXPECT_EQ(want.substr(0, 9 * MiB), got.data) << "bytes out of place";
+}
+
+/* a bucket with such files removed without GC */
+TEST_F(FSIORadosHoles, BucketRemovedBypassingGC)
+{
+  std::string want;
+  ASSERT_NO_FATAL_FAILURE(publish_case(cases[0], &want));
+  ASSERT_EQ(0, bucket->remove_bypass_gc(32, true, null_yield, env->dpp.get()));
+  bucket.reset();
+}
 
 /* §2.7:  the publish takes its size from the chunks */
 TEST_F(FSIORadosGC, TruncatedThenPublished)

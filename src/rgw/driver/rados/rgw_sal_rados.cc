@@ -617,6 +617,10 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
             max_aio = concurrent_max;
           }
 
+          if (miter.is_hole()) {
+            continue; // no object
+          }
+
           rgw_raw_obj last_obj = miter.get_location().get_raw_obj(store->getRados());
           if (last_obj == raw_head_obj) {
             // have the head obj deleted at the end

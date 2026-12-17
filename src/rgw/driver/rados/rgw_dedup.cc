@@ -1580,6 +1580,13 @@ namespace rgw::dedup {
         return -ENOTSUP;
       }
 
+      if (unlikely(!manifest.fsio_holes().empty())) {
+        // some stripes have no object to hash or to share
+        ldpp_dout(dpp, 20) << __func__ << "::an object with holes can't be dedup"
+                           << dendl;
+        return -ENOTSUP;
+      }
+
       RGWObjManifestRule rule;
       if (attrs.count(RGW_ATTR_APPEND_PART_NUM)                     ||
           !manifest.get_rule(0, &rule)                              ||

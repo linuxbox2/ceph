@@ -1562,11 +1562,13 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 
   using iterate_obj_cb = int (*)(const DoutPrefixProvider*, const rgw_raw_obj&, off_t, off_t,
                                  off_t, bool, RGWObjState*, void*);
+  /* a hole, as far as the range reads it:  its offset and length */
+  using iterate_hole_cb = int (*)(uint64_t, uint64_t, void*);
 
   int iterate_obj(const DoutPrefixProvider *dpp, RGWObjectCtx& ctx, RGWBucketInfo& bucket_info,
                   const rgw_obj& obj, off_t ofs, off_t end,
-                  uint64_t max_chunk_size, iterate_obj_cb cb, void *arg,
-                  optional_yield y);
+                  uint64_t max_chunk_size, iterate_obj_cb cb,
+                  iterate_hole_cb hole_cb, void *arg, optional_yield y);
 
   int append_atomic_test(const DoutPrefixProvider *dpp, const RGWObjState* astate, librados::ObjectOperation& op);
 
@@ -2349,6 +2351,10 @@ struct get_obj_data {
   std::atomic_bool d3n_bypass_cache_write{false};
 
   int flush(rgw::AioResultList&& results);
+
+  /* zeros for a hole, at its place among the reads */
+  ceph::buffer::ptr zeros;
+  int hole(uint64_t ofs, uint64_t len);
 
   void cancel() {
     // wait for all completions to drain and ignore the results
