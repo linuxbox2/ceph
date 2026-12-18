@@ -181,7 +181,8 @@ public:
 				   uint64_t ofs, uint64_t length) override;
   void io_release(uint32_t admitted) override;
   int share(const DoutPrefixProvider* dpp, const LockClient& client,
-	    uint64_t open_id, uint8_t deny, const std::string& owner) override;
+	    uint64_t open_id, uint8_t deny, const std::string& owner,
+	    const rgw::sal::Object::FSIOReclaim* reclaim = nullptr) override;
   /* §7.5:  the writer joins for the global open, past DENY_WRITE */
   bool bypass_deny_write = false;
   /* §6:  the delegations of other gateways' clients its open conflicts
@@ -307,6 +308,15 @@ public:
    * waiting listing removed, by a write naming it dead;  `all`, every row
    * of its, delegations included (grace's or its window's end) */
   int drop_dead_locks(const DoutPrefixProvider* dpp, bool all = false);
+  /* R6's grace, (g-a) (DECISIONS 2026-12-17):  `target`'s reclaim window
+   * (or its successor's grace) has ended:  the open access held for its
+   * clients' reclaims goes, by an expire naming it */
+  int end_held(const DoutPrefixProvider* dpp);
+  /* `target` has no reclaim window to come:  the pass ends the access
+   * held for it, which an expiry after its window's end left */
+  void set_window_over() {
+    target_window_over = true;
+  }
   /* §9 (R6, DECISIONS 2026-12-12 (b)):  the READ delegations held by the
    * `dead` incarnations, removed by a write naming them dead:  a change of
    * the current version outranks them (the versioned link) */
@@ -784,6 +794,7 @@ private:
   int read_dead(const DoutPrefixProvider* dpp,
 		std::optional<cls_rgw_fsio_lockf>* rec, bool* rearmed);
   bool expiring = false;	// set_expiring()
+  bool target_window_over = false;	// set_window_over()
   uint64_t target = 0;		// the incarnation the pass expires
   /* the last of its handles the pass knew when it found it dead:  one past
    * it was opened since, by the target rearmed, and is not the pass's */
@@ -971,6 +982,10 @@ private:
   std::map<rgw_pool, neorados::IOContext> iocs;
   std::optional<NoDoutPrefix> ndp;	// preadv and pwritev take no dpp
   bool hinted = false;		// on the head
+  /* R6's grace, (g-a):  the head holds this incarnation's expired open
+   * access, as its last fsio_leave's reply or keeps_hint() saw:  the open
+   * hint is not removed, for its reclaim window's end */
+  bool access_held = false;
   bool inst_hinted = false;
   bool counted = false;
   bool reading = false;

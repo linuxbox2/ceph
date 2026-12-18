@@ -4343,7 +4343,8 @@ namespace rgw {
     return 0;
   }
 
-  int RGWFileHandle::share(file::Open* open, uint32_t rgw_deny)
+  int RGWFileHandle::share(file::Open* open, uint32_t rgw_deny,
+			     const rgw::sal::Object::FSIOReclaim* reclaim)
   {
     using deny_t = rgw::fsio::lock_deny;
     if (open->global) {
@@ -4368,7 +4369,7 @@ namespace rgw {
     }
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw share: ");
     const int r = f->fsio_hdl->share(&dp, *open->owner_client,
-				     open_id_of(open), d, open->owner);
+				     open_id_of(open), d, open->owner, reclaim);
     if (r == 0) {
       open->deny = d;
     }
@@ -5996,7 +5997,7 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     open->owner = std::move(owner_bytes);
   }
   if (rc == 0 && deny) {
-    if (rc = rgw_fh->share(open, deny); rc < 0) {
+    if (rc = rgw_fh->share(open, deny, rec ? &*rec : nullptr); rc < 0) {
       /* refused:  the open not made */
       (void)rgw_fh->close2(open, RGW_CLOSE_FLAG_NONE);
       (void)rgw_fh->release2(open, RGW_RELEASE_FLAG_NONE);

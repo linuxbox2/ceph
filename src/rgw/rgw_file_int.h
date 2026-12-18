@@ -1025,8 +1025,9 @@ namespace rgw {
     void return_deleg(file::Open* open_hdl);
     /* §7.5:  the per-open `open_hdl`'s share deny, RGW_OPEN_FLAG_DENY_*,
      * replacing what it denied;  -ETXTBSY for another gateway's
-     * conflicting open */
-    int share(file::Open* open_hdl, uint32_t rgw_deny);
+     * conflicting open;  `reclaim`, of an open reclaimed */
+    int share(file::Open* open_hdl, uint32_t rgw_deny,
+	      const rgw::sal::Object::FSIOReclaim* reclaim = nullptr);
     /* §7.2:  a byte-range lock op (RGW_LOCK_OP_LOCK, _TEST, _UNLOCK;
      * CANCEL is rgw_lock()'s) for `o` under `open_hdl`;  `cookie` with
      * RGW_LOCK_WAIT */

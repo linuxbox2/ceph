@@ -314,6 +314,8 @@ void cls_rgw_fsio_opens::dump(ceph::Formatter *f) const
   encode_json("handles", handles, f);
   encode_json("seqs", seqs, f);
   encode_json("lockf_seq", lockf_seq, f);
+  encode_json("held_readers", held_readers, f);
+  encode_json("held_writers", held_writers, f);
 }
 
 std::list<cls_rgw_fsio_opens> cls_rgw_fsio_opens::generate_test_instances()
@@ -323,6 +325,8 @@ std::list<cls_rgw_fsio_opens> cls_rgw_fsio_opens::generate_test_instances()
   i.handles[1] = cls_rgw_fsio_handle_opens::generate_test_instances().front();
   i.seqs[2] = 3;
   i.lockf_seq = 4;
+  i.held_readers = 5;
+  i.held_writers = 6;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -846,6 +850,7 @@ void cls_rgw_fsio_leave_ret::dump(ceph::Formatter *f) const
   encode_json("stale", stale, f);
   encode_json("left", left, f);
   encode_json("kept", kept, f);
+  encode_json("held", held, f);
 }
 
 std::list<cls_rgw_fsio_leave_ret> cls_rgw_fsio_leave_ret::generate_test_instances()
@@ -861,6 +866,7 @@ std::list<cls_rgw_fsio_leave_ret> cls_rgw_fsio_leave_ret::generate_test_instance
   i.stale = true;
   i.left = cls_rgw_fsio_id{8, 7};
   i.kept = true;
+  i.held = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1182,6 +1188,7 @@ void cls_rgw_fsio_expire_op::dump(ceph::Formatter *f) const
   encode_json("clear", clear, f);
   encode_json("uncompleted", uncompleted, f);
   encode_json("intent", intent, f);
+  encode_json("end", end, f);
 }
 
 std::list<cls_rgw_fsio_expire_op> cls_rgw_fsio_expire_op::generate_test_instances()
@@ -1662,6 +1669,7 @@ void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
   encode_json("seq", seq, f);
   encode_json("expired", expired, f);
   encode_json("earlier", earlier, f);
+  encode_json("reclaims_from", reclaims_from, f);
 }
 
 std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances()

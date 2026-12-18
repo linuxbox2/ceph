@@ -2067,6 +2067,106 @@ TEST_F(FSIORados, ReclaimingOpenKeepsWhatARearmedGatewayMade)
   EXPECT_EQ(0, rgw::fsio::window_remove(dpp, neo(), control, gw.inc));
 }
 
+/* R6's grace, G (DECISIONS 2026-12-17, (g-a)):  a dead gateway's client
+ * had the file open.  Once its open is expired, no other client is granted
+ * a share deny or a delegation against it, so its client can reclaim it;
+ * that client's own deny, reclaimed, is granted.  A pass leaves the access
+ * held while the gateway's reclaim window is to come or open, and ends it,
+ * its hint with it, where its window has already ended */
+TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
+{
+  using rgw::sal::Object;
+  using t = rgw::fsio::lock_owner_type;
+  using deny = rgw::fsio::lock_deny;
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  const uint64_t self = rados->fsio_incarnation();
+  OtherGateway gw{*bucket};
+  auto control = rgw::init_iocontext(
+    dpp, neo(), env->site.get_zone_params().control_pool, rgw::create,
+    ceph::async::use_blocked);
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::optional<neorados::IOContext> control;
+    ~Restore() {
+      r->fsio_lock_coordinator = std::move(co);
+      r->fsio_control_ioc = std::move(control);
+      g_conf().set_val_or_die("rgw_fsio_op_timeout", "30");
+    }
+  } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc};
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  rados->fsio_control_ioc = control;
+  rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), [&](uint64_t inc) { return inc != gw.inc; },
+    [](const DoutPrefixProvider*) { return 0; });
+  (void)rgw::fsio::window_remove(dpp, neo(), control, gw.inc);
+  ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), control, gw.inc, self));
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
+					  {ceph::real_clock::now(), ""}));
+  Object::FSIOObject::LockClient client;
+  client.owner_type = static_cast<uint32_t>(t::NFS4_OPEN);
+  client.client_id = 32;
+  client.client_owner = "host";
+  const uint64_t handle = 5;
+
+  ASSERT_EQ(0, put("held", "data"));
+  const auto head = head_of("held");
+  const auto ioc = ioc_of(head.pool);
+  gw.hint(rgw_obj_key("held"), head.oid, handle);
+  ASSERT_EQ(0, gw.join(head, ioc, handle, false));
+  auto fh = open("held", false);
+  ASSERT_TRUE(fh);
+  EXPECT_EQ(-ETXTBSY, fh->share(dpp, client, 9, deny::READ, "oo"))
+    << "its open, live";
+  {
+    cls_rgw_fsio_expire_op in;
+    in.caller = {self, 0};
+    in.expired = {gw.inc};
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::expire(in));
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{head.oid}, ioc, std::move(op),
+		  ceph::async::use_blocked[ec]);
+    ASSERT_FALSE(ec) << ec.message();
+  }
+  auto held = [&] {
+    const auto o = records_of(head, gw.inc).opens;
+    return o ? o->held_readers : 0;
+  };
+  ASSERT_EQ(1u, held());
+  /* another client's */
+  EXPECT_EQ(-ETXTBSY, fh->share(dpp, client, 9, deny::READ, "oo"));
+  EXPECT_NE(0, fh->deleg(dpp, client, Object::FSIOObject::DELEG_WRITE));
+  EXPECT_EQ(0, fh->share(dpp, client, 9, deny::WRITE, "oo")) << "no writer";
+  EXPECT_EQ(0, fh->share(dpp, client, 9, 0, "oo"));
+  /* its own client's, with the open it reclaims */
+  Object::FSIOReclaim rec;
+  rec.client = client.client_owner;
+  rec.from[gw.inc] = handle;
+  EXPECT_EQ(0, fh->share(dpp, client, 9, deny::READ, "oo", &rec));
+  EXPECT_EQ(0, fh->share(dpp, client, 9, 0, "oo"));
+
+  /* the first pass presumes it dead, one past its grace settles it */
+  auto past_grace = [&] {
+    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  };
+  past_grace();
+  EXPECT_EQ(1u, held()) << "ended before its window";
+  EXPECT_EQ(1u, incarnation_hints(head, "held", gw.inc));
+  EXPECT_EQ(-ETXTBSY, fh->share(dpp, client, 9, deny::READ, "oo"));
+  ASSERT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
+  ASSERT_EQ(0, rgw::fsio::window_remove(dpp, neo(), control, gw.inc));
+  past_grace();
+  EXPECT_EQ(0u, held()) << "held for a window already ended";
+  EXPECT_EQ(0u, incarnation_hints(head, "held", gw.inc));
+  EXPECT_EQ(0, fh->share(dpp, client, 9, deny::READ, "oo"));
+  EXPECT_EQ(0, fh->share(dpp, client, 9, 0, "oo"));
+  EXPECT_EQ(0, fh->close(dpp, 0));
+}
+
 /* FSIO_LOCKING_DESIGN.md §9 (R2):  a node's record:  each joining
  * incarnation finds those before it, its predecessors, and joins;  a swept
  * one leaves;  joining again, or sweeping one absent, changes nothing */

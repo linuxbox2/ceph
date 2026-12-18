@@ -1537,10 +1537,13 @@ class Object {
        * (rgw::fsio::lock_deny's bits), replacing what it denied;  0
        * removes it.  Kept under `client`'s row (DECISIONS 2026-12-11),
        * with its open-owner `owner`, which a reclaim retires it by
-       * (2026-12-12).  -ETXTBSY:  another gateway's open conflicts */
+       * (2026-12-12).  -ETXTBSY:  another gateway's open conflicts, or a
+       * dead gateway's, held for its clients' reclaims, but for one
+       * `reclaim` says this client's open is reclaimed from */
       virtual int share(const DoutPrefixProvider* dpp,
 			const LockClient& client, uint64_t open_id,
-			uint8_t deny, const std::string& owner) {
+			uint8_t deny, const std::string& owner,
+			const FSIOReclaim* reclaim = nullptr) {
 	return -ENOTSUP;
       }
       /* the object has been unlinked:  this handle's shadow leaves the

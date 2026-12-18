@@ -740,6 +740,7 @@ int LockCoordinator::write(
     if (p.delta) {
       in.delta = std::move(*p.delta);
       in.expired.insert(p.expired.begin(), p.expired.end());
+      in.reclaims_from = p.reclaims_from;
     }
     in.seq = ++last_seq;
     if (lease) {

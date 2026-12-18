@@ -175,6 +175,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_WRITER_RESUMES,                   // the model:  a writer that has written resumes its own session at a rearm, never the view (R4)
   R4_RESUME_KEEPS_REPORT,              // the model:  a session resumed at a rearm still owes the size report it owed (R4)
   R4_WRITER_JOINS_SAME_CONTENT,        // the model:  a writer joining again at a rearm does so only over the content it joined (R4)
+  R6_HELD_ACCESS,                      // the model:  a dead gateway's open access held to its window's end (R6's grace, (g-a))
+  R6_END_RECORDS_ACT,                  // the model:  an end records its act in the key, conditional on rearms, and drops nothing if that fails (R6's T)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -626,6 +628,9 @@ struct leave_out {
   /* §4.1, C8 (b):  not the last writer:  bound as a reader until the
    * publish */
   bool kept = false;
+  /* R6's grace, (g-a):  an expiry holds open access of the caller's
+   * incarnation here:  its hint stays, for its reclaim window's end */
+  bool held = false;
 };
 int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
@@ -828,6 +833,7 @@ struct lockf_in {
   boost::container::flat_set<uint64_t> expired;
   /* cls_rgw_fsio_lockf_op's:  applied first, in order;  `delta` last */
   std::vector<cls_rgw_fsio_lockf_delta> earlier;
+  boost::container::flat_set<uint64_t> reclaims_from;	// likewise
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_version version;   // the record's, if present
@@ -875,10 +881,12 @@ struct expire_out {
   std::vector<cls_rgw_fsio_id> drained;
   bool finalize = false;    // a shadow needs a fenced finalize (§3.8)
 };
+/* `end` (R6's grace, (g-a)):  the reclaim windows of those `expired`
+ * have ended:  their held open access goes, and no open is expired */
 int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   const expired_t& expired,
 	   const std::optional<cls_rgw_fsio_id>& clear, expire_out& out,
-	   cls_rgw_fsio_effects& fx);
+	   cls_rgw_fsio_effects& fx, bool end = false);
 
 /* the instance head's methods (§2.5) */
 

@@ -413,6 +413,9 @@ fn quick_locks() -> Vec<Run> {
      * that rearms;  two recoverers over the passes */
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
+    /* R6's T (inflight/fsio-r6-close.md):  today's rearm, no lock
+     * generation, against a peer's window */
+    const R6_REARM: Env = &[("FSIO_MODEL_R6_REARM", "1")];
     const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
     const LATE: Env = &[("FSIO_MODEL_R4_LATE", "1")];
     const FAILS: Env = &[("FSIO_MODEL_LOCK_FAILS", "1")];
@@ -453,6 +456,10 @@ fn quick_locks() -> Vec<Run> {
         /* R6:  an incarnation that starts and dies between two passes is
          * found through fsio.incarnations */
         ("quick-locks-11-restart-passes", "11", "1", &[RESTART, PASSES]),
+        /* R6's T (2026-12-17):  a zombie rearms as today, under a peer's
+         * window;  the window's end drops what it holds since (T2), until
+         * the end records its act in the key */
+        ("quick-locks-11-r6-rearm", "11", "1", &[ZOMBIE, EXPIRERS2, PASSES, R6_REARM]),
         ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
@@ -697,6 +704,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-late-nlm-failover-ops2-fails",
     "quick-locks-21-lost", "quick-locks-21-lost-failover",
     "quick-locks-21-lost-r4-late-nlm-failover",
+    /* R6's T (2026-12-17) */
+    "quick-locks-11-r6-rearm",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1040,7 +1049,7 @@ fn skip_table() -> Vec<Check> {
          * the header;  walks catch them, the search within its cap does
          * not (kept as vectors) */
         ("MULTI_DRAIN_HEADER_READ", unv, &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2")], true),
-        ("CLOSE_EINVAL_REREADS", unv, &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")], true),
+        ("CLOSE_EINVAL_REREADS,R6_HELD_ACCESS", unv, &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")], true),
         /* D6 amended (2026-12-04):  an NFS unlink hides the name (kept as
          * vectors) */
         ("UNLINK_HIDES_NAME", unv, UNLINK_WW, true),
@@ -1309,6 +1318,11 @@ fn skip_table() -> Vec<Check> {
          * rearmed since (each kept as a vector) */
         ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),
         ("EXPIRE_NAMES_HANDLES", locks, R4_LATE_SKIP, true),
+        /* R6's grace and termination (inflight/fsio-r6-close.md;  each kept
+         * as a vector;  R6_END_RECORDS_ACT caught with or without the skip
+         * until the end protocol is built) */
+        ("R6_HELD_ACCESS", locks, none, true),
+        ("R6_END_RECORDS_ACT", locks, none, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

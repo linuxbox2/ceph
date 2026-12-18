@@ -715,9 +715,10 @@ struct cls_rgw_fsio_leave_ret {
   /* §4.1, C8 (b):  a writer that was not the last stays bound to the
    * shadow as a reader until its publish */
   bool kept = false;
+  bool held = false;		// its incarnation's access held (leave_out's)
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(4, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(already_applied, bl);
     encode(publishing, bl);
     encode(abandoned, bl);
@@ -727,25 +728,21 @@ struct cls_rgw_fsio_leave_ret {
     encode(stale, bl);
     encode(left, bl);
     encode(kept, bl);
+    encode(held, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(4, bl);
+    DECODE_START(1, bl);
     decode(already_applied, bl);
     decode(publishing, bl);
     decode(abandoned, bl);
     decode(olh_epoch, bl);
     decode(instance, bl);
     decode(drained, bl);
-    if (struct_v >= 2) {
-      decode(stale, bl);
-    }
-    if (struct_v >= 3) {
-      decode(left, bl);
-    }
-    if (struct_v >= 4) {
-      decode(kept, bl);
-    }
+    decode(stale, bl);
+    decode(left, bl);
+    decode(kept, bl);
+    decode(held, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1179,6 +1176,10 @@ struct cls_rgw_fsio_expire_op {
   std::optional<cls_rgw_fsio_id> clear;   // an abandoned construction (§3.8)
   std::optional<cls_rgw_fsio_id> uncompleted;  // an uncompleted publish to take (§3.8, 8j)
   std::optional<cls_rgw_fsio_intent> intent;   // with it, versioned:  the claim
+  /* R6's grace, (g-a):  the reclaim window of each incarnation in
+   * `expired` has ended:  its held open access is cleared, and no open
+   * expired */
+  bool end = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1187,6 +1188,7 @@ struct cls_rgw_fsio_expire_op {
     encode(clear, bl);
     encode(uncompleted, bl);
     encode(intent, bl);
+    encode(end, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1196,6 +1198,7 @@ struct cls_rgw_fsio_expire_op {
     decode(clear, bl);
     decode(uncompleted, bl);
     decode(intent, bl);
+    decode(end, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1621,6 +1624,11 @@ struct cls_rgw_fsio_lockf_op {
    * removals and unlocks, oldest first);  `delta`, the call's own, last.
    * A refused grant applies none of them ((f1)) */
   std::vector<cls_rgw_fsio_lockf_delta> earlier;
+  /* R6's grace, (g-a):  the dead incarnations whose client the call is a
+   * reclaim of:  the deny or delegation `delta` adds is one it held there,
+   * beside that incarnation's opens, so their held access does not
+   * conflict with it.  Not `expired`, which any write may name */
+  boost::container::flat_set<uint64_t> reclaims_from;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1632,6 +1640,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(seq, bl);
     encode(expired, bl);
     encode(earlier, bl);
+    encode(reclaims_from, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1644,6 +1653,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(seq, bl);
     decode(expired, bl);
     decode(earlier, bl);
+    decode(reclaims_from, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

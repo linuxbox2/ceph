@@ -1097,7 +1097,10 @@ void z22_expiry_keeps_the_seq()
   EXPECT_TRUE(again.already_applied);
   EXPECT_FALSE(h.hdr);                             // not recreated
   ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx));        // after grace
-  EXPECT_TRUE(h.opens.empty());
+  ASSERT_EQ(1u, h.opens.size());                   // its access held
+  EXPECT_EQ(1u, h.opens.at(I1).held_readers);
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx, true));
+  EXPECT_TRUE(h.opens.empty());                    // its window's end
 }
 
 TEST(cls_rgw_fsio, Z22_expiry_keeps_the_seq)
@@ -1203,7 +1206,8 @@ TEST(cls_rgw_fsio, Z22_settle_keeps_a_sibling_seq)
 /* Z22, §2.2:  a removed name's head stays while an expired handle's last
  * sequence number is kept, so its resend still in flight, arriving after
  * an S3 PUT made the name again, is answered already applied, never a
- * first join of the new content */
+ * first join of the new content.  And (R6's grace, (g-a)) while the
+ * expired open's access is held, to its reclaim window's end */
 void removed_head_keeps_expired_seqs()
 {
   auto h = head("C0");
@@ -1223,10 +1227,14 @@ void removed_head_keeps_expired_seqs()
   EXPECT_FALSE(ffx.remove_head) << "GW1's last sequence number is kept";
   ASSERT_FALSE(h.hdr);
   {
-    auto c = h;				// after grace:  then it goes
+    auto c = h;				// after grace
     cls_rgw_fsio_effects dfx;
     ASSERT_EQ(0, fsio::drop_seqs(c, I1, dfx));
-    EXPECT_TRUE(dfx.remove_head);
+    EXPECT_FALSE(dfx.remove_head) << "its open access held";
+    fsio::expire_out efo;
+    cls_rgw_fsio_effects efx;		// its window's end:  then it goes
+    ASSERT_EQ(0, fsio::expire(c, EXPIRER, {I1}, std::nullopt, efo, efx, true));
+    EXPECT_TRUE(efx.remove_head);
   }
   ASSERT_EQ(0, supersede(h));
   h.id_tag = "t1";
@@ -5370,12 +5378,14 @@ int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
 	  std::optional<cls_rgw_fsio_lockf_queue> queue = std::nullopt,
-	  int8_t waiting = 0, boost::container::flat_set<uint64_t> expired = {})
+	  int8_t waiting = 0, boost::container::flat_set<uint64_t> expired = {},
+	  boost::container::flat_set<uint64_t> reclaims_from = {})
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
   return fsio::lockf_apply(h, {inc, d, waiting, std::move(queue),
-			       seq ? seq : ++lockf_seq, std::move(expired)},
+			       seq ? seq : ++lockf_seq, std::move(expired), {},
+			       std::move(reclaims_from)},
 			   out ? *out : o, fx ? *fx : f);
 }
 
@@ -5867,6 +5877,133 @@ void lockf_waiting_follows_opens()
 TEST(cls_rgw_fsio, lockf_waiting_follows_opens)
 {
   lockf_waiting_follows_opens();
+}
+
+/* R6's grace, (g-a) (DECISIONS 2026-12-17):  another's expiry of a
+ * presumed-dead incarnation's opens holds their access to its reclaim
+ * window's end:  no new share deny or delegation conflicting with it, but
+ * for one reclaimed from that incarnation;  its window's end clears it.  A gateway's own expiry (its rearm) holds nothing */
+void lockf_held_access()
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  fsio::expire_out eout;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx));
+  ASSERT_TRUE(h.opens.contains(I1)) << "the record kept for what it holds";
+  EXPECT_TRUE(h.opens.at(I1).handles.empty());
+  EXPECT_EQ(1u, h.opens.at(I1).held_readers);
+  EXPECT_EQ(0u, h.opens.at(I1).held_writers);
+  EXPECT_FALSE(fx.remove_head);
+
+  cls_rgw_fsio_lockf_delta deny_read;
+  deny_read.add_clients[{I2, 1}] = nfs4_client(I2, 1);
+  deny_read.add_denies.push_back({{I2, 1}, 9, deny::READ});
+  auto deny_write = deny_read;
+  deny_write.add_denies = {{{I2, 1}, 9, deny::WRITE}};
+  {
+    auto c = h;
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(c, I2, deny_read))
+      << "a deny of reads against a held reader";
+    EXPECT_FALSE(c.lockf);
+  }
+  {
+    auto c = h;
+    EXPECT_EQ(0, lockf(c, I2, deny_write)) << "no writer held";
+  }
+  {
+    auto c = h;
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	      lockf(c, I2, grant(1, I2, deleg::WRITE)))
+      << "a write delegation against a held reader";
+  }
+  {
+    auto c = h;
+    EXPECT_EQ(0, lockf(c, I2, grant(1, I2, deleg::READ))) << "no writer held";
+  }
+  {
+    auto c = h;
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	      lockf(c, I2, deny_read, nullptr, nullptr, 0, std::nullopt, 0,
+		    {I1}))
+      << "any write may name it dead";
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	      lockf(c, I2, deny_read, nullptr, nullptr, 0, std::nullopt, 0,
+		    {}, {I3})) << "reclaimed from another";
+    EXPECT_EQ(0, lockf(c, I2, deny_read, nullptr, nullptr, 0, std::nullopt, 0,
+		       {}, {I1}))
+      << "reclaimed from it:  held there beside its opens";
+  }
+  /* its window's end:  nothing held;  its last sequence number kept to
+   * grace, then the record goes */
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx, true));
+  ASSERT_TRUE(h.opens.contains(I1));
+  EXPECT_EQ(0u, h.opens.at(I1).held_readers);
+  EXPECT_EQ(0, lockf(h, I2, deny_read));
+  ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx));
+  EXPECT_FALSE(h.opens.contains(I1)) << "nothing left in the record";
+
+  /* a gateway that rearmed since, its new open on the head:  its window's
+   * end clears what was held and leaves the open */
+  auto r = head("C0");
+  join_reader(r, GW1);
+  ASSERT_EQ(0, fsio::expire(r, EXPIRER, {I1}, std::nullopt, eout, fx));
+  constexpr cls_rgw_fsio_handle rearmed{I1, 2};
+  join_reader(r, rearmed);
+  ASSERT_EQ(0, fsio::expire(r, EXPIRER, {I1}, std::nullopt, eout, fx, true));
+  EXPECT_EQ(0u, r.opens.at(I1).held_readers);
+  ASSERT_NE(nullptr, r.find(rearmed)) << "a live open taken by the end";
+
+  /* a late open of the dead gateway's, and its close:  the reply says its
+   * access is held, so it keeps the hint the window's end needs */
+  auto l = head("C0");
+  join_reader(l, GW1);
+  ASSERT_EQ(0, fsio::expire(l, EXPIRER, {I1}, std::nullopt, eout, fx));
+  const auto late = join_reader(l, rearmed);
+  fsio::leave_out lout;
+  ASSERT_EQ(0, fsio::leave(l, rearmed, next_seq(), late, false, {}, lout, fx));
+  EXPECT_TRUE(lout.held);
+  auto n = head("C0");
+  const auto only = join_reader(n, GW1);
+  fsio::leave_out nout;
+  ASSERT_EQ(0, fsio::leave(n, GW1, next_seq(), only, false, {}, nout, fx));
+  EXPECT_FALSE(nout.held);
+
+  /* that gateway's own expiry, at its rearm, ends what another's held */
+  auto b = head("C0");
+  join_reader(b, GW1);
+  ASSERT_EQ(0, fsio::expire(b, EXPIRER, {I1}, std::nullopt, eout, fx));
+  ASSERT_EQ(1u, b.opens.at(I1).held_readers);
+  ASSERT_EQ(0, fsio::expire(b, {I1, 0}, {I1}, std::nullopt, eout, fx));
+  EXPECT_TRUE(!b.opens.contains(I1) || !b.opens.at(I1).held_readers);
+
+  /* a moved writer keeps one reader count, which every pass puts back:
+   * no open, so never held, however many passes */
+  auto m = head("C0");
+  fsio::join_out j1, j2;
+  ASSERT_EQ(0, fsio::join(m, {GW1, next_seq(), true, 1, 10, {}}, j1, fx));
+  ASSERT_EQ(0, fsio::join(m, {GW2, next_seq(), true, 2, 10, {}}, j2, fx));
+  fsio::construct_out co;
+  ASSERT_EQ(0, fsio::construct(m, {GW2, next_seq(), j2.bound, {}}, co, fx));
+  ASSERT_NE(nullptr, m.find(GW1));
+  ASSERT_TRUE(m.find(GW1)->moved_from);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(0, fsio::expire(m, EXPIRER, {I1}, std::nullopt, eout, fx));
+  }
+  EXPECT_EQ(0u, m.opens.at(I1).held_readers);
+
+  /* its own expiry, at a rearm */
+  auto s = head("C0");
+  join_reader(s, GW1);
+  ASSERT_EQ(0, fsio::expire(s, {I1, 2}, {I1}, std::nullopt, eout, fx));
+  ASSERT_TRUE(!s.opens.contains(I1) || (!s.opens.at(I1).held_readers &&
+					!s.opens.at(I1).held_writers))
+    << "a gateway's own expiry holds nothing";
+}
+
+TEST(cls_rgw_fsio, lockf_held_access)
+{
+  lockf_held_access();
 }
 
 /* §9 (R6, C2, DECISIONS 2026-12-12):  a reclaim rebinds one range of a

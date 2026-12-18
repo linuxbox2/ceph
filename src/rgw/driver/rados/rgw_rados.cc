@@ -14845,6 +14845,9 @@ int RGWRados::fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t p)
       rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
 				  head.oid, std::move(ioc), caller);
       o.set_expiring(p);
+      if (int r = o.end_held(dpp); r < 0) {
+	failed = r;
+      }
       if (int r = o.drop_dead_locks(dpp, true); r < 0) {
 	failed = r;
       }
@@ -15072,6 +15075,20 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   size_t done = 0;
   /* incarnations with hints, presumed dead */
   bc::flat_set<uint64_t> seen;
+  /* R6's grace, (g-a):  a dead incarnation with no key, read before the
+   * listing, and no window has had its window's end, and will have no
+   * other:  access an expiry holds for it since is the pass's to end */
+  bc::flat_map<uint64_t, bool> over;
+  auto window_over = [&](uint64_t inc) {
+    auto [i, fresh] = over.try_emplace(inc, false);
+    if (fresh && !keys.contains(inc)) {
+      rgw::fsio::reclaim_window w;
+      uint64_t ver = 0;
+      i->second = rgw::fsio::window_read(dpp, neo, *cioc, inc, &w, &ver) ==
+	-ENOENT;
+    }
+    return i->second;
+  };
   /* one shard's hints of a listing (`lop`), then a listing taken after
    * them (X29), each acted on by its rule */
   auto pass_shard = [&](const std::string& shard,
@@ -15150,7 +15167,8 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	  seen.insert(hint.incarnation);
 	}
 	if (int r = fsio_expire_hint(dpp, shard, hint, {self, 0}, last_handle,
-				     live, graced);
+				     live, graced,
+				     graced && window_over(hint.incarnation));
 	    r < 0) {
 	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  incarnation {}'s hint in {}:  "
 			"{};  the next pass's", hint.incarnation, shard,
@@ -15356,7 +15374,8 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
 			       const std::string& shard,
 			       const cls_rgw_fsio_hint& hint,
 			       const cls_rgw_fsio_handle& caller,
-			       uint64_t last_handle, bool live, bool graced)
+			       uint64_t last_handle, bool live, bool graced,
+			       bool window_over)
 {
   /* (B′):  a dead incarnation's open, kept for its client's reclaim until
    * its reclaim window ends, whose end drops it (fsio_drop_dead_rows) */
@@ -15390,6 +15409,9 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
     rgw::sal::RadosFSIOObject o(driver, info, rgw_obj_key(hint.key.name),
 				head.oid, std::move(ioc), caller);
     o.set_expiring(hint.incarnation, live, graced, last_handle);
+    if (window_over) {
+      o.set_window_over();
+    }
     bool cleared = true;
     const int e =
       hint.kind == cls_rgw_fsio_hint_kind::UNCOMPLETED_PUBLISH ?

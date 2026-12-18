@@ -1,0 +1,32 @@
+# skip: R6_END_RECORDS_ACT
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1
+# replay: walk
+# R6's termination, T2 (inflight/fsio-r6-close.md;  DECISIONS 2026-12-17):
+# a peer's window over gw2 is decided to end;  gw2 rearms, as today, and
+# serves on with its client's lock;  the window's end drops every row of
+# the incarnation, with no re-list, and the client was told a lock the
+# record no longer has.  In force, the end records ended_by in the key,
+# conditional on the rearms its pass read, and the rearm's increment makes
+# it fail, so nothing is dropped.  Until that is built this is caught with
+# or without the skip.
+gw1 presumed dead, still running
+gw2 client1 open
+gw2 client1 lock W[0,2) wait
+gw1 stops, its grace elapsed
+gw2 client1 lock W[0,2) wait:  fsio_lockf
+recoverer2 passes
+gw2 presumed dead, still running
+recoverer1 passes
+gw1 restarts
+gw11's grace ends
+gw11 client1 open
+gw11 client1 lock W[0,2)
+recoverer2 passes
+recoverer1 opens gw2's reclaim window
+gw11 client1 lock W[0,2):  fsio_lockf
+recoverer1 decides gw2's window ends
+gw11 client1 close
+recoverer1 passes
+gw2 rearms, as today
+recoverer1 passes
+recoverer1: gw2 window ends

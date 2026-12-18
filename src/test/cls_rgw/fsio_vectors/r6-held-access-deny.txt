@@ -1,0 +1,17 @@
+# skip: R6_HELD_ACCESS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1
+# replay: walk
+# R6's grace, G3 (inflight/fsio-r6-close.md;  DECISIONS 2026-12-17):  a
+# dead gateway's client had the file open;  once its open was expired,
+# another gateway's client opened denying reads, granted:  others_open()
+# counts live opens only.  Its reclaim after the restart is refused, and
+# ganesha ends a refused reclaim.  In force ((g-a)), the expired handle's
+# access is held to the window's end and the deny waits.
+gw1 client1 open
+gw1 client1 open record lands
+gw1 crash
+gw2 client1 open denying reads
+gw2 client1 deny reads:  fsio_lockf
+gw2 client1 lock R[1,3)
+gw1 restarts
+gw11 client1 reclaims its open

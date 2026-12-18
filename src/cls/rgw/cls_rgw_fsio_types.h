@@ -606,21 +606,37 @@ struct cls_rgw_fsio_opens {
    * applied.  Here, not in the lock record, so that a resend is answered
    * already applied whoever claims the record now, or if it has gone */
   uint64_t lockf_seq = 0;
+  /* R6's grace, (g-a) (DECISIONS 2026-12-17):  a presumed-dead
+   * incarnation's open access, the reader and writer counts another
+   * incarnation's expiry took from its handles, summed;  held against new
+   * share denies and delegations until its reclaim window's end clears it,
+   * so nothing is granted against an open its clients may reclaim */
+  uint32_t held_readers = 0;
+  uint32_t held_writers = 0;
+
+  bool holds_access() const {
+    return held_readers || held_writers;
+  }
+  bool idle() const {
+    return handles.empty() && seqs.empty() && !holds_access();
+  }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(handles, bl);
     encode(seqs, bl);
     encode(lockf_seq, bl);
+    encode(held_readers, bl);
+    encode(held_writers, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(handles, bl);
-    if (struct_v >= 2) {
-      decode(seqs, bl);
-      decode(lockf_seq, bl);
-    }
+    decode(seqs, bl);
+    decode(lockf_seq, bl);
+    decode(held_readers, bl);
+    decode(held_writers, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

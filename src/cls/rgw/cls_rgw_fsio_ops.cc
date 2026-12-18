@@ -1088,6 +1088,7 @@ int rgw_fsio_leave(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.drained = lout.drained;
     ret.left = lout.left;
     ret.kept = lout.kept;
+    ret.held = lout.held;
     return r;
   });
   if (r < 0) {
@@ -1238,7 +1239,7 @@ int rgw_fsio_expire(cls_method_context_t hctx, ceph::buffer::list* in,
 				    intent ? &*intent : nullptr);
     }
     fsio::expire_out eout;
-    int r = fsio::expire(h, op.caller, op.expired, op.clear, eout, fx);
+    int r = fsio::expire(h, op.caller, op.expired, op.clear, eout, fx, op.end);
     ret.drained = !eout.drained.empty();
     ret.finalize = eout.finalize;
     return r;
@@ -1798,7 +1799,8 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_lockf_ret ret;
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
     fsio::lockf_in lin{op.incarnation, op.delta, op.waiting, op.queue,
-		       op.seq, op.expired, op.earlier};
+		       op.seq, op.expired, op.earlier,
+		       op.reclaims_from};
     fsio::lockf_out lout;
     int r = fsio::lockf_apply(h, lin, lout, fx);
     ret.present = lout.present;

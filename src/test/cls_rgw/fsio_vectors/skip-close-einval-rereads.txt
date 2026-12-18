@@ -10,8 +10,10 @@
 # its EINVAL as a lost reply (§3, Z22):  it re-reads the head and sends
 # every drained chunk set before deciding the hint (design §3.4 step 4,
 # §4.3 H1).  Replayed with the check skipped, it reproduces the
-# violation.
-# skip: CLOSE_EINVAL_REREADS
+# violation.  Since R6's grace ((g-a), 2026-12-18) the hint stays while
+# gw2's access is held, which leads a pass to S1.10 as well, so both are
+# skipped.
+# skip: CLOSE_EINVAL_REREADS,R6_HELD_ACCESS
 # replay: walk
 # env: FSIO_MODEL_ROLES=fff FSIO_MODEL_S3_OPS=2
 s3 put

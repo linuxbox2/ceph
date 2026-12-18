@@ -113,6 +113,9 @@ struct LockPlanned {
   /* §9 (R1):  incarnations presumed dead whose rows the delta removes
    * (the takeover's);  such a write goes alone, never merged */
   boost::container::flat_set<uint64_t> expired;
+  /* R6's grace:  the dead incarnations a deny's or delegation's reclaim is
+   * from (cls_rgw_fsio_lockf_op's) */
+  boost::container::flat_set<uint64_t> reclaims_from;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
 LockPlanned planned(const lock_plan& p);

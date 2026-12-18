@@ -316,6 +316,9 @@ int RadosFSIOObject::unhint_both(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::open_hint(const DoutPrefixProvider* dpp, bool add,
 				   bool on_instance)
 {
+  if (!add && !on_instance && access_held) {
+    return 0;			// R6's grace:  its window's end needs it
+  }
   Timed timed{*this, add ? Phase::hint_in : Phase::hint_out};	// plan 9g
   const auto in = open_op(on_instance);
   const auto shard = hint_shard(dpp, in.oid);
@@ -3335,6 +3338,9 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
     }
     op.exec(neorados::cls::rgw_fsio::leave(in, ret));
   });
+  if (r == 0 && ret) {
+    access_held = ret->held;
+  }
   if (r < 0 && r != -EINVAL) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_leave as {} of {} by {}.{}:  {}",
 		  (writer ? "writer" : "reader"), head_oid, h.incarnation,
@@ -3380,6 +3386,10 @@ int RadosFSIOObject::keeps_hint(const DoutPrefixProvider* dpp, bool* keep)
   if (rec.seqs.count(h.handle)) {
     *keep = true;
   }
+  /* R6's grace, (g-a):  its access held:  the hint leads its reclaim
+   * window's end to this head */
+  access_held = rec.holds_access();
+  *keep |= access_held;
   return 0;
 }
 
@@ -3745,6 +3755,7 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
 	    p.delta->remove_delegs.push_back(*moved);
 	    p.delta->rebind = true;
 	    p.expired.insert(moved->row.incarnation);
+	    p.reclaims_from.insert(moved->row.incarnation);
 	  }
 	}
 	return p;
@@ -3764,7 +3775,8 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
 
 int RadosFSIOObject::share(const DoutPrefixProvider* dpp,
 			   const LockClient& client, uint64_t open_id,
-			   uint8_t deny, const std::string& owner)
+			   uint8_t deny, const std::string& owner,
+			   const rgw::sal::Object::FSIOReclaim* reclaim)
 {
   auto coordinator = store->getRados()->fsio_lock_coordinator;
   ldpp_dout_fmt(dpp, 10, "FSIO:  share deny {} for open {} on {}", deny,
@@ -3778,9 +3790,15 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp,
   const int r = coordinator->update(
     dpp, head_ioc, head_oid, info.bucket.marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      return rgw::fsio::planned(rgw::fsio::plan_deny(
+      auto p = rgw::fsio::planned(rgw::fsio::plan_deny(
 	rec ? rec->table : rgw::fsio::lock_table{},
 	lock_client_of(client, h.incarnation), open_id, deny, owner));
+      if (reclaim) {
+	for (const auto& [inc, last] : reclaim->from) {
+	  p.reclaims_from.insert(inc);
+	}
+      }
+      return p;
     }, deny == 0);
   return r == -EAGAIN ? -ETXTBSY : r;
 }
@@ -4478,6 +4496,11 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 		  "on {}:  {}", target, head_oid, cpp_strerror(-r));
     return r;
   }
+  if (target_window_over && target != h.incarnation) {
+    if (int r = end_held(dpp); r < 0) {
+      return r;
+    }
+  }
   /* its opens record gone with its last count, and no shadow left that
    * its incarnation publishes or finalizes (a versioned one:  increment
    * 3b) */
@@ -4778,6 +4801,24 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
   };
   return remove_dead(dpp, plan, fmt::format(
     "incarnation {}'s rows{}", dead, all ? " (all)" : ""));
+}
+
+int RadosFSIOObject::end_held(const DoutPrefixProvider* dpp)
+{
+  cls_rgw_fsio_expire_op in;
+  in.caller = h;
+  in.expired.add(target);
+  in.end = true;
+  cls_rgw_fsio_expire_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::expire(in, &ret));
+  if (int r = exec_head(head_oid, head_ioc, std::move(op));
+      r < 0 && r != -ENOENT) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s held access on {}:  {}",
+		  target, head_oid, cpp_strerror(-r));
+    return r;
+  }
+  return 0;
 }
 
 int RadosFSIOObject::drop_dead_read_delegs(const DoutPrefixProvider* dpp,

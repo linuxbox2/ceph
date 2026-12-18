@@ -2034,7 +2034,8 @@ public:
   int fsio_expire_hint(const DoutPrefixProvider* dpp,
 		       const std::string& shard, const cls_rgw_fsio_hint& hint,
 		       const cls_rgw_fsio_handle& caller, uint64_t last_handle,
-		       bool live = false, bool graced = true);
+		       bool live = false, bool graced = true,
+		       bool window_over = false);
   /* a hint removed from its shard;  `oid` the target that keys it */
   int fsio_drop_hint(const DoutPrefixProvider* dpp, const std::string& shard,
 		     const cls_rgw_fsio_hint& hint, const std::string& oid);
