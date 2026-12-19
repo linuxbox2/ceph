@@ -2,7 +2,6 @@
 // vim: ts=8 sw=2 smarttab
 
 #include "rgw_fsio_object.h"
-#include "rgw_fsio_reclaim_window.h"
 
 #include <future>
 #include <algorithm>
@@ -4586,9 +4585,12 @@ int RadosFSIOObject::reclaim_authority(const DoutPrefixProvider* dpp,
       auth->insert(inc);		// this gateway's predecessor (R3)
       continue;
     }
-    rgw::fsio::reclaim_window w;
+    std::optional<cls_rgw_fsio_window> w;
     const int r = rados->fsio_window(dpp, inc, &w);
     if (r == -ENOENT) {
+      continue;				// ended:  nothing of it reclaimed
+    }
+    if (r == 0 && !w) {
       /* its rows here, no window yet:  it opens once the incarnation's
        * grace has passed (R6) */
       ldpp_dout_fmt(dpp, 1, "FSIO:  reclaim on {}:  incarnation {}'s reclaim "
@@ -4598,9 +4600,9 @@ int RadosFSIOObject::reclaim_authority(const DoutPrefixProvider* dpp,
     if (r < 0) {
       return r;
     }
-    if (w.state == rgw::fsio::rw_state::OPEN ||
-	(w.state == rgw::fsio::rw_state::SUCCEEDED &&
-	 w.runner == h.incarnation)) {
+    if (w->state == cls_rgw_fsio_window_state::OPEN ||
+	(w->state == cls_rgw_fsio_window_state::SUCCEEDED &&
+	 w->runner == h.incarnation)) {
       auth->insert(inc);
     }
     /* ENDED, or its successor's elsewhere:  nothing of it reclaimed here */
@@ -4629,9 +4631,10 @@ int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp)
     if (!co || co->is_live(inc)) {
       continue;			// a live gateway's:  as ever
     }
-    rgw::fsio::reclaim_window w;
+    std::optional<cls_rgw_fsio_window> w;
     const int r = rados->fsio_window(dpp, inc, &w);
-    if (r == -ENOENT || (r == 0 && w.state != rgw::fsio::rw_state::ENDED)) {
+    if (r == 0 &&
+	(!w || w->state != cls_rgw_fsio_window_state::ENDED)) {
       ldpp_dout_fmt(dpp, 10, "FSIO:  {} holds incarnation {}'s lock state, "
 		    "its reclaim window not ended:  -EBUSY", head_oid, inc);
       return -EBUSY;

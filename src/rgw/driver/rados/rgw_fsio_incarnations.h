@@ -43,4 +43,43 @@ int incarnations_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		      const neorados::IOContext& control,
 		      std::map<uint64_t, incarnation_record>* incs);
 
+/* `incarnation`'s key;  none, -ENOENT:  it has ended */
+int incarnation_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		     const neorados::IOContext& control, uint64_t incarnation,
+		     incarnation_record* rec);
+
+/* R6 (DECISIONS 2026-12-12, 2026-12-19):  the reclaim window of a dead
+ * `incarnation`, in its key.  Each changes the key only as `rec`, read
+ * before, has it (the class's fsio_inc_*):  changed since, -ECANCELED;  no
+ * key, -ENOENT */
+
+/* opened by `runner`, which read `rec` and then listed the live without
+ * it;  one there already, -EEXIST */
+int window_open(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		const neorados::IOContext& control, uint64_t incarnation,
+		const incarnation_record& rec, uint64_t runner);
+
+/* taken over by its successor as it starts, or made so, and ended_by
+ * recorded:  the incarnation never serves again.  ENDED already, -ESTALE */
+int window_succeed(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		   const neorados::IOContext& control, uint64_t incarnation,
+		   uint64_t successor);
+
+/* its runner dead, run by `runner`;  an ENDED one, to finish its drops */
+int window_adopt(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		 const neorados::IOContext& control, uint64_t incarnation,
+		 const incarnation_record& rec, uint64_t runner);
+
+/* ended by its `runner`, with ended_by, before anything is dropped;  `rec`
+ * as that leaves it */
+int window_end(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+	       const neorados::IOContext& control, uint64_t incarnation,
+	       incarnation_record* rec, uint64_t runner);
+
+/* its drops made:  the key removed, the window with it;  rearmed since,
+ * the window alone */
+int window_remove(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		  const neorados::IOContext& control, uint64_t incarnation,
+		  const incarnation_record& rec, uint64_t runner);
+
 } // namespace rgw::fsio

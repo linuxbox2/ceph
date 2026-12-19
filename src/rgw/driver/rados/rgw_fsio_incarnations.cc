@@ -12,6 +12,7 @@
 #include "common/dout.h"
 #include "common/dout_fmt.h"
 #include "common/error_code.h"
+#include "neorados/cls/rgw_fsio.h"
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -102,6 +103,128 @@ int incarnations_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
     }
   }
   return 0;
+}
+
+int incarnation_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		     const neorados::IOContext& control, uint64_t incarnation,
+		     incarnation_record* rec)
+{
+  const auto key = cls_rgw_fsio_incarnation_key(incarnation);
+  boost::container::flat_map<std::string, ceph::buffer::list> kv;
+  neorados::ReadOp op;
+  op.get_omap_vals_by_keys({key}, &kv);
+  sys::error_code ec;
+  rados.execute(neorados::Object{incarnations_oid}, control, std::move(op),
+		nullptr, ceph::async::use_blocked[ec]);
+  if (ec && ec != sys::errc::no_such_file_or_directory) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  reading {}'s key {}:  {}",
+		  incarnations_oid, key, ec.message());
+    return ceph::from_error_code(ec);
+  }
+  const auto i = kv.find(key);
+  if (ec || i == kv.end()) {
+    return -ENOENT;
+  }
+  try {
+    auto it = i->second.cbegin();
+    decode(*rec, it);
+  } catch (const ceph::buffer::error&) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  {}'s key {} does not decode",
+		  incarnations_oid, key);
+    return -EIO;
+  }
+  return 0;
+}
+
+namespace {
+
+cls_rgw_fsio_inc_op change(uint64_t incarnation, const incarnation_record& rec,
+			   uint64_t actor)
+{
+  cls_rgw_fsio_inc_op in;
+  in.incarnation = incarnation;
+  in.actor = actor;
+  in.rearms = rec.rearms;
+  in.window_ver = rec.window_ver;
+  return in;
+}
+
+/* `what`, for the log:  an error the key's state accounts for is its
+ * caller's to act on */
+int send(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+	 const neorados::IOContext& control, uint64_t incarnation,
+	 neorados::WriteOp op, const char* what)
+{
+  sys::error_code ec;
+  rados.execute(neorados::Object{incarnations_oid}, control, std::move(op),
+		ceph::async::use_blocked[ec]);
+  const int r = ceph::from_error_code(ec);
+  if (r < 0 && r != -ENOENT && r != -ECANCELED && r != -EEXIST &&
+      r != -ESTALE) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  {} incarnation {}'s reclaim window:  "
+		  "{}", what, incarnation, ec.message());
+  }
+  return r;
+}
+
+} // anonymous namespace
+
+int window_open(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		const neorados::IOContext& control, uint64_t incarnation,
+		const incarnation_record& rec, uint64_t runner)
+{
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_open(change(incarnation, rec, runner)));
+  return send(dpp, rados, control, incarnation, std::move(op), "opening");
+}
+
+int window_succeed(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		   const neorados::IOContext& control, uint64_t incarnation,
+		   uint64_t successor)
+{
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_succeed(
+	    change(incarnation, {}, successor)));
+  return send(dpp, rados, control, incarnation, std::move(op), "taking over");
+}
+
+int window_adopt(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		 const neorados::IOContext& control, uint64_t incarnation,
+		 const incarnation_record& rec, uint64_t runner)
+{
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_adopt(change(incarnation, rec, runner)));
+  return send(dpp, rados, control, incarnation, std::move(op), "adopting");
+}
+
+int window_end(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+	       const neorados::IOContext& control, uint64_t incarnation,
+	       incarnation_record* rec, uint64_t runner)
+{
+  cls_rgw_fsio_inc_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_end(change(incarnation, *rec, runner),
+					   &ret));
+  if (int r = send(dpp, rados, control, incarnation, std::move(op), "ending");
+      r < 0) {
+    return r;
+  }
+  rec->window_ver = ret.window_ver;
+  rec->ended_by = ret.ended_by;
+  if (rec->window) {
+    rec->window->state = cls_rgw_fsio_window_state::ENDED;
+  }
+  return 0;
+}
+
+int window_remove(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		  const neorados::IOContext& control, uint64_t incarnation,
+		  const incarnation_record& rec, uint64_t runner)
+{
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_remove(
+	    change(incarnation, rec, runner)));
+  return send(dpp, rados, control, incarnation, std::move(op), "removing");
 }
 
 } // namespace rgw::fsio

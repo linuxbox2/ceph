@@ -324,8 +324,7 @@ struct BILogNopHandler {
   int flush() { return 0; }
 };
 
-namespace rgw::fsio { class Watch; class Inbox; class InboxSink; class LockCoordinator;
-                     struct reclaim_window; }
+namespace rgw::fsio { class Watch; class Inbox; class InboxSink; class LockCoordinator; }
 struct cls_rgw_fsio_lockf_delta;
 
 /* FSIO_RADOS_DESIGN.md §3.5:  an FSIO publish's head write:  the publisher
@@ -2101,11 +2100,13 @@ public:
    * record and fsio.incarnations (DECISIONS 2026-12-13);  else it stays in
    * both, for a successor's grace or its reclaim window's end to sweep */
   void fsio_node_leave();
-  /* R6 (DECISIONS 2026-12-13):  a dead `incarnation` done with, at its
-   * reclaim window's end:  out of its node's record (its key's value
-   * names the node), then its key out of fsio.incarnations */
-  int fsio_incarnation_ended(const DoutPrefixProvider* dpp,
-			     uint64_t incarnation);
+  /* R6 (DECISIONS 2026-12-13, 2026-12-19):  the end of a dead
+   * `incarnation` whose window, run here, is ENDED (`rec`, its key as
+   * that left it):  its rows dropped, then out of its node's record, then
+   * its key removed, the window with it.  An error:  to be tried again,
+   * the window still ENDED */
+  int fsio_finish_end(const DoutPrefixProvider* dpp, uint64_t incarnation,
+		      const cls_rgw_fsio_incarnation& rec);
   /* §9 (R3):  the caller's grace has ended:  each predecessor the
    * watchers show dead has its unreclaimed lock rows dropped, on the
    * heads its hints list, and is swept;  one alive is kept */
@@ -2115,8 +2116,7 @@ public:
   int fsio_drop_dead_rows(const DoutPrefixProvider* dpp, uint64_t incarnation);
   /* R6:  the heads of the dead incarnations whose reclaim window has not
    * ended:  fsio.incarnations' keys the watchers do not list, read on
-   * every handle miss, their window records by name (DECISIONS
-   * 2026-12-12, 2026-12-13) */
+   * every handle miss (DECISIONS 2026-12-12, 2026-12-13) */
   int fsio_window_heads(const DoutPrefixProvider* dpp,
 			std::vector<std::pair<rgw_bucket, std::string>>* heads);
   /* (B′, DECISIONS 2026-12-13):  the incarnations an open reclaim looks
@@ -2125,19 +2125,22 @@ public:
    * them, so the reclaim waits (-EBUSY) rather than NO_GRACE */
   int fsio_reclaim_candidates(const DoutPrefixProvider* dpp,
 			      bc::flat_set<uint64_t>* incs);
-  /* R6:  `incarnation`'s reclaim-window record;  none, -ENOENT */
+  /* R6:  a dead `incarnation`'s reclaim window;  none, not open yet;  no
+   * key, -ENOENT:  ended, nothing of it left to reclaim */
   int fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
-		  rgw::fsio::reclaim_window* w);
+		  std::optional<cls_rgw_fsio_window>* w);
   /* R6:  the reclaim windows this gateway runs, from when it opened or
    * adopted each (its own clock);  under fsio_expirer_mtx */
   std::map<uint64_t, ceph::mono_time> fsio_running;
   /* R6:  the reclaim windows' part of an expirer pass:  open one for each
-   * incarnation found dead with hints or its fsio.incarnations key left,
-   * adopt a dead runner's, end those run here once their length has
-   * passed (the end retiring the key and its node's record entry) */
-  void fsio_reclaim_windows(const DoutPrefixProvider* dpp,
-			    const bc::flat_set<uint64_t>& dead,
-			    const bc::flat_set<uint64_t>& live);
+   * incarnation found dead with its key (of `keys`, read before the
+   * listing), adopt a dead runner's, end those run here once their length
+   * has passed (fsio_finish_end());  one dead with no key has ended, and
+   * what landed for it since is dropped */
+  void fsio_reclaim_windows(
+    const DoutPrefixProvider* dpp, const bc::flat_set<uint64_t>& dead,
+    const bc::flat_set<uint64_t>& live,
+    const std::map<uint64_t, cls_rgw_fsio_incarnation>& keys);
   /* §9 (R3, provisional):  the heads the predecessors' open hints
    * list */
   int fsio_predecessor_heads(

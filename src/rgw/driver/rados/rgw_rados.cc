@@ -61,7 +61,6 @@
 #include "rgw_fsio_watch.h"
 #include "rgw_fsio_incarnations.h"
 #include "rgw_fsio_node.h"
-#include "rgw_fsio_reclaim_window.h"
 #include <fmt/ranges.h>
 #include "rgw_fsio_inbox.h"
 #include "rgw_fsio_lock.h"
@@ -14168,19 +14167,29 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
 		    fmt::join(fsio_predecessors, ","));
       /* R6 (DECISIONS 2026-12-12):  each predecessor's reclaim window
        * taken over, so no live gateway's end drops what its clients
-       * reclaim here;  one already ended, its rows are gone */
-      for (const auto p : fsio_predecessors) {
-	const int r = rgw::fsio::window_take_over(
+       * reclaim here, and it never serves again (2026-12-19).  One ENDED,
+       * or with no key, has ended:  its rows are gone, or its window's
+       * runner is dropping them, and nothing of it is this gateway's */
+      for (auto i = fsio_predecessors.begin(); i != fsio_predecessors.end(); ) {
+	const auto p = *i;
+	const int r = rgw::fsio::window_succeed(
 	  dpp, driver->get_neorados(), *fsio_control_ioc, p,
 	  fsio_incarnation());
-	if (r == -ESTALE) {
+	if (r == -ESTALE || r == -ENOENT) {
 	  ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {}'s reclaim window "
 			"already ended", p);
-	} else if (r < 0) {
+	  if (r == -ENOENT) {
+	    (void)fsio_node_swept(dpp, p);	// its node's record, left
+	  }
+	  i = fsio_predecessors.erase(i);
+	  continue;
+	}
+	if (r < 0) {
 	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  taking over predecessor {}'s "
 			"reclaim window:  {}", p, cpp_strerror(-r));
 	  return r;
 	}
+	++i;
       }
     }
   }
@@ -14598,48 +14607,64 @@ int RGWRados::fsio_grace_ended(const DoutPrefixProvider* dpp)
     return 0;
   }
   auto& neo = driver->get_neorados();
+  const auto& control = *fsio_control_ioc;
+  const uint64_t self = fsio_incarnation();
+  /* their keys, read before the listing (X29):  one that rearms after it
+   * has changed its key, and its end fails */
+  std::map<uint64_t, rgw::fsio::incarnation_record> keys;
+  if (int r = rgw::fsio::incarnations_read(dpp, neo, control, &keys); r < 0) {
+    return r;
+  }
   bc::flat_set<uint64_t> live;
   if (int r = rgw::fsio::live_incarnations(
-	dpp, neo, *fsio_control_ioc, cct->_conf->rgw_num_control_oids, &live);
-      r < 0) {
+	dpp, neo, control, cct->_conf->rgw_num_control_oids, &live); r < 0) {
     return r;
   }
   int first = 0;
+  auto done = [this](uint64_t p) {
+    std::lock_guard l{fsio_pred_mtx};
+    fsio_predecessors.erase(p);
+  };
   for (const auto p : preds) {
     if (live.contains(p)) {
       ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {} alive at grace's end:  "
 		    "kept", p);
       continue;
     }
-    const int failed = fsio_drop_dead_rows(dpp, p);
-    if (failed < 0) {
-      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  predecessor {}'s rows at grace's "
-		    "end:  {};  kept for a later pass", p, cpp_strerror(-failed));
-      if (!first) {
-	first = failed;
-      }
+    const auto k = keys.find(p);
+    if (k == keys.end()) {
+      done(p);				// ended elsewhere
       continue;
     }
-    if (int r = fsio_node_swept(dpp, p); r < 0) {
+    auto& rec = k->second;
+    /* R6:  the reclaim window it took over, its own to end:  adopted by a
+     * peer that took this gateway for dead, the peer's */
+    if (!rec.window || rec.window->runner != self) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {}'s reclaim window is no "
+		    "longer run here", p);
+      done(p);
+      continue;
+    }
+    int r = 0;
+    if (rec.window->state != cls_rgw_fsio_window_state::ENDED) {
+      r = rgw::fsio::window_end(dpp, neo, control, p, &rec, self);
+    }
+    if (r == 0) {
+      r = fsio_finish_end(dpp, p, rec);
+    }
+    if (r == -ENOENT) {
+      done(p);				// ended meanwhile
+      continue;
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  predecessor {}'s end at grace's "
+		    "end:  {};  kept for a later pass", p, cpp_strerror(-r));
       if (!first) {
 	first = r;
       }
       continue;
     }
-    {
-      std::lock_guard l{fsio_pred_mtx};
-      fsio_predecessors.erase(p);
-    }
-    /* R6:  the reclaim window it took over, ended with its grace */
-    if (int r = rgw::fsio::window_remove(dpp, driver->get_neorados(),
-					 *fsio_control_ioc, p); r < 0) {
-      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  removing predecessor {}'s reclaim "
-		    "window:  {}", p, cpp_strerror(-r));
-    }
-    /* and its key (DECISIONS 2026-12-13);  left, the expirer presumes it
-     * dead again and its window's end retires it */
-    (void)rgw::fsio::incarnation_remove(dpp, driver->get_neorados(),
-					*fsio_control_ioc, p);
+    done(p);
     ldpp_dout_fmt(dpp, 1, "FSIO:  predecessor {} swept at grace's end", p);
   }
   return first;
@@ -14672,18 +14697,21 @@ int RGWRados::fsio_window_heads(
   std::vector<std::pair<rgw_bucket, std::string>>* heads)
 {
   heads->clear();
-  bc::flat_set<uint64_t> incs;
-  if (int r = fsio_reclaim_candidates(dpp, &incs); r < 0) {
+  if (!fsio_control_ioc) {
+    return 0;
+  }
+  std::map<uint64_t, rgw::fsio::incarnation_record> keys;
+  if (int r = rgw::fsio::incarnations_read(dpp, driver->get_neorados(),
+					   *fsio_control_ioc, &keys); r < 0) {
     return r;
   }
   auto co = fsio_lock_coordinator;
-  for (const auto inc : incs) {
-    if (co && co->is_live(inc)) {
+  for (const auto& [inc, rec] : keys) {
+    if (inc == fsio_incarnation() || (co && co->is_live(inc))) {
       continue;				// listed:  no window yet
     }
-    rgw::fsio::reclaim_window w;
-    if (fsio_window(dpp, inc, &w) == 0 &&
-	w.state == rgw::fsio::rw_state::ENDED) {
+    if (rec.window &&
+	rec.window->state == cls_rgw_fsio_window_state::ENDED) {
       continue;
     }
     (void)fsio_open_hint_heads(dpp, inc, [&](const cls_rgw_fsio_hint& h) {
@@ -14696,107 +14724,126 @@ int RGWRados::fsio_window_heads(
 }
 
 int RGWRados::fsio_window(const DoutPrefixProvider* dpp, uint64_t incarnation,
-			  rgw::fsio::reclaim_window* w)
+			  std::optional<cls_rgw_fsio_window>* w)
 {
   if (!fsio_control_ioc) {
     return -ENOENT;
   }
-  uint64_t ver = 0;
-  return rgw::fsio::window_read(dpp, driver->get_neorados(), *fsio_control_ioc,
-				incarnation, w, &ver);
+  rgw::fsio::incarnation_record rec;
+  if (int r = rgw::fsio::incarnation_read(dpp, driver->get_neorados(),
+					  *fsio_control_ioc, incarnation,
+					  &rec); r < 0) {
+    return r;
+  }
+  *w = rec.window;
+  return 0;
 }
 
-void RGWRados::fsio_reclaim_windows(const DoutPrefixProvider* dpp,
-				    const bc::flat_set<uint64_t>& dead,
-				    const bc::flat_set<uint64_t>& live)
+void RGWRados::fsio_reclaim_windows(
+  const DoutPrefixProvider* dpp, const bc::flat_set<uint64_t>& dead,
+  const bc::flat_set<uint64_t>& live,
+  const std::map<uint64_t, rgw::fsio::incarnation_record>& keys)
 {
   if (!fsio_control_ioc) {
     return;
   }
+  using state = cls_rgw_fsio_window_state;
   auto& neo = driver->get_neorados();
   const auto& control = *fsio_control_ioc;
   const uint64_t self = fsio_incarnation();
   const auto now = ceph::mono_clock::now();
   for (const auto inc : dead) {
-    if (fsio_running.contains(inc)) {
+    if (fsio_running.contains(inc) || live.contains(inc)) {
       continue;
     }
-    rgw::fsio::reclaim_window w;
-    uint64_t ver = 0;
-    int r = rgw::fsio::window_read(dpp, neo, control, inc, &w, &ver);
-    if (r == -ENOENT) {
-      /* opened on its death, exclusively:  under overlap, one gateway's */
-      r = rgw::fsio::window_open(dpp, neo, control, inc, self);
-      if (r == 0) {
+    const auto k = keys.find(inc);
+    if (k == keys.end()) {
+      /* ended:  a late write of its landed after its drops, and no window
+       * is to come */
+      (void)fsio_drop_dead_rows(dpp, inc);
+      continue;
+    }
+    const auto& rec = k->second;
+    if (!rec.window) {
+      /* under overlap, one gateway's */
+      if (rgw::fsio::window_open(dpp, neo, control, inc, rec, self) == 0) {
 	fsio_running[inc] = now;
 	ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window opened",
 		      inc);
-      } else if (r != -EEXIST) {
-	ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  opening incarnation {}'s "
-		      "reclaim window:  {}", inc, cpp_strerror(-r));
       }
       continue;
     }
-    if (r < 0) {
+    if (rec.window->runner == self) {
+      /* opened or adopted here, the reply lost;  a predecessor's ends with
+       * this gateway's grace */
+      if (rec.window->state != state::SUCCEEDED) {
+	fsio_running[inc] = now;
+      }
       continue;
     }
     /* its runner dead (a successor that died in its grace included):
-     * adopted, asserted;  its length measured afresh, only longer */
-    if (w.state != rgw::fsio::rw_state::ENDED && w.runner != self &&
-	!live.contains(w.runner)) {
-      if (rgw::fsio::window_write(dpp, neo, control, inc,
-				  {rgw::fsio::rw_state::OPEN, self}, ver) == 0) {
-	fsio_running[inc] = now;
-	ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window adopted "
-		      "from {}", inc, w.runner);
-      }
+     * adopted, its length measured afresh, only longer;  one ENDED, its
+     * end finished below */
+    if (!live.contains(rec.window->runner) &&
+	rgw::fsio::window_adopt(dpp, neo, control, inc, rec, self) == 0) {
+      fsio_running[inc] = now;
+      ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window adopted "
+		    "from {}", inc, rec.window->runner);
     }
   }
-  /* the windows run here whose length has passed:  ENDED, asserted --
-   * a successor's takeover or another's adoption since fails it, and
-   * nothing is dropped -- then the rows, then the record */
+  /* the windows run here whose length has passed:  ended in the key, then
+   * the rows, then the key.  A successor's takeover, another's adoption or
+   * a rearm since fails the first, and nothing is dropped */
   const auto length = std::max(
     cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_reclaim_window"),
     cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_lease"));
   for (auto it = fsio_running.begin(); it != fsio_running.end(); ) {
     const auto inc = it->first;
+    rgw::fsio::incarnation_record rec;
     if (now - it->second < length) {
+      const auto k = keys.find(inc);
+      if (k == keys.end() || !k->second.window ||
+	  k->second.window->state != state::ENDED) {
+	++it;
+	continue;			// not its end, nor one to finish
+      }
+    }
+    int r = rgw::fsio::incarnation_read(dpp, neo, control, inc, &rec);
+    if (r < 0 && r != -ENOENT) {
       ++it;
       continue;
     }
-    rgw::fsio::reclaim_window w;
-    uint64_t ver = 0;
-    int r = rgw::fsio::window_read(dpp, neo, control, inc, &w, &ver);
-    if (r == 0 && w.state == rgw::fsio::rw_state::OPEN && w.runner == self) {
-      r = rgw::fsio::window_write(dpp, neo, control, inc,
-				  {rgw::fsio::rw_state::ENDED, self}, ver);
-      if (r == 0) {
-	if (int d = fsio_drop_dead_rows(dpp, inc); d < 0) {
-	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  incarnation {}'s rows at its "
-			"reclaim window's end:  {};  again next pass", inc,
-			cpp_strerror(-d));
-	  ++it;			// ENDED, its runner still:  retried
-	  continue;
-	}
-	(void)rgw::fsio::window_remove(dpp, neo, control, inc);
-	(void)fsio_incarnation_ended(dpp, inc);
-	ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window ended",
-		      inc);
-      }
-    } else if (r == 0 && w.state == rgw::fsio::rw_state::ENDED &&
-	       w.runner == self) {
-      /* ended here, its drop not finished:  again */
-      if (fsio_drop_dead_rows(dpp, inc) < 0) {
+    if (r == -ENOENT || !rec.window || rec.window->runner != self) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window is no "
+		    "longer run here", inc);
+      it = fsio_running.erase(it);
+      continue;
+    }
+    if (rec.window->state != state::ENDED) {
+      /* listed again, the key read before:  it may serve */
+      bc::flat_set<uint64_t> again;
+      if (rgw::fsio::live_incarnations(
+	    dpp, neo, control, cct->_conf->rgw_num_control_oids,
+	    &again) < 0 || again.contains(inc)) {
 	++it;
 	continue;
       }
-      (void)rgw::fsio::window_remove(dpp, neo, control, inc);
-      (void)fsio_incarnation_ended(dpp, inc);
-    } else if (r == 0) {
-      ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window is no "
-		    "longer run here (state {}, runner {})", inc,
-		    static_cast<int>(w.state), w.runner);
+      r = rgw::fsio::window_end(dpp, neo, control, inc, &rec, self);
+      if (r == -ECANCELED || r == -ENOENT) {
+	it = fsio_running.erase(it);	// as it is now, the next pass's
+	continue;
+      }
     }
+    if (r == 0) {
+      r = fsio_finish_end(dpp, inc, rec);
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  incarnation {}'s reclaim window's "
+		    "end:  {};  again next pass", inc, cpp_strerror(-r));
+      ++it;
+      continue;
+    }
+    ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}'s reclaim window ended", inc);
     it = fsio_running.erase(it);
   }
 }
@@ -14943,36 +14990,28 @@ void RGWRados::fsio_node_leave()
 				      *fsio_control_ioc, fsio_incarnation());
 }
 
-int RGWRados::fsio_incarnation_ended(const DoutPrefixProvider* dpp,
-				     uint64_t incarnation)
+int RGWRados::fsio_finish_end(const DoutPrefixProvider* dpp,
+			      uint64_t incarnation,
+			      const cls_rgw_fsio_incarnation& rec)
 {
-  if (!fsio_control_ioc) {
-    return 0;
-  }
   auto& neo = driver->get_neorados();
-  std::map<uint64_t, rgw::fsio::incarnation_record> keys;
-  if (int r = rgw::fsio::incarnations_read(dpp, neo, *fsio_control_ioc, &keys);
-      r < 0) {
+  if (int r = fsio_drop_dead_rows(dpp, incarnation); r < 0) {
     return r;
   }
-  const auto k = keys.find(incarnation);
-  if (k == keys.end()) {
-    return 0;
-  }
-  /* its node's record first:  the key left, a later pass presumes it and
-   * ends it again;  removed first, a restart of its node could find it a
-   * predecessor whose window no one would end */
-  if (!k->second.node.empty()) {
-    if (int r = rgw::fsio::node_swept(dpp, neo, *fsio_control_ioc,
-				      k->second.node, incarnation); r < 0) {
+  /* its node's record before its key:  removed first, a restart of its node
+   * could find it a predecessor whose window no one would end */
+  if (!rec.node.empty()) {
+    if (int r = rgw::fsio::node_swept(dpp, neo, *fsio_control_ioc, rec.node,
+				      incarnation); r < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  removing incarnation {} from node "
-		    "{}'s record:  {}", incarnation, k->second.node,
+		    "{}'s record:  {}", incarnation, rec.node,
 		    cpp_strerror(-r));
       return r;
     }
   }
-  return rgw::fsio::incarnation_remove(dpp, neo, *fsio_control_ioc,
-				       incarnation);
+  const int r = rgw::fsio::window_remove(dpp, neo, *fsio_control_ioc,
+					 incarnation, rec, fsio_incarnation());
+  return r == -ECANCELED ? 0 : r;	// another's since:  its to finish
 }
 
 void RGWRados::fsio_expirer_run()
@@ -15076,19 +15115,9 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   /* incarnations with hints, presumed dead */
   bc::flat_set<uint64_t> seen;
   /* R6's grace, (g-a):  a dead incarnation with no key, read before the
-   * listing, and no window has had its window's end, and will have no
-   * other:  access an expiry holds for it since is the pass's to end */
-  bc::flat_map<uint64_t, bool> over;
-  auto window_over = [&](uint64_t inc) {
-    auto [i, fresh] = over.try_emplace(inc, false);
-    if (fresh && !keys.contains(inc)) {
-      rgw::fsio::reclaim_window w;
-      uint64_t ver = 0;
-      i->second = rgw::fsio::window_read(dpp, neo, *cioc, inc, &w, &ver) ==
-	-ENOENT;
-    }
-    return i->second;
-  };
+   * listing, has had its window's end, and will have no other:  access an
+   * expiry holds for it since is the pass's to end */
+  auto window_over = [&](uint64_t inc) { return !keys.contains(inc); };
   /* one shard's hints of a listing (`lop`), then a listing taken after
    * them (X29), each acted on by its rule */
   auto pass_shard = [&](const std::string& shard,
@@ -15248,7 +15277,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     }
     bc::flat_set<uint64_t> after;
     if (listing(&after) == 0) {
-      fsio_reclaim_windows(dpp, graced, after);
+      fsio_reclaim_windows(dpp, graced, after, keys);
     }
   }
   ++fsio_expirer_passes;
