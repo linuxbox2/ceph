@@ -761,6 +761,109 @@ struct cls_rgw_fsio_hint {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_hint)
 
+/* R6 (inflight/fsio-r6-close.md §4.2;  DECISIONS 2026-12-19):  a dead
+ * incarnation's reclaim window:  from when a live gateway finds it dead,
+ * its clients may reclaim what it held, until the window's end drops the
+ * rest */
+enum class cls_rgw_fsio_window_state : uint8_t {
+  OPEN = 1,         // run by a live gateway
+  SUCCEEDED = 2,    // taken over by the incarnation's successor
+  ENDED = 3,        // its rows dropped, or dropping
+};
+
+struct cls_rgw_fsio_window {
+  cls_rgw_fsio_window_state state = cls_rgw_fsio_window_state::OPEN;
+  uint64_t runner = 0;            // the incarnation running it
+  uint32_t max_gen = 0;           // the last lock generation it covers (R4)
+
+  bool operator==(const cls_rgw_fsio_window&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(static_cast<uint8_t>(state), bl);
+    encode(runner, bl);
+    encode(max_gen, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    uint8_t s;
+    decode(s, bl);
+    state = static_cast<cls_rgw_fsio_window_state>(s);
+    decode(runner, bl);
+    decode(max_gen, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_window> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_window)
+
+/* who is ending an incarnation's state, or has:  a window's runner, or
+ * its successor from its start;  and up to which lock generation (R4) */
+struct cls_rgw_fsio_ended_by {
+  static constexpr uint32_t EVERY = 0xffffffff;
+  uint64_t writer = 0;
+  uint32_t max_gen = 0;
+
+  bool operator==(const cls_rgw_fsio_ended_by&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(writer, bl);
+    encode(max_gen, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(writer, bl);
+    decode(max_gen, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_ended_by> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_ended_by)
+
+/* an FSIO incarnation not yet ended:  a key's value in fsio.incarnations,
+ * its reclaim window with it, so the window is there only while a pass
+ * can find it */
+struct cls_rgw_fsio_incarnation {
+  ceph::real_time started;
+  std::string node;               // rgw_fsio_node_id;  empty, none
+  uint32_t rearms = 0;            // how often it has rearmed
+  std::optional<cls_rgw_fsio_ended_by> ended_by;
+  std::optional<cls_rgw_fsio_window> window;
+  uint64_t window_ver = 0;        // counts the window's changes, its
+                                  // removals too
+
+  bool operator==(const cls_rgw_fsio_incarnation&) const = default;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(started, bl);
+    encode(node, bl);
+    encode(rearms, bl);
+    encode(ended_by, bl);
+    encode(window, bl);
+    encode(window_ver, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(started, bl);
+    decode(node, bl);
+    decode(rearms, bl);
+    decode(ended_by, bl);
+    decode(window, bl);
+    decode(window_ver, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_incarnation> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_incarnation)
+
 /* a CLIENT_OPEN hint's omap key, the class's and the gateway's alike:
  * the incarnation first (the expirer's prefix reads), then the target's
  * oid, the reclaim key and the open-owner in hex (exact:  no two clients'

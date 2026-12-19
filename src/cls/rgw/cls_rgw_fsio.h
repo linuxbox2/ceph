@@ -931,4 +931,34 @@ int remove_version(cls_rgw_fsio_instance_head& ih, const cls_rgw_fsio_id& r,
 int rewrite_version(cls_rgw_fsio_instance_head& ih, const cls_rgw_fsio_id& r,
 		    bool keep_tail, remove_out& out, cls_rgw_fsio_effects& fx);
 
+/* R6 (§4.2):  a key of fsio.incarnations, and what ends a dead
+ * incarnation's state.  `k`, none, the key absent.  Each is made only on
+ * the key as its caller read it:  -ECANCELED, changed since;  -ENOENT, no
+ * key:  ended.  Sent again by the same actor, its reply lost, it finds its
+ * own change and succeeds */
+using inc_key = std::optional<cls_rgw_fsio_incarnation>;
+struct inc_in {
+  uint64_t actor = 0;
+  uint32_t rearms = 0;              // as read
+  uint64_t window_ver = 0;          // as read
+  uint32_t max_gen = 0;
+};
+/* a gateway that found it dead opens its window;  there is one, -EEXIST */
+int inc_open(inc_key& k, const inc_in& in);
+/* its successor, as it starts, takes its window over, or makes one, and
+ * records ended_by:  it never serves again.  ENDED already, -ESTALE */
+int inc_succeed(inc_key& k, const inc_in& in);
+/* a live gateway runs the window of a runner that died;  an ENDED one
+ * stays ENDED, for its drops to be finished */
+int inc_adopt(inc_key& k, const inc_in& in);
+/* its runner ends it, before anything is dropped:  ended_by and ENDED */
+int inc_end(inc_key& k, const inc_in& in);
+/* the drops made:  the key goes, its window with it;  rearmed since it was
+ * read, the window alone, and a later pass opens another */
+int inc_remove(inc_key& k, const inc_in& in);
+/* it rearms, listed again and not serving yet:  ends that read its rearms
+ * before fail from here on, and a window a peer opened goes.  ended_by
+ * there, it is not to serve */
+int inc_rearm(inc_key& k);
+
 } // namespace cls_rgw_fsio

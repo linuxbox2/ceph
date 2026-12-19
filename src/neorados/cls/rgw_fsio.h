@@ -324,6 +324,50 @@ namespace m = ::cls::rgw::method;
             });
   }};
 }
+
+/* a key of fsio.incarnations, and the reclaim window in it (R6, §4.2) */
+[[nodiscard]] inline auto inc_open(const cls_rgw_fsio_inc_op& in,
+                                   cls_rgw_fsio_inc_ret* ret = nullptr,
+                                   boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_open, in, ret, ec);
+}
+
+[[nodiscard]] inline auto inc_succeed(const cls_rgw_fsio_inc_op& in,
+                                   cls_rgw_fsio_inc_ret* ret = nullptr,
+                                   boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_succeed, in, ret, ec);
+}
+
+[[nodiscard]] inline auto inc_adopt(const cls_rgw_fsio_inc_op& in,
+                                   cls_rgw_fsio_inc_ret* ret = nullptr,
+                                   boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_adopt, in, ret, ec);
+}
+
+[[nodiscard]] inline auto inc_end(const cls_rgw_fsio_inc_op& in,
+                                   cls_rgw_fsio_inc_ret* ret = nullptr,
+                                   boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_end, in, ret, ec);
+}
+
+[[nodiscard]] inline auto inc_remove(const cls_rgw_fsio_inc_op& in,
+                                   cls_rgw_fsio_inc_ret* ret = nullptr,
+                                   boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_remove, in, ret, ec);
+}
+
+[[nodiscard]] inline auto inc_rearm(const cls_rgw_fsio_inc_op& in,
+                                   cls_rgw_fsio_inc_ret* ret = nullptr,
+                                   boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_rearm, in, ret, ec);
+}
+
 /* §4.7 rules 13, 15;  Z3:  the view GETATTR shows, when it is FSIO's */
 [[nodiscard]] inline auto stat(const cls_rgw_fsio_stat_op& in,
                                cls_rgw_fsio_stat_ret* ret,

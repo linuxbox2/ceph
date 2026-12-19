@@ -19,21 +19,12 @@ namespace sys = boost::system;
 
 namespace rgw::fsio {
 
-namespace {
-
-std::string key_of(uint64_t incarnation)
-{
-  return fmt::format("{:016x}", incarnation);
-}
-
-} // anonymous namespace
-
 int incarnation_add(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		    const neorados::IOContext& control, uint64_t incarnation,
 		    const incarnation_record& rec)
 {
   boost::container::flat_map<std::string, ceph::buffer::list> kv;
-  encode(rec, kv[key_of(incarnation)]);
+  encode(rec, kv[cls_rgw_fsio_incarnation_key(incarnation)]);
   neorados::WriteOp op;
   op.create(false);
   op.set_omap(kv);
@@ -52,7 +43,7 @@ int incarnation_remove(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		       const neorados::IOContext& control, uint64_t incarnation)
 {
   neorados::WriteOp op;
-  op.rm_omap_keys({key_of(incarnation)});
+  op.rm_omap_keys({cls_rgw_fsio_incarnation_key(incarnation)});
   sys::error_code ec;
   rados.execute(neorados::Object{incarnations_oid}, control, std::move(op),
 		ceph::async::use_blocked[ec]);

@@ -1382,6 +1382,212 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
     cls_rgw_fsio_view_token{cls_rgw_fsio_view_token::kind::published,
 			    std::string(33, 't'), big}};
   EXPECT_LE(size(s3), cap);
+  EXPECT_LE(size(cls_rgw_fsio_inc_ret{
+		   UINT32_MAX, UINT64_MAX,
+		   cls_rgw_fsio_ended_by{UINT64_MAX, UINT32_MAX}, true}), cap);
+}
+
+/* R6's end protocol (inflight/fsio-r6-close.md §4.2):  the changes to a
+ * key of fsio.incarnations.  P, Q live gateways, S the successor */
+namespace {
+
+using win = cls_rgw_fsio_window_state;
+constexpr uint64_t P = 101, Q = 102, S = 111;
+
+fsio::inc_key inc_new()
+{
+  return cls_rgw_fsio_incarnation{ceph::real_time(std::chrono::seconds(7)),
+				  "node1"};
+}
+
+/* `who`, with the key as it is now */
+fsio::inc_in as_read(const fsio::inc_key& k, uint64_t who)
+{
+  return {who, k ? k->rearms : 0, k ? k->window_ver : 0, 0};
+}
+
+/* a change returns `want` and leaves the key alone */
+template <typename F>
+void unchanged(int want, fsio::inc_key& k, F&& f)
+{
+  const auto was = k;
+  EXPECT_EQ(want, f(k));
+  EXPECT_TRUE(was == k) << "changed all the same";
+}
+
+} // anonymous namespace
+
+TEST(cls_rgw_fsio, inc_open)
+{
+  auto k = inc_new();
+  const auto read = as_read(k, P);
+  auto with_gen = read;
+  with_gen.max_gen = 4;
+  ASSERT_EQ(0, fsio::inc_open(k, with_gen));
+  ASSERT_TRUE(k->window);
+  EXPECT_EQ((cls_rgw_fsio_window{win::OPEN, P, 4}), *k->window);
+  EXPECT_FALSE(k->ended_by) << "an open window ends nothing";
+  unchanged(0, k, [&](auto& k) { return fsio::inc_open(k, with_gen); });
+  unchanged(-EEXIST, k, [&](auto& k) {
+    return fsio::inc_open(k, as_read(k, Q));
+  });
+  /* read before it rearmed;  or before the key went, the late peer */
+  auto r = inc_new();
+  ASSERT_EQ(0, fsio::inc_rearm(r));
+  unchanged(-ECANCELED, r, [&](auto& k) { return fsio::inc_open(k, read); });
+  fsio::inc_key none;
+  unchanged(-ENOENT, none, [&](auto& k) { return fsio::inc_open(k, read); });
+}
+
+TEST(cls_rgw_fsio, inc_succeed)
+{
+  /* with no window, and over a peer's */
+  for (const bool opened : {false, true}) {
+    SCOPED_TRACE(opened);
+    auto k = inc_new();
+    if (opened) {
+      ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+    }
+    const auto peer = as_read(k, P);
+    ASSERT_EQ(0, fsio::inc_succeed(k, as_read(k, S)));
+    ASSERT_TRUE(k->window && k->ended_by);
+    EXPECT_EQ(win::SUCCEEDED, k->window->state);
+    EXPECT_EQ(S, k->window->runner);
+    EXPECT_EQ((cls_rgw_fsio_ended_by{S, cls_rgw_fsio_ended_by::EVERY}),
+	      *k->ended_by);
+    unchanged(0, k, [&](auto& k) {
+      return fsio::inc_succeed(k, as_read(k, S));
+    });
+    /* the peer's end, decided before */
+    unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, peer); });
+    unchanged(-EEXIST, k, [&](auto& k) {
+      return fsio::inc_open(k, as_read(k, P));
+    });
+    /* it died:  adopted, and its predecessor is still told */
+    ASSERT_EQ(0, fsio::inc_adopt(k, as_read(k, Q)));
+    EXPECT_EQ(win::OPEN, k->window->state);
+    ASSERT_EQ(0, fsio::inc_rearm(k));
+    ASSERT_TRUE(k->ended_by) << "its successor forgotten";
+    EXPECT_EQ(S, k->ended_by->writer);
+  }
+  auto k = inc_new();
+  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+  ASSERT_EQ(0, fsio::inc_end(k, as_read(k, P)));
+  unchanged(-ESTALE, k, [&](auto& k) {
+    return fsio::inc_succeed(k, as_read(k, S));
+  });
+  fsio::inc_key none;
+  unchanged(-ENOENT, none, [&](auto& k) {
+    return fsio::inc_succeed(k, as_read(k, S));
+  });
+}
+
+TEST(cls_rgw_fsio, inc_adopt)
+{
+  auto k = inc_new();
+  unchanged(-ECANCELED, k, [&](auto& k) {
+    return fsio::inc_adopt(k, as_read(k, Q));
+  });
+  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+  const auto by_q = as_read(k, Q), by_s = as_read(k, S);
+  ASSERT_EQ(0, fsio::inc_adopt(k, by_q));
+  EXPECT_EQ(win::OPEN, k->window->state);
+  EXPECT_EQ(Q, k->window->runner);
+  unchanged(0, k, [&](auto& k) { return fsio::inc_adopt(k, by_q); });
+  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_adopt(k, by_s); });
+  /* Q ends it and dies:  its end is finished, not begun again */
+  ASSERT_EQ(0, fsio::inc_end(k, as_read(k, Q)));
+  const auto by_p = as_read(k, P);
+  ASSERT_EQ(0, fsio::inc_adopt(k, by_p));
+  EXPECT_EQ(win::ENDED, k->window->state);
+  EXPECT_EQ(P, k->window->runner);
+  ASSERT_TRUE(k->ended_by);
+  unchanged(0, k, [&](auto& k) { return fsio::inc_adopt(k, by_p); });
+  ASSERT_EQ(0, fsio::inc_remove(k, as_read(k, P)));
+  EXPECT_FALSE(k);
+  unchanged(-ENOENT, k, [&](auto& k) { return fsio::inc_adopt(k, by_p); });
+}
+
+TEST(cls_rgw_fsio, inc_end)
+{
+  auto k = inc_new();
+  unchanged(-ECANCELED, k, [&](auto& k) {
+    return fsio::inc_end(k, as_read(k, P));
+  });
+  auto open = as_read(k, P);
+  open.max_gen = 2;
+  ASSERT_EQ(0, fsio::inc_open(k, open));
+  unchanged(-ECANCELED, k, [&](auto& k) {
+    return fsio::inc_end(k, as_read(k, Q));	// not its runner
+  });
+  auto rearmed = as_read(k, P);
+  ++rearmed.rearms;
+  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, rearmed); });
+  const auto read = as_read(k, P);
+  ASSERT_EQ(0, fsio::inc_end(k, read));
+  EXPECT_EQ((cls_rgw_fsio_window{win::ENDED, P, 2}), *k->window);
+  EXPECT_EQ((cls_rgw_fsio_ended_by{P, 2}), *k->ended_by);
+  unchanged(0, k, [&](auto& k) { return fsio::inc_end(k, read); });
+  /* a successor's, at its grace's end */
+  auto s = inc_new();
+  ASSERT_EQ(0, fsio::inc_succeed(s, as_read(s, S)));
+  ASSERT_EQ(0, fsio::inc_end(s, as_read(s, S)));
+  EXPECT_EQ(win::ENDED, s->window->state);
+  EXPECT_EQ(S, s->ended_by->writer);
+}
+
+TEST(cls_rgw_fsio, inc_remove)
+{
+  auto k = inc_new();
+  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+  unchanged(-EINVAL, k, [&](auto& k) {
+    return fsio::inc_remove(k, as_read(k, P));	// not ended
+  });
+  ASSERT_EQ(0, fsio::inc_end(k, as_read(k, P)));
+  unchanged(-ECANCELED, k, [&](auto& k) {
+    return fsio::inc_remove(k, as_read(k, Q));
+  });
+  const auto read = as_read(k, P);
+  auto gone = k;
+  ASSERT_EQ(0, fsio::inc_remove(gone, read));
+  EXPECT_FALSE(gone);
+  unchanged(0, gone, [&](auto& k) { return fsio::inc_remove(k, read); });
+  /* it rearmed during the drops, and stopped:  the window alone */
+  ASSERT_EQ(0, fsio::inc_rearm(k));
+  ASSERT_TRUE(k->window) << "an ENDED window is its runner's";
+  ASSERT_EQ(0, fsio::inc_remove(k, read));
+  ASSERT_TRUE(k);
+  EXPECT_FALSE(k->window);
+  EXPECT_TRUE(k->ended_by) << "it may yet read it";
+  unchanged(0, k, [&](auto& k) { return fsio::inc_remove(k, read); });
+  /* and a later window is not taken for the one removed */
+  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+  ASSERT_EQ(0, fsio::inc_end(k, as_read(k, P)));
+  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_remove(k, read); });
+  ASSERT_EQ(0, fsio::inc_remove(k, as_read(k, P)));
+  EXPECT_FALSE(k);
+}
+
+TEST(cls_rgw_fsio, inc_rearm)
+{
+  auto k = inc_new();
+  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+  const auto read = as_read(k, P);
+  ASSERT_EQ(0, fsio::inc_rearm(k));
+  EXPECT_EQ(1u, k->rearms);
+  EXPECT_FALSE(k->window) << "a peer's window over a live gateway";
+  EXPECT_FALSE(k->ended_by);
+  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, read); });
+  /* it lapses again:  another window, its own length */
+  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
+  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, read); });
+  /* ended first:  it is told, and the window stays its runner's */
+  ASSERT_EQ(0, fsio::inc_end(k, as_read(k, P)));
+  ASSERT_EQ(0, fsio::inc_rearm(k));
+  EXPECT_TRUE(k->ended_by);
+  EXPECT_TRUE(k->window);
+  fsio::inc_key none;
+  unchanged(-ENOENT, none, [&](auto& k) { return fsio::inc_rearm(k); });
 }
 
 /* W20:  only the recorded publisher may release a publishing shadow

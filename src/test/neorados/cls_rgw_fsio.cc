@@ -16,6 +16,7 @@
 #include <boost/system/errc.hpp>
 #include <fmt/format.h>
 
+#include "common/error_code.h"
 #include "include/neorados/RADOS.hpp"
 #include "neorados/cls/rgw_fsio.h"
 #include "test/neorados/common_tests.h"
@@ -573,5 +574,83 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyAndReleaseRepeat, FsioTest) {
   EXPECT_FALSE(e->publishing);
   EXPECT_EQ(42u, e->shadow->size_hint);
   EXPECT_EQ(ceph::real_time(std::chrono::seconds(9)), e->shadow->mtime_hint);
+  co_return;
+}
+
+/* R6 (§4.2):  a key of fsio.incarnations, as a gateway adds it, through a
+ * window's life:  stored under its incarnation and generation;  a change
+ * that fails leaves it, and other keys, alone;  removed with its window */
+CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
+  const uint64_t dead = 0x1234, peer = 0x99;
+  const std::string name = "0000000000001234_00000000";
+  EXPECT_EQ(name, cls_rgw_fsio_incarnation_key(dead));
+  EXPECT_EQ("0000000000001234_00000002", cls_rgw_fsio_incarnation_key(dead, 2));
+  auto read = [&]() -> boost::asio::awaitable<
+      std::optional<cls_rgw_fsio_incarnation>> {
+    boost::container::flat_map<std::string, ceph::buffer::list> vals;
+    co_await execute(oid, ReadOp{}.get_omap_vals_by_keys({name, "other"},
+                                                         &vals));
+    EXPECT_TRUE(vals.contains("other"));
+    if (!vals.contains(name)) {
+      co_return std::nullopt;
+    }
+    cls_rgw_fsio_incarnation k;
+    auto it = vals[name].cbegin();
+    decode(k, it);
+    co_return k;
+  };
+  boost::container::flat_map<std::string, ceph::buffer::list> kv;
+  encode(cls_rgw_fsio_incarnation{{}, "node1"}, kv[name]);
+  kv["other"] = to_buffer_list("x");
+  co_await execute(oid, WriteOp{}.create(false).set_omap(kv));
+
+  cls_rgw_fsio_inc_op op;
+  op.incarnation = dead;
+  op.actor = peer;
+  cls_rgw_fsio_inc_ret ret;
+  co_await execute(oid, WriteOp{}.exec(f::inc_open(op, &ret)));
+  EXPECT_EQ(1u, ret.window_ver);
+  auto k = co_await read();
+  EXPECT_TRUE(k && k->window);
+  if (!k || !k->window) {
+    co_return;
+  }
+  EXPECT_EQ("node1", k->node);
+  EXPECT_EQ(cls_rgw_fsio_window_state::OPEN, k->window->state);
+  EXPECT_EQ(peer, k->window->runner);
+
+  co_await execute(oid, WriteOp{}.exec(f::inc_rearm(op, &ret)));
+  EXPECT_EQ(1u, ret.rearms);
+  EXPECT_FALSE(ret.ended_by);
+  const auto rearmed = co_await read();
+  EXPECT_TRUE(rearmed && !rearmed->window);
+  /* decided before it rearmed */
+  op.window_ver = 1;
+  co_await expect_error_code(execute(oid, WriteOp{}.exec(f::inc_end(op))),
+                             sys::errc::operation_canceled);
+  co_await expect_error_code(execute(oid, WriteOp{}.exec(f::inc_open(op))),
+                             sys::errc::operation_canceled);
+  EXPECT_TRUE(rearmed == co_await read());
+
+  op.rearms = 1;
+  co_await execute(oid, WriteOp{}.exec(f::inc_open(op, &ret)));
+  op.window_ver = ret.window_ver;
+  co_await execute(oid, WriteOp{}.exec(f::inc_adopt(op, &ret)));
+  op.window_ver = ret.window_ver;
+  co_await execute(oid, WriteOp{}.exec(f::inc_end(op, &ret)));
+  EXPECT_TRUE(ret.ended_by && ret.ended_by->writer == peer);
+  int r = 0;
+  try {
+    co_await execute(oid, WriteOp{}.exec(f::inc_succeed(op)));
+  } catch (const sys::system_error& e) {
+    r = ceph::from_error_code(e.code());
+  }
+  EXPECT_EQ(-ESTALE, r);
+  op.window_ver = ret.window_ver;
+  co_await execute(oid, WriteOp{}.exec(f::inc_remove(op, &ret)));
+  EXPECT_TRUE(ret.key_removed);
+  EXPECT_FALSE(co_await read());
+  co_await expect_error_code(execute(oid, WriteOp{}.exec(f::inc_open(op))),
+                             sys::errc::no_such_file_or_directory);
   co_return;
 }

@@ -3877,4 +3877,136 @@ bool olh_clear_strips(const cls_rgw_fsio_head& h)
   return holds_state(h) && !FSIO_SKIP_CHECK(OLH_CLEAR_STRIPS);
 }
 
+namespace {
+
+using win_state = cls_rgw_fsio_window_state;
+
+void set_window(cls_rgw_fsio_incarnation& k,
+		std::optional<cls_rgw_fsio_window> w)
+{
+  k.window = std::move(w);
+  ++k.window_ver;
+}
+
+/* the change a first send of this call made:  its version is the next */
+bool made_before(const cls_rgw_fsio_incarnation& k, const inc_in& in,
+		 win_state state)
+{
+  return k.window && k.window->state == state &&
+    k.window->runner == in.actor && k.window_ver == in.window_ver + 1;
+}
+
+} // anonymous namespace
+
+int inc_open(inc_key& k, const inc_in& in)
+{
+  if (!k) {
+    return -ENOENT;
+  }
+  if (k->rearms != in.rearms) {
+    return -ECANCELED;
+  }
+  if (k->window) {
+    return k->window->state == win_state::OPEN &&
+      k->window->runner == in.actor ? 0 : -EEXIST;
+  }
+  set_window(*k, cls_rgw_fsio_window{win_state::OPEN, in.actor, in.max_gen});
+  return 0;
+}
+
+int inc_succeed(inc_key& k, const inc_in& in)
+{
+  if (!k) {
+    return -ENOENT;
+  }
+  if (k->window && k->window->state == win_state::ENDED) {
+    return -ESTALE;
+  }
+  k->ended_by = {in.actor, cls_rgw_fsio_ended_by::EVERY};
+  if (!k->window || k->window->state != win_state::SUCCEEDED ||
+      k->window->runner != in.actor) {
+    set_window(*k, cls_rgw_fsio_window{win_state::SUCCEEDED, in.actor,
+				       cls_rgw_fsio_ended_by::EVERY});
+  }
+  return 0;
+}
+
+int inc_adopt(inc_key& k, const inc_in& in)
+{
+  if (!k) {
+    return -ENOENT;
+  }
+  if (made_before(*k, in, win_state::OPEN) ||
+      made_before(*k, in, win_state::ENDED)) {
+    return 0;
+  }
+  if (!k->window || k->window_ver != in.window_ver) {
+    return -ECANCELED;
+  }
+  auto w = *k->window;
+  w.runner = in.actor;
+  if (w.state != win_state::ENDED) {
+    w.state = win_state::OPEN;
+  }
+  set_window(*k, w);
+  return 0;
+}
+
+int inc_end(inc_key& k, const inc_in& in)
+{
+  if (!k) {
+    return -ENOENT;
+  }
+  if (made_before(*k, in, win_state::ENDED)) {
+    return 0;
+  }
+  if (!k->window || k->window_ver != in.window_ver ||
+      k->window->runner != in.actor || k->rearms != in.rearms) {
+    return -ECANCELED;
+  }
+  if (k->window->state == win_state::ENDED) {
+    return 0;				// adopted so:  nothing to record
+  }
+  auto w = *k->window;
+  w.state = win_state::ENDED;
+  k->ended_by = {in.actor, w.max_gen};
+  set_window(*k, w);
+  return 0;
+}
+
+int inc_remove(inc_key& k, const inc_in& in)
+{
+  if (!k) {
+    return 0;
+  }
+  if (!k->window && k->window_ver == in.window_ver + 1) {
+    return 0;				// the window alone, by a first send
+  }
+  if (!k->window || k->window_ver != in.window_ver ||
+      k->window->runner != in.actor) {
+    return -ECANCELED;
+  }
+  if (k->window->state != win_state::ENDED) {
+    return -EINVAL;			// nothing is dropped before its end
+  }
+  if (k->rearms == in.rearms) {
+    k.reset();
+  } else {
+    set_window(*k, std::nullopt);
+  }
+  return 0;
+}
+
+int inc_rearm(inc_key& k)
+{
+  if (!k) {
+    return -ENOENT;
+  }
+  ++k->rearms;
+  if (!k->ended_by && k->window) {
+    set_window(*k, std::nullopt);
+  }
+  return 0;
+}
+
 } // namespace cls_rgw_fsio

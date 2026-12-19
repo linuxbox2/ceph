@@ -17,6 +17,8 @@
 #include <string_view>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "include/encoding.h"
 #include "include/rados/cls_traits.hpp"
 
@@ -1422,6 +1424,77 @@ struct cls_rgw_fsio_replace_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_replace_ret)
 
+/* a key of fsio.incarnations:  the incarnation, then its live lock
+ * generation (0 until R4) */
+inline std::string cls_rgw_fsio_incarnation_key(uint64_t incarnation,
+						uint32_t generation = 0)
+{
+  return fmt::format("{:016x}_{:08x}", incarnation, generation);
+}
+
+/* fsio_inc_*:  a change to one key of fsio.incarnations, made only if the
+ * key is still as the caller read it (R6, §4.2) */
+struct cls_rgw_fsio_inc_op {
+  uint64_t incarnation = 0;      // the key
+  uint32_t generation = 0;
+  uint64_t actor = 0;            // who makes the change
+  uint32_t rearms = 0;           // open, end, remove:  as read
+  uint64_t window_ver = 0;       // adopt, end, remove:  as read
+  uint32_t max_gen = 0;          // open:  the last generation it covers
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(incarnation, bl);
+    encode(generation, bl);
+    encode(actor, bl);
+    encode(rearms, bl);
+    encode(window_ver, bl);
+    encode(max_gen, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(incarnation, bl);
+    decode(generation, bl);
+    decode(actor, bl);
+    decode(rearms, bl);
+    decode(window_ver, bl);
+    decode(max_gen, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_inc_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_inc_op)
+
+/* the key as the change leaves it */
+struct cls_rgw_fsio_inc_ret {
+  uint32_t rearms = 0;
+  uint64_t window_ver = 0;
+  std::optional<cls_rgw_fsio_ended_by> ended_by;
+  bool key_removed = false;      // remove:  not only the window
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(rearms, bl);
+    encode(window_ver, bl);
+    encode(ended_by, bl);
+    encode(key_removed, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(rearms, bl);
+    decode(window_ver, bl);
+    decode(ended_by, bl);
+    decode(key_removed, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_inc_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_inc_ret)
+
 /* fsio_state_index_add, fsio_state_index_remove:  the hint and its target's
  * oid;  the class builds the omap key from both,
  * {incarnation:016x}_{handle:016x}_{kind}_{target oid}[_{r}] (§2.7) */
@@ -1788,6 +1861,13 @@ constexpr auto fsio_state_index_remove =
   ClsMethod<RdWrTag, ClassId>("fsio_state_index_remove");
 constexpr auto fsio_state_index_list =
   ClsMethod<RdTag, ClassId>("fsio_state_index_list");
+constexpr auto fsio_inc_open = ClsMethod<RdWrTag, ClassId>("fsio_inc_open");
+constexpr auto fsio_inc_succeed =
+  ClsMethod<RdWrTag, ClassId>("fsio_inc_succeed");
+constexpr auto fsio_inc_adopt = ClsMethod<RdWrTag, ClassId>("fsio_inc_adopt");
+constexpr auto fsio_inc_end = ClsMethod<RdWrTag, ClassId>("fsio_inc_end");
+constexpr auto fsio_inc_remove = ClsMethod<RdWrTag, ClassId>("fsio_inc_remove");
+constexpr auto fsio_inc_rearm = ClsMethod<RdWrTag, ClassId>("fsio_inc_rearm");
 constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
 constexpr auto fsio_lockf = ClsMethod<RdWrTag, ClassId>("fsio_lockf");
 constexpr auto fsio_olh_clear = ClsMethod<RdWrTag, ClassId>("fsio_olh_clear");

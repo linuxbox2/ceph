@@ -1736,6 +1736,99 @@ int rgw_fsio_state_index_list(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+/* a key of fsio.incarnations (R6, §4.2):  read, changed by `f` if it is as
+ * the caller read it, and written or removed */
+template <typename F>
+int on_incarnation(cls_method_context_t hctx, ceph::buffer::list* in,
+		   ceph::buffer::list* out, const char* fn, F&& f)
+{
+  cls_rgw_fsio_inc_op op;
+  if (int r = decode_op(in, op, fn); r < 0) {
+    return r;
+  }
+  const auto name = cls_rgw_fsio_incarnation_key(op.incarnation,
+						 op.generation);
+  fsio::inc_key k;
+  ceph::buffer::list bl;
+  if (int r = cls_cxx_map_get_val(hctx, name, &bl); r == 0) {
+    try {
+      auto it = bl.cbegin();
+      decode(k.emplace(), it);
+    } catch (const ceph::buffer::error&) {
+      CLS_ERR("ERROR: %s: failed to decode key %s", fn, name.c_str());
+      return -EIO;
+    }
+  } else if (r != -ENOENT) {
+    return r;
+  }
+  const auto was = k;
+  if (int r = f(k, fsio::inc_in{op.actor, op.rearms, op.window_ver,
+				op.max_gen}); r < 0) {
+    return r;
+  }
+  if (k != was) {
+    int r;
+    if (k) {
+      ceph::buffer::list v;
+      encode(*k, v);
+      r = cls_cxx_map_set_val(hctx, name, &v);
+    } else {
+      r = cls_cxx_map_remove_key(hctx, name);
+    }
+    if (r < 0) {
+      return r;
+    }
+  }
+  cls_rgw_fsio_inc_ret ret;
+  if (k) {
+    ret.rearms = k->rearms;
+    ret.window_ver = k->window_ver;
+    ret.ended_by = k->ended_by;
+  }
+  ret.key_removed = !k;
+  encode(ret, *out);
+  return 0;
+}
+
+int rgw_fsio_inc_open(cls_method_context_t hctx, ceph::buffer::list* in,
+		      ceph::buffer::list* out)
+{
+  return on_incarnation(hctx, in, out, __func__, fsio::inc_open);
+}
+
+int rgw_fsio_inc_succeed(cls_method_context_t hctx, ceph::buffer::list* in,
+			 ceph::buffer::list* out)
+{
+  return on_incarnation(hctx, in, out, __func__, fsio::inc_succeed);
+}
+
+int rgw_fsio_inc_adopt(cls_method_context_t hctx, ceph::buffer::list* in,
+		       ceph::buffer::list* out)
+{
+  return on_incarnation(hctx, in, out, __func__, fsio::inc_adopt);
+}
+
+int rgw_fsio_inc_end(cls_method_context_t hctx, ceph::buffer::list* in,
+		     ceph::buffer::list* out)
+{
+  return on_incarnation(hctx, in, out, __func__, fsio::inc_end);
+}
+
+int rgw_fsio_inc_remove(cls_method_context_t hctx, ceph::buffer::list* in,
+			ceph::buffer::list* out)
+{
+  return on_incarnation(hctx, in, out, __func__, fsio::inc_remove);
+}
+
+int rgw_fsio_inc_rearm(cls_method_context_t hctx, ceph::buffer::list* in,
+		       ceph::buffer::list* out)
+{
+  return on_incarnation(hctx, in, out, __func__,
+			[](fsio::inc_key& k, const fsio::inc_in&) {
+			  return fsio::inc_rearm(k);
+			});
+}
+
 /* fsio_stat (§4.7 rules 13, 15;  Z3):  read only */
 int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
 		  ceph::buffer::list* out)
@@ -1908,7 +2001,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[31];
+  static cls_method_handle_t h[37];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -1942,4 +2035,10 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_overwrite, rgw_fsio_overwrite, &h[28]);
   cls.register_cxx_method(fsio_lockf, rgw_fsio_lockf, &h[29]);
   cls.register_cxx_method(fsio_olh_clear, rgw_fsio_olh_clear, &h[30]);
+  cls.register_cxx_method(fsio_inc_open, rgw_fsio_inc_open, &h[31]);
+  cls.register_cxx_method(fsio_inc_succeed, rgw_fsio_inc_succeed, &h[32]);
+  cls.register_cxx_method(fsio_inc_adopt, rgw_fsio_inc_adopt, &h[33]);
+  cls.register_cxx_method(fsio_inc_end, rgw_fsio_inc_end, &h[34]);
+  cls.register_cxx_method(fsio_inc_remove, rgw_fsio_inc_remove, &h[35]);
+  cls.register_cxx_method(fsio_inc_rearm, rgw_fsio_inc_rearm, &h[36]);
 }
