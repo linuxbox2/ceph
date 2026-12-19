@@ -1,0 +1,38 @@
+# skip: R6_WINDOW_IN_KEY
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1 FSIO_MODEL_CRASHES=0
+# replay: walk
+# R6's termination:  gw11's grace ends;  its drops made and gw1's window
+# removed, gw1's key not yet, a peer opens the window again;  the key goes,
+# and that peer dies.  No key leads a pass to the window, an object of its
+# own.  In force the window is part of the key, and the two go in one op.
+gw1 client1 open
+gw1 client1 lock W[0,2) notify
+gw1 client1 lock W[0,2) notify:  fsio_lockf
+gw1 client1 close
+gw1 client1 close:  fsio_lockf
+gw1 presumed dead, still running
+gw1 restarts beside its zombie
+gw1 stops, its grace elapsed
+gw11 reads gw1's key
+gw2 presumed dead, still running
+recoverer1 passes
+gw2 restarts beside its zombie, its clients staying
+gw2 stops, its grace elapsed
+gw12 reads gw2's key
+gw11's grace ends:  re-lists, reads gw1's key
+recoverer2 passes
+gw12's grace ends:  re-lists, reads gw2's key
+gw11's grace ends:  ended_by
+gw12's grace ends:  ended_by
+gw11's grace ends:  drops
+gw12's grace ends:  drops
+recoverer1 opens gw1's reclaim window
+gw11's grace ends:  key removed
+recoverer2 opens gw2's reclaim window
+recoverer2 decides gw2's window ends
+recoverer1 decides gw1's window ends
+recoverer2 dies, restarts
+recoverer1 dies, restarts
+gw12's grace ends:  key removed
+recoverer2 passes
+recoverer1 passes

@@ -414,9 +414,11 @@ fn quick_locks() -> Vec<Run> {
      * that rearms;  two recoverers over the passes */
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
-    /* R6's T (inflight/fsio-r6-close.md):  today's rearm, no lock
-     * generation, against a peer's window */
+    /* R6's T (inflight/fsio-r6-close.md §4.2):  a rearm with no lock
+     * generation, against a peer's window and a successor's grace, each
+     * end recorded in the incarnation's key */
     const R6_REARM: Env = &[("FSIO_MODEL_R6_REARM", "1")];
+    const NO_RESENDS: Env = &[("FSIO_MODEL_RESENDS", "0")];
     const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
     const LATE: Env = &[("FSIO_MODEL_R4_LATE", "1")];
     const FAILS: Env = &[("FSIO_MODEL_LOCK_FAILS", "1")];
@@ -466,10 +468,22 @@ fn quick_locks() -> Vec<Run> {
         /* R6:  an incarnation that starts and dies between two passes is
          * found through fsio.incarnations */
         ("quick-locks-11-restart-passes", "11", "1", &[RESTART, PASSES]),
-        /* R6's T (2026-12-17):  a zombie rearms as today, under a peer's
-         * window;  the window's end drops what it holds since (T2), until
-         * the end records its act in the key */
+        /* R6's T (2026-12-19):  a zombie rearms under a peer's window, or
+         * beside its successor;  with crashes, open records, share denies,
+         * writers, and delegations, which an S3 write may drop */
         ("quick-locks-11-r6-rearm", "11", "1", &[ZOMBIE, EXPIRERS2, PASSES, R6_REARM]),
+        ("quick-locks-11-r6-rearm-crash", "11", "2",
+         &[NO_RESENDS, EXPIRERS2, PASSES, R6_REARM]),
+        ("quick-locks-11-r6-rearm-denies", "11", "1",
+         &[NO_RESENDS, EXPIRERS2, PASSES, R6_REARM, DENIES, RECORDS]),
+        ("quick-locks-11-r6-rearm-delegs", "11", "2",
+         &[NO_RESENDS, EXPIRERS2, PASSES, R6_REARM, DELEGS, RECORDS]),
+        ("quick-locks-21-r6-rearm-delegs", "21", "1",
+         &[ZOMBIE, EXPIRERS2, PASSES, R6_REARM, DELEGS]),
+        ("quick-locks-11-r6-rearm-writers-denies", "11", "1",
+         &[NO_RESENDS, EXPIRERS2, PASSES, R6_REARM, DENIES, WRITERS, RECORDS]),
+        ("quick-locks-11-r6-rearm-writers-delegs", "11", "1",
+         &[NO_RESENDS, EXPIRERS2, PASSES, R6_REARM, DELEGS, WRITERS, RECORDS]),
         ("quick-locks-11-zombie-denies", "11", "1", &[ZOMBIE, DENIES]),
         /* every failure, and the restart:  too large a search for quick,
          * walked */
@@ -714,8 +728,11 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-late-nlm-failover-ops2-fails",
     "quick-locks-21-lost", "quick-locks-21-lost-failover",
     "quick-locks-21-lost-r4-late-nlm-failover",
-    /* R6's T (2026-12-17) */
-    "quick-locks-11-r6-rearm",
+    /* R6's T (2026-12-17, 2026-12-19) */
+    "quick-locks-11-r6-rearm", "quick-locks-11-r6-rearm-crash",
+    "quick-locks-11-r6-rearm-denies", "quick-locks-11-r6-rearm-delegs",
+    "quick-locks-21-r6-rearm-delegs", "quick-locks-11-r6-rearm-writers-denies",
+    "quick-locks-11-r6-rearm-writers-delegs",
     /* R6's grace, writers (2026-12-18) */
     "quick-locks-11-writers-denies", "quick-locks-11-writers-delegs",
     "quick-locks-11-writers-denies-passes", "quick-locks-11-writers-denies-zombie",
@@ -1332,10 +1349,16 @@ fn skip_table() -> Vec<Check> {
         ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),
         ("EXPIRE_NAMES_HANDLES", locks, R4_LATE_SKIP, true),
         /* R6's grace and termination (inflight/fsio-r6-close.md;  each kept
-         * as a vector;  R6_END_RECORDS_ACT caught with or without the skip
-         * until the end protocol is built) */
+         * as a vector) */
         ("R6_HELD_ACCESS", locks, none, true),
         ("R6_END_RECORDS_ACT", locks, none, true),
+        ("R6_ENDED_ADOPTED", locks, none, true),
+        ("R6_WINDOW_IN_KEY", locks, none, true),
+        ("R6_SUCCESSOR_ENDS", locks, none, true),
+        ("R6_OWN_EXPIRY_LAST", locks, none, true),
+        ("R6_S3_DROP_NAMES_HANDLE", locks, none, true),
+        ("R6_DELEG_NEEDS_HANDLE", locks, none, true),
+        ("R6_DELEG_NEEDS_HANDLE,R6_REARM_FORGETS_COPY", locks, none, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

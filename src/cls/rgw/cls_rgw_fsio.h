@@ -177,6 +177,13 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_WRITER_JOINS_SAME_CONTENT,        // the model:  a writer joining again at a rearm does so only over the content it joined (R4)
   R6_HELD_ACCESS,                      // the model:  a dead gateway's open access held to its window's end (R6's grace, (g-a))
   R6_END_RECORDS_ACT,                  // the model:  an end records its act in the key, conditional on rearms, and drops nothing if that fails (R6's T)
+  R6_ENDED_ADOPTED,                    // the model:  an ENDED window whose runner died is adopted, its drops finished (R6's T)
+  R6_WINDOW_IN_KEY,                    // the model:  a reclaim window is part of its incarnation's key (R6's T)
+  R6_SUCCESSOR_ENDS,                   // the model:  a successor records ended_by in its predecessor's key as it starts (R6's T)
+  R6_S3_DROP_NAMES_HANDLE,             // the model:  an S3 write's drop of a dead holder's read delegation names its last handle (R6's T)
+  R6_DELEG_NEEDS_HANDLE,               // the model:  no delegation is granted under a handle from before a rearm (R6's T)
+  R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not ended (R6's G)
+  R6_REARM_FORGETS_COPY,               // the model:  a rearm forgets its coordinator's copies of the lock records (R6's T)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

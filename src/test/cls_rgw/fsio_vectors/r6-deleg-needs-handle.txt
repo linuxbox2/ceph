@@ -1,0 +1,19 @@
+# skip: R6_DELEG_NEEDS_HANDLE
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1 FSIO_MODEL_LOCK_DELEGS=1
+# replay: walk
+# R6's termination, T6:  as r6-s3-drop-names-handle, the file still open at
+# gw1 under the handle from before its rearm, by which the S3 write's drop
+# cannot tell that gw1 serves again.  In force no delegation is granted
+# under such a handle.
+gw1 client1 open
+gw1 client1 read delegation
+gw1 client1 read delegation:  fsio_lockf
+gw1 presumed dead, still running
+an S3 write finds gw1 unlisted
+gw1 rearms, watches again
+gw1 rearms:  increment
+gw1 rearms:  expires its own opens, serves
+gw1 client2 open
+gw1 client2 read delegation
+gw1 client2 read delegation:  fsio_lockf
+the S3 write drops gw1's read delegations
