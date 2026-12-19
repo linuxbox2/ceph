@@ -104,7 +104,11 @@
 #              reclaim by an open-owner that never opened the file, are
 #              NFS4ERR_NO_GRACE from librgw.  A's kernel client then finds
 #              [0, 10) and [20, 30) in its way;  once the window ends,
-#              [20, 30) is free and [0, 10) still held.  The client's
+#              [20, 30) is free and [0, 10) still held.  Two more files it
+#              had open through B:  another client's open of one, denying
+#              reads, is NFS4ERR_SHARE_DENIED while the first has yet to
+#              reclaim it (R6's grace);  the other, opened denying reads,
+#              is reclaimed with its deny.  The client's
 #              output goes to LOGDIR/failover-b.out and failover-a.out
 #
 # Gateway A is ganesha-vstart.sh's instance 0 (port 2049), B instance 1
@@ -1010,7 +1014,8 @@ os.close(fd)
 	}
 
 	# the client through B:  creates f, locks [0, 10) and [20, 30), prints
-	# f's filehandle, renews its lease until killed
+	# f's filehandle;  creates g denying reads, and h denying nothing,
+	# and prints theirs;  renews its lease until killed
 	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
 import use_local
 import sys, time
@@ -1036,6 +1041,11 @@ for lk, start in ((b"l1", 0), (b"l2", 20)):
                  new_lock_owner=True)
     check(s.compound([op.putfh(fh), op.lock(WRITE_LT, False, start, 10, lo)]))
 print("fh", fh.hex(), flush=True)
+for name, deny in ((b"g", OPEN4_SHARE_DENY_READ), (b"h", OPEN4_SHARE_DENY_NONE)):
+    res = create_file(s, b"o" + name, path=[bkt, name], deny=deny,
+                      attrs={FATTR4_MODE: 0o666})
+    check(res)
+    print("fh-" + name.decode(), res.resarray[-1].object.hex(), flush=True)
 print("locked", flush=True)
 while True:
     time.sleep(3)
@@ -1049,6 +1059,8 @@ while True:
 	check "the client holds [0, 10) and [20, 30) through B" \
 		grep -aq '^locked' "$OUT/failover-b.out"
 	FH="$(grep -a '^fh ' "$OUT/failover-b.out" | cut -d' ' -f2)"
+	FHG="$(grep -a '^fh-g ' "$OUT/failover-b.out" | cut -d' ' -f2)"
+	FHH="$(grep -a '^fh-h ' "$OUT/failover-b.out" | cut -d' ' -f2)"
 
 	# B dies, with the client's connection to it
 	bpid="$(cat "$BUILD_DIR/out/ganesha-1/ganesha.pid" 2>/dev/null || true)"
@@ -1105,12 +1117,28 @@ res = open_file(s, b"zz", path=fh, claim_type=CLAIM_PREVIOUS,
                 access=OPEN4_SHARE_ACCESS_BOTH, deny=OPEN4_SHARE_DENY_NONE,
                 deleg_type=OPEN_DELEGATE_NONE)
 print("open never held", nfsstat4[res.status], flush=True)
+# B, dead, has its reclaim window open, its opens expired:  another client
+# may not deny reads of h, which this one has yet to reclaim
+s2 = c.new_client(b"fsio-failover-other-" + bkt).create_session()
+check(s2.compound([op.reclaim_complete(FALSE)]))
+res = open_file(s2, b"o2", path=[bkt, b"h"], deny=OPEN4_SHARE_DENY_READ)
+print("other denies h", nfsstat4[res.status], flush=True)
+def reopen(owner, handle, deny):
+    return open_file(s, owner, path=handle, claim_type=CLAIM_PREVIOUS,
+                     access=OPEN4_SHARE_ACCESS_BOTH, deny=deny,
+                     deleg_type=OPEN_DELEGATE_NONE)
+retried("h reclaim", lambda: reopen(b"oh", bytes.fromhex(sys.argv[4]),
+                                    OPEN4_SHARE_DENY_NONE))
+retried("g reclaim", lambda: reopen(b"og", bytes.fromhex(sys.argv[3]),
+                                    OPEN4_SHARE_DENY_READ))
+res = open_file(s2, b"o2", path=[bkt, b"g"])
+print("other reads g", nfsstat4[res.status], flush=True)
 check(s.compound([op.reclaim_complete(FALSE)]))
 print("reclaimed", flush=True)
 while True:
     time.sleep(3)
     s.compound([])
-' "$BKT" "$FH") > "$OUT/failover-a.out" 2>&1 &
+' "$BKT" "$FH" "$FHG" "$FHH") > "$OUT/failover-a.out" 2>&1 &
 	APID=$!
 	for _ in $(seq 3000); do
 		grep -aq '^reclaimed' "$OUT/failover-a.out" && break
@@ -1127,6 +1155,14 @@ while True:
 		grep -aq '^never held NFS4ERR_NO_GRACE$' "$OUT/failover-a.out"
 	check "an open reclaim by an open-owner that never opened it:  NFS4ERR_NO_GRACE" \
 		grep -aq '^open never held NFS4ERR_NO_GRACE$' "$OUT/failover-a.out"
+	check "another client denying reads of a file not yet reclaimed:  $(grep -a '^other denies h' "$OUT/failover-a.out")" \
+		grep -aq '^other denies h NFS4ERR_SHARE_DENIED$' "$OUT/failover-a.out"
+	check "that file reclaimed:  $(grep -a '^h reclaim' "$OUT/failover-a.out")" \
+		grep -aq '^h reclaim.* NFS4_OK$' "$OUT/failover-a.out"
+	check "an open denying reads reclaimed, its deny with it:  $(grep -a '^g reclaim' "$OUT/failover-a.out")" \
+		grep -aq '^g reclaim.* NFS4_OK$' "$OUT/failover-a.out"
+	check "another client reading it:  $(grep -a '^other reads g' "$OUT/failover-a.out")" \
+		grep -aq '^other reads g NFS4ERR_SHARE_DENIED$' "$OUT/failover-a.out"
 	got="$(try "$A/$BKT/f" 0 10)"
 	check "A's client's lock of [0, 10):  the reclaimed lock (got $got)" test "$got" = EAGAIN
 	got="$(try "$A/$BKT/f" 20 10)"
@@ -1145,7 +1181,7 @@ while True:
 	pkill -9 -P "$APID" 2>/dev/null
 	kill -9 "$APID" 2>/dev/null
 	wait
-	rm -f "$A/$BKT/f"
+	rm -f "$A/$BKT"/{f,g,h}
 	rmdir "$A/$BKT" 2>/dev/null
 	umount "$A" 2>/dev/null
 	stop_checked "$BUILD_DIR/out/ganesha"

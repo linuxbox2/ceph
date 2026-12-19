@@ -1,0 +1,19 @@
+# skip: R6_HELD_ACCESS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1
+# replay: walk
+# R6's grace, G4:  as r6-held-writer-deny, with another gateway's write
+# delegation granted once the dead writer's session was finalized.
+gw1 client1 open for writing
+gw1 client1 open record lands
+gw1 client1 lock W[0,2)
+gw2 crash
+gw2 restarts
+gw12's grace ends
+gw1 crash
+recoverer1 decides gw1 taken over
+recoverer1: gw1 taken over
+gw12 client1 open
+gw12 client1 write delegation
+gw1 restarts
+gw12 client1 write delegation:  fsio_lockf
+gw11 client1 reclaims its open

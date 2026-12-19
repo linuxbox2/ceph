@@ -1,0 +1,18 @@
+# skip: R6_HELD_ACCESS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1
+# replay: walk
+# R6's grace, G3, as r6-held-access-deny, the dead gateway's client writing
+# (the ganesha failover pass's finding, 2026-12-18):  its open is on a
+# shadow, so the expiry leaves it, and the fenced finalize takes it.  In
+# force ((g-a)), the finalize holds its access and the deny waits.
+gw1 client1 open for writing
+gw1 client1 open record lands
+gw1 client1 lock R[0,2) notify
+gw1 crash
+recoverer1 decides gw1 taken over
+gw1 restarts
+gw2 client1 open denying reads
+recoverer1: gw1 taken over
+gw2 client1 deny reads:  fsio_lockf
+gw2 client1 close
+gw11 client1 reclaims its open

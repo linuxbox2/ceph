@@ -6006,6 +6006,120 @@ TEST(cls_rgw_fsio, lockf_held_access)
   lockf_held_access();
 }
 
+/* (g-a), a dead incarnation's writers on a shadow, whose counts expiry
+ * leaves:  held once the fenced finalize, the completed publish or the
+ * abandon removes them, each once */
+void lockf_held_writers()
+{
+  constexpr cls_rgw_fsio_handle EXPIRER2{101, 0};
+  cls_rgw_fsio_lockf_delta deny_read;
+  deny_read.add_clients[{I3, 1}] = nfs4_client(I3, 1);
+  deny_read.add_denies.push_back({{I3, 1}, 9, deny::READ});
+  auto deny_write = deny_read;
+  deny_write.add_denies = {{{I3, 1}, 9, deny::WRITE}};
+  auto held = [](const cls_rgw_fsio_head& h, uint64_t inc) {
+    const auto i = h.opens.find(inc);
+    return i == h.opens.end() ? 0u : i->second.held_writers;
+  };
+  auto denied = [&](const cls_rgw_fsio_head& h) {
+    for (const auto& d : {deny_read, deny_write}) {
+      auto c = h;
+      EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(c, I3, d));
+    }
+  };
+  fsio::expire_out eout;
+  cls_rgw_fsio_effects fx;
+
+  /* the fenced finalize (§3.7) */
+  {
+    auto h = head("C0");
+    const auto s = construct(h, GW1);
+    ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx));
+    EXPECT_TRUE(eout.finalize);
+    EXPECT_EQ(0u, held(h, I1)) << "its count still there";
+    denied(h);
+    auto own = h;
+    cls_rgw_fsio_id to;
+    ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
+    EXPECT_EQ(1u, held(h, I1));
+    denied(h);
+    /* taken over, and passed again:  held once */
+    ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER2, s, {I1, IX}, to));
+    ASSERT_EQ(0, fsio::expire(h, EXPIRER2, {I1, IX}, std::nullopt, eout, fx));
+    EXPECT_EQ(1u, held(h, I1));
+    ASSERT_EQ(0, publish(h, EXPIRER2, to));
+    EXPECT_EQ(1u, held(h, I1)) << "gone with the finalize's publish";
+    denied(h);
+    ASSERT_EQ(0, fsio::expire(h, EXPIRER2, {I1}, std::nullopt, eout, fx,
+			      true));
+    EXPECT_EQ(0u, held(h, I1));
+    EXPECT_EQ(0, lockf(h, I3, deny_read));
+    /* its own, at its rearm */
+    ASSERT_EQ(0, fsio::fenced_finalize(own, {I1, 0}, s, {I1}, to));
+    EXPECT_EQ(0u, held(own, I1)) << "a gateway's own finalize holds nothing";
+  }
+
+  /* a dead publisher's versioned publish, completed (§4.2) */
+  {
+    auto h = olh();
+    fsio::join_out out;
+    ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"},
+				    out, fx));
+    ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
+    fsio::publish_intent intent{"I2", "tok", 77};
+    fsio::leave_out lout;
+    ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), out.bound, true, {}, lout, fx,
+			     &intent));
+    fsio::replace_in in;
+    in.mode = fsio::replace_mode::PUBLISH;
+    in.versioned = true;
+    in.complete = true;
+    in.caller = EXPIRER;
+    in.shadow = out.bound;
+    in.expired = {I1};
+    fsio::replace_out rout;
+    auto own = h;
+    ASSERT_EQ(0, fsio::replace_head(h, in, rout, fx));
+    EXPECT_EQ(1u, held(h, I1));
+    denied(h);
+    in.caller = {I1, 0};
+    ASSERT_EQ(0, fsio::replace_head(own, in, rout, fx));
+    EXPECT_EQ(0u, held(own, I1)) << "a gateway's own";
+  }
+
+  /* an abandoned construction (§3.8):  its constructor's open, and a moved
+   * writer's:  sent back, expired there;  with nowhere to go, released */
+  for (const bool released : {false, true}) {
+    SCOPED_TRACE(released);
+    auto h = head("C0");
+    h.olh = released;
+    const auto p = join_writer(h, GW1);
+    join_writer(h, GW2);
+    fsio::construct_out co;
+    ASSERT_EQ(0, construct_call(h, GW1, p, co, fx));
+    if (released) {
+      ASSERT_EQ(0, supersede(h, 2000));
+    }
+    auto live = h;
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1, I2}, i ? std::nullopt :
+				std::optional(co.bound), eout, fx));
+    }
+    EXPECT_EQ(1u, held(h, I1)) << "the constructor's";
+    EXPECT_EQ(1u, held(h, I2)) << "the moved writer's";
+    denied(h);
+    /* the moved writer's gateway alive:  nothing of its held */
+    ASSERT_EQ(0, fsio::expire(live, EXPIRER, {I1}, co.bound, eout, fx));
+    EXPECT_EQ(1u, held(live, I1));
+    EXPECT_EQ(0u, held(live, I2));
+  }
+}
+
+TEST(cls_rgw_fsio, lockf_held_writers)
+{
+  lockf_held_writers();
+}
+
 /* §9 (R6, C2, DECISIONS 2026-12-12):  a reclaim rebinds one range of a
  * dead owner:  an UNLOCK of it beside the reclaimer's LOCK, the dead
  * incarnation named;  once the dead owner is gone (its window ended), the

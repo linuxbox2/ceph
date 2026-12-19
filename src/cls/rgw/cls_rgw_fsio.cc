@@ -465,6 +465,18 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
   }
 }
 
+/* R6's grace, (g-a):  writer opens of a presumed-dead incarnation's, their
+ * counts removed, held to its reclaim window's end;  not by a gateway's
+ * own expiry, at its rearm.  Whatever removes the count holds it, so there
+ * is no time between in which neither does */
+void hold_writers(cls_rgw_fsio_opens& o, uint64_t inc, uint64_t caller,
+		  uint32_t writers)
+{
+  if (inc != caller && !FSIO_SKIP_CHECK(R6_HELD_ACCESS)) {
+    o.held_writers += writers;
+  }
+}
+
 /* §3.1 step 2, §3.8:  a presumed-dead incarnation's reader opens, and its
  * writer opens on a chunk set that is not a shadow:  never constructed,
  * so nothing written (§4.1);  a writer open on a shadow goes only by a
@@ -506,9 +518,7 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
 	c.readers = 0;
 	const auto* e = h.hdr ? h.hdr->find(cs) : nullptr;
 	if (!e || !e->is_shadow()) {
-	  if (hold) {
-	    i->second.held_writers += c.writers;
-	  }
+	  hold_writers(i->second, inc, caller, c.writers);
 	  c.writers = 0;
 	}
 	on_shadow |= c.writers > 0;
@@ -1004,7 +1014,8 @@ cls_rgw_fsio_id writer_binding(cls_rgw_fsio_head& h,
  * their generation stands, the published chunk set while it is still
  * cur_shadow, a deferred generation's parent;  otherwise their opens go,
  * nothing written (§4.1) */
-void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id)
+void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id,
+			const expired_t& expired, uint64_t caller)
 {
   auto& hdr = *h.hdr;
   const auto* e = hdr.find(id);
@@ -1048,6 +1059,9 @@ void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id)
       }
       const auto c = i->second;
       const cls_rgw_fsio_handle who{inc, hd};
+      if (presumed_dead(expired, who) && (who == constructor || !back)) {
+	hold_writers(o, inc, caller, c.writers);
+      }
       if (c.writers && who != constructor) {
 	if (back) {
 	  auto& d = ho.chunk_sets[*back];
@@ -1943,7 +1957,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	if (FSIO_SKIP_CHECK(W15_CONSTRUCTOR_MAY_ABANDON)) {
 	  return -EINVAL;
 	}
-	clear_constructing(h, cs);
+	clear_constructing(h, cs, expired, caller.incarnation);
 	out.abandoned = true;
       } else {
 	--c.writers;
@@ -2206,6 +2220,7 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
 	auto c = ho.chunk_sets.find(sh_id);
 	if (c != ho.chunk_sets.end() &&
 	    presumed_dead(in.expired, {inc, hd})) {
+	  hold_writers(o, inc, in.caller.incarnation, c->second.writers);
 	  c->second.writers = 0;
 	}
       }
@@ -2715,6 +2730,8 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 	if (c->second.writers) {
 	  drop_moved(ho);		// §4.1:  with its writer open
 	}
+	/* every one presumed dead, checked above */
+	hold_writers(o, inc, finalizer.incarnation, c->second.writers);
 	c->second.writers = 0;
       }
       if (ho.kept_reader == from &&
@@ -3184,7 +3201,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     }
   }
   if (clear && h.hdr) {
-    clear_constructing(h, *clear);
+    clear_constructing(h, *clear, expired, caller.incarnation);
     /* the writers it released that are presumed dead:  no close comes */
     erase_where(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
       return presumed_dead(expired, c);

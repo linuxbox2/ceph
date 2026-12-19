@@ -151,7 +151,7 @@ edition = "2021"
 //! each has taken:  20 minutes for the build and the cluster tier, 30 for
 //! the model, 15 for each ganesha pass (pynfs's lock tests wait out
 //! leases, about 5), 5 for each nsfs command, 2 for stopping the cluster and
-//! handing its files back, 3 for every other command;  `--timeout SECS`
+//! handing its files back, 8 for the harness, 3 for every other command;  `--timeout SECS`
 //! sets them all.
 //!
 //! A gtest step that fails lists each failed test under its summary line,
@@ -303,6 +303,7 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
         /* four watch lapses and two reclaim windows (R6, 2026-12-12) */
         "gateways" => 600,
         "ganesha" => 900,
+        "harness" => 480,
         "s3-rados" => 900,
         "rados-stop" | "rados-chown" => 120,
         _ => 180,

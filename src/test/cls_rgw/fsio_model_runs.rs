@@ -402,6 +402,7 @@ fn quick_locks() -> Vec<Run> {
     const EXPIRERS2: Env = &[("FSIO_MODEL_EXPIRERS", "2"),
                              ("FSIO_MODEL_RECLAIM_WINDOWS", "1")];
     const FAILOVER: Env = &[("FSIO_MODEL_LOCK_FAILOVER", "1")];
+    const WRITERS: Env = &[("FSIO_MODEL_LOCK_WRITERS", "1")];
     /* an open's record, written not waited, which its reclaim needs
      * (DECISIONS 2026-12-12 (B′)) */
     const RECORDS: Env = &[("FSIO_MODEL_OPEN_RECORDS", "1")];
@@ -451,6 +452,15 @@ fn quick_locks() -> Vec<Run> {
          * failed-over client's reclaim of its own (DECISIONS 2026-12-12) */
         ("quick-locks-11-failover-delegs", "11", "1",
          &[RESTART, DELEGS, EXPIRERS2, FAILOVER, RECORDS]),
+        /* R6's grace, (g-a):  clients that write, their dead gateway's
+         * session finalized, its access held (2026-12-18) */
+        ("quick-locks-11-writers-denies", "11", "1",
+         &[RESTART, DENIES, WRITERS, EXPIRERS2, FAILOVER, RECORDS]),
+        ("quick-locks-11-writers-delegs", "11", "1",
+         &[RESTART, DELEGS, WRITERS, EXPIRERS2, FAILOVER, RECORDS]),
+        ("quick-locks-11-writers-denies-passes", "11", "1",
+         &[RESTART, DENIES, WRITERS, EXPIRERS2, PASSES]),
+        ("quick-locks-11-writers-denies-zombie", "11", "1", &[ZOMBIE, DENIES, WRITERS]),
         /* R3 with open records:  a restart's open reclaims need them */
         ("quick-locks-11-restart-records", "11", "1", &[RESTART, RECORDS]),
         /* R6:  an incarnation that starts and dies between two passes is
@@ -706,6 +716,9 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-21-lost-r4-late-nlm-failover",
     /* R6's T (2026-12-17) */
     "quick-locks-11-r6-rearm",
+    /* R6's grace, writers (2026-12-18) */
+    "quick-locks-11-writers-denies", "quick-locks-11-writers-delegs",
+    "quick-locks-11-writers-denies-passes", "quick-locks-11-writers-denies-zombie",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */

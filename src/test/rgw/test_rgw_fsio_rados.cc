@@ -180,6 +180,9 @@ protected:
     }
   }
 
+  /* ADeadGatewaysOpenHoldsOffADeny, ADeadGatewaysWriteHoldsOffADeny */
+  void dead_gateways_open(bool writer);
+
   /* an object as an S3 PUT writes it:  the content an open clones;  in a
    * bucket with versioning enabled, a new version, its instance returned */
   int put(const std::string& key, const std::string& data,
@@ -1953,6 +1956,7 @@ TEST_F(FSIORados, AMandatoryLockWaitsForTheFence)
 				  head.oid, ioc,
 				  {rados->fsio_incarnation(), 0});
       o.set_expiring(gw.inc);
+      o.set_window_over();		// none here to hold its access for
       o.on_finalizing([&] {
 	between = true;
 	const int r = lock();
@@ -2072,8 +2076,10 @@ TEST_F(FSIORados, ReclaimingOpenKeepsWhatARearmedGatewayMade)
  * a share deny or a delegation against it, so its client can reclaim it;
  * that client's own deny, reclaimed, is granted.  A pass leaves the access
  * held while the gateway's reclaim window is to come or open, and ends it,
- * its hint with it, where its window has already ended */
-TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
+ * its hint with it, where its window has already ended.  `writer`:  it had
+ * written, its shadow not published:  the pass's fenced finalize takes its
+ * open */
+void FSIORados::dead_gateways_open(bool writer)
 {
   using rgw::sal::Object;
   using t = rgw::fsio::lock_owner_type;
@@ -2114,12 +2120,40 @@ TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
   const auto head = head_of("held");
   const auto ioc = ioc_of(head.pool);
   gw.hint(rgw_obj_key("held"), head.oid, handle);
-  ASSERT_EQ(0, gw.join(head, ioc, handle, false));
+  cls_rgw_fsio_join_ret jret;
+  ASSERT_EQ(0, gw.join(head, ioc, handle, writer, &jret));
+  if (writer) {
+    cls_rgw_fsio_construct_op cin;
+    cin.caller = {gw.inc, handle};
+    cin.seq = 2;
+    cin.cs = jret.bound;
+    cin.marker = gw.marker;
+    cls_rgw_fsio_construct_ret cret;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::construct(cin, &cret));
+    ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+    cls_rgw_fsio_runs_op rin;
+    rin.caller = cin.caller;
+    rin.cs = cret.bound;
+    rin.runs = {{0, 0}};
+    rin.size = 4;
+    neorados::WriteOp rop;
+    rop.exec(neorados::cls::rgw_fsio::ready(rin));
+    ASSERT_EQ(0, gw.run(std::move(rop), head.oid, ioc));
+  }
   auto fh = open("held", false);
   ASSERT_TRUE(fh);
   EXPECT_EQ(-ETXTBSY, fh->share(dpp, client, 9, deny::READ, "oo"))
     << "its open, live";
-  {
+  /* the first pass presumes it dead, one past its grace settles it */
+  auto past_grace = [&] {
+    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  };
+  if (writer) {
+    past_grace();			// its shadow finalized
+  } else {
     cls_rgw_fsio_expire_op in;
     in.caller = {self, 0};
     in.expired = {gw.inc};
@@ -2132,13 +2166,14 @@ TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
   }
   auto held = [&] {
     const auto o = records_of(head, gw.inc).opens;
-    return o ? o->held_readers : 0;
+    return o ? (writer ? o->held_writers : o->held_readers) : 0;
   };
   ASSERT_EQ(1u, held());
   /* another client's */
   EXPECT_EQ(-ETXTBSY, fh->share(dpp, client, 9, deny::READ, "oo"));
   EXPECT_NE(0, fh->deleg(dpp, client, Object::FSIOObject::DELEG_WRITE));
-  EXPECT_EQ(0, fh->share(dpp, client, 9, deny::WRITE, "oo")) << "no writer";
+  EXPECT_EQ(writer ? -ETXTBSY : 0,
+	    fh->share(dpp, client, 9, deny::WRITE, "oo"));
   EXPECT_EQ(0, fh->share(dpp, client, 9, 0, "oo"));
   /* its own client's, with the open it reclaims */
   Object::FSIOReclaim rec;
@@ -2147,13 +2182,9 @@ TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
   EXPECT_EQ(0, fh->share(dpp, client, 9, deny::READ, "oo", &rec));
   EXPECT_EQ(0, fh->share(dpp, client, 9, 0, "oo"));
 
-  /* the first pass presumes it dead, one past its grace settles it */
-  auto past_grace = [&] {
-    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
-  };
-  past_grace();
+  if (!writer) {
+    past_grace();
+  }
   EXPECT_EQ(1u, held()) << "ended before its window";
   EXPECT_EQ(1u, incarnation_hints(head, "held", gw.inc));
   EXPECT_EQ(-ETXTBSY, fh->share(dpp, client, 9, deny::READ, "oo"));
@@ -2165,6 +2196,16 @@ TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
   EXPECT_EQ(0, fh->share(dpp, client, 9, deny::READ, "oo"));
   EXPECT_EQ(0, fh->share(dpp, client, 9, 0, "oo"));
   EXPECT_EQ(0, fh->close(dpp, 0));
+}
+
+TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
+{
+  dead_gateways_open(false);
+}
+
+TEST_F(FSIORados, ADeadGatewaysWriteHoldsOffADeny)
+{
+  dead_gateways_open(true);
 }
 
 /* FSIO_LOCKING_DESIGN.md §9 (R2):  a node's record:  each joining
