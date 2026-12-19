@@ -194,6 +194,10 @@ public:
   /* wake() for every file with a request waiting here, and each failed
    * release retried:  the periodic re-check */
   void recheck(const DoutPrefixProvider* dpp);
+  /* this gateway rearms:  a copy is exact for its own rows only while
+   * nobody else removes them, as others may from one presumed dead, so
+   * each copy with rows of its is read again before it answers */
+  void forget_copies();
   /* for a test:  the failed releases kept, over every file */
   size_t unreleased() const;
   /* whether this gateway may hold a row anywhere:  a file kept holding

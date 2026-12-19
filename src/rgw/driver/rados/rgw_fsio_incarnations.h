@@ -48,6 +48,14 @@ int incarnation_read(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		     const neorados::IOContext& control, uint64_t incarnation,
 		     incarnation_record* rec);
 
+/* `incarnation` rearms, watching again and not serving yet:  ends decided
+ * before fail, and a peer's open window over it goes.  `ended`:  another
+ * has ended it, or is ending it, and it is not to serve;  so too with no
+ * key, -ENOENT */
+int incarnation_rearm(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		      const neorados::IOContext& control, uint64_t incarnation,
+		      std::optional<cls_rgw_fsio_ended_by>* ended);
+
 /* R6 (DECISIONS 2026-12-12, 2026-12-19):  the reclaim window of a dead
  * `incarnation`, in its key.  Each changes the key only as `rec`, read
  * before, has it (the class's fsio_inc_*):  changed since, -ECANCELED;  no

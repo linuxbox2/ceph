@@ -990,6 +990,23 @@ bool LockCoordinator::holds_rows() const
   return false;
 }
 
+void LockCoordinator::forget_copies()
+{
+  std::vector<std::shared_ptr<File>> all;
+  {
+    std::lock_guard l{files_mtx};
+    for (const auto& [oid, f] : files) {
+      all.push_back(f);
+    }
+  }
+  for (const auto& f : all) {
+    std::lock_guard fl{f->mtx};
+    if (holds_own(f->rec, rados.instance_id())) {
+      f->known = false;
+    }
+  }
+}
+
 void LockCoordinator::recheck(const DoutPrefixProvider* dpp)
 {
   /* every file with a waiting request:  the copy kept here may be what is

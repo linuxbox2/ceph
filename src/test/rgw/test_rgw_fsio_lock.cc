@@ -739,6 +739,27 @@ TEST_F(FsioLock, AStaleCopyIsReadAgain)
   }
 }
 
+/* its rows dropped by another while it was presumed dead, a gateway that
+ * rearms does not answer from its copy:  a lock the copy says its client
+ * holds is asked of the record, and written again */
+TEST_F(FsioLock, ARearmForgetsItsCopies)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto head = make_head();
+  const auto c = nlm_client(na->instance_id(), 1);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
+  ASSERT_EQ(0, drop_client_of(cb, &dpp, ioc, head, c));
+  ca.forget_copies();
+  ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_EQ(1u, rec->table.owners().size()) << "granted from the copy";
+}
+
 /* an unlock that grants a waiter whose rows have gone since:  the unlock
  * is applied and the waiter granted under new rows, neither lost */
 TEST_F(FsioLock, AReleaseOutlivesAStaleGrant)

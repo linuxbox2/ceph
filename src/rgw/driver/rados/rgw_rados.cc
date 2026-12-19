@@ -14536,15 +14536,23 @@ void RGWRados::fsio_rearm_begin()
   if (fsio_rearm_stop) {
     return;
   }
-  if (fsio_rearm_thread.joinable()) {
-    fsio_rearm_thread.join();		// the last rearm, done restarting
+  if (fsio_rearm_running) {
+    /* called from a watch's callback, which does not wait for the thread:
+     * it sees the generation moved, and starts over */
+    fsio_rearm_cv.notify_all();
+    return;
   }
-  fsio_rearm_thread = std::thread([this, g = fsio_watch->generation()] {
-    fsio_rearm(g);
+  if (fsio_rearm_thread.joinable()) {
+    fsio_rearm_thread.join();		// returning, the mutex not needed
+  }
+  fsio_rearming = true;			// the last rearm may have cleared it
+  fsio_rearm_running = true;
+  fsio_rearm_thread = std::thread([this] {
+    while (fsio_rearm(fsio_watch->generation())) {}
   });
 }
 
-void RGWRados::fsio_rearm(uint64_t gen)
+bool RGWRados::fsio_rearm(uint64_t gen)
 {
   const DoutPrefix dp(cct, dout_subsys, "rgw fsio rearm: ");
   const auto grace =
@@ -14552,14 +14560,66 @@ void RGWRados::fsio_rearm(uint64_t gen)
   ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  incarnation {} lost every liveness "
 		"watch (generation {}):  presumable dead;  rearming after {}s",
 		fsio_incarnation(), gen, grace.count());
-  auto wait = [this](ceph::timespan t) {
+  /* false:  shutting down, or every watch lost again */
+  auto wait = [this, gen](ceph::timespan t) {
     std::unique_lock l{fsio_rearm_mtx};
-    return !fsio_rearm_cv.wait_for(l, t, [this] { return fsio_rearm_stop; });
+    return !fsio_rearm_cv.wait_for(l, t, [this, gen] {
+      return fsio_rearm_stop || fsio_watch->generation() != gen;
+    });
+  };
+  /* the rearm's end:  true, to start over, when every watch was lost again;
+   * decided under the mutex, so a lapse after it starts a thread */
+  auto finish = [this, gen](bool serve) {
+    std::lock_guard l{fsio_rearm_mtx};
+    if (!fsio_rearm_stop && fsio_watch->generation() != gen) {
+      return true;
+    }
+    if (serve) {
+      fsio_rearming = false;
+    }
+    fsio_rearm_running = false;
+    return false;
   };
   /* its own ops in flight bounded, as far as the bound goes (§4.3, the
    * lease's item 2) */
   if (!wait(grace)) {
-    return;
+    return finish(false);
+  }
+  fsio_watch->restart();
+  while (!fsio_watch->since_confirmed()) {
+    if (!wait(std::chrono::milliseconds(100))) {
+      return finish(false);
+    }
+  }
+  /* R6 (fsio-r6-close.md §4.2):  listed again and not serving, its key's
+   * rearms counted:  an end decided before fails from here on.  Ended by
+   * another meanwhile, its clients' state is dropped or reclaimed
+   * elsewhere, and it does not serve again (until R4's revocation);  its
+   * opens are left for a peer to expire and hold */
+  while (fsio_control_ioc) {
+    std::optional<cls_rgw_fsio_ended_by> ended;
+    const int r = rgw::fsio::incarnation_rearm(
+      &dp, driver->get_neorados(), *fsio_control_ioc, fsio_incarnation(),
+      &ended);
+    if (r == -ENOENT || (r == 0 && ended)) {
+      ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  incarnation {} was ended{} while "
+		    "it was presumed dead:  FSIO has stopped here, and this "
+		    "gateway must be restarted", fsio_incarnation(),
+		    ended ? fmt::format(" by incarnation {}", ended->writer) :
+		    std::string{});
+      fsio_watch->stop();		// and fsio_rearming stays
+      std::lock_guard l{fsio_rearm_mtx};
+      fsio_rearm_running = false;
+      return false;
+    }
+    if (r == 0) {
+      break;
+    }
+    ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  incarnation {}'s key:  {};  again",
+		  fsio_incarnation(), cpp_strerror(-r));
+    if (!wait(std::chrono::seconds(1))) {
+      return finish(false);
+    }
   }
   for (;;) {
     if (int r = fsio_expire_own(&dp); r == 0) {
@@ -14569,17 +14629,17 @@ void RGWRados::fsio_rearm(uint64_t gen)
 		    "{};  again", fsio_incarnation(), cpp_strerror(-r));
     }
     if (!wait(std::chrono::seconds(1))) {
-      return;
+      return finish(false);
     }
   }
-  fsio_watch->restart();
-  while (!fsio_watch->since_confirmed()) {
-    if (!wait(std::chrono::milliseconds(100))) {
-      return;
-    }
+  if (fsio_lock_coordinator) {
+    fsio_lock_coordinator->forget_copies();
   }
-  fsio_rearming = false;
+  if (finish(true)) {
+    return true;
+  }
   ldpp_dout_fmt(&dp, 0, "FSIO:  incarnation {} rearmed", fsio_incarnation());
+  return false;
 }
 
 void RGWRados::fsio_rearm_shutdown()
@@ -14752,6 +14812,12 @@ void RGWRados::fsio_reclaim_windows(
   const auto& control = *fsio_control_ioc;
   const uint64_t self = fsio_incarnation();
   const auto now = ceph::mono_clock::now();
+  /* a window run here and since gone, its gateway rearmed, or another's */
+  std::erase_if(fsio_running, [&](const auto& run) {
+    const auto k = keys.find(run.first);
+    return k == keys.end() || !k->second.window ||
+      k->second.window->runner != self;
+  });
   for (const auto inc : dead) {
     if (fsio_running.contains(inc) || live.contains(inc)) {
       continue;
@@ -15112,6 +15178,18 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   fsio_expirer_last_live = live;
   fsio_expirer_listed = true;
   size_t done = 0;
+  /* R6:  one that rearmed since it was presumed, and lapsed again, is
+   * presumed anew, its grace and its handles from here;  a listing between
+   * need not have shown it */
+  auto rearms_of = [&keys](uint64_t inc) {
+    const auto k = keys.find(inc);
+    return k == keys.end() ? 0 : k->second.rearms;
+  };
+  for (auto& [inc, p] : fsio_presumed) {
+    if (const auto n = rearms_of(inc); n != p.rearms) {
+      p = FSIOPresumed{ceph::mono_clock::now(), 0, n};
+    }
+  }
   /* incarnations with hints, presumed dead */
   bc::flat_set<uint64_t> seen;
   /* R6's grace, (g-a):  a dead incarnation with no key, read before the
@@ -15170,7 +15248,10 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
       for (const auto& hint : *v) {
 	if (!after.contains(hint.incarnation)) {
 	  auto& p = fsio_presumed.try_emplace(hint.incarnation,
-					      FSIOPresumed{now}).first->second;
+					      FSIOPresumed{
+						now, 0,
+						rearms_of(hint.incarnation)
+					      }).first->second;
 	  p.last_handle = std::max(p.last_handle, hint.handle);
 	}
       }
@@ -15249,7 +15330,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
     const auto now = ceph::mono_clock::now();
     for (const auto& [inc, rec] : keys) {
       if (!live.contains(inc)) {
-	fsio_presumed.try_emplace(inc, FSIOPresumed{now});
+	fsio_presumed.try_emplace(inc, FSIOPresumed{now, 0, rec.rearms});
 	seen.insert(inc);
       }
     }

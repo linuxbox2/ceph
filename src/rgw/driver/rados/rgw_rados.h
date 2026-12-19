@@ -2014,8 +2014,10 @@ public:
   uint64_t fsio_lease_gen() const;
   /* §4.3 (DECISIONS 2026-12-08):  rearming after every liveness watch was
    * dropped:  writes return EAGAIN (ESTALE for an older handle) while a
-   * thread waits rgw_fsio_op_timeout, runs the FSIO expirer's pass over
-   * this incarnation, then watches again */
+   * thread waits rgw_fsio_op_timeout, watches again, counts the rearm in
+   * its key (R6), then runs the FSIO expirer's pass over this incarnation.
+   * Its key gone, or ended by another, it stops:  `fsio_rearming` stays,
+   * and the gateway is to be restarted (DECISIONS 2026-12-17) */
   std::atomic<bool> fsio_rearming{false};
   void fsio_rearm_begin();
   void fsio_rearm_shutdown();
@@ -2046,7 +2048,7 @@ public:
   int fsio_expirer_pass(const DoutPrefixProvider* dpp,
 			bool every_shard = false);
 private:
-  void fsio_rearm(uint64_t gen);
+  bool fsio_rearm(uint64_t gen);	// true:  lapsed again, to start over
   void fsio_expirer_run();
   std::thread fsio_expirer_thread;
   /* the expirer's:  when it first presumed each incarnation dead, which
@@ -2056,6 +2058,7 @@ private:
   struct FSIOPresumed {
     ceph::mono_time since;
     uint64_t last_handle = 0;
+    uint32_t rearms = 0;		// its key's, as it was presumed
   };
   std::mutex fsio_expirer_mtx;
   std::map<uint64_t, FSIOPresumed> fsio_presumed;
@@ -2155,6 +2158,7 @@ private:
   std::mutex fsio_rearm_mtx;
   std::condition_variable fsio_rearm_cv;
   bool fsio_rearm_stop = false;
+  bool fsio_rearm_running = false;	// the thread has yet to finish
 public:
   /* §4.4 (C):  the *present* protocol over the notify service, when the
    * zonegroup has the fsio feature;  `counted` for an NFS gateway */

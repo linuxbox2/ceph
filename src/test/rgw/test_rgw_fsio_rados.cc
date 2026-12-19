@@ -2413,19 +2413,27 @@ protected:
 						    &l));
     return l && l->table.clients.contains(client);
   }
-  /* gw serves again under its incarnation, its own opens expired (as
-   * fsio_rearm()), each file open anew */
-  void rearm(const std::vector<const File*>& files) {
+  /* gw watches again under its incarnation, as fsio_rearm():  ended
+   * meanwhile, it stops, false;  else its own opens expired, it serves,
+   * each file open anew */
+  bool rearm(const std::vector<const File*>& files) {
+    watch = std::make_shared<rgw::fsio::Watch>(*gw->rados);
+    EXPECT_EQ(0, watch->start(dpp, env->site.get_zone_params().control_pool,
+			      g_conf()->rgw_num_control_oids));
+    EXPECT_TRUE(listed());
+    std::optional<cls_rgw_fsio_ended_by> ended;
+    const int r = rgw::fsio::incarnation_rearm(dpp, *gw->rados, *control,
+					       gw->inc, &ended);
+    EXPECT_TRUE(r == 0 || r == -ENOENT) << r;
+    if (r < 0 || ended) {
+      lapse();
+      return false;
+    }
     for (const auto* f : files) {
       gw->expire_own(f->head, f->ioc);
-    }
-    watch = std::make_shared<rgw::fsio::Watch>(*gw->rados);
-    ASSERT_EQ(0, watch->start(dpp, env->site.get_zone_params().control_pool,
-			      g_conf()->rgw_num_control_oids));
-    ASSERT_TRUE(listed());
-    for (const auto* f : files) {
       open_at(*f, after);
     }
+    return true;
   }
   void lapse() {
     if (watch) {
@@ -2481,7 +2489,8 @@ TEST_F(FSIORadosEnds, AWindowsEndKeepsWhatARearmedGatewayHolds)
   ASSERT_EQ(cls_rgw_fsio_window_state::OPEN, w->state);
   ASSERT_EQ(rados->fsio_incarnation(), w->runner);
   ASSERT_TRUE(held(f, old));
-  rearm({&f});
+  ASSERT_TRUE(rearm({&f}));
+  EXPECT_FALSE(window()) << "a peer's window over a live gateway";
   const auto made = grant(f);
   ASSERT_TRUE(held(f, made));
   window_passes();
@@ -2511,6 +2520,66 @@ TEST_F(FSIORadosEnds, AnEndedWindowWhoseRunnerDiedIsFinished)
   EXPECT_FALSE(key()) << "its key kept";
 }
 
+/* T4:  this gateway, its successor, ends it at its grace's end;  it rearms
+ * before the drops:  its clients are the successor's, so it stops, and
+ * nothing is left of it */
+TEST_F(FSIORadosEnds, ASuccessorsPredecessorNeverServesAgain)
+{
+  const auto a = file("a"), b = file("b");
+  std::vector<rgw::fsio::lock_row> rows;
+  for (const auto* f : {&a, &b}) {
+    open_at(*f, before);
+    rows.push_back(grant(*f));
+  }
+  rados->fsio_predecessors = {gw->inc};
+  ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), *control, gw->inc,
+					 rados->fsio_incarnation()));
+  EXPECT_FALSE(rearm({&a, &b})) << "it serves beside its successor";
+  std::optional<bool> served;
+  at_write = [&] { served = rearm({&a, &b}); };
+  EXPECT_EQ(0, rados->fsio_grace_ended(dpp));
+  ASSERT_TRUE(served) << "no drop was written";
+  EXPECT_FALSE(*served) << "it serves while its rows are dropped";
+  EXPECT_FALSE(held(a, rows[0]));
+  EXPECT_FALSE(held(b, rows[1]));
+  /* its key changed since the end read it, so it is left, and tells it so
+   * still;  a later window ends it */
+  ASSERT_TRUE(key());
+  EXPECT_FALSE(window());
+  EXPECT_TRUE(key()->ended_by);
+  past_grace();
+  ASSERT_TRUE(window());
+  window_passes();
+  pass();
+  EXPECT_FALSE(key());
+}
+
+/* T5:  it rearms and lapses again between two passes:  its grace, and the
+ * wait for its writes in flight, run from the second lapse */
+TEST_F(FSIORadosEnds, ASecondLapseStartsItsGraceAgain)
+{
+  using namespace std::chrono_literals;
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "3");
+  const auto f = file("obj");
+  open_at(f, before);
+  pass();
+  const auto presumed = ceph::mono_clock::now();
+  std::this_thread::sleep_for(2s);
+  ASSERT_TRUE(rearm({&f}));
+  lapse();
+  const auto lapsed = ceph::mono_clock::now();
+  ASSERT_FALSE(listed());
+  std::this_thread::sleep_until(presumed + 3200ms);
+  pass();
+  const auto since = ceph::mono_clock::now() - lapsed;
+  ASSERT_LT(since, 3s) << "too slow to tell the two lapses apart";
+  EXPECT_FALSE(window()) << "its reclaim window opened by the clock of its "
+			    "first lapse";
+  std::this_thread::sleep_for(3200ms);
+  pass();
+  EXPECT_TRUE(window()) << "no window, its grace over";
+}
+
 /* a peer whose pass read its key opens its window only after another has
  * ended it, then dies:  no window is left that no pass finds */
 TEST_F(FSIORadosEnds, AWindowOpenedLateIsNotLeft)
@@ -2536,6 +2605,109 @@ TEST_F(FSIORadosEnds, AWindowOpenedLateIsNotLeft)
   past_grace();
   pass();
   EXPECT_FALSE(held(f, late)) << "a lock no window's end will drop";
+}
+
+/* this gateway loses every watch, and rearms (fsio_rearm()) */
+class FSIORadosRearm : public FSIORadosEnds {
+protected:
+  uint64_t self = 0;
+
+  void SetUp() override {
+    FSIORadosEnds::SetUp();
+    self = rados->fsio_incarnation();
+    ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), *control, self,
+					    {ceph::real_clock::now(), ""}));
+  }
+  void TearDown() override {
+    (void)rgw::fsio::incarnation_remove(dpp, neo(), *control, self);
+    FSIORadosEnds::TearDown();
+  }
+  rgw::fsio::incarnation_record own() {
+    rgw::fsio::incarnation_record rec;
+    EXPECT_EQ(0, rgw::fsio::incarnation_read(dpp, neo(), *control, self, &rec));
+    return rec;
+  }
+  template <typename F>
+  bool within(std::chrono::seconds t, F&& f) {
+    const auto until = ceph::mono_clock::now() + t;
+    while (!f() && ceph::mono_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return f();
+  }
+};
+
+/* its key counts it, and a peer's window over it goes */
+TEST_F(FSIORadosRearm, CountsItsRearmAndServes)
+{
+  ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), *control, self, own(),
+				      dead_peer));
+  rados->fsio_watch->inject_drop();
+  ASSERT_TRUE(rados->fsio_rearming.load());
+  ASSERT_TRUE(within(std::chrono::seconds(20),
+		     [&] { return !rados->fsio_rearming.load(); }));
+  const auto k = own();
+  EXPECT_EQ(1u, k.rearms);
+  EXPECT_FALSE(k.window) << "a peer's window over a live gateway";
+  ASSERT_EQ(0, put("obj", "data"));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh) << "it does not serve";
+  EXPECT_EQ(0, fh->close(dpp, 0));
+}
+
+/* every watch lost again while it rearms:  the first rearm gives up, the
+ * second finishes */
+TEST_F(FSIORadosRearm, LapsesAgainWhileItRearms)
+{
+  rados->fsio_watch->inject_drop();
+  ASSERT_TRUE(within(std::chrono::seconds(20), [&] {
+    return rados->fsio_watch->since_confirmed().has_value();
+  }));
+  rados->fsio_watch->inject_drop();
+  ASSERT_TRUE(rados->fsio_rearming.load()) << "serving with no watch";
+  ASSERT_TRUE(within(std::chrono::seconds(20),
+		     [&] { return !rados->fsio_rearming.load(); }));
+  EXPECT_TRUE(rados->fsio_watch->since_confirmed());
+  EXPECT_LE(1u, own().rearms);
+}
+
+/* ended while it was presumed dead:  it stops, unlisted, serving nothing,
+ * its opens left for a peer to expire and hold */
+TEST_F(FSIORadosRearm, StopsWhenEnded)
+{
+  ASSERT_EQ(0, put("obj", "data"));
+  auto fh = open("obj", false);
+  ASSERT_TRUE(fh);
+  ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), *control, self, 999));
+  rados->fsio_watch->inject_drop();
+  ASSERT_TRUE(within(std::chrono::seconds(20),
+		     [&] { return own().rearms == 1; }));
+  ASSERT_TRUE(within(std::chrono::seconds(20), [&] {
+    bc::flat_set<uint64_t> live;
+    EXPECT_EQ(0, rgw::fsio::live_incarnations(
+		dpp, neo(), *control, g_conf()->rgw_num_control_oids, &live));
+    return !live.contains(self);
+  })) << "still listed";
+  EXPECT_TRUE(rados->fsio_rearming.load());
+  EXPECT_FALSE(rados->fsio_watch->since_confirmed());
+  {
+    auto obj = bucket->get_object(rgw_obj_key("obj"));
+    auto [r, h] = fsio_open(obj.get(), dpp,
+			    rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
+    EXPECT_EQ(-EAGAIN, r) << "an open served";
+  }
+  EXPECT_TRUE(records_of(head_of("obj"), self).opens)
+    << "its opens expired, their access held by nobody";
+  EXPECT_EQ(-ESTALE, fh->close(dpp, 0));
+  /* as a gateway started again, for the tests after:  a watch of its own */
+  ASSERT_EQ(0, rados->fsio_expire_own(dpp));
+  const auto stopped = rados->fsio_watch;	// its stop() may be returning
+  auto w = std::make_shared<rgw::fsio::Watch>(neo());
+  w->set_on_end([r = rados] { r->fsio_rearm_begin(); });
+  ASSERT_EQ(0, w->start(dpp, env->site.get_zone_params().control_pool,
+			g_conf()->rgw_num_control_oids));
+  rados->fsio_watch = std::move(w);
+  rados->fsio_rearming = false;
 }
 
 /* a downgrade whose write fails, unsent, or applied and its reply lost, is

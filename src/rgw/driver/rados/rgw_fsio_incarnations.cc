@@ -169,6 +169,22 @@ int send(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 
 } // anonymous namespace
 
+int incarnation_rearm(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		      const neorados::IOContext& control, uint64_t incarnation,
+		      std::optional<cls_rgw_fsio_ended_by>* ended)
+{
+  cls_rgw_fsio_inc_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_rearm(change(incarnation, {},
+						    incarnation), &ret));
+  if (int r = send(dpp, rados, control, incarnation, std::move(op),
+		   "rearming over"); r < 0) {
+    return r;
+  }
+  *ended = ret.ended_by;
+  return 0;
+}
+
 int window_open(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		const neorados::IOContext& control, uint64_t incarnation,
 		const incarnation_record& rec, uint64_t runner)
