@@ -83,7 +83,7 @@ struct cls_rgw_fsio_join_op {
   std::string reclaim_client;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(caller, bl);
     encode(seq, bl);
     encode(writer, bl);
@@ -103,7 +103,7 @@ struct cls_rgw_fsio_join_op {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(caller, bl);
     decode(seq, bl);
     decode(writer, bl);
@@ -115,13 +115,11 @@ struct cls_rgw_fsio_join_op {
     decode(identity, bl);
     decode(create, bl);
     decode(absent, bl);
-    if (struct_v >= 2) {
-      decode(creation, bl);
-      decode(now, bl);
-      decode(lineage_tag, bl);
-      decode(bypass_deny_write, bl);
-      decode(reclaim_client, bl);
-    }
+    decode(creation, bl);
+    decode(now, bl);
+    decode(lineage_tag, bl);
+    decode(bypass_deny_write, bl);
+    decode(reclaim_client, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -278,7 +276,7 @@ struct cls_rgw_fsio_construct_op {
   bool delegated = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(caller, bl);
     encode(seq, bl);
     encode(cs, bl);
@@ -295,22 +293,20 @@ struct cls_rgw_fsio_construct_op {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(caller, bl);
     decode(seq, bl);
     decode(cs, bl);
     decode(expired, bl);
     decode(marker, bl);
-    if (struct_v >= 2) {
-      decode(privileged, bl);
-      decode(parent_lineage_tag, bl);
-      decode(offset, bl);
-      decode(parent_size, bl);
-      decode(start_identity, bl);
-      decode(identity_seq, bl);
-      decode(start_mtime, bl);
-      decode(delegated, bl);
-    }
+    decode(privileged, bl);
+    decode(parent_lineage_tag, bl);
+    decode(offset, bl);
+    decode(parent_size, bl);
+    decode(start_identity, bl);
+    decode(identity_seq, bl);
+    decode(start_mtime, bl);
+    decode(delegated, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -339,7 +335,7 @@ struct cls_rgw_fsio_construct_ret {
   bool overwriting = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(bound, bl);
     encode(construct, bl);
     encode(already_applied, bl);
@@ -357,7 +353,7 @@ struct cls_rgw_fsio_construct_ret {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(bound, bl);
     decode(construct, bl);
     decode(already_applied, bl);
@@ -369,11 +365,9 @@ struct cls_rgw_fsio_construct_ret {
     decode(mtime_hint, bl);
     decode(last_run, bl);
     decode(drained, bl);
-    if (struct_v >= 2) {
-      decode(setid, bl);
-      decode(view_switched, bl);
-      decode(overwriting, bl);
-    }
+    decode(setid, bl);
+    decode(view_switched, bl);
+    decode(overwriting, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -663,7 +657,7 @@ struct cls_rgw_fsio_leave_op {
   bool kept = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(caller, bl);
     encode(seq, bl);
     encode(cs, bl);
@@ -677,7 +671,7 @@ struct cls_rgw_fsio_leave_op {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(1, bl);
     decode(caller, bl);
     decode(seq, bl);
     decode(cs, bl);
@@ -686,12 +680,8 @@ struct cls_rgw_fsio_leave_op {
     decode(intent, bl);
     decode(handoff, bl);
     decode(discard, bl);
-    if (struct_v >= 2) {
-      decode(report, bl);
-    }
-    if (struct_v >= 3) {
-      decode(kept, bl);
-    }
+    decode(report, bl);
+    decode(kept, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1259,19 +1249,17 @@ struct cls_rgw_fsio_ocnt_op {
   std::vector<cls_rgw_fsio_id> sent;	// forget:  the deferred entries sent
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(holder, bl);
     encode(expired, bl);
     encode(sent, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(holder, bl);
     decode(expired, bl);
-    if (struct_v >= 2) {
-      decode(sent, bl);
-    }
+    decode(sent, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1333,7 +1321,7 @@ struct cls_rgw_fsio_replace_op {
   std::list<std::string> keep_attr_prefixes;  // as cls_rgw_remove_obj's
   std::string marker;            // the bucket's, to name the leaf clone (§2.7)
   bool keep_tail = false;        // supersede:  the new object reuses the tail (Y2)
-  ceph::buffer::list tags;       // unread since v2:  a publish keeps the
+  ceph::buffer::list tags;       // not read:  a publish keeps the
                                  // parent object's tags (§3.5, A.1)
   /* unversioned publish:  the tags the publisher evaluated policy with;
    * ECANCELED if the publish would keep others (§3.5, C1) */
@@ -1350,7 +1338,7 @@ struct cls_rgw_fsio_replace_op {
   boost::container::flat_set<uint64_t> drop_read_delegs;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(mode, bl);
     encode(r, bl);
     encode(expected_id_tag, bl);
@@ -1371,7 +1359,7 @@ struct cls_rgw_fsio_replace_op {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(mode, bl);
     decode(r, bl);
     decode(expected_id_tag, bl);
@@ -1385,12 +1373,10 @@ struct cls_rgw_fsio_replace_op {
     decode(keep_tail, bl);
     decode(tags, bl);
     decode(expected_tags, bl);
-    if (struct_v >= 2) {
-      decode(owner, bl);
-      decode(now, bl);
-      decode(over_read_delegs, bl);
-      decode(drop_read_delegs, bl);
-    }
+    decode(owner, bl);
+    decode(now, bl);
+    decode(over_read_delegs, bl);
+    decode(drop_read_delegs, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

@@ -239,7 +239,7 @@ struct cls_rgw_fsio_shadow {
   std::map<std::string, ceph::real_time> tracked_mtimes;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(5, 2, bl);
+    ENCODE_START(1, 1, bl);
     encode(size_hint, bl);
     encode(mtime_hint, bl);
     encode(trunc_epoch, bl);
@@ -260,36 +260,24 @@ struct cls_rgw_fsio_shadow {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(5, bl);
+    DECODE_START(1, bl);
     decode(size_hint, bl);
     decode(mtime_hint, bl);
     decode(trunc_epoch, bl);
     decode(trunc_low, bl);
-    if (struct_v >= 2) {
-      decode(extent, bl);
-    } else {
-      uint64_t highest;                 // version 1:  one highest index
-      decode(highest, bl);
-      extent = {{0, highest}};
-    }
-    if (struct_v >= 3) {
-      decode(base, bl);
-    }
-    if (struct_v >= 4) {
-      decode(parent, bl);
-      decode(parent_lineage_tag, bl);
-      decode(constructor, bl);
-    }
-    if (struct_v >= 5) {
-      decode(data_written, bl);
-      decode(unpriv_written, bl);
-      decode(sole_writer, bl);
-      decode(many_writers, bl);
-      decode(parent_size, bl);
-      decode(overwrite_identity, bl);
-      decode(tracked_identity, bl);
-      decode(tracked_mtimes, bl);
-    }
+    decode(extent, bl);
+    decode(base, bl);
+    decode(parent, bl);
+    decode(parent_lineage_tag, bl);
+    decode(constructor, bl);
+    decode(data_written, bl);
+    decode(unpriv_written, bl);
+    decode(sole_writer, bl);
+    decode(many_writers, bl);
+    decode(parent_size, bl);
+    decode(overwrite_identity, bl);
+    decode(tracked_identity, bl);
+    decode(tracked_mtimes, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -401,7 +389,7 @@ struct cls_rgw_fsio_chunk_set {
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(id, bl);
     encode(static_cast<uint8_t>(state), bl);
     encode(static_cast<uint8_t>(manifest_at), bl);
@@ -418,7 +406,7 @@ struct cls_rgw_fsio_chunk_set {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(id, bl);
     uint8_t v;
     decode(v, bl);
@@ -433,10 +421,8 @@ struct cls_rgw_fsio_chunk_set {
     decode(shares_tail, bl);
     decode(after, bl);
     decode(uncompleted_publish, bl);
-    if (struct_v >= 2) {
-      decode(lineage_tag, bl);
-      decode(unlinked, bl);
-    }
+    decode(lineage_tag, bl);
+    decode(unlinked, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -495,7 +481,7 @@ struct cls_rgw_fsio_hdr {
   }
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(nonce, bl);
     encode(next_counter, bl);
     encode(cur_shadow, bl);
@@ -509,7 +495,7 @@ struct cls_rgw_fsio_hdr {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(nonce, bl);
     decode(next_counter, bl);
     decode(cur_shadow, bl);
@@ -518,10 +504,8 @@ struct cls_rgw_fsio_hdr {
     decode(fenced_finalizes, bl);
     decode(rename_hold, bl);
     decode(created, bl);
-    if (struct_v >= 2) {
-      decode(released, bl);
-      decode(identity_seq, bl);
-    }
+    decode(released, bl);
+    decode(identity_seq, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -570,7 +554,7 @@ struct cls_rgw_fsio_handle_opens {
   std::optional<cls_rgw_fsio_id> kept_reader;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(last_seq, bl);
     encode(chunk_sets, bl);
     encode(moved_from, bl);
@@ -578,15 +562,11 @@ struct cls_rgw_fsio_handle_opens {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(1, bl);
     decode(last_seq, bl);
     decode(chunk_sets, bl);
-    if (struct_v >= 2) {
-      decode(moved_from, bl);
-    }
-    if (struct_v >= 3) {
-      decode(kept_reader, bl);
-    }
+    decode(moved_from, bl);
+    decode(kept_reader, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

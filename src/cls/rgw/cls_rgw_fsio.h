@@ -239,7 +239,7 @@ struct cls_rgw_fsio_head {
 			      const cls_rgw_fsio_id& cs);
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(3, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(exists, bl);
     encode(id_tag, bl);
     encode(manifest, bl);
@@ -257,7 +257,7 @@ struct cls_rgw_fsio_head {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(3, bl);
+    DECODE_START(1, bl);
     decode(exists, bl);
     decode(id_tag, bl);
     decode(manifest, bl);
@@ -265,17 +265,13 @@ struct cls_rgw_fsio_head {
     decode(opens, bl);
     decode(olh, bl);
     decode(tags, bl);
-    if (struct_v >= 2) {
-      decode(lineage_tag, bl);
-    }
-    if (struct_v >= 3) {
-      decode(attrs, bl);
-      decode(replaced, bl);
-      decode(olh_instance, bl);
-      decode(olh_removed, bl);
-      decode(displaced_by, bl);
-      decode(lockf, bl);
-    }
+    decode(lineage_tag, bl);
+    decode(attrs, bl);
+    decode(replaced, bl);
+    decode(olh_instance, bl);
+    decode(olh_removed, bl);
+    decode(displaced_by, bl);
+    decode(lockf, bl);
     DECODE_FINISH(bl);
   }
   /* §2.5a:  the OLH names the null version, whose instance head is this
@@ -319,7 +315,7 @@ struct cls_rgw_fsio_instance_head {
   bool claim = false;
 
   void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(2, 1, bl);
+    ENCODE_START(1, 1, bl);
     encode(exists, bl);
     encode(id_tag, bl);
     encode(manifest, bl);
@@ -331,17 +327,15 @@ struct cls_rgw_fsio_instance_head {
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(2, bl);
+    DECODE_START(1, bl);
     decode(exists, bl);
     decode(id_tag, bl);
     decode(manifest, bl);
     decode(ocnt, bl);
-    if (struct_v >= 2) {
-      decode(tail_tag, bl);
-      decode(attrs, bl);
-      decode(displaced_by, bl);
-      decode(claim, bl);
-    }
+    decode(tail_tag, bl);
+    decode(attrs, bl);
+    decode(displaced_by, bl);
+    decode(claim, bl);
     DECODE_FINISH(bl);
   }
 };
