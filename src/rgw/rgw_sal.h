@@ -1306,6 +1306,9 @@ struct FSIOView {
   std::optional<std::string> lineage_tag;
   /* stage 4:  the current overwrite, read with the attributes the view installs */
   std::optional<FSIOOverwrite> overwrite;
+  /* the recovery core 2.4:  the time on the view's shadow's record;  zero
+   * with no shadow, or none recorded */
+  ceph::real_time record_mtime;
 };
 
 class Object {
@@ -1421,6 +1424,9 @@ class Object {
        * by each head change the handle applies or observes;  the change
        * value its gateway reports is the later of it and the head's.  Zero
        * outside a session, and from a driver that keeps none */
+      /* the recovery core 2.4:  this handle's writes not recorded yet,
+       * which its change value counts */
+      virtual uint64_t unrecorded() const { return 0; }
       virtual ceph::real_time change_overlay() const {
 	return {};
       }

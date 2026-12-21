@@ -2801,6 +2801,15 @@ int setattrs_check(const cls_rgw_fsio_head& h,
       !stale(h.displaced_by, stale_tag)) {
     return -CLS_RGW_ERR_FSIO_BUSY;
   }
+  /* the recovery core 2.4:  while the current shadow is constructing:
+   * else the head's time moves past its record's before it is ready, and
+   * the change value goes back */
+  if (h.hdr && h.hdr->cur_shadow) {
+    if (const auto* e = h.hdr->find(*h.hdr->cur_shadow);
+	e && e->state == state::CONSTRUCTING) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
+  }
   return 0;
 }
 

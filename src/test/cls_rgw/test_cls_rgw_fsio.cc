@@ -4049,6 +4049,30 @@ TEST(cls_rgw_fsio, setattrs_keeps_a_locked_objects_metadata)
   }
 }
 
+/* the recovery core 2.4:  an attribute change waits while the current
+ * shadow is constructing:  BUSY, nothing changed;  once it is ready, it
+ * lands */
+TEST(cls_rgw_fsio, setattrs_busy_while_constructing)
+{
+  auto h = head("C0");
+  h.hdr.emplace();
+  cls_rgw_fsio_chunk_set cs;
+  cs.id = h.hdr->draw();
+  cs.state = cls_rgw_fsio_cs_state::CONSTRUCTING;
+  cs.manifest_at = cls_rgw_fsio_manifest_at::SHADOW;
+  cs.shadow.emplace();
+  h.hdr->chunk_sets.push_back(cs);
+  h.hdr->cur_shadow = cs.id;
+  const auto before = h;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::setattrs(h, chmod_in(h, 0600)));
+  ceph::buffer::list a, b;
+  encode(before, a);
+  encode(h, b);
+  EXPECT_TRUE(a.contents_equal(b));
+  h.hdr->find(cs.id)->state = cls_rgw_fsio_cs_state::READY;
+  EXPECT_EQ(0, fsio::setattrs(h, chmod_in(h, 0600)));
+}
+
 /* §3.9 steps 5, 6:  a new ID tag, the prepare's;  none on a tracking-only
  * head, its fields set all the same */
 TEST(cls_rgw_fsio, setattrs_sets_the_id_tag_but_on_a_tracking_only_head)

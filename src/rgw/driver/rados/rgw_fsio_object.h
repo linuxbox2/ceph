@@ -115,6 +115,10 @@ public:
    * fence returns -EIO */
   int pwritev(const struct iovec* iov, int iovcnt, uint64_t ofs,
 	      uint64_t* bytes_written, uint32_t flags) override;
+  uint64_t unrecorded() const override {
+    std::lock_guard l{state_lock};
+    return writing ? unrec : 0;
+  }
   /* the recovery core 2.2:  NFS's barrier (COMMIT, a stable write's
    * fsync, and from librgw an unlock, a downgrade, a delegation's return):
    * the record updated with what this handle has written */

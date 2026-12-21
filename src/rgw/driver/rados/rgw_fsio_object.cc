@@ -6914,9 +6914,21 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   /* the strict publish mtime (A.5):  max(now, hint + 1 ns, head + 1 ns,
    * overlay + 1 ns), the head's by the CLS head write's check and resend;
    * S3's Last-Modified is the publish's (A.4) */
+  ceph::real_time recorded;		// the recovery core 2.4:  past the record
+  if (auto i = xattrs.find("user.rgw.fsio.rec"); i != xattrs.end()) {
+    try {
+      cls_rgw_fsio_record rec;
+      auto it = i->second.cbegin();
+      decode(rec, it);
+      recorded = rec.mtime;
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+  }
   p->mtime = std::max({ceph::real_clock::now(),
 		       std::max(wmtime_hint, wmtime) + std::chrono::nanoseconds(1),
-		       change_overlay() + std::chrono::nanoseconds(1)});
+		       change_overlay() + std::chrono::nanoseconds(1),
+		       recorded + std::chrono::nanoseconds(1)});
   /* the ETag by the SAL's rule (§3.5, E1):  the content's MD5, read
    * through this handle up to the scanned size;  under rgw_non_md5_etag,
    * RGW's opaque form with the shadow's id */
@@ -9742,10 +9754,14 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
     ceph::real_time mtime = ret.mtime_hint;
     if (ret.cs) {
       cls_rgw_fsio_record rec;
-      if (int r = read_record(dpp, store, info, get_key().name, *ret.cs,
-			      ret.base, &rec); r == 0) {
+      const int r = read_record(dpp, store, info, get_key().name, *ret.cs,
+				ret.base, &rec);
+      if (r == 0) {
 	size = rec.size;
 	mtime = rec.mtime;
+	if (view) {
+	  view->record_mtime = rec.mtime;
+	}
       } else if (r != -ENOENT) {
 	return r;
       }

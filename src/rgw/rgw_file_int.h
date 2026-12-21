@@ -1115,12 +1115,15 @@ namespace rgw {
       set_times(real_clock::to_timespec(t));
     }
 
-    /* §4.6:  the change value of an FSIO-served file, twice the head's
-     * RADOS mtime in ns (the current instance head's, versioned) as the
-     * view last read it, or the writer's overlay while later (A.5), so it
-     * is always even and mdcache's fabricated change + 1 never equals a
-     * real one;  0 with no view, the caller deriving its own.  Under mtx,
-     * or with FLAG_LOCKED */
+    /* the recovery core 2.4:  the change value of an FSIO-served file:
+     * four times the sum of the head's RADOS mtime (the current instance
+     * head's, versioned) and its shadow's record's, in ns since 2020, as
+     * the view last read them;  with no shadow, the head's twice.  A change
+     * to either moves it, and it is always a multiple of four.  This
+     * handle's n writes not recorded yet add n, and 2, a form no recorded
+     * state has;  a record update moves the record's time n + 1, past it.
+     * mdcache's fabricated change + 1 never equals a real one.  0 with no
+     * view, the caller deriving its own.  Under mtx, or with FLAG_LOCKED */
     uint64_t fsio_change(uint32_t cflags = 0) {
       std::unique_lock guard(mtx, std::defer_lock);
       if (! (cflags & FLAG_LOCKED)) {
@@ -1130,13 +1133,17 @@ namespace rgw {
       if (! f || ! f->fsio_view.valid) {
 	return 0;
       }
-      /* A.5:  a writing handle's overlay, when later than the head */
-      auto t = f->fsio_view.mtime;
-      if (f->fsio_hdl) {
-	t = std::max(t, f->fsio_hdl->change_overlay());
-      }
-      return 2 * static_cast<uint64_t>(std::chrono::duration_cast<
-	std::chrono::nanoseconds>(t.time_since_epoch()).count());
+      auto since_2020 = [](ceph::real_time t) -> uint64_t {
+	static constexpr auto epoch = std::chrono::seconds(1577836800);
+	const auto d = t.time_since_epoch();
+	return d > epoch ? std::chrono::duration_cast<
+	  std::chrono::nanoseconds>(d - epoch).count() : 0;
+      };
+      const uint64_t head = since_2020(f->fsio_view.mtime);
+      const uint64_t shadow = ceph::real_clock::is_zero(
+	f->fsio_view.record_mtime) ? head : since_2020(f->fsio_view.record_mtime);
+      const uint64_t n = f->fsio_hdl ? f->fsio_hdl->unrecorded() : 0;
+      return 4 * (head + shadow + n) + (n ? 2 : 0);
     }
 
     /* §4.6, A.5:  after a publish this handle made:  the alias, when its
