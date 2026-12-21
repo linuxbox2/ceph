@@ -979,6 +979,10 @@ Viol land(State& s, const Op& o, Task* t)
     if (s.opens.erase(o.tgt) && s.opens.empty() && s.phase == READY_NOW) {
       s.phase = PUBLISHING;
       s.builder = o.ident;
+    }
+    /* or being published since another's clear, which may never go on with
+     * it:  whoever finds it does */
+    if (s.phase == PUBLISHING) {
       a.r_pub = true;
       a.r_arg = s.shadow;
     }

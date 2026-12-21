@@ -9748,11 +9748,19 @@ void lk_lose_residue(World& w, uint64_t dead, uint32_t max_gen = R4_ALL_GENS)
 	continue;
       }
       const auto b = lk_held_at(t, c.from_inc, c.from_ci, max_gen);
+      /* a later generation's rows stay, and hold what they name for it */
+      lock_bytes later{};
+      for (uint32_t gg = max_gen; cfg.r4 && gg < R4_GEN_LIMIT;) {
+	const auto more = lk_held_gen(t, c.from_inc, c.from_ci, ++gg);
+	for (size_t i = 0; i < LOCK_BYTES; ++i) {
+	  later[i] = std::max(later[i], more[i]);
+	}
+      }
       const auto own = lk_held_gen(
 	t, g.inc, ci, g.lk->nlm_locks_kept_at_revocation ?
 	g.lk->nlm_locks_kept_gen : g.lk->gen);
       for (size_t i = 0; i < LOCK_BYTES; ++i) {
-	if (b[i] && !own[i]) {		// own:  rebound from another generation
+	if (b[i] && !own[i] && !later[i]) {	// own:  rebound from another
 	  c.told[i] = 0;
 	  c.unknown[i] = 0;
 	}

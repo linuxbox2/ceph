@@ -1971,7 +1971,10 @@ fn main() {
             let log = out.join(format!("{}.log", r.name));
             let f = std::fs::File::create(&log).expect("create the log");
             cmd.stdout(f.try_clone().expect("the log")).stderr(f);
-            let _ = cmd.status().expect("run the model");
+            /* not started:  no summary, so not as expected */
+            if let Err(e) = cmd.status() {
+                let _ = std::fs::write(&log, format!("not started:  {e}\n"));
+            }
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             let (states, kinds) = summary(&text);
             /* a vector whose steps no longer apply:  the model prints
@@ -2014,7 +2017,7 @@ fn main() {
         }));
     }
     for w in workers {
-        let _ = w.join();
+        w.join().expect("a worker of this runner failed");
     }
     let failed = failed.lock().unwrap();
     let partial = partial.lock().unwrap();

@@ -1,0 +1,40 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_SECONDS=600
+# replay: walk
+# gw1 holds a byte for its NFSv3 client in two generations:  a revoked lock's
+# write landed late, and a later lock covers it.  The client has moved to gw2.
+# The end of gw1's window drops the older row only, so the client still has
+# the byte.
+recoverer1 passes
+gw1 client1 open
+gw1 client1 lock R[0,2) notify
+gw1's lease deadline passes:  revokes
+gw2's lease deadline passes:  revokes
+gw1's write in flight lands late
+gw1 takes up its opens, serves
+gw2 takes up its opens, serves
+gw1 carries its NLM locks
+gw1 client1 lock R[1,3) notify
+gw2 opens its own window
+gw1 client1 lock R[1,3) notify:  fsio_lockf
+gw1 opens its own window
+gw1 presumed dead, still running
+gw2 client1 open
+gw2's own window, reads the record
+gw1 client1 fails over to gw2
+gw2 client1 lock W[0,eof) notify
+gw2 client1 lock W[0,eof) notify:  fsio_lockf
+gw2 client1 lock W[0,2) wait
+recoverer2 passes
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+gw2 client1 lock W[0,2) wait:  fsio_lockf
+gw2 client2 open
+gw2's own window ends
+gw2 re-checks its waiters
+gw2 client1 cancel 1
+gw1 carries its NLM locks
+gw2 client2 reclaims [2]
+gw1's own window, reads the record
+gw1's own window ends
