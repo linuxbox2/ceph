@@ -29,6 +29,7 @@
 #include "neorados/cls/rgw_fsio.h"
 #include "rgw/async_utils.h"
 #include "rgw_acl_s3.h"
+#include "rgw_bucket_encryption.h"
 #include "rgw_aio_throttle.h"
 #include "cls/rgw/cls_rgw_fsio_head_attrs.h"
 #include "rgw_bucket_index_neo.h"
@@ -360,6 +361,9 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
   src->identity = cls_rgw_fsio::load_head_attrs(
     std::map<std::string, ceph::buffer::list>(attrs.begin(), attrs.end()))
     .fields.identity;
+  const auto crypt = attrs.lower_bound(RGW_ATTR_CRYPT_PREFIX);
+  src->transformed = attrs.contains(RGW_ATTR_COMPRESSION) ||
+    (crypt != attrs.end() && crypt->first.starts_with(RGW_ATTR_CRYPT_PREFIX));
   if (auto i = attrs.find(RGW_ATTR_ID_TAG); i != attrs.end()) {
     src->id_tag = std::move(i->second);
   }
@@ -582,7 +586,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
 	return s;
       }
       /* §6.2:  declined before the join, so it leaves no state */
-      if (int e = make_geometry(dpp, src->manifest, g); e < 0) {
+      if (int e = source_geometry(dpp, *src, g); e < 0) {
 	return e;
       }
       /* §3.1:  versioned, the OLH's ID tag and version are the guard */
@@ -621,7 +625,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
 	}
       } else {
 	/* §6.2:  declined before the join, so it leaves no state */
-	if (int e = make_geometry(dpp, src->manifest, g); e < 0) {
+	if (int e = source_geometry(dpp, *src, g); e < 0) {
 	  return e;
 	}
 	if (src->id_tag.length()) {
@@ -745,6 +749,17 @@ int RadosFSIOObject::find_deferred(const DoutPrefixProvider* dpp,
 		"neither the instance head's nor deferred", counted_gc_tag,
 		inst_oid);
   return -ENOENT;
+}
+
+int RadosFSIOObject::source_geometry(const DoutPrefixProvider* dpp,
+				     const Source& src, FSIOGeometry* g)
+{
+  if (src.transformed) {
+    ldpp_dout_fmt(dpp, 0, "FSIO:  {} is compressed or encrypted and cannot be "
+		  "served (design §6.1)", src.oid);
+    return -ENXIO;
+  }
+  return make_geometry(dpp, src.manifest, g);
 }
 
 int RadosFSIOObject::make_geometry(const DoutPrefixProvider* dpp,
@@ -2031,6 +2046,11 @@ int RadosFSIOObject::do_report_hint(const DoutPrefixProvider* dpp)
 int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
 			  const rgw_owner* who)
 {
+  if (writer && must_encrypt) {
+    ldpp_dout_fmt(dpp, 0, "FSIO:  the bucket of {} encrypts its objects:  not "
+		  "opened to write (design §6.1)", head_oid);
+    return -ENXIO;
+  }
   if (writer && who) {
     identity = to_string(*who);
   }
@@ -2713,6 +2733,11 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
       if (int e = make_geometry(dpp, src.manifest, &wgeo); e < 0) {
 	return abandon(dpp, src);
       }
+      /* §6.1:  put there since the open, which this write was to move to */
+      if (src.transformed && !ret.clone_from) {
+	(void)abandon(dpp, src);
+	return -ENXIO;
+      }
     }
     int r = ret.clone_from ? construct_deferred(dpp, *ret.clone_from, wcs, &src)
 			   : construct(dpp, src, wcs);
@@ -2885,7 +2910,7 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 	restore();
 	return r;
       }
-      if (int e = make_geometry(dpp, src.manifest, &g); e < 0) {
+      if (int e = source_geometry(dpp, src, &g); e < 0) {
 	restore();
 	return e;
       }
@@ -2906,7 +2931,7 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
 	return r;
       }
       if (src.id_tag.length() || src.manifest.length()) {
-	if (int e = make_geometry(dpp, src.manifest, &g); e < 0) {
+	if (int e = source_geometry(dpp, src, &g); e < 0) {
 	  restore();
 	  return e;
 	}
@@ -8123,6 +8148,28 @@ void RadosFSIOObject::kept_from_record(const DoutPrefixProvider* dpp)
   kept = wcs;
 }
 
+/* §6.1:  whether an S3 PUT to the bucket that asks for no encryption is
+ * encrypted all the same (rgw_s3_prepare_encrypt()) */
+static bool fsio_must_encrypt(const DoutPrefixProvider* dpp, Bucket& bucket)
+{
+  if (!dpp->get_cct()->_conf->rgw_crypt_default_encryption_key.empty()) {
+    return true;
+  }
+  const auto& attrs = bucket.get_attrs();
+  const auto i = attrs.find(RGW_ATTR_BUCKET_ENCRYPTION_POLICY);
+  if (i == attrs.end()) {
+    return false;
+  }
+  RGWBucketEncryptionConfig conf;
+  try {
+    auto it = i->second.cbegin();
+    decode(conf, it);
+  } catch (const ceph::buffer::error&) {
+    return true;			// not known:  as if it does
+  }
+  return conf.has_rule() && !conf.sse_algorithm().empty();
+}
+
 Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
 						uint32_t flags,
 						const FSIOCreateSpec* spec,
@@ -8188,6 +8235,7 @@ Object::FSIOResult RadosObject::get_fsio_handle(const DoutPrefixProvider* dpp,
 		      : cls_rgw_fsio::create_mode::UNCHECKED), spec);
   }
   hdl->bypass_deny_write = flags & FSIOObject::OPEN_FLAG_BYPASS_DENY_WRITE;
+  hdl->must_encrypt = fsio_must_encrypt(dpp, *bucket);
   hdl->set_reclaim(reclaim);
   if (int r = hdl->open(dpp, flags & FSIOObject::OPEN_FLAG_WRITE, writer);
       r < 0) {

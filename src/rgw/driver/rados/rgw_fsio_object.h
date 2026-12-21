@@ -185,6 +185,9 @@ public:
 	    const rgw::sal::Object::FSIOReclaim* reclaim = nullptr) override;
   /* §7.5:  the writer joins for the global open, past DENY_WRITE */
   bool bypass_deny_write = false;
+  /* §6.1:  the bucket's objects are to be encrypted, which a publish does
+   * not do:  a write open returns -ENXIO */
+  bool must_encrypt = false;
   /* §6:  the delegations of other gateways' clients its open conflicts
    * with, recalled */
   void recall_conflicting(const DoutPrefixProvider* dpp, bool writer);
@@ -455,6 +458,8 @@ private:
     std::optional<std::string> lineage_tag;
     /* stage 4:  its NFS identity, as the class would load it */
     cls_rgw_fsio_identity identity;
+    /* §6.1:  compressed or encrypted:  its bytes are not its content */
+    bool transformed = false;
   };
   int read_source(const DoutPrefixProvider* dpp, const std::string& oid,
 		  const neorados::IOContext& ioc, Source* src);
@@ -517,6 +522,10 @@ private:
   int clone_chunks(const DoutPrefixProvider* dpp, const FSIOGeometry& g,
 		   const std::string& skip_oid, const cls_rgw_fsio_id& id,
 		   std::vector<cls_rgw_fsio_run>* runs);
+  /* `src`'s geometry, to be read or built from:  -ENXIO when it is
+   * compressed or encrypted (§6.1), or as make_geometry() */
+  int source_geometry(const DoutPrefixProvider* dpp, const Source& src,
+		      FSIOGeometry* g);
   /* the geometry of a manifest (§2.7);  -ENXIO when it has none (§6.2) */
   int make_geometry(const DoutPrefixProvider* dpp,
 		    const ceph::buffer::list& manifest, FSIOGeometry* g);

@@ -53,6 +53,7 @@
 #include "rgw/driver/rados/rgw_tools.h"
 #include "common/split.h"
 #include "rgw/rgw_acl.h"
+#include "rgw/rgw_bucket_encryption.h"
 #include "rgw/rgw_bucket_logging.h"
 #include "rgw/rgw_fh_key.h"
 #include "rgw/rgw_common.h"
@@ -185,7 +186,7 @@ protected:
   /* an object as an S3 PUT writes it:  the content an open clones;  in a
    * bucket with versioning enabled, a new version, its instance returned */
   int put(const std::string& key, const std::string& data,
-	  std::string* instance = nullptr) {
+	  std::string* instance = nullptr, rgw::sal::Attrs attrs = {}) {
     auto obj = bucket->get_object(rgw_obj_key(key));
     if (bucket->versioning_enabled()) {
       obj->gen_rand_obj_instance_name();
@@ -208,7 +209,6 @@ protected:
       return r;
     }
     ceph::real_time mtime;
-    rgw::sal::Attrs attrs;
     req_context rctx{env->dpp.get(), null_yield, nullptr};
     return writer->complete(data.size(), "", &mtime, ceph::real_time(),
 			    attrs, std::nullopt, ceph::real_time(), nullptr,
@@ -5109,6 +5109,89 @@ int multipart_object(rgw::sal::Bucket& bucket, const ACLOwner& owner,
   return up->complete(dpp, null_yield, g_ceph_context, etags, remove,
 		      accounted, compressed, cs, ofs, tag, o, 0, obj.get(),
 		      prefixes);
+}
+
+/* §6.1:  a compressed or an encrypted object is not served:  ENXIO to a
+ * reader and a writer, the object as it was and no FSIO state left there.
+ * One put under an open handle:  ENXIO to its next read open, and to the
+ * first write of a writer that had yet to write */
+TEST_F(FSIORadosGC, TransformedObjectsAreNotServed)
+{
+  const auto* dpp = env->dpp.get();
+  using FO = rgw::sal::Object::FSIOObject;
+  auto stored_bytes = [&](const std::vector<rgw_raw_obj>& chunks) {
+    std::string b;
+    for (const auto& c : chunks) {
+      b += bytes_of(c).value_or("");
+    }
+    return b;
+  };
+  for (const bool versioned : {false, true}) {
+    if (versioned) {
+      set_versioning(BUCKET_VERSIONED);
+    }
+    int n = 0;
+    for (const char* attr : {RGW_ATTR_COMPRESSION, RGW_ATTR_CRYPT_MODE}) {
+      SCOPED_TRACE(fmt::format("{}, versioned {}", attr, versioned));
+      rgw::sal::Attrs attrs;
+      attrs[attr].append("as stored");
+      const std::string key = fmt::format("t{}{}", int(versioned), n++);
+      const auto stored = pattern(5 * MiB, 3);
+      std::string inst;
+      ASSERT_EQ(0, put(key, stored, &inst, attrs));
+      for (const uint32_t flags :
+	   {uint32_t{FO::OPEN_FLAG_NONE}, uint32_t{FO::OPEN_FLAG_WRITE},
+	    uint32_t{FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_TRUNC}}) {
+	auto obj = bucket->get_object(rgw_obj_key(key));
+	auto [r, h] = fsio_open(obj.get(), dpp, flags);
+	EXPECT_EQ(-ENXIO, r) << "flags " << flags;
+	EXPECT_FALSE(h);
+      }
+      EXPECT_TRUE(stored == stored_bytes(chunks_of(key, inst)));
+      EXPECT_FALSE(records_of(head_of(key), 0).any_fsio);
+
+      const std::string under = key + "-under";
+      ASSERT_EQ(0, put(under, pattern(MiB, 1)));
+      auto rd = open(under, false);
+      ASSERT_TRUE(rd);
+      auto wr = open(under, true);
+      ASSERT_TRUE(wr);
+      ASSERT_EQ(0, put(under, stored, &inst, attrs));
+      const auto chunks = chunks_of(under, inst);
+      EXPECT_EQ(-ENXIO, rd->revalidate(dpp, 0));
+      if (!versioned) {		// versioned, it builds from the one it joined
+	EXPECT_EQ(-ENXIO, write(wr, 0, {"Z"}));
+      }
+      (void)rd->close(dpp, 0);
+      (void)wr->close(dpp, 0);
+      EXPECT_TRUE(stored == stored_bytes(chunks))
+	<< "the object put under the handle changed";
+    }
+  }
+}
+
+/* §6.1:  a bucket whose objects are encrypted by default is not written:
+ * ENXIO to a create and to a write open;  read as ever */
+TEST_F(FSIORadosGC, AnEncryptingBucketIsNotWritten)
+{
+  const auto* dpp = env->dpp.get();
+  using FO = rgw::sal::Object::FSIOObject;
+  ASSERT_EQ(0, put("plain", "before"));
+  const RGWBucketEncryptionConfig conf{"AES256"};
+  encode(conf, bucket->get_attrs()[RGW_ATTR_BUCKET_ENCRYPTION_POLICY]);
+  const std::vector<std::pair<std::string, uint32_t>> opens{
+    {"plain", FO::OPEN_FLAG_WRITE},
+    {"new", FO::OPEN_FLAG_WRITE | FO::OPEN_FLAG_CREATE},
+    {"new", FO::OPEN_FLAG_CREATE}};
+  for (const auto& [key, flags] : opens) {
+    auto obj = bucket->get_object(rgw_obj_key(key));
+    auto [r, h] = fsio_open(obj.get(), dpp, flags);
+    EXPECT_EQ(-ENXIO, r) << key << ", flags " << flags;
+  }
+  auto rd = open("plain", false);
+  ASSERT_TRUE(rd);
+  EXPECT_EQ(-ENXIO, rd->begin_write(dpp, FO::WRITE_FLAG_NONE, nullptr));
+  ASSERT_EQ(0, rd->close(dpp, 0));
 }
 
 /* a multipart upload's object rewritten over FSIO is not a multipart object
