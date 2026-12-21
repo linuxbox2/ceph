@@ -43,7 +43,7 @@
 #              which reaches A's gateway with no open, is published by the
 #              delegation's return, so B reads it whole;  a read
 #              delegation of A's recalled by B's chmod, which lands with no
-#              NFS writer (§6.3).  An S3 PUT through radosgw, unversioned
+#              NFS writer, and before B's remove and rename (§6.3).  An S3 PUT through radosgw, unversioned
 #              and versioned, passes a read delegation of A's:  it completes
 #              well before the lease, recalls nothing, and B, which holds no
 #              delegation, reads the new content.
@@ -1368,6 +1368,31 @@ if [[ "$MODE" == deleg ]]; then
 	chmod 600 "$B/$F5"
 	check "B's chmod recalls A's read delegation, A's client returns it" \
 		returned "$r"
+
+	# B's remove, and its rename, recall A's read delegation first
+	# (§6.3):  B's gateway sends the RECALL and the client tries again
+	for op in rm mv; do
+		F7="$BKT/read-deleg-$op"
+		printf x > "$B/$F7"
+		g=$(count "$ALOG" "FSIO:  delegation 1 for client")
+		r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+		rc=$(count "$BLOG" "FSIO:  recalled client")
+		cat "$A/$F7" > /dev/null
+		check "A's client's read open:  A asks librgw for a read delegation" granted "$g" 1
+		if [[ $op == rm ]]; then
+			check "B's remove waits for the recall and completes" \
+				within 60 rm "$B/$F7"
+		else
+			check "B's rename waits for the recall and completes" \
+				within 60 mv "$B/$F7" "$B/$F7.new"
+		fi
+		check "B's gateway sent the RECALL" \
+			test "$(count "$BLOG" "FSIO:  recalled client")" -gt "$rc"
+		check "A's client returned the read delegation" returned "$r"
+		check "the name is gone on B" test ! -e "$B/$F7"
+	done
+	check "the renamed file has its content" test "$(cat "$B/$F7.new")" = x
+	rm -f "$B/$F7.new"
 
 	VBKT="ganesha-deleg-v-$$"
 	mkdir "$A/$VBKT" || { echo "error: mkdir of the versioned bucket failed" >&2; exit 1; }

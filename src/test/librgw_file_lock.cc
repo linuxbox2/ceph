@@ -576,6 +576,25 @@ TEST(FsioLock, S3PutPassesDelegations) {
   drop_file(&f);
 }
 
+/* the bucket `name`, versioning enabled, made at its first use */
+void versioned_bucket(const std::string& name, rgw_file_handle** fh)
+{
+  if (rgw_lookup(fs, fs->root_fh, name.c_str(), fh, nullptr, 0,
+		 RGW_LOOKUP_FLAG_NONE) == 0) {
+    return;
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  struct stat st{};
+  st.st_mode = 0755;
+  ASSERT_EQ(0, rgw_mkdir(fs, fs->root_fh, name.c_str(), &st, RGW_SETATTR_MODE,
+			 fh, RGW_MKDIR_FLAG_NONE));
+  auto* store = static_cast<rgw::sal::RadosStore*>(rgw::g_rgwlib->get_driver());
+  std::unique_ptr<rgw::sal::Bucket> b;
+  ASSERT_EQ(0, store->load_bucket(&dp, rgw_bucket("", name), &b, null_yield));
+  b->get_info().flags |= BUCKET_VERSIONED;
+  ASSERT_EQ(0, b->put_info(&dp, false, ceph::real_time(), null_yield));
+}
+
 /* the same through a versioned PUT, whose link makes the new current
  * version (set_olh):  the read delegation on the key's OLH head stays */
 TEST(FsioLock, VersionedPutPassesAReadDelegation) {
@@ -586,20 +605,9 @@ TEST(FsioLock, VersionedPutPassesAReadDelegation) {
   const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_lease");
   const std::string vb = bucket_name + "-v";
-  {
-    struct stat st{};
-    st.st_mode = 0755;
-    rgw_file_handle* vfh = nullptr;
-    ASSERT_EQ(0, rgw_mkdir(fs, fs->root_fh, vb.c_str(), &st, RGW_SETATTR_MODE,
-			   &vfh, RGW_MKDIR_FLAG_NONE));
-    (void)rgw_fh_rele(fs, vfh, RGW_FH_RELE_FLAG_NONE);
-    auto* store =
-      static_cast<rgw::sal::RadosStore*>(rgw::g_rgwlib->get_driver());
-    std::unique_ptr<rgw::sal::Bucket> b;
-    ASSERT_EQ(0, store->load_bucket(&dp, rgw_bucket("", vb), &b, null_yield));
-    b->get_info().flags |= BUCKET_VERSIONED;
-    ASSERT_EQ(0, b->put_info(&dp, false, ceph::real_time(), null_yield));
-  }
+  rgw_file_handle* vfh = nullptr;
+  ASSERT_NO_FATAL_FAILURE(versioned_bucket(vb, &vfh));
+  (void)rgw_fh_rele(fs, vfh, RGW_FH_RELE_FLAG_NONE);
   const std::string name = "vput-over-deleg";
   ASSERT_EQ(0, s3_put(name, "v1", vb));
   Head hd;
@@ -621,6 +629,88 @@ TEST(FsioLock, VersionedPutPassesAReadDelegation) {
     std::lock_guard l{sink.mtx};
     EXPECT_TRUE(sink.got.empty()) << "an S3 PUT recalled a delegation";
   }
+  inbox->stop();
+}
+
+/* §6.3 (2026-12-21):  an NFS remove or rename of a file another gateway's
+ * client has a delegation of, read or write, returns EAGAIN with nothing
+ * changed, that gateway's inbox receiving the RECALL;  a rename for either
+ * name.  Returned, it goes ahead.  The same in a versioned bucket */
+TEST(FsioLock, RemoveAndRenameRecallDelegations) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  ForeignLive live;
+  ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
+  ForeignInbox sink;
+  auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
+  ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  size_t recalls = 0;
+  uint64_t client = 80;
+  auto there = [](rgw_file_handle* dir, const std::string& name) {
+    rgw_file_handle* fh = nullptr;
+    const int r = rgw_lookup(fs, dir, name.c_str(), &fh, nullptr, 0,
+			     RGW_LOOKUP_FLAG_NONE);
+    if (r == 0) {
+      (void)rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+    }
+    return r == 0;
+  };
+  /* `op` while `held` is delegated, then once it is returned */
+  auto recalls_first = [&](const std::string& bkt, const std::string& held,
+			   uint8_t type, auto op, auto unchanged) {
+    Head hd;
+    ASSERT_EQ(0, head_of(held, &hd, bkt));
+    ++client;
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, true));
+    EXPECT_EQ(-EAGAIN, op());
+    EXPECT_TRUE(unchanged());
+    EXPECT_EQ(1u, delegs_on(hd));
+    ASSERT_TRUE(sink.wait(++recalls)) << "no RECALL reached the holder's inbox";
+    {
+      std::lock_guard l{sink.mtx};
+      EXPECT_EQ(rgw_fsio_lock_msg::RECALL, sink.got.back().type);
+      EXPECT_EQ(held, sink.got.back().key);
+      EXPECT_EQ(client, sink.got.back().client_id);
+    }
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, false));
+    EXPECT_EQ(0, op());
+  };
+  const std::string vb = bucket_name + "-v";
+  rgw_file_handle* vfh = nullptr;
+  ASSERT_NO_FATAL_FAILURE(versioned_bucket(vb, &vfh));
+  for (const auto& [bkt, dir] : {std::pair{bucket_name, bucket_fh},
+				 std::pair{vb, vfh}}) {
+    for (const auto type : {rgw::fsio::lock_deleg::READ,
+			    rgw::fsio::lock_deleg::WRITE}) {
+      SCOPED_TRACE(fmt::format("{}, type {}", bkt, int(type)));
+      const std::string a = fmt::format("gone-{}", int(type)), b = a + "-new";
+      ASSERT_EQ(0, s3_put(a, "a", bkt));
+      recalls_first(bkt, a, type,
+		    [&] { return rgw_unlink(fs, dir, a.c_str(),
+					    RGW_UNLINK_FLAG_NONE); },
+		    [&] { return there(dir, a); });
+      EXPECT_FALSE(there(dir, a));
+      auto rename = [&] {
+	return rgw_rename(fs, dir, a.c_str(), dir, b.c_str(),
+			  RGW_RENAME_FLAG_NONE);
+      };
+      ASSERT_EQ(0, s3_put(a, "a", bkt));
+      ASSERT_TRUE(there(dir, a));
+      recalls_first(bkt, a, type, rename,
+		    [&] { return there(dir, a) && !there(dir, b); });
+      EXPECT_TRUE(there(dir, b) && !there(dir, a));
+      /* the name it replaces */
+      ASSERT_EQ(0, s3_put(a, "longer", bkt));
+      ASSERT_TRUE(there(dir, a));
+      recalls_first(bkt, b, type, rename,
+		    [&] { return there(dir, a) && there(dir, b); });
+      EXPECT_TRUE(there(dir, b) && !there(dir, a));
+      EXPECT_EQ(0, rgw_unlink(fs, dir, b.c_str(), RGW_UNLINK_FLAG_NONE));
+    }
+  }
+  (void)rgw_fh_rele(fs, vfh, RGW_FH_RELE_FLAG_NONE);
   inbox->stop();
 }
 

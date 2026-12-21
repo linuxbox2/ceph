@@ -3556,7 +3556,14 @@ void RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return;
   }
-  const auto& t = l.table;
+  recall_conflicting(dpp, l.table, writer);
+}
+
+bool RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
+					 const rgw::fsio::lock_table& t,
+					 bool writer)
+{
+  bool recalled = false;
   auto co = store->getRados()->fsio_lock_coordinator;
   for (const auto& d : t.delegs) {
     const auto c = t.clients.find(d.row);
@@ -3571,8 +3578,10 @@ void RadosFSIOObject::recall_conflicting(const DoutPrefixProvider* dpp,
       store->getRados()->fsio_recall(dpp, info.bucket, key.name,
 				     c->second.incarnation,
 				     c->second.client_id);
+      recalled = true;
     }
   }
+  return recalled;
 }
 
 namespace {
@@ -4610,7 +4619,7 @@ int RadosFSIOObject::reclaim_authority(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp)
+int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp, bool removal)
 {
   std::optional<cls_rgw_fsio_lockf> rec;
   if (int r = read_lockf(store, head_oid, head_ioc, &rec); r < 0) {
@@ -4639,6 +4648,11 @@ int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp)
 		    "its reclaim window not ended:  -EBUSY", head_oid, inc);
       return -EBUSY;
     }
+  }
+  if (removal && recall_conflicting(dpp, rec->table, true)) {
+    ldpp_dout_fmt(dpp, 10, "FSIO:  removal of {}:  another gateway's "
+		  "delegation recalled:  -EAGAIN", head_oid);
+    return -EAGAIN;
   }
   return 0;
 }
@@ -8517,7 +8531,7 @@ Object::FSIOResult RadosFSIODriver::open(const DoutPrefixProvider* dpp,
 }
 
 int RadosFSIODriver::reclaim_hold(const DoutPrefixProvider* dpp,
-				  const rgw_obj_key& key)
+				  const rgw_obj_key& key, bool removal)
 {
   auto* rados = store->getRados();
   const auto& info = bucket->get_info();
@@ -8532,7 +8546,7 @@ int RadosFSIODriver::reclaim_hold(const DoutPrefixProvider* dpp,
   }
   RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
 		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
-  return o.reclaim_hold(dpp);
+  return o.reclaim_hold(dpp, removal);
 }
 
 int RadosFSIODriver::reclaim_open(const DoutPrefixProvider* dpp,

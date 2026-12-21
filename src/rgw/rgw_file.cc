@@ -2713,7 +2713,7 @@ namespace rgw {
     } else {
       key = relative_object_name();
     }
-    return fd->reclaim_hold(&dp, rgw_obj_key(key));
+    return fd->reclaim_hold(&dp, rgw_obj_key(key), name != nullptr);
   }
 
   int RGWFileHandle::do_open(file::Open** out, uint32_t posix_flags,

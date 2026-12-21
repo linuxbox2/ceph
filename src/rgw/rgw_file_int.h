@@ -983,7 +983,9 @@ namespace rgw {
     void fsio_client_open(file::Open* open, bool add);
     /* §9 (R6, M2):  this file, or `name` under this directory, removed,
      * renamed or resized:  -EBUSY while it holds a dead incarnation's lock
-     * state under an unended reclaim window */
+     * state under an unended reclaim window.  §6.3:  `name`, which is to be
+     * removed or renamed, -EAGAIN while another gateway's client holds a
+     * delegation of it, which is recalled */
     int fsio_reclaim_hold(const char* name = nullptr);
     int do_open(file::Open** /* out */, uint32_t posix_flags,
                 uint32_t rgw_openflags,

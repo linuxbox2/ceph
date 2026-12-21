@@ -2103,9 +2103,11 @@ public:
   /** FSIO_LOCKING_DESIGN.md §9 (R6, review M2, DECISIONS 2026-12-12):
    *  a REMOVE, RENAME or size change of `key` while it holds lock state of
    *  a dead incarnation whose reclaim window has not ended:  -EBUSY, so
-   *  its clients' reclaims find the file as they left it */
+   *  its clients' reclaims find the file as they left it.  `removal`
+   *  (§6.3), an NFS REMOVE or RENAME:  -EAGAIN while another gateway's
+   *  client holds a delegation of it, which is recalled */
   virtual int reclaim_hold(const DoutPrefixProvider* dpp,
-			   const rgw_obj_key& key) {
+			   const rgw_obj_key& key, bool removal) {
     return 0;
   }
 

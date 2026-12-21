@@ -55,7 +55,7 @@ public:
 		   const Object::FSIOObject::LockClient& client,
 		   const std::string& owner, bool add) override;
   int reclaim_hold(const DoutPrefixProvider* dpp,
-		   const rgw_obj_key& key) override;
+		   const rgw_obj_key& key, bool removal) override;
   Object::FSIOResult open(const DoutPrefixProvider* dpp,
 			  const rgw_obj_key& key, uint32_t flags,
 			  const Object::FSIOCreateSpec* spec,
@@ -188,6 +188,9 @@ public:
   /* §6:  the delegations of other gateways' clients its open conflicts
    * with, recalled */
   void recall_conflicting(const DoutPrefixProvider* dpp, bool writer);
+  /* the same of a record read:  whether any was recalled */
+  bool recall_conflicting(const DoutPrefixProvider* dpp,
+			  const rgw::fsio::lock_table& t, bool writer);
   /* §2.7:  the size and mtime this handle sees:  a reader its content's,
    * a writer its shadow's as it knows them, rebased first when a
    * sequenced call's reply was lost (§3.3) */
@@ -324,8 +327,10 @@ public:
 		   bc::flat_map<uint64_t, uint64_t>* from,
 		   bc::flat_set<uint64_t>* recorded);
   /* R6 (M2):  -EBUSY while the head holds a row of a dead incarnation
-   * whose reclaim window has not ended (none yet included) */
-  int reclaim_hold(const DoutPrefixProvider* dpp);
+   * whose reclaim window has not ended (none yet included).  `removal`
+   * (§6.3):  -EAGAIN, the delegations recalled, while a live gateway's
+   * client holds one */
+  int reclaim_hold(const DoutPrefixProvider* dpp, bool removal);
   /* §9 (R6, DECISIONS 2026-12-12):  of the incarnations `cands` names,
    * those whose state a reclaim here may rebind:  this gateway's
    * predecessors, and those with an OPEN reclaim window (or one this

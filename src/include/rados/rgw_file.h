@@ -327,7 +327,9 @@ int rgw_rename(struct rgw_fs *rgw_fs,
   name), rgw_truncate and rgw_setattr of the size (FSIO_LOCKING_DESIGN.md
   §9, R6):  -EBUSY while the file holds lock state of a dead gateway whose
   reclaim window has not ended, so its clients reclaim the file as they
-  left it:  retry later
+  left it:  retry later.  All but the size changes (§6.3):  -EAGAIN while a
+  client of another gateway holds a delegation of the file, which is
+  recalled:  retry later
 */
 #define RGW_UNLINK_FLAG_NONE      0x0000
 
