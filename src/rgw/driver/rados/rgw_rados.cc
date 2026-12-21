@@ -2962,6 +2962,13 @@ bool RGWRados::fsio_enabled(const DoutPrefixProvider *dpp,
 		  info.bucket);
     return false;
   }
+  /* §6.2:  Swift's versioning copies the object a PUT replaces, which an
+   * FSIO publish does not */
+  if (info.has_swift_versioning()) {
+    ldpp_dout_fmt(dpp, 10, "FSIO: off for bucket {}:  Swift versioning",
+		  info.bucket);
+    return false;
+  }
   const auto& rule = info.placement_rule.name.empty() ?
     svc.zone->get_zonegroup().default_placement : info.placement_rule;
   const auto& ep = info.bucket.explicit_placement;

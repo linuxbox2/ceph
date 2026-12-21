@@ -755,6 +755,10 @@ struct setattrs_in {
    * publishing fields name no publish with its token -- which the change
    * removes instead of waiting on */
   std::optional<std::string> stale_tag;
+  /* A.8:  the object has a retention or a legal hold, in force or not:  a
+   * change to its user metadata or identity returns -EPERM.  Read by the
+   * method, not sent */
+  bool locked = false;
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 

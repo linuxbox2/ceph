@@ -5111,7 +5111,8 @@ int multipart_object(rgw::sal::Bucket& bucket, const ACLOwner& owner,
 		      prefixes);
 }
 
-/* §6.1:  a compressed or an encrypted object is not served:  ENXIO to a
+/* §6.1, §6.2:  a compressed or an encrypted object, or a Swift large-object
+ * manifest, is not served:  ENXIO to a
  * reader and a writer, the object as it was and no FSIO state left there.
  * One put under an open handle:  ENXIO to its next read open, and to the
  * first write of a writer that had yet to write */
@@ -5131,7 +5132,8 @@ TEST_F(FSIORadosGC, TransformedObjectsAreNotServed)
       set_versioning(BUCKET_VERSIONED);
     }
     int n = 0;
-    for (const char* attr : {RGW_ATTR_COMPRESSION, RGW_ATTR_CRYPT_MODE}) {
+    for (const char* attr : {RGW_ATTR_COMPRESSION, RGW_ATTR_CRYPT_MODE,
+			     RGW_ATTR_USER_MANIFEST, RGW_ATTR_SLO_MANIFEST}) {
       SCOPED_TRACE(fmt::format("{}, versioned {}", attr, versioned));
       rgw::sal::Attrs attrs;
       attrs[attr].append("as stored");
@@ -5168,6 +5170,86 @@ TEST_F(FSIORadosGC, TransformedObjectsAreNotServed)
 	<< "the object put under the handle changed";
     }
   }
+}
+
+/* §4.2 item 5:  a close whose publish would exceed a quota discards its
+ * writes and returns EDQUOT;  the object is as it was.  Under the quota,
+ * the next one publishes.  The bucket's own quota, then a user quota of a
+ * real owner, on a bucket of its own */
+TEST_F(FSIORados, AClosePastQuotaDiscards)
+{
+  const auto* dpp = env->dpp.get();
+  auto check = [&] {
+    ASSERT_EQ(0, put("q", "before"));
+    auto w = open("q", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 0, {std::string(64 * 1024, 'x')}));
+    EXPECT_EQ(-EDQUOT, w->close(dpp, 0));
+    auto r = open("q", false);
+    ASSERT_TRUE(r);
+    std::string got(16, '\0');
+    struct iovec iov{got.data(), got.size()};
+    uint64_t n = 0;
+    ASSERT_EQ(0, r->preadv(&iov, 1, 0, &n, 0));
+    EXPECT_EQ("before", got.substr(0, n));
+    ASSERT_EQ(0, r->close(dpp, 0));
+    auto s = open("q", true);
+    ASSERT_TRUE(s);
+    ASSERT_EQ(0, write(s, 0, {"small"}));
+    EXPECT_EQ(0, s->close(dpp, 0)) << "under the quota";
+  };
+  {
+    SCOPED_TRACE("bucket quota");
+    bucket->get_info().quota.enabled = true;
+    bucket->get_info().quota.max_size = 32 * 1024;	// RGW rounds to 4 KiB
+    ASSERT_EQ(0, bucket->put_info(dpp, false, ceph::real_time(), null_yield));
+    check();
+  }
+  {
+    SCOPED_TRACE("user quota");
+    const rgw_user uid{"", "fsio-quota-" +
+		       gen_rand_alphanumeric_lower(g_ceph_context, 8)};
+    auto user = env->driver->get_user(uid);
+    user->get_info().display_name = "fsio quota test";
+    user->get_info().quota.user_quota.enabled = true;
+    user->get_info().quota.user_quota.max_size = 32 * 1024;
+    ASSERT_EQ(0, user->store_user(dpp, null_yield, true));
+    std::unique_ptr<rgw::sal::Bucket> theirs;
+    rgw_bucket b;
+    b.name = "fsio-quota-" + gen_rand_alphanumeric_lower(g_ceph_context, 12);
+    env->driver->load_bucket(dpp, b, &theirs, null_yield);
+    ASSERT_NE(nullptr, theirs);
+    rgw::sal::Bucket::CreateParams params;
+    params.owner = uid;
+    params.zonegroup_id = env->site.get_zonegroup().get_id();
+    params.placement_rule = env->site.get_zonegroup().default_placement;
+    params.zone_placement = rgw::find_zone_placement(
+      dpp, env->site.get_zone_params(), params.placement_rule);
+    ASSERT_EQ(0, theirs->create(dpp, params, null_yield));
+    std::swap(bucket, theirs);
+    const ACLOwner was = owner;
+    owner.id = uid;
+    check();
+    owner = was;
+    std::swap(bucket, theirs);
+    static_cast<rgw::sal::RadosStore*>(env->driver)->getRados()->fsio_purge(
+      dpp, theirs->get_info(), null_yield);
+    EXPECT_EQ(0, theirs->remove(dpp, true, null_yield));
+    EXPECT_EQ(0, user->remove_user(dpp, null_yield));
+  }
+}
+
+/* §6.2:  a Swift container that keeps versions is not served:  the
+ * bucket's gate declines it */
+TEST_F(FSIORados, SwiftVersioningIsNotServed)
+{
+  ASSERT_TRUE(bucket->have_fsio());
+  bucket->get_info().swift_versioning = true;
+  bucket->get_info().swift_ver_location = "archive";
+  ASSERT_EQ(0, bucket->put_info(env->dpp.get(), false, ceph::real_time(),
+				null_yield));
+  EXPECT_FALSE(bucket->have_fsio());
+  EXPECT_FALSE(bucket->fsio());
 }
 
 /* §6.1:  a bucket whose objects are encrypted by default is not written:
@@ -6387,13 +6469,18 @@ protected:
     ASSERT_EQ(0, obj->modify_obj_attrs(name, bl, null_yield, env->dpp.get()));
   }
   /* an object with a value for every guarded name */
-  void make(const std::string& key) {
+  /* without `locks`, no retention or legal hold, under which an NFS
+   * change to user metadata returns EPERM (A.8) */
+  void make(const std::string& key, bool locks = true) {
     ASSERT_EQ(0, put(key, "content"));
     for (const char* n : {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
 			  RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD,
 			  RGW_ATTR_OBJ_REPLICATION_STATUS,
 			  RGW_ATTR_RESTORE_STATUS, RGW_ATTR_RESTORE_TYPE}) {
-      set_value(key, n, 0);
+      if (locks || (std::string_view(n) != RGW_ATTR_OBJECT_RETENTION &&
+		    std::string_view(n) != RGW_ATTR_OBJECT_LEGAL_HOLD)) {
+	set_value(key, n, 0);
+      }
     }
   }
   /* the op's read, and the guard its call site builds from it */
@@ -6442,7 +6529,7 @@ TEST_F(FSIORadosGuardSets, AnNfsChangeBetweenLandsForEachWriter)
   int k = 0;
   for (const auto& w : writers()) {
     const auto key = fmt::format("nfs-{}", k++);
-    make(key);
+    make(key, false);
     auto obj = bucket->get_object(rgw_obj_key(key));
     const auto g = read(obj.get(), w);
     auto fh = open(key, true);
@@ -6484,7 +6571,7 @@ TEST_F(FSIORadosGuardSets, ReplicationStatusGuardsTheMtime)
  * unchanged are not sent, so the write lands and changes only its own */
 TEST_F(FSIORadosGuardSets, WriteBackWritesOnlyWhatChanged)
 {
-  make("back");
+  make("back", false);
   /* an open writer:  FSIO's header and records on the head while it is
    * read and written back */
   auto w = open("back", true);
@@ -6706,6 +6793,20 @@ protected:
       env->dpp.get(), null_yield, 0, &tier, false, placement, obj.get());
   }
 };
+
+/* §6.2:  a cloud-tiered stub is not served:  its data is not in the
+ * cluster */
+TEST_F(FSIORadosRewriters, ACloudStubIsNotServed)
+{
+  ASSERT_EQ(0, put("obj", "abc"));
+  ASSERT_EQ(0, write_cloud_tier(rgw_obj_key("obj")));
+  for (const uint32_t flags : {uint32_t{0}, uint32_t{
+	 rgw::sal::Object::FSIOObject::OPEN_FLAG_WRITE}}) {
+    auto obj = bucket->get_object(rgw_obj_key("obj"));
+    auto [r, h] = fsio_open(obj.get(), env->dpp.get(), flags);
+    EXPECT_EQ(-ENXIO, r) << "flags " << flags;
+  }
+}
 
 /* R5 (DECISIONS 2026-12-06):  a rewrite keeps the content under a new
  * tail, and carries its lineage:  the tail tag it had;  a copy to another
@@ -8534,6 +8635,25 @@ protected:
 /* §4.2 step 3a (gap 2):  a publish displacing the null version tags the
  * head, its instance head;  a chmod by the head form is BUSY till the
  * link, and the tag is gone after */
+/* A.8:  a version under retention or legal hold keeps its identity:  an
+ * NFS chmod returns EPERM, one to the mode it has passes */
+TEST_F(FSIORadosVersionedAttrs, ALockedVersionKeepsItsIdentity)
+{
+  for (const char* attr : {RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD}) {
+    SCOPED_TRACE(attr);
+    const std::string key = std::string("locked-") + attr;
+    rgw::sal::Attrs attrs;
+    attrs[attr].append("as stored");
+    std::string inst;
+    ASSERT_EQ(0, put(key, "abc", &inst, attrs));
+    EXPECT_EQ(-EPERM, chmod(key, 0600));
+    const auto was = mode_of(instance_of(key, inst));
+    if (was) {
+      EXPECT_EQ(0, chmod(key, *was)) << "the mode it has";
+    }
+  }
+}
+
 TEST_F(FSIORadosVersionedAttrs, NullVersionDisplacedIsBusy)
 {
   set_versioning(BUCKET_VERSIONED | BUCKET_VERSIONS_SUSPENDED);

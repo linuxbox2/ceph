@@ -3944,6 +3944,52 @@ TEST(cls_rgw_fsio, setattrs_refuses_before_any_change)
   EXPECT_EQ(-ENOENT, fsio::setattrs(none, chmod_in(none, 0600)));
 }
 
+/* A.8:  a locked object's user metadata and identity stay:  a change
+ * returns EPERM, a value equal to the stored one is no change, and the
+ * times still move */
+TEST(cls_rgw_fsio, setattrs_keeps_a_locked_objects_metadata)
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, fsio::setattrs(h, chmod_in(h, 0100640)));
+  {
+    auto in = chmod_in(h, 0640);
+    in.change.user_meta["user.rgw.x-amz-meta-a"] = "1";
+    ASSERT_EQ(0, fsio::setattrs(h, in));
+  }
+  auto locked = [&](fsio::setattrs_in in) {
+    in.locked = true;
+    in.expected_id_tag = h.id_tag;
+    return fsio::setattrs(h, in);
+  };
+  EXPECT_EQ(-EPERM, locked(chmod_in(h, 0600)));
+  EXPECT_EQ(0640u, h.attrs.identity.mode & 07777);
+  EXPECT_EQ(0, locked(chmod_in(h, 0640))) << "the same mode";
+  {
+    auto in = chmod_in(h, 0640);
+    in.change.mode.reset();
+    in.change.uid = 7;
+    EXPECT_EQ(-EPERM, locked(in));
+    in.change.uid.reset();
+    in.change.user_meta["user.rgw.x-amz-meta-a"] = "2";
+    EXPECT_EQ(-EPERM, locked(in));
+    in.change.user_meta["user.rgw.x-amz-meta-a"] = "1";
+    EXPECT_EQ(0, locked(in)) << "the same value";
+    in.change.user_meta["user.rgw.x-amz-meta-a"] = std::nullopt;
+    EXPECT_EQ(-EPERM, locked(in)) << "a removal";
+    in.change.user_meta.clear();
+    in.change.user_meta["user.rgw.x-amz-meta-b"] = "new";
+    EXPECT_EQ(-EPERM, locked(in)) << "an addition";
+  }
+  EXPECT_EQ("1", h.attrs.user_meta.at("user.rgw.x-amz-meta-a"));
+  {
+    auto in = chmod_in(h, 0640);
+    in.change.mode.reset();
+    in.change.mtime = secs(200);
+    in.change.mtime_set = secs(100);
+    EXPECT_EQ(0, locked(in)) << "a time";
+  }
+}
+
 /* §3.9 steps 5, 6:  a new ID tag, the prepare's;  none on a tracking-only
  * head, its fields set all the same */
 TEST(cls_rgw_fsio, setattrs_sets_the_id_tag_but_on_a_tracking_only_head)

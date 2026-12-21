@@ -691,6 +691,8 @@ int setattrs_on_instance(cls_method_context_t hctx,
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
   sin.stale_tag = op.stale_tag;
+  sin.locked = l.all.count("user.rgw.object-retention") ||	// RGW_ATTR_OBJECT_RETENTION
+    l.all.count("user.rgw.object-legal-hold");		// RGW_ATTR_OBJECT_LEGAL_HOLD
   if (l.attrs.unix1) {
     if (l.attrs.unix1->fh_type != 1) {	// RGW_FS_TYPE_FILE
       return -EINVAL;
@@ -798,6 +800,8 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
   sin.stale_tag = op.stale_tag;
+  sin.locked = l.all.count("user.rgw.object-retention") ||	// RGW_ATTR_OBJECT_RETENTION
+    l.all.count("user.rgw.object-legal-hold");		// RGW_ATTR_OBJECT_LEGAL_HOLD
   if (l.attrs.unix1) {
     /* symlinks and directories keep the legacy path (§4.6) */
     if (l.attrs.unix1->fh_type != 1) {	// RGW_FS_TYPE_FILE

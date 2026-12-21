@@ -2900,6 +2900,29 @@ void first_fields(cls_rgw_fsio_attrs& a, const setattrs_in& in)
 int apply_change(attr_state& v, const setattrs_in& in)
 {
   auto& a = v.head;
+  /* A.8:  a locked version's user metadata and identity stay;  a value
+   * equal to the stored one is no change.  Stricter than S3:  a lapsed
+   * retention or a hold that is off locks too */
+  if (in.locked) {
+    const auto& id = a.identity;
+    const auto& c = in.change;
+    auto moves = [&](const std::optional<uint32_t>& to, uint8_t f,
+		     uint32_t was) {
+      return to && (!id.has(f) || *to != was);
+    };
+    bool changes = moves(c.uid, cls_rgw_fsio_identity::UID, id.uid) ||
+      moves(c.gid, cls_rgw_fsio_identity::GID, id.gid) ||
+      (c.mode && (!id.has(cls_rgw_fsio_identity::MODE) ||
+		  (*c.mode & 07777) != (id.mode & 07777)));
+    for (const auto& [name, val] : c.user_meta) {
+      const auto i = a.user_meta.find(name);
+      changes |= val ? (i == a.user_meta.end() || i->second != *val)
+		     : i != a.user_meta.end();
+    }
+    if (changes) {
+      return -EPERM;
+    }
+  }
   for (const auto& [name, val] : in.change.user_meta) {
     const bool has = a.user_meta.count(name);
     if (!val && !has) {

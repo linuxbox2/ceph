@@ -39,6 +39,7 @@
 #include "rgw_fsio_state_index.h"
 #include "rgw_fsio_lock.h"
 #include "rgw_obj_manifest.h"
+#include "rgw_op.h"
 #include "rgw_object_expirer_core.h"
 #include "rgw_object_ownership.h"
 #include "rgw_perf_counters.h"
@@ -362,8 +363,13 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
     std::map<std::string, ceph::buffer::list>(attrs.begin(), attrs.end()))
     .fields.identity;
   const auto crypt = attrs.lower_bound(RGW_ATTR_CRYPT_PREFIX);
-  src->transformed = attrs.contains(RGW_ATTR_COMPRESSION) ||
-    (crypt != attrs.end() && crypt->first.starts_with(RGW_ATTR_CRYPT_PREFIX));
+  if (attrs.contains(RGW_ATTR_COMPRESSION) ||
+      (crypt != attrs.end() && crypt->first.starts_with(RGW_ATTR_CRYPT_PREFIX))) {
+    src->declined = "compressed or encrypted";
+  } else if (attrs.contains(RGW_ATTR_USER_MANIFEST) ||
+	     attrs.contains(RGW_ATTR_SLO_MANIFEST)) {
+    src->declined = "a Swift large-object manifest";
+  }
   if (auto i = attrs.find(RGW_ATTR_ID_TAG); i != attrs.end()) {
     src->id_tag = std::move(i->second);
   }
@@ -382,6 +388,9 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
       auto it = src->manifest.cbegin();
       decode(m, it);
       src->size = m.get_obj_size();
+      if (!src->declined && m.is_tier_type_s3()) {
+	src->declined = "a cloud-tiered stub";
+      }
     } catch (const ceph::buffer::error& e) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  undecodable manifest on {}:  {}",
 		    oid, e.what());
@@ -754,9 +763,9 @@ int RadosFSIOObject::find_deferred(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::source_geometry(const DoutPrefixProvider* dpp,
 				     const Source& src, FSIOGeometry* g)
 {
-  if (src.transformed) {
-    ldpp_dout_fmt(dpp, 0, "FSIO:  {} is compressed or encrypted and cannot be "
-		  "served (design §6.1)", src.oid);
+  if (src.declined) {
+    ldpp_dout_fmt(dpp, 0, "FSIO:  {} is {}, which is not served (design "
+		  "§6.1, §6.2)", src.oid, src.declined);
     return -ENXIO;
   }
   return make_geometry(dpp, src.manifest, g);
@@ -2734,7 +2743,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
 	return abandon(dpp, src);
       }
       /* §6.1:  put there since the open, which this write was to move to */
-      if (src.transformed && !ret.clone_from) {
+      if (src.declined && !ret.clone_from) {
 	(void)abandon(dpp, src);
 	return -ENXIO;
       }
@@ -5706,6 +5715,8 @@ int RadosFSIOObject::close(const DoutPrefixProvider* dpp, uint32_t flags)
 	return e;
       }
       uncompleted = r;
+    } else if (r == -EDQUOT) {
+      uncompleted = r;			// discarded:  the close goes on
     } else if (r < 0) {
       return r;
     }
@@ -7891,6 +7902,44 @@ int RadosFSIOObject::leave_count(const DoutPrefixProvider* dpp,
 		       h);
 }
 
+bool RadosFSIOObject::quota_exceeded(const DoutPrefixProvider* dpp,
+				     uint64_t size)
+{
+  std::unique_ptr<Bucket> b;
+  if (int r = store->load_bucket(dpp, info.bucket, &b, null_yield); r < 0) {
+    return false;			// the publish's own errors answer it
+  }
+  /* as RGWOp::init_quota() for the bucket's owner */
+  RGWQuota owner, quota;
+  if (int r = get_owner_quota_info(dpp, null_yield, store, b->get_owner(),
+				   owner); r < 0) {
+    /* the bucket's own quota still holds */
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the quota of {}'s owner:  {}", head_oid,
+		  cpp_strerror(-r));
+    owner = RGWQuota{};
+  }
+  store->get_quota(quota);
+  if (b->get_info().quota.enabled) {
+    quota.bucket_quota = b->get_info().quota;
+  } else if (owner.bucket_quota.enabled) {
+    quota.bucket_quota = owner.bucket_quota;
+  }
+  if (owner.user_quota.enabled) {
+    quota.user_quota = owner.user_quota;
+  }
+  const int r = b->check_quota(dpp, quota, size, null_yield);
+  ldpp_dout_fmt(dpp, 10, "FSIO:  quota for {} at its close:  {} bytes, bucket "
+		"quota {} (max_size {}), owner quota {}:  {}", head_oid, size,
+		quota.bucket_quota.enabled, quota.bucket_quota.max_size,
+		quota.user_quota.enabled, r);
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  {} of {} bytes is over quota:  its writes "
+		  "are discarded (design §4.2 item 5)", head_oid, size);
+    return true;
+  }
+  return false;
+}
+
 int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
 {
   Quiesce quiesced{this};			// §4.5:  the publish reads hwm
@@ -7993,6 +8042,22 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       return r;
     }
   }
+  /* §4.2 item 5 (2026-12-21):  quota is checked at the close, as an S3
+   * PUT's is at its end:  over it, the writes are discarded, as a refused
+   * publish's are, and the close returns EDQUOT.  If other writers are
+   * still bound, they keep the shadow, and their last close is checked */
+  bool over_quota = false;
+  if (!(flags & WRITE_FLAG_DISCARD)) {
+    uint64_t size;
+    {
+      std::lock_guard l{state_lock};
+      size = std::max(hwm, wsize);
+    }
+    if (quota_exceeded(dpp, size)) {
+      over_quota = true;
+      flags |= WRITE_FLAG_DISCARD;
+    }
+  }
   if (flags & WRITE_FLAG_DISCARD) {
     /* §3.4, §3.5 item 4, 8h:  its publish refused before its leave:  the
      * shadow retired if this was its last writer, else left to the
@@ -8010,7 +8075,8 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
       store->getRados()->fsio_notify_change(info.bucket, key.name,
 					    std::nullopt, origin);
     }
-    return finished(ret.drained);
+    const int d = finished(ret.drained);
+    return over_quota ? -EDQUOT : d;
   }
   /* §3.4:  the size report rides the leave;  after a lost reply it goes
    * on its own first, as it does when the leave finds it stale */

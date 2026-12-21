@@ -334,6 +334,9 @@ public:
    * (§6.3):  -EAGAIN, the delegations recalled, while a live gateway's
    * client holds one */
   int reclaim_hold(const DoutPrefixProvider* dpp, bool removal);
+  /* §4.2 item 5:  whether a publish of `size` bytes would exceed the
+   * bucket's or its owner's quota */
+  bool quota_exceeded(const DoutPrefixProvider* dpp, uint64_t size);
   /* §9 (R6, DECISIONS 2026-12-12):  of the incarnations `cands` names,
    * those whose state a reclaim here may rebind:  this gateway's
    * predecessors, and those with an OPEN reclaim window (or one this
@@ -458,8 +461,9 @@ private:
     std::optional<std::string> lineage_tag;
     /* stage 4:  its NFS identity, as the class would load it */
     cls_rgw_fsio_identity identity;
-    /* §6.1:  compressed or encrypted:  its bytes are not its content */
-    bool transformed = false;
+    /* §6.1, §6.2:  why it is not served, if it is not:  compressed or
+     * encrypted, a Swift large-object manifest, a cloud-tiered stub */
+    const char* declined = nullptr;
   };
   int read_source(const DoutPrefixProvider* dpp, const std::string& oid,
 		  const neorados::IOContext& ioc, Source* src);
@@ -522,8 +526,8 @@ private:
   int clone_chunks(const DoutPrefixProvider* dpp, const FSIOGeometry& g,
 		   const std::string& skip_oid, const cls_rgw_fsio_id& id,
 		   std::vector<cls_rgw_fsio_run>* runs);
-  /* `src`'s geometry, to be read or built from:  -ENXIO when it is
-   * compressed or encrypted (§6.1), or as make_geometry() */
+  /* `src`'s geometry, to be read or built from:  -ENXIO when it is not
+   * served (§6.1, §6.2), or as make_geometry() */
   int source_geometry(const DoutPrefixProvider* dpp, const Source& src,
 		      FSIOGeometry* g);
   /* the geometry of a manifest (§2.7);  -ENXIO when it has none (§6.2) */
