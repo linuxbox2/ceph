@@ -309,6 +309,27 @@ protected:
     return bl.to_str();
   }
 
+  /* the recovery core 2.2:  the record on a writer's attribute clone (the
+   * head's data chunk's clone, for an object with data in its head) */
+  std::optional<cls_rgw_fsio_record> record_on(const rgw_raw_obj& raw) {
+    auto ioc = ioc_of(raw.pool);
+    if (!raw.loc.empty()) {
+      ioc.set_key(raw.loc);
+    }
+    ceph::buffer::list bl;
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{raw.oid}, ioc,
+		  neorados::ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl, &ec),
+		  nullptr, ceph::async::use_blocked[ec]);
+    if (ec || !bl.length()) {
+      return std::nullopt;
+    }
+    cls_rgw_fsio_record r;
+    auto it = bl.cbegin();
+    decode(r, it);
+    return r;
+  }
+
   /* the chunks of an object's current manifest, head first */
   std::vector<rgw_raw_obj> chunks_of(const std::string& key,
 				     const std::string& inst = {}) {
@@ -5170,6 +5191,77 @@ TEST_F(FSIORadosGC, TransformedObjectsAreNotServed)
 	<< "the object put under the handle changed";
     }
   }
+}
+
+/* the recovery core 2.2:  the record follows the barriers, not the writes:
+ * a write moves nothing until a commit, which records its size and moves
+ * the time forward;  a second writer's larger write, committed, grows it;
+ * a close records what is left */
+TEST_F(FSIORados, TheRecordFollowsTheBarriers)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_EQ(0, put("r", std::string(100, 'a')));
+  auto w1 = open("r", true);
+  auto w2 = open("r", true);
+  ASSERT_TRUE(w1 && w2);
+  ASSERT_EQ(0, write(w1, 150, {"b"}));
+  const auto attr = rados_fsio(w1)->shadow_chunk(0);
+  auto r0 = record_on(attr);
+  ASSERT_TRUE(r0);
+  EXPECT_EQ(100u, r0->size) << "the shadow starts at its source's size";
+  ASSERT_EQ(0, write(w1, 200, {"c"}));
+  auto same = record_on(attr);
+  ASSERT_TRUE(same);
+  EXPECT_EQ(*r0, *same) << "a write alone moves nothing";
+  ASSERT_EQ(0, w1->commit(dpp, 0));
+  auto r1 = record_on(attr);
+  ASSERT_TRUE(r1);
+  EXPECT_EQ(201u, r1->size);
+  EXPECT_GT(r1->mtime, r0->mtime);
+  ASSERT_EQ(0, write(w2, 500, {"d"}));
+  ASSERT_EQ(0, w2->commit(dpp, 0));
+  auto r2 = record_on(attr);
+  ASSERT_TRUE(r2);
+  EXPECT_EQ(501u, r2->size);
+  EXPECT_GT(r2->mtime, r1->mtime);
+  ASSERT_EQ(0, write(w1, 600, {"e"}));
+  ASSERT_EQ(0, w1->close(dpp, 0));
+  auto r3 = record_on(attr);
+  ASSERT_TRUE(r3);
+  EXPECT_EQ(601u, r3->size) << "the close is a barrier";
+  ASSERT_EQ(0, w2->close(dpp, 0));
+}
+
+/* the recovery core 2.3:  a truncate sets the record exactly and raises
+ * its count;  a writer whose data was sent before it finds its count
+ * stale, looks at what is left of its writes, and records that:  a write
+ * the truncate cut is not recorded, one made after it is */
+TEST_F(FSIORados, AWriterRebasesOnATruncate)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_EQ(0, put("t", std::string(100, 'a')));
+  auto w1 = open("t", true);
+  auto w2 = open("t", true);
+  ASSERT_TRUE(w1 && w2);
+  ASSERT_EQ(0, write(w1, 300, {"b"}));
+  ASSERT_EQ(0, w2->ftruncate(dpp, 50, 0));
+  const auto attr = rados_fsio(w1)->shadow_chunk(0);
+  auto r1 = record_on(attr);
+  ASSERT_TRUE(r1);
+  EXPECT_EQ(50u, r1->size);
+  EXPECT_EQ(1u, r1->tc);
+  EXPECT_FALSE(r1->intent);
+  ASSERT_EQ(0, w1->commit(dpp, 0));
+  auto r2 = record_on(attr);
+  ASSERT_TRUE(r2);
+  EXPECT_EQ(50u, r2->size) << "a write the truncate cut, recorded";
+  ASSERT_EQ(0, write(w1, 70, {"c"}));
+  ASSERT_EQ(0, w1->commit(dpp, 0));
+  auto r3 = record_on(attr);
+  ASSERT_TRUE(r3);
+  EXPECT_EQ(71u, r3->size) << "a write after the truncate, not recorded";
+  ASSERT_EQ(0, w1->close(dpp, 0));
+  ASSERT_EQ(0, w2->close(dpp, 0));
 }
 
 /* §4.2 item 5:  a close whose publish would exceed a quota discards its

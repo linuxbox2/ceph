@@ -4321,6 +4321,12 @@ namespace rgw {
     }
     const uint32_t t = type == RGW_DELEG_WRITE ? FSIOObject::DELEG_WRITE :
       type == RGW_DELEG_READ ? FSIOObject::DELEG_READ : FSIOObject::DELEG_NONE;
+    /* the recovery core 2.2:  a delegation's return is a barrier */
+    if (!t) {
+      if (int e = f->fsio_hdl->commit(&dp, 0); e < 0) {
+	return e;
+      }
+    }
     const int r = f->fsio_hdl->deleg(&dp, client, t);
     if (r < 0) {
       return r;
@@ -4407,8 +4413,18 @@ namespace rgw {
     case RGW_LOCK_OP_TEST:
       return f->fsio_hdl->lock_test(&dp, o, type, r, conflict);
     case RGW_LOCK_OP_UNLOCK:
+      /* the recovery core 2.2:  an unlock is a barrier */
+      if (int e = f->fsio_hdl->commit(&dp, 0); e < 0) {
+	return e;
+      }
       return f->fsio_hdl->unlock(&dp, o, r);
     case RGW_LOCK_OP_LOCK:
+      /* and a downgrade, which a read lock may be */
+      if (type == static_cast<uint8_t>(rgw::fsio::lock_type::READ)) {
+	if (int e = f->fsio_hdl->commit(&dp, 0); e < 0) {
+	  return e;
+	}
+      }
       break;
     default:
       return -EINVAL;

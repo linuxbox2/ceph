@@ -919,6 +919,9 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
       r < 0) {
     return r;
   }
+  if (int r = init_record(dpp, size, src.mtime); r < 0) {
+    return r;
+  }
   cls_rgw_fsio_runs_op in;
   in.caller = h;
   in.cs = id;
@@ -1253,6 +1256,164 @@ int RadosFSIOObject::fstat_held(BindingId id, struct stat* st,
   return 0;
 }
 
+int RadosFSIOObject::attr_clone_of(const DoutPrefixProvider* dpp,
+				   std::string* oid, neorados::IOContext* ioc)
+{
+  const auto& base = counted ? inst_oid : head_oid;
+  *ioc = counted ? inst_ioc : head_ioc;
+  ioc->set_key(base);
+  char role = attr_role.load();
+  for (const char r : {'d', 'a'}) {
+    if (role) {
+      break;
+    }
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{cls_rgw_fsio_clone_name(info.bucket.marker, r, wcs,
+					       base)},
+      *ioc, neorados::ReadOp{}.stat(nullptr, nullptr), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (!ec) {
+      role = r;
+      attr_role = r;
+    }
+  }
+  if (!role) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
+		  wcs.to_str(), base);
+    return -EIO;
+  }
+  *oid = cls_rgw_fsio_clone_name(info.bucket.marker, role, wcs, base);
+  return 0;
+}
+
+int RadosFSIOObject::record_call(
+  const DoutPrefixProvider* dpp,
+  fu2::function_view<void(neorados::WriteOp&)> f)
+{
+  std::string oid;
+  neorados::IOContext ioc;
+  if (int r = attr_clone_of(dpp, &oid, &ioc); r < 0) {
+    return r;
+  }
+  neorados::WriteOp op;
+  f(op);
+  if (int r = exec(oid, ioc, std::move(op)); r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the record of {} on {}:  {}",
+		  wcs.to_str(), oid, cpp_strerror(-r));
+    return r;
+  }
+  return 0;
+}
+
+int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
+				 uint64_t size, ceph::real_time mtime)
+{
+  /* a new shadow's attribute clone, which no other writer reaches before
+   * its fsio_ready:  set, not updated */
+  cls_rgw_fsio_record rec;
+  rec.size = size;
+  rec.mtime = mtime;
+  ceph::buffer::list bl;
+  encode(rec, bl);
+  {
+    std::lock_guard l{state_lock};
+    rec_tc = 0;
+    unrec = 0;
+  }
+  return record_call(dpp, [&](neorados::WriteOp& op) {
+    op.setxattr("user.rgw.fsio.rec", std::move(bl));
+  });
+}
+
+int RadosFSIOObject::finish_truncate(const DoutPrefixProvider* dpp,
+				     const cls_rgw_fsio_trunc_intent& t)
+{
+  if (int r = cut_chunks(dpp, t.size); r < 0) {
+    return r;
+  }
+  return record_call(dpp, [&](neorados::WriteOp& op) {
+    cls_rgw_fsio_record_op in;
+    in.n = t.n;
+    in.mtime = ceph::real_clock::now();
+    op.exec(neorados::cls::rgw_fsio::trunc_done(in));
+  });
+}
+
+int RadosFSIOObject::record_barrier(const DoutPrefixProvider* dpp)
+{
+  Quiesce quiesced{this};			// §4.5:  no write between
+  std::lock_guard rl{record_lock};
+  return record_barrier_locked(dpp);
+}
+
+int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
+{
+  if (!writing || !constructed) {
+    return 0;
+  }
+  static constexpr int tries = 4;	// each a truncate landing between
+  for (int t = 0; t < tries; ++t) {
+    cls_rgw_fsio_record_op in;
+    uint64_t seen_unrec;
+    {
+      std::lock_guard l{state_lock};
+      if (!unrec) {
+	return 0;			// nothing written since the last
+      }
+      seen_unrec = unrec;
+      in.tc = rec_tc;
+      in.size = hwm;
+      in.mtime = wmtime;
+      in.steps = unrec + 1;
+    }
+    cls_rgw_fsio_record_ret ret;
+    if (int r = record_call(dpp, [&](neorados::WriteOp& op) {
+	  op.exec(neorados::cls::rgw_fsio::record(in, &ret));
+	}); r < 0) {
+      return r;
+    }
+    if (ret.result == cls_rgw_fsio_record_ret::DONE) {
+      std::lock_guard l{state_lock};
+      unrec -= std::min(unrec, seen_unrec);
+      return 0;
+    }
+    if (ret.result == cls_rgw_fsio_record_ret::INTENT) {
+      if (int r = finish_truncate(dpp, *ret.record.intent); r < 0) {
+	return r;
+      }
+      continue;
+    }
+    /* STALE:  a truncate finished since its data was sent:  what is left
+     * of its writes is at the chunk of its high-water mark, as for a size
+     * report (do_report_hint()) */
+    uint64_t end = ret.record.size;
+    if (in.size > 0) {
+      const FSIOChunk c = wgeo.locate(dpp, in.size - 1);
+      const rgw_raw_obj raw = FSIOGeometry::named(c, info.bucket.marker, wcs);
+      neorados::IOContext ioc;
+      if (int r = ioc_for(dpp, raw, &ioc); r < 0) {
+	return r;
+      }
+      uint64_t len = 0;
+      sys::error_code ec;
+      store->get_neorados().execute(neorados::Object{raw.oid}, ioc,
+				    neorados::ReadOp{}.stat(&len, nullptr),
+				    nullptr, ceph::async::use_blocked[ec]);
+      if (ec && ec != sys::errc::no_such_file_or_directory) {
+	return ceph::from_error_code(ec);
+      }
+      if (!ec) {
+	end = std::max(end, c.ofs + len);
+      }
+    }
+    std::lock_guard l{state_lock};
+    hwm = hwm == in.size ? end : std::max(hwm, end);
+    rec_tc = ret.record.tc;
+  }
+  return -EAGAIN;
+}
+
 int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
 			       uint32_t flags)
 {
@@ -1264,6 +1425,102 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   if (int r = ensure_constructed(dpp); r < 0) {
     return r;
   }
+  std::lock_guard rl{record_lock};
+  /* the recovery core 2.3, step 1:  the intent on the record;  another's
+   * under way is finished first [P9] */
+  cls_rgw_fsio_record_ret rret;
+  for (int t = 0; ; ++t) {
+    int r = record_call(dpp, [&](neorados::WriteOp& op) {
+      cls_rgw_fsio_record_op in;
+      in.size = size;
+      op.exec(neorados::cls::rgw_fsio::trunc_begin(in, &rret));
+    });
+    if (r < 0) {
+      return r;
+    }
+    if (rret.result == cls_rgw_fsio_record_ret::DONE) {
+      break;
+    }
+    if (t == 3) {
+      return -EAGAIN;
+    }
+    if (int f = finish_truncate(dpp, *rret.record.intent); f < 0) {
+      return f;
+    }
+  }
+  const auto intent = *rret.record.intent;
+  /* step 2:  the cuts;  step 3 below, after the head's own record */
+  if (int r = cut_chunks(dpp, size); r < 0) {
+    return r;
+  }
+  /* then the head's record:  exactly this size, a new truncate epoch */
+  const auto mtime = ceph::real_clock::now();
+  cls_rgw_fsio_truncate_ret ret;
+  int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+    cls_rgw_fsio_truncate_op in;
+    in.caller = h;
+    in.seq = seq + 1;
+    in.cs = wcs;
+    in.size = size;
+    in.mtime = mtime;
+    op.exec(neorados::cls::rgw_fsio::truncate(in, &ret));
+  });
+  if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  "
+		  "publishing", wcs.to_str(), head_oid);
+    return -EIO;
+  }
+  if (r < 0) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  {}",
+		  wcs.to_str(), head_oid, cpp_strerror(-r));
+    return r;
+  }
+  if (int d = record_call(dpp, [&](neorados::WriteOp& op) {
+	cls_rgw_fsio_record_op in;
+	in.n = intent.n;
+	in.mtime = mtime;
+	op.exec(neorados::cls::rgw_fsio::trunc_done(in));
+      }); d < 0) {
+    return d;
+  }
+  {
+    std::lock_guard l{state_lock};
+    rec_tc = intent.n;
+    unrec = 0;			// recorded exactly, past whatever it wrote
+  }
+  hwm = size;
+  wmtime = mtime;
+  {
+    std::lock_guard l{state_lock};
+    overlay_on_write_locked();
+  }
+  if (ret.already_applied) {
+    /* §3.3:  applied, its reply lost:  the epoch it carried cannot be
+     * recovered from the head, which may show a later truncate's;  keep
+     * the one it knew, owe a report, and rebase before trusting a length */
+    ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_truncate of {} was applied, its reply "
+		  "lost", wcs.to_str());
+    unsure = true;
+    dirty = true;
+    if (ret.view) {
+      notify_session(wcs);
+    }
+    return 0;
+  }
+  trunc_epoch = ret.trunc_epoch;
+  wsize = size;
+  dirty = false;
+  if (size < parent_size) {
+    overwriting = true;			// stage 4:  fsio_truncate recorded it
+  }
+  if (ret.view) {
+    notify_session(wcs);
+  }
+  return 0;
+}
+
+int RadosFSIOObject::cut_chunks(const DoutPrefixProvider* dpp, uint64_t size)
+{
   rgw_cls_obj_check_attrs_prefix fence;
   fence.check_prefix = "user.rgw.fsio.fence";
   fence.fail_if_exist = true;
@@ -1333,56 +1590,6 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
 	op.truncate(size - std::min(size, end.ofs));
       }); r < 0) {
     return r;
-  }
-  /* then the head's record:  exactly this size, a new truncate epoch */
-  const auto mtime = ceph::real_clock::now();
-  cls_rgw_fsio_truncate_ret ret;
-  int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
-    cls_rgw_fsio_truncate_op in;
-    in.caller = h;
-    in.seq = seq + 1;
-    in.cs = wcs;
-    in.size = size;
-    in.mtime = mtime;
-    op.exec(neorados::cls::rgw_fsio::truncate(in, &ret));
-  });
-  if (r == -CLS_RGW_ERR_FSIO_BUSY) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  "
-		  "publishing", wcs.to_str(), head_oid);
-    return -EIO;
-  }
-  if (r < 0) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  {}",
-		  wcs.to_str(), head_oid, cpp_strerror(-r));
-    return r;
-  }
-  hwm = size;
-  wmtime = mtime;
-  {
-    std::lock_guard l{state_lock};
-    overlay_on_write_locked();
-  }
-  if (ret.already_applied) {
-    /* §3.3:  applied, its reply lost:  the epoch it carried cannot be
-     * recovered from the head, which may show a later truncate's;  keep
-     * the one it knew, owe a report, and rebase before trusting a length */
-    ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_truncate of {} was applied, its reply "
-		  "lost", wcs.to_str());
-    unsure = true;
-    dirty = true;
-    if (ret.view) {
-      notify_session(wcs);
-    }
-    return 0;
-  }
-  trunc_epoch = ret.trunc_epoch;
-  wsize = size;
-  dirty = false;
-  if (size < parent_size) {
-    overwriting = true;			// stage 4:  fsio_truncate recorded it
-  }
-  if (ret.view) {
-    notify_session(wcs);
   }
   return 0;
 }
@@ -1927,6 +2134,7 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
     std::lock_guard l{state_lock};
     hwm = std::max(hwm, good);
     dirty = true;
+    ++unrec;
     wmtime = ceph::real_clock::now();
     overlay_on_write_locked();
   }
@@ -2326,6 +2534,10 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
 		  cpp_strerror(-r));
     return r;
   }
+  if (int r = init_record(dpp, 0, ceph::real_clock::is_zero(wmtime) ?
+			  ceph::real_clock::now() : wmtime); r < 0) {
+    return r;
+  }
   cls_rgw_fsio_runs_op in;
   in.caller = h;
   in.cs = id;
@@ -2469,6 +2681,9 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
   in.runs = runs;
   in.size = src->size;
   in.mtime = src->mtime;
+  if (int r = init_record(dpp, src->size, src->mtime); r < 0) {
+    return r;
+  }
   neorados::WriteOp rop;
   cls_rgw_fsio_ready_ret rret;
   rop.exec(neorados::cls::rgw_fsio::ready(in, &rret));
@@ -8056,6 +8271,13 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     if (quota_exceeded(dpp, size)) {
       over_quota = true;
       flags |= WRITE_FLAG_DISCARD;
+    }
+  }
+  /* the recovery core 2.2:  a close is a barrier:  what it wrote recorded
+   * before its leave */
+  if (!(flags & WRITE_FLAG_DISCARD)) {
+    if (int r = record_barrier(dpp); r < 0) {
+      return r;
     }
   }
   if (flags & WRITE_FLAG_DISCARD) {

@@ -115,7 +115,12 @@ public:
    * fence returns -EIO */
   int pwritev(const struct iovec* iov, int iovcnt, uint64_t ofs,
 	      uint64_t* bytes_written, uint32_t flags) override;
-  int commit(const DoutPrefixProvider* dpp, uint32_t flags) override { return 0; }
+  /* the recovery core 2.2:  NFS's barrier (COMMIT, a stable write's
+   * fsync, and from librgw an unlock, a downgrade, a delegation's return):
+   * the record updated with what this handle has written */
+  int commit(const DoutPrefixProvider* dpp, uint32_t flags) override {
+    return record_barrier(dpp);
+  }
   /* §3.6:  an unlinked generation's shadow still publishes, last writer
    * wins:  only local state, of which the handle keeps none to drop */
   int discard(const DoutPrefixProvider* dpp, uint32_t flags) override {
@@ -888,6 +893,21 @@ private:
   };
   /* §2.7:  the size report, its caller holding report_lock */
   int do_report_hint(const DoutPrefixProvider* dpp);
+  /* the recovery core 2.2, 2.3:  the writer's attribute clone, which holds
+   * the record;  the barrier's update;  the record's first value, on a new
+   * shadow before its fsio_ready;  a truncate's intent finished, as found
+   * by whoever finds it [P9];  the cuts of ftruncate() */
+  int attr_clone_of(const DoutPrefixProvider* dpp, std::string* oid,
+		    neorados::IOContext* ioc);
+  int record_call(const DoutPrefixProvider* dpp,
+		  fu2::function_view<void(neorados::WriteOp&)> f);
+  int record_barrier(const DoutPrefixProvider* dpp);
+  int record_barrier_locked(const DoutPrefixProvider* dpp);
+  int init_record(const DoutPrefixProvider* dpp, uint64_t size,
+		  ceph::real_time mtime);
+  int finish_truncate(const DoutPrefixProvider* dpp,
+		      const cls_rgw_fsio_trunc_intent& t);
+  int cut_chunks(const DoutPrefixProvider* dpp, uint64_t size);
 
   RadosStore* store;
   RGWBucketInfo info;
@@ -926,6 +946,12 @@ private:
   uint64_t trunc_epoch = 0;	// the shadow's, as last heard
   bool others = false;		// another handle is open in the generation
   bool dirty = false;		// written since its last report
+  /* the recovery core 2.2:  the record's truncate count as this handle
+   * last heard it, and how many of its writes are not recorded */
+  uint64_t rec_tc = 0;
+  uint64_t unrec = 0;
+  /* one record update or truncate at a time on the handle */
+  std::mutex record_lock;
   bool unsure = false;		// a sequenced call's reply was lost (§3.3)
   bool twice = false;		// test only:  send_sequenced_twice()
   bool lose_reply = false;	// test only:  lose_publish_reply()
