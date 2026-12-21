@@ -1329,7 +1329,7 @@ int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::finish_truncate(const DoutPrefixProvider* dpp,
 				     const cls_rgw_fsio_trunc_intent& t)
 {
-  if (int r = cut_chunks(dpp, t.size); r < 0) {
+  if (int r = cut_chunks(dpp, t.size, t.n); r < 0) {
     return r;
   }
   return record_call(dpp, [&](neorados::WriteOp& op) {
@@ -1450,7 +1450,7 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   }
   const auto intent = *rret.record.intent;
   /* step 2:  the cuts;  step 3 below, after the head's own record */
-  if (int r = cut_chunks(dpp, size); r < 0) {
+  if (int r = cut_chunks(dpp, size, intent.n); r < 0) {
     return r;
   }
   /* then the head's record:  exactly this size, a new truncate epoch */
@@ -1519,7 +1519,8 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   return 0;
 }
 
-int RadosFSIOObject::cut_chunks(const DoutPrefixProvider* dpp, uint64_t size)
+int RadosFSIOObject::cut_chunks(const DoutPrefixProvider* dpp, uint64_t size,
+			       uint64_t n)
 {
   rgw_cls_obj_check_attrs_prefix fence;
   fence.check_prefix = "user.rgw.fsio.fence";
@@ -1548,9 +1549,11 @@ int RadosFSIOObject::cut_chunks(const DoutPrefixProvider* dpp, uint64_t size)
   if (int r = reserve(dpp, end.index); r < 0) {
     return r;
   }
-  /* §3.3:  down, every reserved chunk past the end goes:  the shadow's
-   * extent covers every writer's reservations, and no chunk exists
-   * outside it (§3.7) */
+  /* §3.3, the recovery core 2.3 [P10]:  down, every reserved chunk past the
+   * end is emptied, made if absent, never removed, and keeps truncate n's
+   * number, so that it again, or an older one, late, cuts nothing written
+   * since.  The shadow's extent covers every writer's reservations, and no
+   * chunk exists outside it (§3.7) */
   cls_rgw_fsio_hdr hdr;
   if (int r = read_header(dpp, &hdr); r < 0) {
     return r;
@@ -1578,16 +1581,18 @@ int RadosFSIOObject::cut_chunks(const DoutPrefixProvider* dpp, uint64_t size)
     if (!in_extent(c.index)) {
       continue;
     }
-    int r = chunk_op(c, [] (neorados::WriteOp& op) { op.remove(); });
-    if (r < 0 && r != -ENOENT) {
+    int r = chunk_op(c, [n] (neorados::WriteOp& op) {
+      op.exec(neorados::cls::rgw_fsio::cut(cls_rgw_fsio_cut_op{n, 0}));
+    });
+    if (r < 0) {
       return r;
     }
   }
-  /* the end's chunk cut, or made and extended (TRUNCATE on an absent
-   * object does nothing:  §2.7);  the head clone is never removed */
+  /* the end's chunk cut, or made and extended (§2.7);  the head clone is
+   * never removed */
   if (int r = chunk_op(end, [&] (neorados::WriteOp& op) {
-	op.create(false);
-	op.truncate(size - std::min(size, end.ofs));
+	op.exec(neorados::cls::rgw_fsio::cut(
+		  cls_rgw_fsio_cut_op{n, size - std::min(size, end.ofs)}));
       }); r < 0) {
     return r;
   }
@@ -6218,6 +6223,13 @@ int RadosFSIOObject::scan_chunks(const DoutPrefixProvider* dpp, Scan* scan)
 	continue;
       }
     }
+    if (len == 0 && c->index != 0) {
+      /* the recovery core 2.3:  an empty chunk is no data:  passed over
+       * when the end is looked for, a hole below it, and gone with the
+       * publish, which no manifest names.  The head clone is never one */
+      scan->emptied.push_back(*c);
+      continue;
+    }
     if (!top) {
       top = c;
       scan->size = c->ofs + len;
@@ -6751,6 +6763,20 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     return e;
   }
   n_lost = scan.lost;
+  /* the recovery core 2.3:  chunks a truncate emptied past the end:  no
+   * manifest names them.  Nobody writes the shadow while it publishes;
+   * one a dead writer's late write makes again is waste, swept later */
+  for (const auto& c : scan.emptied) {
+    const rgw_raw_obj raw = FSIOGeometry::named(c, info.bucket.marker, wcs);
+    neorados::IOContext ioc;
+    if (int r = ioc_for(dpp, raw, &ioc); r < 0) {
+      return r;
+    }
+    if (int r = exec(raw.oid, ioc, neorados::WriteOp{}.remove());
+	r < 0 && r != -ENOENT) {
+      return r;
+    }
+  }
   fill_holes(dpp, &scan);
   if (int e = make_whole(dpp, scan.cut); e < 0) {
     return e;

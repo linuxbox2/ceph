@@ -3813,10 +3813,11 @@ TEST_F(FSIORados, ConcurrentWritersExtendOncePerRun)
 			rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD));
 }
 
-/* §3.3:  a truncate down cuts the end's chunk and removes every reserved
- * chunk past it, then sets the size exactly at a new epoch;  the published
- * content is unchanged */
-TEST_F(FSIORados, TruncateDownRemovesChunksPastTheEnd)
+/* §3.3, the recovery core 2.3:  a truncate down cuts the end's chunk and
+ * empties every reserved chunk past it, never removing one, then sets the
+ * size exactly at a new epoch;  the published content is unchanged.  The
+ * publish removes the emptied chunks, which its manifest does not name */
+TEST_F(FSIORados, TruncateDownEmptiesChunksPastTheEnd)
 {
   const auto a = pattern(9 * MiB, 1);
   ASSERT_EQ(0, put("obj", a));
@@ -3831,8 +3832,10 @@ TEST_F(FSIORados, TruncateDownRemovesChunksPastTheEnd)
   auto b1 = bytes_of(c1);
   ASSERT_TRUE(b1);
   EXPECT_EQ(MiB, b1->size());
-  EXPECT_FALSE(bytes_of(c2));
-  EXPECT_FALSE(bytes_of(c4));
+  for (const auto& c : {c2, c4}) {
+    auto b = bytes_of(c);
+    EXPECT_TRUE(b && b->empty()) << c.oid << " not emptied, or removed";
+  }
   const auto id = hdl->writing_to();
   EXPECT_EQ(5 * MiB, size_hint_of("obj", id));
   EXPECT_EQ(1u, epoch_of("obj", id));
@@ -3841,6 +3844,34 @@ TEST_F(FSIORados, TruncateDownRemovesChunksPastTheEnd)
   std::string now;
   ASSERT_EQ(0, get("obj", &now));
   EXPECT_TRUE(now == a);
+  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+  EXPECT_FALSE(bytes_of(c2)) << "an emptied chunk outlived the publish";
+  EXPECT_FALSE(bytes_of(c4)) << "an emptied chunk outlived the publish";
+  ASSERT_EQ(0, get("obj", &now));
+  EXPECT_EQ(5 * MiB, now.size());
+}
+
+/* the recovery core 2.3 [P10]:  a truncate's cut that arrives again, late,
+ * after data was written past the end since, cuts nothing:  each chunk
+ * keeps the number of the last truncate that cut it */
+TEST_F(FSIORados, ALateCutCutsNothingWrittenSince)
+{
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  auto* hdl = rados_fsio(w);
+  ASSERT_EQ(0, w->ftruncate(env->dpp.get(), 5 * MiB, 0));
+  ASSERT_EQ(0, write(w, 8 * MiB, {"late"}));
+  const auto c2 = hdl->shadow_chunk(8 * MiB);
+  {
+    auto ioc = ioc_of(c2.pool);
+    ioc.set_key(c2.loc);
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::cut(cls_rgw_fsio_cut_op{1, 0}));
+    neo().execute(neorados::Object{c2.oid}, ioc, std::move(op),
+		  ceph::async::use_blocked);
+  }
+  EXPECT_EQ("late", bytes_of(c2).value_or(""));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
@@ -3864,7 +3895,8 @@ TEST_F(FSIORados, TruncateUpExtendsTheEndChunk)
 }
 
 /* the head clone carries the attributes and the pseudo-manifest:  a
- * truncate to zero empties it and never removes it */
+ * truncate to zero empties it and never removes it;  nor any other chunk
+ * (the recovery core 2.3) */
 TEST_F(FSIORados, TruncateToZeroKeepsTheHeadClone)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -3884,7 +3916,8 @@ TEST_F(FSIORados, TruncateToZeroKeepsTheHeadClone)
 		neorados::ReadOp{}.get_xattr("user.rgw.fsio.pm", &pm), nullptr,
 		ceph::async::use_blocked[ec]);
   EXPECT_FALSE(ec) << "the head clone lost its pseudo-manifest";
-  EXPECT_FALSE(bytes_of(c1));
+  auto b1 = bytes_of(c1);
+  EXPECT_TRUE(b1 && b1->empty()) << "chunk 1 not emptied, or removed";
   EXPECT_EQ(0, size_of(w));
   EXPECT_EQ("", read(w, 0, 10));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
@@ -3909,7 +3942,8 @@ TEST_F(FSIORados, TruncateOfAFencedChunkFails)
 		  ceph::async::use_blocked);
   }
   EXPECT_EQ(-EIO, w->ftruncate(env->dpp.get(), 5 * MiB, 0));
-  EXPECT_TRUE(bytes_of(c2)) << "a fenced chunk was removed";
+  EXPECT_EQ(9 * MiB - 8 * MiB, bytes_of(c2).value_or("").size())
+    << "a fenced chunk was cut";
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 

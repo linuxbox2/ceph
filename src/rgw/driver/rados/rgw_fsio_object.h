@@ -626,6 +626,9 @@ private:
     /* the holes wholly within the extent, where alone a chunk may be made */
     std::vector<RGWObjHoles::hole> inside;
     uint64_t lost = 0;		// holes the source had a chunk at
+    /* the recovery core 2.3:  chunks a truncate emptied, past the end or
+     * holes below it, which no manifest names:  removed with the publish */
+    std::vector<FSIOChunk> emptied;
   };
   int scan_chunks(const DoutPrefixProvider* dpp, Scan* scan);
   /* the manifest's record of them too large:  the shortest of `inside` to be
@@ -907,7 +910,7 @@ private:
 		  ceph::real_time mtime);
   int finish_truncate(const DoutPrefixProvider* dpp,
 		      const cls_rgw_fsio_trunc_intent& t);
-  int cut_chunks(const DoutPrefixProvider* dpp, uint64_t size);
+  int cut_chunks(const DoutPrefixProvider* dpp, uint64_t size, uint64_t n);
 
   RadosStore* store;
   RGWBucketInfo info;
