@@ -313,6 +313,29 @@ TEST(FSIONotifier, BarrierFlushesAsABarrierEvent)
     << "the event alone, behind the batch that carried the change";
 }
 
+/* 2026-12-21:  a change says whether an NFS client made it, for the
+ * receiver's recall;  one of S3's coalesced over it does not hide it */
+TEST(FSIONotifier, NFSChangeSaysSo)
+{
+  TwoGateways g;
+  g.na.add(TwoGateways::key("s3"), std::nullopt);
+  g.na.add(TwoGateways::key("nfs"), std::nullopt, 7);
+  g.na.add(TwoGateways::key("both"), std::nullopt, 7);
+  g.na.add(TwoGateways::key("both"), std::nullopt);
+  ASSERT_EQ(0, g.na.barrier(&test_dp));
+  g.na.stop();
+  std::map<uint64_t, bool> nfs;
+  for (const auto& n : g.rb.got) {
+    for (const auto& c : n.changes) {
+      nfs[c.object_hash] |= c.nfs;
+    }
+  }
+  ASSERT_EQ(3u, nfs.size());
+  EXPECT_FALSE(nfs.at(TwoGateways::key("s3").object));
+  EXPECT_TRUE(nfs.at(TwoGateways::key("nfs").object));
+  EXPECT_TRUE(nfs.at(TwoGateways::key("both").object));
+}
+
 /* the barrier returns only once the receiver acks its event */
 TEST(FSIONotifier, BarrierWaitsForTheReceiver)
 {

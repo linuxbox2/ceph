@@ -17,6 +17,7 @@ void rgw_fsio_change::dump(ceph::Formatter* f) const
     token->dump(f);
     f->close_section();
   }
+  f->dump_bool("nfs", nfs);
 }
 
 std::list<rgw_fsio_change> rgw_fsio_change::generate_test_instances()
@@ -28,6 +29,7 @@ std::list<rgw_fsio_change> rgw_fsio_change::generate_test_instances()
   c.object_hash = 2;
   c.key_version = 3;
   c.token = cls_rgw_fsio_view_token{};
+  c.nfs = true;
   o.push_back(c);
   return o;
 }

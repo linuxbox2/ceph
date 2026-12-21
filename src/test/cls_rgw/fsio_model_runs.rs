@@ -471,7 +471,7 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-restart-passes", "11", "1", &[RESTART, PASSES]),
         /* R6's T (2026-12-19):  a zombie rearms under a peer's window, or
          * beside its successor;  with crashes, open records, share denies,
-         * writers, and delegations, which an S3 write may drop */
+         * writers, and delegations */
         ("quick-locks-11-r6-rearm", "11", "1", &[ZOMBIE, EXPIRERS2, PASSES, R6_REARM]),
         ("quick-locks-11-r6-rearm-crash", "11", "2",
          &[NO_RESENDS, EXPIRERS2, PASSES, R6_REARM]),
@@ -1357,9 +1357,6 @@ fn skip_table() -> Vec<Check> {
         ("R6_WINDOW_IN_KEY", locks, none, true),
         ("R6_SUCCESSOR_ENDS", locks, none, true),
         ("R6_OWN_EXPIRY_LAST", locks, none, true),
-        ("R6_S3_DROP_NAMES_HANDLE", locks, none, true),
-        ("R6_DELEG_NEEDS_HANDLE", locks, none, true),
-        ("R6_DELEG_NEEDS_HANDLE,R6_REARM_FORGETS_COPY", locks, none, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),

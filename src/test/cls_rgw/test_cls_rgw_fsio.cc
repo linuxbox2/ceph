@@ -5708,33 +5708,24 @@ void join_refuses_delegation()
     << "a writer against a read delegation";
 }
 
-/* FSIO_LOCKING_DESIGN.md §6.3 (D1c, 2026-12-09):  an S3 PUT's supersede
- * finds a read delegation:  DELEGATED, nothing changed;  its retry once
- * the wait ended passes over it, and keeps the lock record.  A write
- * delegation, a forward proposal, the supersede passes at once */
-void supersede_waits_on_delegation()
+/* FSIO_LOCKING_DESIGN.md §6.3 (DECISIONS 2026-12-19):  an S3 PUT's
+ * supersede passes a delegation, read or write, at once, and leaves it in
+ * the lock record */
+void supersede_passes_delegations()
 {
-  auto supersede_over = [](cls_rgw_fsio_head& h, bool over) {
+  for (const auto type : {deleg::READ, deleg::WRITE}) {
+    auto h = head("C0");
+    ASSERT_EQ(0, lockf(h, I1, grant(1, I1, type)));
     fsio::replace_in in;
     in.mode = fsio::replace_mode::SUPERSEDE;
     in.r = cls_rgw_fsio_id{2000, 0};
-    in.over_read_delegs = over;
     fsio::replace_out out;
     cls_rgw_fsio_effects fx;
-    return fsio::replace_head(h, in, out, fx);
-  };
-  auto h = head("C0");
-  ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
-  const auto tag = h.id_tag;
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, supersede_over(h, false));
-  EXPECT_EQ(tag, h.id_tag) << "the refused supersede changed nothing";
-  EXPECT_EQ(0, supersede_over(h, true)) << "passes over a read delegation";
-  ASSERT_TRUE(h.lockf) << "the lock record outlives the supersede";
-  EXPECT_EQ(1u, h.lockf->table.delegs.size());
-  auto g = head("C0");
-  ASSERT_EQ(0, lockf(g, I1, grant(1, I1, deleg::WRITE)));
-  EXPECT_EQ(0, supersede_over(g, false)) << "passes a write delegation";
-  ASSERT_TRUE(g.lockf) << "the lock record outlives the supersede";
+    EXPECT_EQ(0, fsio::replace_head(h, in, out, fx)) << "type " << int(type);
+    ASSERT_TRUE(h.lockf) << "the lock record outlives the supersede";
+    ASSERT_EQ(1u, h.lockf->table.delegs.size());
+    EXPECT_EQ(type, h.lockf->table.delegs.begin()->type);
+  }
 }
 
 /* FSIO_LOCKING_DESIGN.md §6, §7.5 (D2):  another gateway's share deny
@@ -6792,8 +6783,8 @@ TEST(cls_rgw_fsio, lockf_client_row_shared) { lockf_client_row_shared(); }
 TEST(cls_rgw_fsio, lockf_range_recheck) { lockf_range_recheck(); }
 TEST(cls_rgw_fsio, lockf_cap) { lockf_cap(); }
 TEST(cls_rgw_fsio, join_refuses_share_deny) { join_refuses_share_deny(); }
-TEST(cls_rgw_fsio, supersede_waits_on_delegation) {
-  supersede_waits_on_delegation();
+TEST(cls_rgw_fsio, supersede_passes_delegations) {
+  supersede_passes_delegations();
 }
 TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
 TEST(cls_rgw_fsio, lockf_semantic) { lockf_semantic(); }

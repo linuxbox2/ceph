@@ -518,9 +518,8 @@ struct LkClient {
   uint64_t reopen_inc = 0;
   uint8_t reopen_ci = 0;
   uint8_t retire = 0;
-  /* ghost, FSIO_MODEL_R6_REARM:  from before its gateway's rearm, or under
-   * a handle from then:  its open (1), which the head no longer has, and
-   * its delegation (2), which an S3 write may have passed over */
+  /* ghost, FSIO_MODEL_R6_REARM:  its open is from before its gateway's
+   * rearm, or under a handle from then, which the head no longer has */
   uint8_t lapsed = 0;
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
@@ -2169,11 +2168,6 @@ struct World {
   /* R6's grace, (g-a):  incarnations whose reclaim window, or successor's
    * grace, has ended:  no key and no window, as a pass reads them */
   std::set<uint64_t> windows_over;
-  /* FSIO_MODEL_R6_REARM with delegations:  an S3 write that found a read
-   * delegation's holder unlisted (1, then 2 done):  whose, and the last
-   * of its handles on the head, both read before that listing */
-  uint8_t s3_drop = 0;
-  uint64_t s3_dead = 0, s3_last = 0;
   /* FSIO_MODEL_PASSES:  the incarnations the watchers list (a crashed
    * one until its watch lapses), and fsio.incarnations' keys
    * (DECISIONS 2026-12-13) */
@@ -2341,7 +2335,6 @@ struct World {
       r.encode(bl);
     }
     encode(windows_over, bl);
-    encode(s3_drop, bl); encode(s3_dead, bl); encode(s3_last, bl);
     encode(static_cast<uint32_t>(crecs.size()), bl);
     for (const auto& [inc, ci] : crecs) {
       encode(inc, bl);
@@ -10628,7 +10621,6 @@ std::optional<std::string> lk_told(World& w, Gw& g, int r)
   if (wr.deleg) {
     c.deleg = *wr.deleg;
     c.deleg_unknown = 0;
-    c.lapsed &= 1;
   } else if (res == 0 && cfg.lock_mandatory && wr.type) {
     LkConfirm cf;
     cf.client = wr.client;
@@ -12808,79 +12800,6 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }});
     }
   }
-  /* FSIO_MODEL_R6_REARM (R6's T, T6):  an S3 write finds a read
-   * delegation's holder unlisted and neither recalls it nor waits
-   * (DECISIONS 2026-12-12 (b));  its own op removes the delegation later,
-   * unless the holder has a newer handle on the head:  it serves again */
-  if (gi == 0 && cfg.r6_rearm && cfg.lock_delegs && w0.s3_drop == 0 &&
-      w0.head.lockf) {
-    boost::container::flat_set<uint64_t> holders;
-    for (const auto& d : w0.head.lockf->table.delegs) {
-      if (d.type == rgw::fsio::lock_deleg::READ &&
-	  !w0.watches.contains(d.row.incarnation)) {
-	holders.insert(d.row.incarnation);
-      }
-    }
-    for (const auto dead : holders) {
-      acts.push_back({fmt::format("an S3 write finds gw{} unlisted", dead),
-	  [dead](World& w) {
-	    w.s3_drop = 1;
-	    w.s3_dead = dead;
-	    const auto o = w.head.opens.find(dead);
-	    w.s3_last = o == w.head.opens.end() || o->second.handles.empty() ?
-	      0 : o->second.handles.rbegin()->first;
-	    return std::optional<std::string>{};
-	  }});
-    }
-  }
-  /* (not beside a reclaim of it under way, which the class may apply after
-   * the drop) */
-  if (gi == 0 && w0.s3_drop == 1 &&
-      std::none_of(w0.gws.begin(), w0.gws.end(), [](const Gw& g) {
-	return g.lk->write && g.lk->write->reclaims;
-      })) {
-    acts.push_back({fmt::format("the S3 write drops gw{}'s read delegations",
-				w0.s3_dead),
-	[](World& w) -> std::optional<std::string> {
-	  const auto dead = w.s3_dead;
-	  const auto o = w.head.opens.find(dead);
-	  const bool rearmed = o != w.head.opens.end() &&
-	    !o->second.handles.empty() &&
-	    o->second.handles.rbegin()->first > w.s3_last;
-	  w.s3_drop = 2;
-	  w.s3_dead = w.s3_last = 0;
-	  cls_rgw_fsio_lockf_delta d;
-	  if (w.head.lockf &&
-	      (!rearmed || FSIO_SKIP_CHECK(R6_S3_DROP_NAMES_HANDLE))) {
-	    for (const auto& dg : w.head.lockf->table.delegs) {
-	      if (dg.row.incarnation == dead &&
-		  dg.type == rgw::fsio::lock_deleg::READ) {
-		d.remove_delegs.push_back(dg);
-	      }
-	    }
-	  }
-	  if (d.remove_delegs.empty()) {
-	    return std::nullopt;
-	  }
-	  if (auto e = lk_drop_apply(w, RECOVERER + 99, 1, dead, d)) {
-	    return e;
-	  }
-	  /* held by one unlisted, or since before its rearm:  the decided
-	   * exception, its client's reclaim or return finds none */
-	  for (auto& g : w.gws) {
-	    for (auto& c : g.lk->clients) {
-	      const bool its = g.inc == dead ?
-		!g.alive || g.zombie || (c.lapsed & 2) :
-		g.lk->pred == dead || c.from_inc == dead;
-	      if (its && c.deleg == rgw::fsio::lock_deleg::READ) {
-		c.deleg = 0;
-		c.deleg_unknown = 0;
-	      }
-	    }
-	  }
-	  return std::nullopt;
-	}});
-  }
   /* R6's grace, (g-a):  an expiry after `dead`'s window ended (a join
    * naming it, a late pass) holds access that no window will end:  a pass
    * finds it with neither key nor window, and ends it */
@@ -13941,16 +13860,14 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	g.lk->rearm_step = 0;
 	g.zombie = 0;
 	for (auto& c : g.lk->clients) {
-	  c.lapsed = (c.open == 1 || c.open == 3 ? 1 : 0) | (c.deleg ? 2 : 0);
+	  c.lapsed = c.open == 1 || c.open == 3;
 	}
 	if (!g.lk->stale_handle) {
 	  ++g.handle;
 	}
 	/* its coordinator's copy is exact for its own rows only while nobody
-	 * else removes them:  an S3 write may have, presuming it dead */
-	if (!FSIO_SKIP_CHECK(R6_REARM_FORGETS_COPY)) {
-	  g.lk->cached = false;
-	}
+	 * else removes them */
+	g.lk->cached = false;
 	return std::nullopt;
       });
     }
@@ -15049,7 +14966,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 					c.writes) &&
 		  /* its gateway's rearm took its open off the head, so
 		   * another's was granted:  R4's take-up keeps it there */
-		  !(c.lapsed & 1)) {
+		  !c.lapsed) {
 		return fmt::format("R6's grace:  {}'s open reclaim refused ({}) "
 				   "by another client's state granted in its "
 				   "reclaim window", lk_name(g, ci), r);
@@ -15065,7 +14982,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    c.open = cfg.lock_mandatory && w.head.lockf &&
 	      !FSIO_SKIP_CHECK(MANDATORY_OPEN_READS_LOCKS) ? 3 : 1;
 	    c.cs = out.bound;
-	    c.lapsed &= 2;
+	    c.lapsed = 0;
 	    c.retire = 1;
 	    return std::nullopt;
 	  });
@@ -15257,10 +15174,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}
 	add(who + (deny ? " open denying reads" : " open"),
 	    [ci, deny](World& w, Gw& g) -> std::optional<std::string> {
-	  g.lk->clients[ci].lapsed &= 2;
+	  g.lk->clients[ci].lapsed = 0;
 	  if (g.lk->stale_handle) {	// the file's handle, still there
 	    g.lk->clients[ci].open = 1;
-	    g.lk->clients[ci].lapsed |= ends_by_key() ? 1 : 0;
+	    g.lk->clients[ci].lapsed = ends_by_key();
 	    return std::nullopt;
 	  }
 	  fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
@@ -15325,11 +15242,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       });
     };
     using rgw::fsio::lock_deleg;
-    /* FSIO_MODEL_R6_REARM:  none under a handle from before a rearm:  an
-     * S3 write's drop could not tell it from what the lapse ended */
-    const bool handle = !cfg.r6_rearm || !ends_by_key() ||
-      !lk0.stale_handle || FSIO_SKIP_CHECK(R6_DELEG_NEEDS_HANDLE);
-    if (cfg.lock_delegs && c0.ops < cfg.lock_ops && !lk0.pred && handle) {
+    if (cfg.lock_delegs && c0.ops < cfg.lock_ops && !lk0.pred) {
       if (c0.deleg != lock_deleg::READ &&
 	  std::none_of(lk0.clients.begin(), lk0.clients.end(),
 		       [](const auto& c) { return c.open == 1 && c.writes; })) {
@@ -17191,10 +17104,7 @@ TEST(FSIOModel, Explore)
       {"R6_ENDED_ADOPTED", cls_rgw_fsio_check::R6_ENDED_ADOPTED},
       {"R6_WINDOW_IN_KEY", cls_rgw_fsio_check::R6_WINDOW_IN_KEY},
       {"R6_SUCCESSOR_ENDS", cls_rgw_fsio_check::R6_SUCCESSOR_ENDS},
-      {"R6_S3_DROP_NAMES_HANDLE", cls_rgw_fsio_check::R6_S3_DROP_NAMES_HANDLE},
-      {"R6_DELEG_NEEDS_HANDLE", cls_rgw_fsio_check::R6_DELEG_NEEDS_HANDLE},
       {"R6_OWN_EXPIRY_LAST", cls_rgw_fsio_check::R6_OWN_EXPIRY_LAST},
-      {"R6_REARM_FORGETS_COPY", cls_rgw_fsio_check::R6_REARM_FORGETS_COPY},
       {"R4_NLM_RECLAIM_FROM_LIVE",
        cls_rgw_fsio_check::R4_NLM_RECLAIM_FROM_LIVE},
       {"LOCKF_WAITING_FOLLOWS_OPENS",

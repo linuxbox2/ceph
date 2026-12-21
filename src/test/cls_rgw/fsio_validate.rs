@@ -97,7 +97,7 @@ edition = "2021"
 //!                  (gtest test_access_restriction), a lock in ganesha's
 //!                  own list asked of librgw (test_lock_ask_always), NFSv4
 //!                  delegations
-//!                  recalled by the other gateway's opens and an S3 PUT
+//!                  recalled by the other gateway's opens, passed by S3 PUTs
 //!                  (deleg), from --ganesha-build DIR (an
 //!                  nfs-ganesha build configured USE_GTEST=ON, apart from
 //!                  the one installed:  USE_GTEST links LTTng into
@@ -604,8 +604,8 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         pass("relaxed", "the same, relaxed"),
                         pass("conflict", "a relaxed export beside a reliable one"),
                         /* FSIO_LOCKING_DESIGN.md §6, §6.3:  delegations
-                         * recalled across gateways and by an S3 PUT */
-                        pass("deleg", "NFSv4 delegations, recalled by the other gateway and S3"),
+                         * recalled across gateways, and passed by S3 PUTs */
+                        pass("deleg", "NFSv4 delegations, recalled by the other gateway, passed by S3"),
                         sh("ganesha", "FSAL_RGW's xattr permission checks", format!(
                             "GANESHA_BUILD={} ../src/script/rgw/ganesha-gateways.sh xattr-access \
                              {}/ganesha-xattr-access",

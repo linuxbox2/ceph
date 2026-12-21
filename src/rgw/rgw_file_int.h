@@ -1746,8 +1746,10 @@ namespace rgw {
     void fsio_trust(bool t);
     std::atomic<bool> fsio_trusted{true};
     /* §4.4, A.5:  an NFS create, remove or rename changed `dir`'s
-     * entries:  the other gateways' cached listings of it dropped */
-    void fsio_entries_changed(RGWFileHandle* dir);
+     * entries:  the other gateways' cached listings of it dropped.
+     * `name`, one removed or replaced:  in a versioned bucket, announced
+     * as this mount's change, its OLH link's notification naming none */
+    void fsio_entries_changed(RGWFileHandle* dir, const char* name = nullptr);
     /* §4.4:  the export's delivery mode (rgw_mount3);  a reliable mount's
      * changing call ends with the driver's barrier, so it returns once
      * every live FSIO gateway has applied what it changed */

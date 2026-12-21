@@ -4824,34 +4824,6 @@ int RadosFSIOObject::end_held(const DoutPrefixProvider* dpp)
   return 0;
 }
 
-int RadosFSIOObject::drop_dead_read_delegs(const DoutPrefixProvider* dpp,
-					   const bc::flat_set<uint64_t>& dead)
-{
-  auto plan = [&dead](const std::optional<cls_rgw_fsio_lockf>& rec) {
-    rgw::fsio::LockPlanned p;
-    if (!rec) {
-      return p;
-    }
-    cls_rgw_fsio_lockf_delta d;
-    bc::flat_set<uint64_t> named;
-    for (const auto& dg : rec->table.delegs) {
-      if (dg.type == rgw::fsio::lock_deleg::READ &&
-	  dead.contains(dg.row.incarnation)) {
-	d.remove_delegs.push_back(dg);
-	named.insert(dg.row.incarnation);
-      }
-    }
-    if (d.remove_delegs.empty()) {
-      return p;
-    }
-    p.delta = std::move(d);
-    p.expired = std::move(named);
-    return p;
-  };
-  return remove_dead(dpp, plan, fmt::format(
-    "the read delegations of incarnations {}", fmt::join(dead, ",")));
-}
-
 /* the record to plan a removal from.  A pass's:  with the target's opens
  * in the same read;  one past the last handle the pass knew, and the
  * target has rearmed:  the rows there may be its new ones, taken under it,

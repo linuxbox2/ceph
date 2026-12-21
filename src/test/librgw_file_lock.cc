@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
-#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -510,72 +509,6 @@ int s3_put(const std::string& name, const std::string& data,
 			  nullptr, nullptr, nullptr, nullptr, rctx, 0);
 }
 
-/* §6.3 (D1c, 2026-12-09):  an S3 PUT's head write finding another
- * gateway's read delegation recalls it and waits, at most the lease:
- * returned, the PUT completes;  not returned, it is passed over.  A write
- * delegation the PUT passes at once */
-TEST(FsioLock, S3PutRecallsAndWaits) {
-  if (!ready) {
-    GTEST_SKIP() << "INIT failed";
-  }
-  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
-  const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
-    "rgw_fsio_lease");
-  const std::string name = "put-over-deleg";
-  File f;
-  make_file(name, &f, 0);
-  Head hd;
-  ASSERT_EQ(0, head_of(name, &hd));
-  ForeignLive live;
-  ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
-  ForeignInbox sink;
-  auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
-  ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
-  auto timed_put = [&](std::chrono::steady_clock::duration* took) {
-    const auto t0 = std::chrono::steady_clock::now();
-    const int r = s3_put(name, "new content");
-    *took = std::chrono::steady_clock::now() - t0;
-    return r;
-  };
-  std::chrono::steady_clock::duration took;
-
-  /* returned on the recall:  the PUT completes before the lease */
-  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, true));
-  auto put = std::async(std::launch::async, timed_put, &took);
-  ASSERT_TRUE(sink.wait(1)) << "no RECALL reached the holder's inbox";
-  {
-    std::lock_guard l{sink.mtx};
-    EXPECT_EQ(rgw_fsio_lock_msg::RECALL, sink.got.at(0).type);
-    EXPECT_EQ(name, sink.got.at(0).key);
-    EXPECT_EQ(61u, sink.got.at(0).client_id);
-  }
-  ASSERT_EQ(0, foreign_deleg(hd, 61, rgw::fsio::lock_deleg::READ, false));
-  EXPECT_EQ(0, put.get());
-  EXPECT_LT(took, lease) << "waited out the lease after the return";
-
-  /* a read delegation not returned:  passed over at the lease, and kept */
-  ASSERT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, true));
-  EXPECT_EQ(0, timed_put(&took));
-  EXPECT_GE(took, lease) << "passed over before the lease";
-  ASSERT_TRUE(sink.wait(2));
-  EXPECT_EQ(0, foreign_deleg(hd, 62, rgw::fsio::lock_deleg::READ, false))
-    << "the passed-over delegation was not kept";
-
-  /* a write delegation, a forward proposal (2026-12-09):  the PUT passes
-   * it at once, recalling nothing */
-  ASSERT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, true));
-  EXPECT_EQ(0, timed_put(&took));
-  EXPECT_LT(took, lease) << "waited on a write delegation";
-  {
-    std::lock_guard l{sink.mtx};
-    EXPECT_EQ(2u, sink.got.size()) << "recalled a write delegation";
-  }
-  EXPECT_EQ(0, foreign_deleg(hd, 63, rgw::fsio::lock_deleg::WRITE, false));
-  EXPECT_EQ(0, s3_put(name, "after the return"));
-  inbox->stop();
-  drop_file(&f);
-}
-
 /* the delegations hd's lock record holds:  none without one */
 size_t delegs_on(const Head& hd)
 {
@@ -594,17 +527,17 @@ size_t delegs_on(const Head& hd)
   return l.table.delegs.size();
 }
 
-/* §9 (R6, DECISIONS 2026-12-12 (b)):  a read delegation of a gateway that
- * is not live (the sender, with no liveness watch):  an S3 PUT neither
- * recalls it nor waits on it, and removes it in its replace */
-TEST(FsioLock, S3PutDropsADeadHoldersReadDelegation) {
+/* §6.3 (DECISIONS 2026-12-19):  an S3 PUT passes another gateway's
+ * delegation, read or write, at once, its holder live or not:  nothing is
+ * recalled, and the delegation stays */
+TEST(FsioLock, S3PutPassesDelegations) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
   }
   const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
   const auto lease = g_ceph_context->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_lease");
-  const std::string name = "put-over-dead-deleg";
+  const std::string name = "put-over-deleg";
   File f;
   make_file(name, &f, 0);
   Head hd;
@@ -612,25 +545,40 @@ TEST(FsioLock, S3PutDropsADeadHoldersReadDelegation) {
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
-  ASSERT_EQ(0, foreign_deleg(hd, 71, rgw::fsio::lock_deleg::READ, true));
-  ASSERT_EQ(1u, delegs_on(hd));
-  const auto t0 = std::chrono::steady_clock::now();
-  EXPECT_EQ(0, s3_put(name, "over the dead"));
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, lease)
-    << "waited on a dead holder's read delegation";
-  EXPECT_EQ(0u, delegs_on(hd)) << "the dead holder's read delegation kept";
+  uint64_t client = 61;
+  auto passes = [&](uint8_t type) {
+    ++client;
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, true));
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(0, s3_put(name, "new content"));
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, lease)
+      << "waited on a delegation";
+    EXPECT_EQ(1u, delegs_on(hd)) << "the delegation did not stay";
+    EXPECT_EQ(0, foreign_deleg(hd, client, type, false));
+  };
+  for (const auto type : {rgw::fsio::lock_deleg::READ,
+			  rgw::fsio::lock_deleg::WRITE}) {
+    SCOPED_TRACE(fmt::format("type {}, its holder not live", int(type)));
+    passes(type);
+  }
+  ForeignLive live;
+  ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
+  for (const auto type : {rgw::fsio::lock_deleg::READ,
+			  rgw::fsio::lock_deleg::WRITE}) {
+    SCOPED_TRACE(fmt::format("type {}, its holder live", int(type)));
+    passes(type);
+  }
   {
     std::lock_guard l{sink.mtx};
-    EXPECT_TRUE(sink.got.empty()) << "recalled from a dead holder";
+    EXPECT_TRUE(sink.got.empty()) << "an S3 PUT recalled a delegation";
   }
   inbox->stop();
   drop_file(&f);
 }
 
 /* the same through a versioned PUT, whose link makes the new current
- * version (set_olh):  the read delegation on the key's OLH head removed
- * before the link */
-TEST(FsioLock, VersionedPutDropsADeadHoldersReadDelegation) {
+ * version (set_olh):  the read delegation on the key's OLH head stays */
+TEST(FsioLock, VersionedPutPassesAReadDelegation) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
   }
@@ -652,10 +600,12 @@ TEST(FsioLock, VersionedPutDropsADeadHoldersReadDelegation) {
     b->get_info().flags |= BUCKET_VERSIONED;
     ASSERT_EQ(0, b->put_info(&dp, false, ceph::real_time(), null_yield));
   }
-  const std::string name = "vput-over-dead-deleg";
+  const std::string name = "vput-over-deleg";
   ASSERT_EQ(0, s3_put(name, "v1", vb));
   Head hd;
   ASSERT_EQ(0, head_of(name, &hd, vb));
+  ForeignLive live;
+  ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
@@ -664,12 +614,12 @@ TEST(FsioLock, VersionedPutDropsADeadHoldersReadDelegation) {
   const auto t0 = std::chrono::steady_clock::now();
   EXPECT_EQ(0, s3_put(name, "v2", vb));
   EXPECT_LT(std::chrono::steady_clock::now() - t0, lease)
-    << "waited on a dead holder's read delegation";
-  EXPECT_EQ(0u, delegs_on(hd)) << "the dead holder's read delegation kept "
-    "across the change of the current version";
+    << "waited on a read delegation";
+  EXPECT_EQ(1u, delegs_on(hd)) << "the read delegation did not outlive the "
+    "change of the current version";
   {
     std::lock_guard l{sink.mtx};
-    EXPECT_TRUE(sink.got.empty()) << "recalled from a dead holder";
+    EXPECT_TRUE(sink.got.empty()) << "an S3 PUT recalled a delegation";
   }
   inbox->stop();
 }

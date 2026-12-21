@@ -180,10 +180,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   R6_ENDED_ADOPTED,                    // the model:  an ENDED window whose runner died is adopted, its drops finished (R6's T)
   R6_WINDOW_IN_KEY,                    // the model:  a reclaim window is part of its incarnation's key (R6's T)
   R6_SUCCESSOR_ENDS,                   // the model:  a successor records ended_by in its predecessor's key as it starts (R6's T)
-  R6_S3_DROP_NAMES_HANDLE,             // the model:  an S3 write's drop of a dead holder's read delegation names its last handle (R6's T)
-  R6_DELEG_NEEDS_HANDLE,               // the model:  no delegation is granted under a handle from before a rearm (R6's T)
   R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not ended (R6's G)
-  R6_REARM_FORGETS_COPY,               // the model:  a rearm forgets its coordinator's copies of the lock records (R6's T)
   SHUT_DECLARE_CHECKS_RETURN,          // the model:  declaring a gateway dead fails if it has come back since its key was read
   SHUT_LOCK_NAMES_HANDLE,              // the model:  the head refuses a lock call whose handle is not open there or is shut out
   SHUT_BEFORE_RECLAIM,                 // the model:  a client's old gateway is shut out of the file before its reclaim is answered
@@ -712,9 +709,6 @@ struct replace_in {
    * ownership setting, and the time it publishes at (§3.5, §4.6) */
   std::string owner;
   ceph::real_time now;
-  bool over_read_delegs = false;    // SUPERSEDE:  an S3 PUT's last retry (§6.3)
-  /* SUPERSEDE:  dead holders' (R6) */
-  boost::container::flat_set<uint64_t> drop_read_delegs;
 };
 struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain

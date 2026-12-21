@@ -2272,30 +2272,8 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
   }
-  /* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write waits on a read
-   * delegation, which the gateway recalls, and once its wait ends passes
-   * over it.  A write delegation is a forward proposal, a writer bound to
-   * the content it joined (construct):  the PUT passes it, and the
-   * delegated client's publish, if it writes, lands over the PUT */
-  if (in.mode == replace_mode::SUPERSEDE && h.lockf && !in.over_read_delegs) {
-    for (const auto& d : h.lockf->table.delegs) {
-      if (d.type == rgw::fsio::lock_deleg::READ &&
-	  !in.drop_read_delegs.contains(d.row.incarnation)) {
-	return -CLS_RGW_ERR_FSIO_DELEGATED;
-      }
-    }
-  }
-  /* §9 (R6, DECISIONS 2026-12-12):  a dead holder's held read delegation
-   * outranked by the PUT:  removed, so its client's reclaim finds none */
-  if (in.mode == replace_mode::SUPERSEDE && h.lockf &&
-      !in.drop_read_delegs.empty()) {
-    auto& t = h.lockf->table;
-    std::erase_if(t.delegs, [&](const auto& d) {
-      return d.type == rgw::fsio::lock_deleg::READ &&
-	in.drop_read_delegs.contains(d.row.incarnation);
-    });
-    t.drop_unused();
-  }
+  /* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write passes locks and
+   * delegations, and leaves them (2026-12-19) */
   if (in.mode == replace_mode::PUBLISH && in.versioned) {
     return publish_versioned(h, in, out, fx);
   }

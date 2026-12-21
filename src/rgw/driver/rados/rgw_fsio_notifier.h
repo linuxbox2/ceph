@@ -42,7 +42,8 @@ public:
   void stop();
 
   /* a change to the object `hk` names, its view after it;  none:
-   * "changed" */
+   * "changed".  `origin_mount`, the librgw mount whose call made it, 0
+   * for an S3 request's */
   void add(const rgw_fh_hk& hk,
 	   const std::optional<cls_rgw_fsio_view_token>& token,
 	   uint64_t origin_mount = 0);
@@ -72,11 +73,15 @@ private:
   const std::string key;		// the control object it sends through
 
   using object = std::pair<uint64_t, uint64_t>;
+  struct change {
+    std::optional<cls_rgw_fsio_view_token> token;	// the last one's
+    bool nfs = false;			// any of them an NFS client's
+  };
   std::mutex send_mtx;			// held from a batch's take to its send
   std::mutex mtx;
   std::condition_variable cv;
   bool stopping = false;
-  std::map<object, std::optional<cls_rgw_fsio_view_token>> pending;
+  std::map<object, change> pending;
   /* a change added since a barrier last took the stream:  clean, a
    * barrier has nothing to flush and returns at once */
   bool dirty = false;
@@ -87,8 +92,7 @@ private:
   std::thread worker;
 
   size_t batch_max() const;
-  int send(std::map<object, std::optional<cls_rgw_fsio_view_token>>&& set,
-	   bool barrier);
+  int send(std::map<object, change>&& set, bool barrier);
 };
 
 } // namespace rgw::fsio

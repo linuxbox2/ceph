@@ -42,10 +42,11 @@
 #              a local open, write and close under A's write delegation,
 #              which reaches A's gateway with no open, is published by the
 #              delegation's return, so B reads it whole;  a read
-#              delegation of A's recalled by B's chmod, and by a versioned
-#              S3 PUT's link, each landing with no NFS writer (§6.3).  Then
-#              an S3 PUT through radosgw recalls a read delegation of A's
-#              and completes once it is returned, well before the lease.
+#              delegation of A's recalled by B's chmod, which lands with no
+#              NFS writer (§6.3).  An S3 PUT through radosgw, unversioned
+#              and versioned, passes a read delegation of A's:  it completes
+#              well before the lease, recalls nothing, and B, which holds no
+#              delegation, reads the new content.
 #              vstart's radosgw is restarted first, so it reads the fsio
 #              feature;  it logs to LOGDIR/deleg-radosgw.log
 #   locks      byte-range locks through one gateway (FSIO_LOCKING_DESIGN.md
@@ -1190,7 +1191,7 @@ while True:
 	exit
 fi
 
-# deleg:  delegations granted by A, recalled by B's opens and an S3 PUT
+# deleg:  delegations granted by A, recalled by B's opens, passed by S3 PUTs
 if [[ "$MODE" == deleg ]]; then
 	OUT="${LOGDIR:-$BUILD_DIR/out}"
 	mkdir -p "$OUT"
@@ -1258,6 +1259,21 @@ if [[ "$MODE" == deleg ]]; then
 		done
 		return 1
 	}
+	# kept N RC:  5 s on, A's librgw logged no return past N, and radosgw
+	# no recall past RC
+	kept() {
+		sleep 5
+		[[ $(count "$ALOG" "FSIO:  delegation 0 for client") -eq $1 ]] &&
+			[[ $(count "$RGWLOG" "FSIO:  recalled client") -eq $2 ]]
+	}
+	# reads FILE CONTENT:  FILE has CONTENT, within 10 s
+	reads() {
+		for _ in $(seq 100); do
+			[[ "$(cat "$1")" == "$2" ]] && return 0
+			sleep 0.1
+		done
+		return 1
+	}
 	# within S CMD...:  CMD succeeds in under S seconds
 	within() {
 		local s="$1" t0 t1
@@ -1317,8 +1333,7 @@ if [[ "$MODE" == deleg ]]; then
 	check "the return published A's local writes:  B reads all of them" \
 		test "$(cat "$B/$F4")" = xabcdef
 
-	# an S3 PUT recalls a read delegation of A's and completes once it
-	# is returned
+	# an S3 PUT passes a read delegation of A's:  nothing recalled
 	F3="$BKT/s3-deleg"
 	printf old > "$B/$F3"
 	info="$("$BUILD_DIR/bin/radosgw-admin" -c "$BUILD_DIR/ceph.conf" user info --uid=testid 2>/dev/null)"
@@ -1337,15 +1352,13 @@ if [[ "$MODE" == deleg ]]; then
 	check "the S3 PUT completes (200, got $code)" test "$code" = 200
 	check "the S3 PUT completes before the lease (took $((t1 - t0)) s)" \
 		test $((t1 - t0)) -lt 15
-	check "radosgw sent the RECALL" \
-		test "$(count "$RGWLOG" "FSIO:  recalled client")" -gt "$rc"
-	check "A's client returned the read delegation" returned "$r"
-	check "A reads the S3 PUT's content" test "$(cat "$A/$F3")" = new
+	check "the S3 PUT recalled nothing, A's client keeps its delegation" \
+		kept "$r" "$rc"
+	check "B reads the S3 PUT's content" reads "$B/$F3" new
 
 	# a read delegation holds only while the NFS view has no writer:  a
-	# change landing with none recalls it through the invalidation A
-	# receives -- B's chmod (an attribute write), and a versioned S3
-	# PUT's link (apply_olh_log)
+	# change by another gateway landing with none, B's chmod, recalls it
+	# through the invalidation A receives
 	F5="$BKT/read-deleg-attr"
 	printf x > "$B/$F5"
 	g=$(count "$ALOG" "FSIO:  delegation 1 for client")
@@ -1363,12 +1376,14 @@ if [[ "$MODE" == deleg ]]; then
 	code="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:default:s3" \
 		--user "$AK:$SK" -T "$OUT/deleg-versioning" "http://localhost:8000/$VBKT?versioning")"
 	check "versioning enabled on the second bucket (200, got $code)" test "$code" = 200
+	# a versioned S3 PUT's link passes one too
 	F6="$VBKT/read-deleg-versioned"
 	printf v1 > "$OUT/deleg-put-body"
 	curl -s -o /dev/null --aws-sigv4 "aws:amz:default:s3" --user "$AK:$SK" \
 		-T "$OUT/deleg-put-body" "http://localhost:8000/$F6"
 	g=$(count "$ALOG" "FSIO:  delegation 1 for client")
 	r=$(count "$ALOG" "FSIO:  delegation 0 for client")
+	rc=$(count "$RGWLOG" "FSIO:  recalled client")
 	cat "$A/$F6" > /dev/null
 	check "A's client's read open of a version:  A asks librgw for a read delegation" \
 		granted "$g" 1
@@ -1376,17 +1391,9 @@ if [[ "$MODE" == deleg ]]; then
 	code="$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:default:s3" \
 		--user "$AK:$SK" -T "$OUT/deleg-put-body" "http://localhost:8000/$F6")"
 	check "the versioned S3 PUT completes (200, got $code)" test "$code" = 200
-	check "its link recalls A's read delegation, A's client returns it" \
-		returned "$r"
-	got="$(cat "$A/$F6")"
-	check "A reads the new current version (got '$got')" test "$got" = v2
-	if [[ "$got" != v2 ]]; then
-		# which side is stale:  A's client cache, A's gateway, or both
-		echo "      A direct:  '$(dd if="$A/$F6" iflag=direct bs=4096 status=none 2>&1)'"
-		echo "      B:         '$(cat "$B/$F6" 2>&1)'"
-		echo "      A stat:    $(stat -c '%s %Y.%y' "$A/$F6" 2>&1)"
-		echo "      B stat:    $(stat -c '%s %Y.%y' "$B/$F6" 2>&1)"
-	fi
+	check "its link recalled nothing, A's client keeps its delegation" \
+		kept "$r" "$rc"
+	check "B reads the new current version" reads "$B/$F6" v2
 
 	rm -f "$OUT/deleg-put-body" "$OUT/deleg-versioning" "$A/$F1" "$A/$F2" \
 		"$A/$F3" "$A/$F4" "$A/$F5"

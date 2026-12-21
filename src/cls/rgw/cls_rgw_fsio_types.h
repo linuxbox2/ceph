@@ -44,10 +44,6 @@
  * no longer holds:  the versioned publish retargets.  Not ECANCELED, which
  * set_olh() answers with repair_olh() and its retries */
 #define CLS_RGW_ERR_FSIO_RETARGET 2314
-/* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write finds a
- * delegation:  the gateway recalls it and waits, then retries, passing
- * over a read delegation */
-#define CLS_RGW_ERR_FSIO_DELEGATED 2315
 /* FSIO_LOCKING_DESIGN.md §6, §7.5:  an open another gateway's share deny
  * refuses */
 #define CLS_RGW_ERR_FSIO_SHARE_DENIED 2316

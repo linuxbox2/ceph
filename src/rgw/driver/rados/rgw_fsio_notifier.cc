@@ -59,7 +59,7 @@ void Notifier::start()
       l.unlock();
       {
 	std::lock_guard sl{send_mtx};
-	std::map<object, std::optional<cls_rgw_fsio_view_token>> set;
+	std::map<object, change> set;
 	{
 	  std::lock_guard g{mtx};
 	  set = std::move(pending);
@@ -102,6 +102,7 @@ void Notifier::add(const rgw_fh_hk& hk,
     c.object_hash = hk.object;
     c.key_version = rgw::fh_key_version;
     c.token = token;
+    c.nfs = origin_mount != 0;
     if (presence.local_change(c, origin_mount)) {
       local_dirty = true;
     }
@@ -115,9 +116,12 @@ void Notifier::add(const rgw_fh_hk& hk,
     if (pending.empty()) {
       first = std::chrono::steady_clock::now();
     }
-    if (!pending.insert_or_assign({hk.bucket, hk.object}, token).second) {
+    auto [i, added] = pending.try_emplace({hk.bucket, hk.object});
+    if (!added) {
       ++n_replaced;
     }
+    i->second.token = token;
+    i->second.nfs |= origin_mount != 0;
     dirty = true;
   }
   cv.notify_all();			// the first, or a full set
@@ -126,7 +130,7 @@ void Notifier::add(const rgw_fh_hk& hk,
 void Notifier::flush()
 {
   std::lock_guard sl{send_mtx};
-  std::map<object, std::optional<cls_rgw_fsio_view_token>> set;
+  std::map<object, change> set;
   {
     std::lock_guard l{mtx};
     set = std::move(pending);
@@ -150,7 +154,7 @@ int Notifier::barrier(const DoutPrefixProvider* dpp)
   /* behind any batch or barrier event in flight:  a barrier finding the
    * stream clean has waited for the one that carried its changes */
   std::lock_guard sl{send_mtx};
-  std::map<object, std::optional<cls_rgw_fsio_view_token>> set;
+  std::map<object, change> set;
   {
     std::lock_guard l{mtx};
     if (!dirty) {
@@ -164,20 +168,19 @@ int Notifier::barrier(const DoutPrefixProvider* dpp)
   return send(std::move(set), true);
 }
 
-int Notifier::send(
-  std::map<object, std::optional<cls_rgw_fsio_view_token>>&& set,
-  bool barrier)
+int Notifier::send(std::map<object, change>&& set, bool barrier)
 {
   rgw_fsio_notify n;
   n.origin = incarnation;
   n.reliable = barrier;
   n.changes.reserve(set.size());
-  for (auto& [o, t] : set) {
+  for (auto& [o, p] : set) {
     rgw_fsio_change c;
     c.bucket_hash = o.first;
     c.object_hash = o.second;
     c.key_version = rgw::fh_key_version;
-    c.token = std::move(t);
+    c.token = std::move(p.token);
+    c.nfs = p.nfs;
     n.changes.push_back(std::move(c));
   }
   if (n.changes.size() > 1) {

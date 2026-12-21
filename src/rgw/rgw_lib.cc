@@ -538,11 +538,11 @@ namespace rgw {
 	      if (auto* n = std::get_if<rgw_fsio_notify>(&w.w)) {
 		for (const auto& c : n->changes) {
 		  fs->fsio_changed(c);
-		  /* FSIO_LOCKING_DESIGN.md §6.3 (2026-12-09):  a read
-		   * delegation holds only while the NFS view has no writer;
-		   * a change landing with none (an S3 PUT, a versioned link,
-		   * an attribute write) recalls it here */
-		  if (c.key_version != rgw::fh_key_version) {
+		  /* FSIO_LOCKING_DESIGN.md §6.3:  a read delegation holds
+		   * only while the NFS view has no writer;  an NFS client's
+		   * change made with none (an attribute write, a removal)
+		   * recalls it here.  An S3 write does not (2026-12-19) */
+		  if (!c.nfs || c.key_version != rgw::fh_key_version) {
 		    continue;
 		  }
 		  const rgw_fh_hk hk{c.bucket_hash, c.object_hash};

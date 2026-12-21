@@ -317,11 +317,6 @@ public:
   void set_window_over() {
     target_window_over = true;
   }
-  /* §9 (R6, DECISIONS 2026-12-12 (b)):  the READ delegations held by the
-   * `dead` incarnations, removed by a write naming them dead:  a change of
-   * the current version outranks them (the versioned link) */
-  int drop_dead_read_delegs(const DoutPrefixProvider* dpp,
-			    const bc::flat_set<uint64_t>& dead);
   /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
    * (RadosFSIODriver::reclaim_open) */
   int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,

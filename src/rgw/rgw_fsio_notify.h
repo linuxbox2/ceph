@@ -29,6 +29,10 @@ struct rgw_fsio_change {
   uint64_t object_hash = 0;
   uint32_t key_version = 0;		// fh_key's scheme (§3)
   std::optional<cls_rgw_fsio_view_token> token;
+  /* an NFS client's call made it:  the receiver recalls the read
+   * delegations its mounts granted, as it does not for an S3 write
+   * (FSIO_LOCKING_DESIGN.md §6.3) */
+  bool nfs = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -36,6 +40,7 @@ struct rgw_fsio_change {
     encode(object_hash, bl);
     encode(key_version, bl);
     encode(token, bl);
+    encode(nfs, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -44,6 +49,7 @@ struct rgw_fsio_change {
     decode(object_hash, bl);
     decode(key_version, bl);
     decode(token, bl);
+    decode(nfs, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter* f) const;

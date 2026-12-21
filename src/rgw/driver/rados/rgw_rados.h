@@ -855,11 +855,6 @@ public:
     const fsio_publish_spec *fsio_publish = nullptr;
     /* a DELETE is an NFS client's own unlink, which hides the name (§3.6) */
     bool fsio_unlink = false;
-    /* an S3 PUT's retry after its wait on a recall passes over read
-     * delegations (FSIO_LOCKING_DESIGN.md §6.3) */
-    bool fsio_over_read_delegs = false;
-    /* §9 (R6):  holders not live whose read delegations it removes */
-    bc::flat_set<uint64_t> fsio_drop_read_delegs;
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
@@ -2182,27 +2177,6 @@ public:
   int fsio_recall(const DoutPrefixProvider* dpp, const rgw_bucket& bucket,
 		  const std::string& key, uint64_t incarnation,
 		  uint64_t client_id);
-  /* §6.3:  the read delegations on `obj`'s head, each recalled */
-  int fsio_recall_delegs(const DoutPrefixProvider* dpp,
-			 const RGWBucketInfo& bucket_info, const rgw_obj& obj,
-			 optional_yield y);
-  /* §6.4 (2026-12-09):  before a versioned key's current version changes,
-   * its read delegations recalled and waited for, at most the lease,
-   * then passed over;  `olh_obj` the key's head */
-  /* §9 (R6):  the incarnations holding read delegations on `obj` that the
-   * watchers no longer list */
-  /* §9 (R6):  the `dead` holders' READ delegations on `obj`'s head
-   * removed (RadosFSIOObject::drop_dead_read_delegs) */
-  int fsio_drop_dead_read_delegs(const DoutPrefixProvider* dpp,
-				 const RGWBucketInfo& bucket_info,
-				 const rgw_obj& obj,
-				 const bc::flat_set<uint64_t>& dead);
-  int fsio_dead_read_holders(const DoutPrefixProvider* dpp,
-			     const RGWBucketInfo& bucket_info,
-			     const rgw_obj& obj, bc::flat_set<uint64_t>* dead);
-  void fsio_recall_reads_before(const DoutPrefixProvider* dpp,
-				const RGWBucketInfo& bucket_info,
-				const rgw_obj& olh_obj, optional_yield y);
   std::atomic<rgw::fsio::InboxSink*> fsio_lock_sink{nullptr};
   std::unique_ptr<rgw::fsio::InboxSink> fsio_lock_forward;
   std::shared_ptr<rgw::fsio::LockCoordinator> fsio_lock_coordinator;

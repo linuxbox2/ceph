@@ -1395,7 +1395,6 @@ void cls_rgw_fsio_replace_op::dump(ceph::Formatter *f) const
   }
   encode_json("owner", owner, f);
   encode_json("now", now, f);
-  encode_json("drop_read_delegs", drop_read_delegs, f);
 }
 
 std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instances()

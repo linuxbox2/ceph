@@ -4759,7 +4759,7 @@ namespace rgw {
     }
   }
 
-  void RGWLibFS::fsio_entries_changed(RGWFileHandle* dir)
+  void RGWLibFS::fsio_entries_changed(RGWFileHandle* dir, const char* name)
   {
     if (dir->is_root()) {
       return;				// "/" lists buckets:  not an object
@@ -4774,6 +4774,10 @@ namespace rgw {
     if (auto* fd = fsio_driver(b.get())) {
       fd->entries_changed(&dp, dir->is_bucket() ? std::string{} :
 			  dir->full_object_name(true /* omit_bucket */));
+      if (name && b->versioned()) {
+	fd->entries_changed(&dp, dir->format_child_name(name,
+							false /* is_dir */));
+      }
     }
   }
 
@@ -5496,10 +5500,8 @@ int rgw_rename(struct rgw_fs *rgw_fs,
   }
   int rc = fs->rename(src_fh, dst_fh, src_name, dst_name, flags);
   if (rc == 0) {
-    fs->fsio_entries_changed(src_fh);
-    if (dst_fh != src_fh) {
-      fs->fsio_entries_changed(dst_fh);
-    }
+    fs->fsio_entries_changed(src_fh, src_name);
+    fs->fsio_entries_changed(dst_fh, dst_name);
     fs->fsio_barrier();
   }
   return rc;
@@ -5523,7 +5525,7 @@ int rgw_unlink(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   }
   int rc = fs->unlink(parent, name);
   if (rc == 0) {
-    fs->fsio_entries_changed(parent);
+    fs->fsio_entries_changed(parent, name);
     fs->fsio_barrier();
   }
   return rc;
@@ -5545,7 +5547,7 @@ int rgw_unlink2(struct rgw_fs *rgw_fs, struct rgw_file_handle *parent_fh,
   }
   int rc = fs->unlink(parent, name, RGWFileHandle::FLAG_NONE, ctx);
   if (rc == 0) {
-    fs->fsio_entries_changed(parent);
+    fs->fsio_entries_changed(parent, name);
     fs->fsio_barrier();
   }
   return rc;
