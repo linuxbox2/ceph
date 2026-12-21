@@ -9767,7 +9767,7 @@ void lk_lose_residue(World& w, uint64_t dead, uint32_t max_gen = R4_ALL_GENS)
       }
       /* FSIO_MODEL_R4:  a later generation's rows, the bound past them,
        * stay under its old identity */
-      if (cfg.r4 && lk_held_at(t, c.from_inc, c.from_ci) != b) {
+      if (std::any_of(later.begin(), later.end(), [](auto l) { return l; })) {
 	continue;
       }
       if (lk_deny_at(t, c.from_inc, c.from_ci)) {
