@@ -1,0 +1,30 @@
+# c1, the last writer, closes at gw1, which starts to publish and is cut off.
+# c2 opens the file at gw2:  the shadow is being published by a gateway
+# presumed dead, so gw2 publishes it first [18], and gw1's own publish, when
+# it lands, finds it done.
+# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_WRITES=1 FSIO_MODEL_SHUT_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+c1 unlocks and closes
+gw1 takes up c1's unlock
+gw1 record w1 by id1
+gw1 unlock c1 by id1
+gw1 closes the file
+gw1 meet by id1
+gw1 leave by id1
+gw1 is cut off
+c2 opens
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2

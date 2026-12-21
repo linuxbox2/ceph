@@ -1,0 +1,19 @@
+# gw1 is cut off and still runs, a write of c1's on its way from it.  It is
+# replaced elsewhere, by gw2, which declares it dead.  c1 goes there and
+# reclaims;  gw1's write may land at any time, and must not land over a newer
+# one, nor on published content.
+# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=1 FSIO_MODEL_SHUT_WRITES=2 FSIO_MODEL_SHUT_MOVES=1 FSIO_MODEL_SHUT_RESTARTS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+gw1 is cut off
+c1 writes
+gw1 takes up c1's write
+gw1 is replaced, and still runs
+c1 moves to gw2
+gw2 key-read of id1 by id2
+gw2 key-declare w1 of id1 by id2

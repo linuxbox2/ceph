@@ -373,6 +373,7 @@ fn quick() -> Vec<Run> {
      * 3a and its link, and the expirer's completion and finalize */
     v.push(run("quick-v-attrs-w-zombie", V_ATTRS_W_ZOMBIE));
     v.extend(quick_locks());
+    v.extend(shut_quick());
     v
 }
 
@@ -1444,7 +1445,96 @@ fn sample(seed: u64) -> Vec<Run> {
     let mut v = sample_calls(seed);
     let n = v.len() as u64;
     v.extend(sample_model(seed + n));
+    let n = v.len() as u64;
+    v.extend(shut_sample(seed + n));
     v
+}
+
+/* the recovery core's shutting out (FSIO_MODEL_SHUT, fsio_model_shut.h;
+ * inflight/fsio-recovery-core.md, fsio-shut-model-findings.md), 2026-12-20:
+ * a client moving between gateways, crashes, cut-offs and replacements,
+ * share denies (DENY=1) and delegations (DENY=2), the change value
+ * (CHANGE).  The searches here finish;  NFSv3 is in its vectors only, its
+ * random runs meeting its accepted limits */
+const SHUT: Env = &[("FSIO_MODEL_SHUT", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
+
+fn shut_run(name: &str, roles: &str, env: Env) -> Run {
+    let mut r = run(name, SHUT);
+    r.env.push(("FSIO_MODEL_ROLES".into(), roles.into()));
+    r.env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    r
+}
+
+fn shut_quick() -> Vec<Run> {
+    const NONE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")];
+    const CRASH: Env = &[("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "0")];
+    let configs: &[(&str, &str, &[Env])] = &[
+        ("quick-shut-10-m1", "10", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "1")]]),
+        ("quick-shut-10-m2", "10", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "2")]]),
+        ("quick-shut-10-m3", "10", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "3")]]),
+        ("quick-shut-10-m1-crash", "10", &[CRASH, &[("FSIO_MODEL_SHUT_MOVES", "1")]]),
+        ("quick-shut-11-m1", "11", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "1")]]),
+        ("quick-shut-1-replaced", "1", &[CRASH, &[("FSIO_MODEL_SHUT_MOVES", "0"),
+                                                  ("FSIO_MODEL_SHUT_RESTARTS", "1")]]),
+        ("quick-shut-11-denies-m1", "11", &[NONE, &[("FSIO_MODEL_SHUT_DENY", "1"),
+                                                    ("FSIO_MODEL_SHUT_MOVES", "1")]]),
+        ("quick-shut-2-denies-replaced", "2", &[CRASH, &[("FSIO_MODEL_SHUT_DENY", "1"),
+                                                         ("FSIO_MODEL_SHUT_MOVES", "1"),
+                                                         ("FSIO_MODEL_SHUT_RESTARTS", "1")]]),
+        ("quick-shut-11-delegs-crash", "11", &[CRASH, &[("FSIO_MODEL_SHUT_DENY", "2"),
+                                                        ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+        ("quick-shut-1-change-writes", "1", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
+                                                      ("FSIO_MODEL_SHUT_WRITES", "2"),
+                                                      ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+        ("quick-shut-2-change-attrs", "2", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
+                                                     ("FSIO_MODEL_SHUT_ATTRS", "2"),
+                                                     ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+        ("quick-shut-11-change-attrs", "11", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
+                                                       ("FSIO_MODEL_SHUT_ATTRS", "1"),
+                                                       ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+    ];
+    configs
+        .iter()
+        .map(|(name, roles, envs)| {
+            let mut r = shut_run(name, roles, &[]);
+            for e in *envs {
+                r.env.extend(e.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            }
+            r
+        })
+        .collect()
+}
+
+fn shut_sample(seed: u64) -> Vec<Run> {
+    const ALL: Env = &[("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "1"),
+                       ("FSIO_MODEL_SHUT_RESTARTS", "1"), ("FSIO_MODEL_SHUT_MOVES", "4"),
+                       ("FSIO_MODEL_SHUT_WRITES", "2")];
+    let configs: &[(&str, &str, Env)] = &[
+        ("sample-shut-100", "100", &[]),
+        ("sample-shut-110", "110", &[]),
+        ("sample-shut-11", "11", &[]),
+        ("sample-shut-2", "2", &[("FSIO_MODEL_SHUT_RESTARTS", "2")]),
+        ("sample-shut-11-denies", "11", &[("FSIO_MODEL_SHUT_DENY", "1")]),
+        ("sample-shut-110-denies", "110", &[("FSIO_MODEL_SHUT_DENY", "1")]),
+        ("sample-shut-11-delegs", "11", &[("FSIO_MODEL_SHUT_DENY", "2")]),
+        ("sample-shut-101-delegs", "101", &[("FSIO_MODEL_SHUT_DENY", "2")]),
+        ("sample-shut-11-change", "11", &[("FSIO_MODEL_SHUT_CHANGE", "1"),
+                                          ("FSIO_MODEL_SHUT_ATTRS", "2")]),
+        ("sample-shut-1-change", "1", &[("FSIO_MODEL_SHUT_CHANGE", "1"),
+                                        ("FSIO_MODEL_SHUT_ATTRS", "2"),
+                                        ("FSIO_MODEL_SHUT_RESTARTS", "2")]),
+    ];
+    configs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, roles, env))| {
+            let mut r = shut_run(name, roles, ALL);
+            r.env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
+            r.env.push(("FSIO_MODEL_SEED".into(), (seed + i as u64).to_string()));
+            r
+        })
+        .collect()
 }
 
 /* what the cluster tier does not send:  fsio_overwrite, fsio_lockf, and

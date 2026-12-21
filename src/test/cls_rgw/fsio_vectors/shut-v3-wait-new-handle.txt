@@ -1,0 +1,30 @@
+# NFSv3.  c2's lock waits at gw1 behind c1's.  gw1 is cut off;  c1 moves to
+# gw2 and reclaims, which shuts gw1 out.  gw1, back, takes a new handle:  c2's
+# waiting request goes with it (P12), and is granted once c1 lets go.
+# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_SHUT_V3=1 FSIO_MODEL_ROLES=20 FSIO_MODEL_SHUT_WRITES=1 FSIO_MODEL_SHUT_MOVES=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+c1 locks
+gw1 takes up c1's lock
+gw1 hint-add by id1
+gw1 join c1 by id1
+gw1 lock c1 by id1
+c2 locks
+gw1 takes up c2's lock
+gw1 meet c2 by id1
+gw1 lock c2 by id1
+gw1 is cut off
+c1 moves to gw2
+c1 reclaims
+gw2 takes up c1's lock
+gw2 hint-add by id2
+gw2 join c1 by id2
+gw2 key-read of id1 by id2
+gw2 shut-begin c1 of id1 by id2
+gw2 name-clone of id1 by id2
+gw2 name-data of id1 by id2
+gw2 shut-done of id1 by id2
+gw2 lock c1 by id2
+gw1 is back in contact
+gw1 takes a new handle
+gw1 key-read of id1 by id1
+gw1 meet by id1
+gw1 readmit w1 by id1

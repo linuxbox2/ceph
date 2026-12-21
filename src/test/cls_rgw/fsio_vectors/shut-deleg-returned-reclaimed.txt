@@ -1,0 +1,43 @@
+# c1 holds a write delegation and a lock at gw1.  c2's open recalls it;  c1
+# returns it, and moves to gw2 before the answer.  The head has the return, so
+# c2's open at gw2 is granted.  c1's recovery reclaims the delegation with its
+# open (Linux marks it for reclaim though it was being returned):  the open
+# and the lock are reclaimed, the delegation not, as it conflicts with c2's
+# open (1.5a).
+# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_SHUT_DENY=2 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_WRITES=1 FSIO_MODEL_SHUT_MOVES=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=600
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+gw1 share c1 w1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c2 opens
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 hint-drop of id2 by id2
+c1 returns its delegation
+gw1 takes up c1's return
+c1 moves to gw2
+gw1 undeny c1 by id1
+c2 opens
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 key-read of id1 by id2
+gw2 share c2 by id2
+c1 opens to reclaim
+gw2 takes up c1's open
+gw2 meet c1 by id2
+gw2 key-read of id1 by id2
+gw2 note c1 of id1 by id2
+gw1 reads that c1 asks elsewhere
+gw1 ends c1's lease
+gw1 give-up c1 by id1
+c1 opens to reclaim
+gw2 takes up c1's open
+gw2 meet c1 by id2
+gw2 key-read of id1 by id2
+gw2 share c1 w1 by id2

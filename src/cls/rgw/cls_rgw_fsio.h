@@ -184,6 +184,18 @@ enum class cls_rgw_fsio_check : uint8_t {
   R6_DELEG_NEEDS_HANDLE,               // the model:  no delegation is granted under a handle from before a rearm (R6's T)
   R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not ended (R6's G)
   R6_REARM_FORGETS_COPY,               // the model:  a rearm forgets its coordinator's copies of the lock records (R6's T)
+  SHUT_DECLARE_CHECKS_RETURN,          // the model:  declaring a gateway dead fails if it has come back since its key was read
+  SHUT_LOCK_NAMES_HANDLE,              // the model:  the head refuses a lock call whose handle is not open there or is shut out
+  SHUT_BEFORE_RECLAIM,                 // the model:  a client's old gateway is shut out of the file before its reclaim is answered
+  SHUT_RECLAIM_ONLY_MOVES,             // the model:  a reclaim moves a lock from another gateway, never finds one its client asked for here
+  SHUT_NEW_IDENTITY,                   // the model:  a process declared dead goes on under a new identity
+  SHUT_DEAD_MET,                       // the model:  an identity declared dead, met at the head, is shut out and cleared
+  SHUT_CLEARS_SHUT_ONLY,               // the model:  only an open shut out is cleared
+  SHUT_KEEPS_LISTING,                  // the model:  a dead identity's listing that led to nothing is kept for a later sweep
+  SHUT_NAMES_DATA,                     // the model:  a handle shut out is named in the shadow's data
+  SHUT_UNLOCK_IS_A_BARRIER,            // the model:  an unlock records what its gateway has written
+  SHUT_CLOSE_LOOKS,                    // the model:  a last close looks for identities declared dead
+  SHUT_MOVED_CLIENT_ENDS,              // the model:  a gateway shut out takes up nothing of the moved client's under its new handle
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

@@ -1,0 +1,35 @@
+# A gateway presumed dead rearms and serves again under a new handle;  the
+# takeover decided before that expires its opens up to the last handle its
+# pass saw, and the one opened since, with its close, is left alone.
+# Found by quick-walks-locks-21-r6-rearm-delegs, seed 1797811070.
+# replay: walk
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1 FSIO_MODEL_LOCK_DELEGS=1
+gw1 client2 open
+gw1 presumed dead, still running
+recoverer2 passes
+recoverer2 decides gw1 taken over
+gw1 rearms, watches again
+gw1 rearms:  increment
+gw1 rearms:  expires its own opens, serves
+gw1 client2 lock W[0,2) notify
+gw2 presumed dead, still running
+recoverer2 passes
+gw2 stops, its grace elapsed
+recoverer1 passes
+gw2 restarts
+gw1 client2 lock W[0,2) notify:  fsio_lockf
+gw12's grace ends:  re-lists, reads gw2's key
+gw12's grace ends:  ended_by
+gw1 client2 close
+recoverer2 passes
+gw1 client2 close:  fsio_lockf
+gw1 client1 open
+gw1 client1 read delegation
+recoverer1 passes
+recoverer2: gw1 taken over
+gw12's grace ends:  drops
+gw1 client1 read delegation:  fsio_lockf
+gw12 client1 open
+gw1 client1 delegation return
+gw1 client1 delegation return:  fsio_lockf
+gw1 client1 close
