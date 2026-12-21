@@ -1855,6 +1855,12 @@ int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
   ret.mtime_hint = s.mtime_hint;
   ret.data_written = s.data_written;
   ret.live = s.live;
+  if (s.hinted && s.cs && h.hdr) {
+    ret.cs = s.cs;
+    if (const auto* e = h.hdr->find(*s.cs); e && e->shadow) {
+      ret.base = e->shadow->base;
+    }
+  }
   const bool fsio_view = s.view != fsio::stat_view_kind::NONE;
   if (h.exists && (fsio_view || op.xattrs)) {
     /* the head's xattrs, the FSIO records not among them */

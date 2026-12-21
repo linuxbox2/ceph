@@ -5266,6 +5266,31 @@ TEST_F(FSIORados, TheRecordFollowsTheBarriers)
   ASSERT_EQ(0, w2->close(dpp, 0));
 }
 
+/* the recovery core 2.5:  a stat by name, as another gateway's GETATTR,
+ * shows the record's size:  what the shadow started from until a barrier,
+ * then what was committed, then what a truncate set, at once */
+TEST_F(FSIORados, AStatShowsTheRecord)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_EQ(0, put("s", std::string(100, 'a')));
+  auto w = open("s", true);
+  ASSERT_TRUE(w);
+  auto size = [&] {
+    auto obj = bucket->get_object(rgw_obj_key("s"));
+    struct stat st{};
+    EXPECT_EQ(0, fsio_stat(obj.get(), dpp, &st, nullptr, 0));
+    return st.st_size;
+  };
+  ASSERT_EQ(0, write(w, 1000, {"b"}));
+  EXPECT_EQ(100, size()) << "before a barrier";
+  ASSERT_EQ(0, w->commit(dpp, 0));
+  EXPECT_EQ(1001, size()) << "after a commit";
+  ASSERT_EQ(0, w->ftruncate(dpp, 40, 0));
+  EXPECT_EQ(40, size()) << "after a truncate";
+  ASSERT_EQ(0, w->close(dpp, 0));
+  EXPECT_EQ(40, size()) << "published";
+}
+
 /* the recovery core 2.3:  a truncate sets the record exactly and raises
  * its count;  a writer whose data was sent before it finds its count
  * stale, looks at what is left of its writes, and records that:  a write

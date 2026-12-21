@@ -1135,9 +1135,37 @@ int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
 	return r;
       }
     }
+    /* the recovery core 2.5:  the record, which every gateway reads, and
+     * this handle's own writes not recorded yet [10] */
+    std::optional<cls_rgw_fsio_record> rec;
+    {
+      std::string oid;
+      neorados::IOContext ioc;
+      if (attr_clone_of(&*ndp, &oid, &ioc) == 0) {
+	ceph::buffer::list bl;
+	sys::error_code ec;
+	store->get_neorados().execute(
+	  neorados::Object{oid}, ioc,
+	  neorados::ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl), nullptr,
+	  ceph::async::use_blocked[ec]);
+	if (!ec) {
+	  try {
+	    auto it = bl.cbegin();
+	    decode(rec.emplace(), it);
+	  } catch (const ceph::buffer::error&) {
+	    rec.reset();
+	  }
+	}
+      }
+    }
     std::lock_guard l{state_lock};
-    st->st_size = std::max(wsize, hwm);
-    mtime = std::max(wmtime_hint, wmtime);
+    if (rec) {
+      st->st_size = std::max(rec->size, unrec ? hwm : 0);
+      mtime = std::max(rec->mtime, unrec ? wmtime : ceph::real_time{});
+    } else {
+      st->st_size = std::max(wsize, hwm);
+      mtime = std::max(wmtime_hint, wmtime);
+    }
   } else if (reader_on_shadow) {
     /* a reader on the shadow, its handle's or a creation's, as its reads
      * see it (preadv()):  after its handle's write ends too */
@@ -9614,6 +9642,48 @@ std::string displaced_of(const DoutPrefixProvider* dpp, RadosStore* store,
   return {};
 }
 
+/* the recovery core 2.5:  shadow `cs`'s record, on its attribute clone, of
+ * object `name` built from version `base` (none, or "null":  the head) */
+static int read_record(const DoutPrefixProvider* dpp, RadosStore* store,
+		       const RGWBucketInfo& info, const std::string& name,
+		       const cls_rgw_fsio_id& cs, const std::string& base,
+		       cls_rgw_fsio_record* rec)
+{
+  rgw_raw_obj raw;
+  const rgw_obj_key k = base.empty() || base == "null" ?
+    rgw_obj_key(name) : rgw_obj_key(name, base);
+  store->getRados()->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, k),
+				&raw);
+  neorados::IOContext ioc;
+  try {
+    ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
+			      ceph::async::use_blocked);
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  ioc.set_key(raw.oid);
+  for (const char role : {'d', 'a'}) {
+    ceph::buffer::list bl;
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{cls_rgw_fsio_clone_name(info.bucket.marker, role, cs,
+					       raw.oid)},
+      ioc, neorados::ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (ec) {
+      continue;
+    }
+    try {
+      auto it = bl.cbegin();
+      decode(*rec, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    return 0;
+  }
+  return -ENOENT;
+}
+
 int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 				struct stat* st, Attrs* attrs,
 				FSIOView* view,
@@ -9666,17 +9736,31 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
     cls_rgw_fsio::nfs_stat(cls_rgw_fsio::load_head_attrs(xa),
 			   xa.count(std::string(rgw::unix_fields::ATTR_TYPE)),
 			   ret.head_mtime, st, &present);
-    st->st_size = ret.size_hint;
+    /* the recovery core 2.5:  the size and time from the shadow's record,
+     * the same for every gateway;  the head's hint until it has one */
+    uint64_t size = ret.size_hint;
+    ceph::real_time mtime = ret.mtime_hint;
+    if (ret.cs) {
+      cls_rgw_fsio_record rec;
+      if (int r = read_record(dpp, store, info, get_key().name, *ret.cs,
+			      ret.base, &rec); r == 0) {
+	size = rec.size;
+	mtime = rec.mtime;
+      } else if (r != -ENOENT) {
+	return r;
+      }
+    }
+    st->st_size = size;
     /* the writer's last write, once there is one:  a new file never
      * written shows its explicit times (§4.6, A.4) */
-    if (ret.data_written && !ceph::real_clock::is_zero(ret.mtime_hint)) {
-      st->st_mtim = ceph::real_clock::to_timespec(ret.mtime_hint);
+    if (ret.data_written && !ceph::real_clock::is_zero(mtime)) {
+      st->st_mtim = ceph::real_clock::to_timespec(mtime);
     }
     if (view) {
       /* §4.7 rules 7, 8:  a session with data written, which readers
        * follow and readers of removed content move to (D2) */
       view->live = ret.live;
-      view->live_size = ret.live ? ret.size_hint : 0;
+      view->live_size = ret.live ? size : 0;
       view->token = ret.id_tag;
       view->content_tag = ret.id_tag.empty() ? std::string{} : ret.tail_tag;
       view->mtime = ret.head_mtime;

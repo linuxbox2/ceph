@@ -1703,6 +1703,10 @@ struct cls_rgw_fsio_stat_ret {
   std::map<std::string, ceph::buffer::list> xattrs;	// no FSIO records
   /* stage 4 (§4.6):  the current overwrite, read with the attributes */
   std::optional<cls_rgw_fsio_overwrite> overwrite;
+  /* the recovery core 2.5:  hinted, the shadow whose record holds the size
+   * and time, and the version it was built from (versioned) */
+  std::optional<cls_rgw_fsio_id> cs;
+  std::string base;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1717,6 +1721,8 @@ struct cls_rgw_fsio_stat_ret {
     encode(tail_tag, bl);
     encode(xattrs, bl);
     encode(overwrite, bl);
+    encode(cs, bl);
+    encode(base, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1732,6 +1738,8 @@ struct cls_rgw_fsio_stat_ret {
     decode(tail_tag, bl);
     decode(xattrs, bl);
     decode(overwrite, bl);
+    decode(cs, bl);
+    decode(base, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

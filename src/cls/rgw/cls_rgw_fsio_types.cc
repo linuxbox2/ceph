@@ -1540,6 +1540,10 @@ void cls_rgw_fsio_stat_ret::dump(ceph::Formatter *f) const
   encode_json("head_mtime", head_mtime, f);
   encode_json("id_tag", id_tag, f);
   encode_json("tail_tag", tail_tag, f);
+  if (cs) {
+    encode_json("cs", *cs, f);
+  }
+  encode_json("base", base, f);
   f->open_array_section("xattrs");
   for (const auto& [k, v] : xattrs) {
     f->dump_string("name", k);
@@ -1560,6 +1564,8 @@ std::list<cls_rgw_fsio_stat_ret> cls_rgw_fsio_stat_ret::generate_test_instances(
   i.head_mtime = ceph::real_clock::from_time_t(900);
   i.id_tag = "t1";
   i.tail_tag = "tt1";
+  i.cs = cls_rgw_fsio_id{2, 7};
+  i.base = "v1";
   i.xattrs["user.rgw.x-amz-meta-color"].append("blue");
   o.push_back(std::move(i));
   o.emplace_back();
