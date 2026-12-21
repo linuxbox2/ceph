@@ -7,6 +7,7 @@
  * removes those that went, applies the effects, and encodes its reply.
  * A method never reads back what it wrote (Z32). */
 
+#include <limits>
 #include <set>
 #include <type_traits>
 #include <utility>
@@ -1997,13 +1998,128 @@ int rgw_fsio_olh_clear(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+constexpr std::string_view RECORD = "user.rgw.fsio.rec";
+constexpr std::string_view CUT_N = "user.rgw.fsio.tn";
+
+/* the attribute clone's record, its transition, the record stored and
+ * returned;  absent, an empty one.  The clone must exist */
+template <typename F>
+int on_record(cls_method_context_t hctx, ceph::buffer::list* out, F&& f)
+{
+  if (int r = cls_cxx_stat(hctx, nullptr, nullptr); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_record_ret ret;
+  ceph::buffer::list bl;
+  if (int r = cls_cxx_getxattr(hctx, RECORD.data(), &bl);
+      r < 0 && r != -ENODATA && r != -ENOENT) {
+    return r;
+  } else if (r >= 0 && bl.length()) {
+    try {
+      auto it = bl.cbegin();
+      decode(ret.record, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+  }
+  const auto was = ret.record;
+  const int r = f(ret);
+  if (r < 0) {
+    return r;
+  }
+  if (!(ret.record == was)) {
+    ceph::buffer::list nbl;
+    encode(ret.record, nbl);
+    if (int e = cls_cxx_setxattr(hctx, RECORD.data(), &nbl); e < 0) {
+      return e;
+    }
+  }
+  encode(ret, *out);
+  return 0;
+}
+
+int rgw_fsio_record(cls_method_context_t hctx, ceph::buffer::list* in,
+		    ceph::buffer::list* out)
+{
+  cls_rgw_fsio_record_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  return on_record(hctx, out, [&](cls_rgw_fsio_record_ret& ret) {
+    ret.result = fsio::record_update(ret.record, op.tc, op.size, op.mtime,
+				     op.steps);
+    return 0;
+  });
+}
+
+int rgw_fsio_trunc_begin(cls_method_context_t hctx, ceph::buffer::list* in,
+			 ceph::buffer::list* out)
+{
+  cls_rgw_fsio_record_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  return on_record(hctx, out, [&](cls_rgw_fsio_record_ret& ret) {
+    ret.result = fsio::trunc_begin(ret.record, op.size);
+    return 0;
+  });
+}
+
+int rgw_fsio_trunc_done(cls_method_context_t hctx, ceph::buffer::list* in,
+			ceph::buffer::list* out)
+{
+  cls_rgw_fsio_record_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  return on_record(hctx, out, [&](cls_rgw_fsio_record_ret& ret) {
+    return fsio::trunc_done(ret.record, op.n, op.mtime);
+  });
+}
+
+int rgw_fsio_cut(cls_method_context_t hctx, ceph::buffer::list* in,
+		 ceph::buffer::list* out)
+{
+  cls_rgw_fsio_cut_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  uint64_t last = 0;
+  ceph::buffer::list bl;
+  if (int r = cls_cxx_getxattr(hctx, CUT_N.data(), &bl); r >= 0) {
+    try {
+      auto it = bl.cbegin();
+      decode(last, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+  } else if (r != -ENODATA && r != -ENOENT) {
+    return r;
+  }
+  if (!fsio::cut_applies(last, op.n)) {
+    return 0;
+  }
+  if (op.length > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    return -EINVAL;			// cls_cxx_truncate's offset is an int
+  }
+  if (int r = cls_cxx_create(hctx, false); r < 0) {
+    return r;
+  }
+  if (int r = cls_cxx_truncate(hctx, static_cast<int>(op.length)); r < 0) {
+    return r;
+  }
+  ceph::buffer::list nbl;
+  encode(op.n, nbl);
+  return cls_cxx_setxattr(hctx, CUT_N.data(), &nbl);
+}
+
 } // anonymous namespace
 
 void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[37];
+  static cls_method_handle_t h[41];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -2043,4 +2159,8 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_inc_end, rgw_fsio_inc_end, &h[34]);
   cls.register_cxx_method(fsio_inc_remove, rgw_fsio_inc_remove, &h[35]);
   cls.register_cxx_method(fsio_inc_rearm, rgw_fsio_inc_rearm, &h[36]);
+  cls.register_cxx_method(fsio_record, rgw_fsio_record, &h[37]);
+  cls.register_cxx_method(fsio_trunc_begin, rgw_fsio_trunc_begin, &h[38]);
+  cls.register_cxx_method(fsio_trunc_done, rgw_fsio_trunc_done, &h[39]);
+  cls.register_cxx_method(fsio_cut, rgw_fsio_cut, &h[40]);
 }

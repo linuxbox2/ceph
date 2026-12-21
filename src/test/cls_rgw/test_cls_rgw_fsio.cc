@@ -3944,6 +3944,65 @@ TEST(cls_rgw_fsio, setattrs_refuses_before_any_change)
   EXPECT_EQ(-ENOENT, fsio::setattrs(none, chmod_in(none, 0600)));
 }
 
+/* the recovery core 2.2:  a record update grows the size, never shrinks
+ * it, and moves the time forward by at least its steps;  under a moved
+ * truncate count it is stale, under a truncate's intent it waits [P9];
+ * neither changes anything */
+TEST(cls_rgw_fsio, record_update)
+{
+  using R = cls_rgw_fsio_record_ret;
+  cls_rgw_fsio_record r;
+  EXPECT_EQ(R::DONE, fsio::record_update(r, 0, 100, secs(10), 1));
+  EXPECT_EQ(100u, r.size);
+  EXPECT_EQ(secs(10), r.mtime);
+  EXPECT_EQ(R::DONE, fsio::record_update(r, 0, 50, secs(5), 3));
+  EXPECT_EQ(100u, r.size) << "a record never shrinks the size";
+  EXPECT_EQ(secs(10) + std::chrono::nanoseconds(3), r.mtime)
+    << "forward by its steps, though its time is older";
+  const auto before = r;
+  EXPECT_EQ(R::STALE, fsio::record_update(r, 1, 200, secs(20), 1));
+  EXPECT_EQ(before, r);
+  r.intent = cls_rgw_fsio_trunc_intent{0, 1};
+  const auto pending = r;
+  EXPECT_EQ(R::INTENT, fsio::record_update(r, 0, 200, secs(20), 1));
+  EXPECT_EQ(pending, r);
+}
+
+/* the recovery core 2.3:  a truncate's intent, then its finish, which sets
+ * the size and raises the count;  a second intent waits for the first;
+ * finished twice is harmless;  a number never begun is stale.  [P10]:  an
+ * object cut by a truncate ignores it again, and older ones */
+TEST(cls_rgw_fsio, truncate_in_steps)
+{
+  using R = cls_rgw_fsio_record_ret;
+  cls_rgw_fsio_record r;
+  r.size = 100;
+  r.mtime = secs(10);
+  ASSERT_EQ(R::DONE, fsio::trunc_begin(r, 10));
+  ASSERT_TRUE(r.intent);
+  EXPECT_EQ((cls_rgw_fsio_trunc_intent{10, 1}), *r.intent);
+  EXPECT_EQ(100u, r.size) << "the size moves only at the finish";
+  EXPECT_EQ(R::INTENT, fsio::trunc_begin(r, 0));
+  EXPECT_EQ(10u, r.intent->size);
+  EXPECT_EQ(0, fsio::trunc_done(r, 1, secs(5)));
+  EXPECT_FALSE(r.intent);
+  EXPECT_EQ(10u, r.size);
+  EXPECT_EQ(1u, r.tc);
+  EXPECT_EQ(secs(10) + std::chrono::nanoseconds(1), r.mtime);
+  const auto done = r;
+  EXPECT_EQ(0, fsio::trunc_done(r, 1, secs(30))) << "finished twice";
+  EXPECT_EQ(done, r);
+  EXPECT_EQ(-ESTALE, fsio::trunc_done(r, 2, secs(30)));
+  EXPECT_EQ(R::STALE, fsio::record_update(r, 0, 100, secs(30), 1))
+    << "data sent before the truncate";
+  EXPECT_EQ(R::DONE, fsio::record_update(r, 1, 20, secs(30), 1));
+  EXPECT_EQ(20u, r.size);
+
+  EXPECT_TRUE(fsio::cut_applies(0, 1));
+  EXPECT_FALSE(fsio::cut_applies(1, 1)) << "the same truncate again";
+  EXPECT_FALSE(fsio::cut_applies(2, 1)) << "an older one, late";
+}
+
 /* A.8:  a locked object's user metadata and identity stay:  a change
  * returns EPERM, a value equal to the stored one is no change, and the
  * times still move */

@@ -916,3 +916,61 @@ struct cls_rgw_fsio_gc_shadow {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_gc_shadow)
 
+
+/* the recovery core 2.3:  a truncate under way, on the record */
+struct cls_rgw_fsio_trunc_intent {
+  uint64_t size = 0;		// the new size
+  uint64_t n = 0;		// its number:  the truncate count it makes
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(size, bl);
+    encode(n, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(size, bl);
+    decode(n, bl);
+    DECODE_FINISH(bl);
+  }
+  bool operator==(const cls_rgw_fsio_trunc_intent&) const = default;
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_trunc_intent> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_trunc_intent)
+
+/* the recovery core 2.1:  what the shadow's writes changed, on its
+ * attribute clone (user.rgw.fsio.rec):  its size and modification time,
+ * true for every gateway;  the count of truncates finished, and one under
+ * way */
+struct cls_rgw_fsio_record {
+  /* a transition's result:  done;  the truncate count moved;  a truncate
+   * under way, to be finished first.  Only DONE changes anything */
+  static constexpr uint8_t DONE = 0, STALE = 1, INTENT = 2;
+  uint64_t size = 0;
+  ceph::real_time mtime;
+  uint64_t tc = 0;
+  std::optional<cls_rgw_fsio_trunc_intent> intent;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(size, bl);
+    encode(mtime, bl);
+    encode(tc, bl);
+    encode(intent, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(size, bl);
+    decode(mtime, bl);
+    decode(tc, bl);
+    decode(intent, bl);
+    DECODE_FINISH(bl);
+  }
+  bool operator==(const cls_rgw_fsio_record&) const = default;
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_record> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_record)

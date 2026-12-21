@@ -804,6 +804,94 @@ struct cls_rgw_fsio_hint_size_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_size_ret)
 
+/* the recovery core 2.2, 2.3:  on a shadow's attribute clone.  fsio_record:
+ * the size if it grew, and the time forward by at least `steps`
+ * nanoseconds, under the truncate count `tc` the data was sent with.
+ * fsio_trunc_begin:  a truncate's intent, to `size`.  fsio_trunc_done:
+ * truncate `n` finished, its size set and the count raised;  done already,
+ * nothing changes */
+struct cls_rgw_fsio_record_op {
+  uint64_t tc = 0;
+  uint64_t size = 0;
+  ceph::real_time mtime;
+  uint64_t steps = 1;
+  uint64_t n = 0;		// fsio_trunc_done's
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(tc, bl);
+    encode(size, bl);
+    encode(mtime, bl);
+    encode(steps, bl);
+    encode(n, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(tc, bl);
+    decode(size, bl);
+    decode(mtime, bl);
+    decode(steps, bl);
+    decode(n, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_record_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_record_op)
+
+/* the record after the call;  `result`:  0 done;  STALE, the truncate count
+ * moved and nothing changed;  INTENT, a truncate is under way, to be
+ * finished first, and nothing changed */
+struct cls_rgw_fsio_record_ret {
+  static constexpr uint8_t DONE = cls_rgw_fsio_record::DONE;
+  static constexpr uint8_t STALE = cls_rgw_fsio_record::STALE;
+  static constexpr uint8_t INTENT = cls_rgw_fsio_record::INTENT;
+  uint8_t result = DONE;
+  cls_rgw_fsio_record record;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(result, bl);
+    encode(record, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(result, bl);
+    decode(record, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_record_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_record_ret)
+
+/* the recovery core 2.3 [P10]:  on a data object of a shadow:  truncate `n`
+ * cuts it to `length`, made if it is not there, emptied but never removed;
+ * the object keeps the number, and truncate `n` again, or an older one,
+ * changes nothing */
+struct cls_rgw_fsio_cut_op {
+  uint64_t n = 0;
+  uint64_t length = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(n, bl);
+    encode(length, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(n, bl);
+    decode(length, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_cut_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_cut_op)
+
 /* fsio_truncate (§3.3):  the size and mtime ftruncate() set */
 struct cls_rgw_fsio_truncate_op {
   cls_rgw_fsio_handle caller;
@@ -1861,4 +1949,9 @@ constexpr auto fsio_inc_rearm = ClsMethod<RdWrTag, ClassId>("fsio_inc_rearm");
 constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
 constexpr auto fsio_lockf = ClsMethod<RdWrTag, ClassId>("fsio_lockf");
 constexpr auto fsio_olh_clear = ClsMethod<RdWrTag, ClassId>("fsio_olh_clear");
+constexpr auto fsio_record = ClsMethod<RdWrTag, ClassId>("fsio_record");
+constexpr auto fsio_trunc_begin =
+  ClsMethod<RdWrTag, ClassId>("fsio_trunc_begin");
+constexpr auto fsio_trunc_done = ClsMethod<RdWrTag, ClassId>("fsio_trunc_done");
+constexpr auto fsio_cut = ClsMethod<RdWrTag, ClassId>("fsio_cut");
 }

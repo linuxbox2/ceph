@@ -368,6 +368,34 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_inc_rearm, in, ret, ec);
 }
 
+/* the recovery core 2.2, 2.3:  on a shadow's attribute clone */
+[[nodiscard]] inline auto record(const cls_rgw_fsio_record_op& in,
+                                 cls_rgw_fsio_record_ret* ret = nullptr,
+                                 boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_record, in, ret, ec);
+}
+
+[[nodiscard]] inline auto trunc_begin(const cls_rgw_fsio_record_op& in,
+                                      cls_rgw_fsio_record_ret* ret = nullptr,
+                                      boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_trunc_begin, in, ret, ec);
+}
+
+[[nodiscard]] inline auto trunc_done(const cls_rgw_fsio_record_op& in,
+                                     cls_rgw_fsio_record_ret* ret = nullptr,
+                                     boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_trunc_done, in, ret, ec);
+}
+
+/* [P10]:  on a shadow's data object */
+[[nodiscard]] inline auto cut(const cls_rgw_fsio_cut_op& in)
+{
+  return detail::call(m::fsio_cut, in);
+}
+
 /* §4.7 rules 13, 15;  Z3:  the view GETATTR shows, when it is FSIO's */
 [[nodiscard]] inline auto stat(const cls_rgw_fsio_stat_op& in,
                                cls_rgw_fsio_stat_ret* ret,

@@ -971,4 +971,15 @@ int inc_remove(inc_key& k, const inc_in& in);
  * there, it is not to serve */
 int inc_rearm(inc_key& k);
 
+/* the recovery core 2.2, 2.3:  the record's transitions (fsio_record,
+ * fsio_trunc_begin, fsio_trunc_done);  each returns
+ * cls_rgw_fsio_record's result and changes nothing unless DONE */
+uint8_t record_update(cls_rgw_fsio_record& r, uint64_t tc, uint64_t size,
+		      ceph::real_time mtime, uint64_t steps);
+uint8_t trunc_begin(cls_rgw_fsio_record& r, uint64_t size);
+/* -ESTALE:  `n` neither under way nor finished */
+int trunc_done(cls_rgw_fsio_record& r, uint64_t n, ceph::real_time mtime);
+/* [P10]:  whether truncate `n` cuts an object whose last was `last` */
+inline bool cut_applies(uint64_t last, uint64_t n) { return n > last; }
+
 } // namespace cls_rgw_fsio

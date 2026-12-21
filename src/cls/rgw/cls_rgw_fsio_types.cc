@@ -1861,3 +1861,94 @@ std::list<cls_rgw_fsio_olh_clear_ret> cls_rgw_fsio_olh_clear_ret::generate_test_
   o.emplace_back();
   return o;
 }
+
+void cls_rgw_fsio_trunc_intent::dump(ceph::Formatter *f) const
+{
+  encode_json("size", size, f);
+  encode_json("n", n, f);
+}
+
+std::list<cls_rgw_fsio_trunc_intent> cls_rgw_fsio_trunc_intent::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_trunc_intent> o;
+  o.push_back(cls_rgw_fsio_trunc_intent{4096, 2});
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_record::dump(ceph::Formatter *f) const
+{
+  encode_json("size", size, f);
+  encode_json("mtime", mtime, f);
+  encode_json("tc", tc, f);
+  if (intent) {
+    encode_json("intent", *intent, f);
+  }
+}
+
+std::list<cls_rgw_fsio_record> cls_rgw_fsio_record::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_record> o;
+  cls_rgw_fsio_record r;
+  r.size = 8192;
+  r.mtime = ceph::real_time(std::chrono::seconds(5));
+  r.tc = 1;
+  r.intent = cls_rgw_fsio_trunc_intent{0, 2};
+  o.push_back(std::move(r));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_record_op::dump(ceph::Formatter *f) const
+{
+  encode_json("tc", tc, f);
+  encode_json("size", size, f);
+  encode_json("mtime", mtime, f);
+  encode_json("steps", steps, f);
+  encode_json("n", n, f);
+}
+
+std::list<cls_rgw_fsio_record_op> cls_rgw_fsio_record_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_record_op> o;
+  cls_rgw_fsio_record_op i;
+  i.tc = 1;
+  i.size = 4096;
+  i.mtime = ceph::real_time(std::chrono::seconds(5));
+  i.steps = 3;
+  i.n = 2;
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_record_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("result", static_cast<int>(result), f);
+  encode_json("record", record, f);
+}
+
+std::list<cls_rgw_fsio_record_ret> cls_rgw_fsio_record_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_record_ret> o;
+  cls_rgw_fsio_record_ret i;
+  i.result = cls_rgw_fsio_record_ret::INTENT;
+  i.record = cls_rgw_fsio_record::generate_test_instances().front();
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_cut_op::dump(ceph::Formatter *f) const
+{
+  encode_json("n", n, f);
+  encode_json("length", length, f);
+}
+
+std::list<cls_rgw_fsio_cut_op> cls_rgw_fsio_cut_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_cut_op> o;
+  o.push_back(cls_rgw_fsio_cut_op{2, 4096});
+  o.emplace_back();
+  return o;
+}

@@ -4012,4 +4012,51 @@ int inc_rearm(inc_key& k)
   return 0;
 }
 
+namespace {
+
+/* forward by at least `steps` nanoseconds, so a change value made from it
+ * never repeats (the recovery core 2.4) */
+ceph::real_time forward(ceph::real_time was, ceph::real_time to,
+			uint64_t steps)
+{
+  return std::max(to, was + std::chrono::nanoseconds(std::max<uint64_t>(steps, 1)));
+}
+
+} // anonymous namespace
+
+uint8_t record_update(cls_rgw_fsio_record& r, uint64_t tc, uint64_t size,
+		      ceph::real_time mtime, uint64_t steps)
+{
+  if (r.intent) {
+    return cls_rgw_fsio_record::INTENT;	// [P9]:  finished first
+  }
+  if (tc != r.tc) {
+    return cls_rgw_fsio_record::STALE;	// the caller looks again
+  }
+  r.size = std::max(r.size, size);
+  r.mtime = forward(r.mtime, mtime, steps);
+  return cls_rgw_fsio_record::DONE;
+}
+
+uint8_t trunc_begin(cls_rgw_fsio_record& r, uint64_t size)
+{
+  if (r.intent) {
+    return cls_rgw_fsio_record::INTENT;
+  }
+  r.intent = cls_rgw_fsio_trunc_intent{size, r.tc + 1};
+  return cls_rgw_fsio_record::DONE;
+}
+
+int trunc_done(cls_rgw_fsio_record& r, uint64_t n, ceph::real_time mtime)
+{
+  if (r.intent && r.intent->n == n) {
+    r.size = r.intent->size;
+    r.tc = n;
+    r.intent.reset();
+    r.mtime = forward(r.mtime, mtime, 1);
+    return 0;
+  }
+  return r.tc >= n ? 0 : -ESTALE;	// finished already, by whoever found it
+}
+
 } // namespace cls_rgw_fsio

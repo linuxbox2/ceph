@@ -580,6 +580,78 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyAndReleaseRepeat, FsioTest) {
 /* R6 (§4.2):  a key of fsio.incarnations, as a gateway adds it, through a
  * window's life:  stored under its incarnation and generation;  a change
  * that fails leaves it, and other keys, alone;  removed with its window */
+/* the recovery core 2.2, 2.3:  the record on an attribute clone, through
+ * the OSD:  an update, a truncate's two steps, and an absent clone */
+CORO_TEST_F(NeoRadosClsRgwFsio, RecordOnTheAttributeClone, FsioTest) {
+  using R = cls_rgw_fsio_record_ret;
+  co_await expect_error_code(
+    execute(oid, WriteOp{}.exec(f::record(cls_rgw_fsio_record_op{}))),
+    sys::errc::no_such_file_or_directory);
+  co_await execute(oid, WriteOp{}.create(false));
+  cls_rgw_fsio_record_op op;
+  op.size = 4096;
+  op.mtime = ceph::real_time(std::chrono::seconds(10));
+  R ret;
+  co_await execute(oid, WriteOp{}.exec(f::record(op, &ret)));
+  EXPECT_EQ(R::DONE, ret.result);
+  EXPECT_EQ(4096u, ret.record.size);
+  op.size = 0;
+  co_await execute(oid, WriteOp{}.exec(f::trunc_begin(op, &ret)));
+  EXPECT_EQ(R::DONE, ret.result);
+  EXPECT_TRUE(ret.record.intent);
+  op.size = 8192;
+  co_await execute(oid, WriteOp{}.exec(f::record(op, &ret)));
+  EXPECT_EQ(R::INTENT, ret.result);
+  EXPECT_EQ(4096u, ret.record.size);
+  op.n = 1;
+  co_await execute(oid, WriteOp{}.exec(f::trunc_done(op, &ret)));
+  EXPECT_EQ(0u, ret.record.size);
+  EXPECT_EQ(1u, ret.record.tc);
+  co_await execute(oid, WriteOp{}.exec(f::trunc_done(op, &ret)));
+  EXPECT_EQ(1u, ret.record.tc) << "finished twice";
+  op.n = 2;
+  {
+    /* ESTALE, whatever the category the OSD's reply carries it in */
+    int got = 0;
+    try {
+      co_await execute(oid, WriteOp{}.exec(f::trunc_done(op)));
+    } catch (const sys::system_error& e) {
+      got = e.code().value();
+    }
+    EXPECT_EQ(ESTALE, got);
+  }
+  /* the record, read back */
+  ceph::buffer::list bl;
+  co_await execute(oid, ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl));
+  cls_rgw_fsio_record stored;
+  auto it = bl.cbegin();
+  decode(stored, it);
+  EXPECT_EQ(ret.record, stored);
+  co_return;
+}
+
+/* [P10]:  a cut makes the object if it is not there, empties it but never
+ * removes it, and keeps its number;  that truncate again, or an older one,
+ * changes nothing, though data has been written since */
+CORO_TEST_F(NeoRadosClsRgwFsio, CutKeepsItsNumber, FsioTest) {
+  auto size = [&]() -> boost::asio::awaitable<uint64_t> {
+    uint64_t s = 0;
+    co_await execute(oid, ReadOp{}.stat(&s, nullptr));
+    co_return s;
+  };
+  co_await execute(oid, WriteOp{}.exec(f::cut(cls_rgw_fsio_cut_op{1, 100})));
+  EXPECT_EQ(100u, co_await size()) << "made, and extended";
+  co_await execute(oid, WriteOp{}.exec(f::cut(cls_rgw_fsio_cut_op{2, 0})));
+  EXPECT_EQ(0u, co_await size()) << "emptied, not removed";
+  co_await execute(oid, WriteOp{}.write_full(to_buffer_list("written since")));
+  co_await execute(oid, WriteOp{}.exec(f::cut(cls_rgw_fsio_cut_op{2, 0})));
+  co_await execute(oid, WriteOp{}.exec(f::cut(cls_rgw_fsio_cut_op{1, 0})));
+  EXPECT_EQ(13u, co_await size()) << "a truncate again, or an older one, cut";
+  co_await execute(oid, WriteOp{}.exec(f::cut(cls_rgw_fsio_cut_op{3, 5})));
+  EXPECT_EQ(5u, co_await size());
+  co_return;
+}
+
 CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
   const uint64_t dead = 0x1234, peer = 0x99;
   const std::string name = "0000000000001234_00000000";
