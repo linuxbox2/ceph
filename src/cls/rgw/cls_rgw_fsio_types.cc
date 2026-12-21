@@ -1766,7 +1766,7 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
   cls_rgw_fsio_lockf_op i;
   i.incarnation = 1;
   i.waiting = 1;
-  i.queue = cls_rgw_fsio_lockf_queue::generate_test_instances().front();
+  i.queue.push_back(cls_rgw_fsio_lockf_queue::generate_test_instances().front());
   i.delta = cls_rgw_fsio_lockf_delta::generate_test_instances().front();
   i.marker = "zone.4125.1";
   i.seq = 5;

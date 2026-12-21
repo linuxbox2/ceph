@@ -1797,11 +1797,10 @@ TEST_F(FSIORados, LateExpiryKeepsWhatARearmedGatewayMade)
 					   rgw::fsio::lock_type::WRITE, range});
 	    } else {
 	      in.waiting = 1;
-	      in.queue.emplace();
-	      in.queue->key = rgw::fsio::lock_owner{{gw.inc, 1}, 1, 0, "o", false,
-						    false};
-	      in.queue->type = rgw::fsio::lock_type::WRITE;
-	      in.queue->range = range;
+	      auto& q = in.queue.emplace_back();
+	      q.key = rgw::fsio::lock_owner{{gw.inc, 1}, 1, 0, "o", false, false};
+	      q.type = rgw::fsio::lock_type::WRITE;
+	      q.range = range;
 	    }
 	    ASSERT_EQ(0, gw.lockf(head, ioc, in));
 	  }

@@ -1,0 +1,46 @@
+# A gateway with three requests waiting on one file (W, R notify, W) is
+# woken by an emptied record, reads while another gateway holds W, and, before
+# its waiting write lands, that gateway downgrades to R, nobody listed to tell.
+# The write carries every request another gateway's lock blocks (2026-12-20):
+# the R request no longer is, so the class answers ESTALE and the gateway
+# reads and grants it.  Carrying one, the R request stayed queued with nothing
+# in its way.  Found by sample-locks-22, seed 1797813241.
+# replay: walk
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=22 FSIO_MODEL_LOCK_OPS=3 FSIO_MODEL_LOCK_DELEGS=1
+gw2 client2 open
+gw2 client2 lock R[0,eof)
+gw2 crash
+gw1 client2 open
+gw1 client2 lock W[0,2)
+gw1 crash
+gw2 restarts
+gw12's grace ends
+gw1 restarts
+gw12 client2 open
+gw12 client2 lock W[0,2)
+gw12 client2 lock W[0,2):  fsio_lockf
+gw12 client2 lock W[0,eof) wait
+gw11's grace ends
+gw11 client1 open
+gw11 client1 lock W[0,2) wait
+gw11 client1 lock W[0,2) wait:  fsio_lockf
+gw11 client1 lock R[0,2) notify
+gw12 client2 lock W[0,eof) wait:  fsio_lockf, reply lost
+gw11 client1 lock R[0,2) notify:  fsio_lockf
+gw11 client1 lock W[0,2) wait
+gw11 client1 lock W[0,2) wait:  fsio_lockf, reply lost
+gw12 client2 lock W[0,eof) wait:  fsio_lockf
+gw12 client2 close
+gw12 client2 close:  fsio_lockf
+gw11 client1 lock W[0,2) wait:  fsio_lockf
+gw11 wake arrives
+gw12 client1 open
+gw12 client1 lock R[0,2)
+gw12 client1 lock R[0,2):  fsio_lockf
+gw12 client1 lock W[0,2) notify
+gw11 client1 wake:  fsio_lockf
+gw12 client1 lock W[0,2) notify:  fsio_lockf
+gw11 client1 wake:  read after ESTALE
+gw12 client1 lock R[0,2)
+gw12 client1 lock R[0,2):  fsio_lockf
+gw11 client1 wake:  fsio_lockf

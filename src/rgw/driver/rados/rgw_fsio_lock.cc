@@ -701,15 +701,17 @@ int LockCoordinator::write(
 			   return b.incarnation != inc && tab.owners().contains(b);
 			 });
     };
-    if (p.queued && !waits.empty() &&
-	(p.queue_unchecked || blocked_elsewhere(waits.requests().back()))) {
-      const auto& q = waits.requests().back();
-      in.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
-    } else if (!listed) {
+    /* entering, it carries every request it leaves waiting that another
+     * gateway's lock blocks, each of which the class checks:  carrying
+     * one, a release that freed another went unseen (2026-12-20);  the
+     * one just queued behind a refusal's blocker, whatever the copy says */
+    const bool queues = p.queued && !waits.empty() &&
+      (p.queue_unchecked || blocked_elsewhere(waits.requests().back()));
+    if (queues || !listed) {
       for (const auto& q : waits.requests()) {
-	if (blocked_elsewhere(q)) {
-	  in.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
-	  break;
+	if (blocked_elsewhere(q) ||
+	    (queues && &q == &waits.requests().back())) {
+	  in.queue.push_back(cls_rgw_fsio_lockf_queue{q.key, q.type, q.range});
 	}
       }
     }
@@ -726,7 +728,7 @@ int LockCoordinator::write(
 					      });
 			 });
     };
-    if (in.queue) {
+    if (!in.queue.empty()) {
       in.waiting = 1;
     } else if (listed && !any_other_blocker()) {
       in.waiting = -1;

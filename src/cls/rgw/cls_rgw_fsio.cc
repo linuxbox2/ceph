@@ -3500,19 +3500,21 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   }
   const auto before_call = l;
   /* §4.3 (semantic writes):  a waiting write lists its caller only while
-   * another incarnation's lock still blocks its request;  else ESTALE,
-   * and the caller plans again */
-  if (in.queue && !FSIO_SKIP_CHECK(LOCKF_QUEUE_BLOCKED)) {
-    rgw::fsio::lock_check c;
-    if (l.table.check(in.queue->key, in.queue->type, in.queue->range,
-		      &c) < 0) {
-      return -EINVAL;
-    }
-    if (std::none_of(c.blockers.begin(), c.blockers.end(),
-		     [&](const auto& r) {
-		       return r.incarnation != in.incarnation;
-		     })) {
-      return -ESTALE;
+   * another incarnation's lock still blocks each request it carries;  else
+   * ESTALE, and the caller plans again (2026-12-20:  every one, so a
+   * release that freed any is seen) */
+  if (!FSIO_SKIP_CHECK(LOCKF_QUEUE_BLOCKED)) {
+    for (const auto& q : in.queue) {
+      rgw::fsio::lock_check c;
+      if (l.table.check(q.key, q.type, q.range, &c) < 0) {
+	return -EINVAL;
+      }
+      if (std::none_of(c.blockers.begin(), c.blockers.end(),
+		       [&](const auto& r) {
+			 return r.incarnation != in.incarnation;
+		       })) {
+	return -ESTALE;
+      }
     }
   }
   /* §9 (R6, DECISIONS 2026-12-12):  a rebind -- an UNLOCK of a dead

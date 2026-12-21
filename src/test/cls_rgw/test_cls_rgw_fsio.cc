@@ -5583,7 +5583,7 @@ uint64_t lockf_seq = 0;
 int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  const cls_rgw_fsio_lockf_delta& d, fsio::lockf_out* out = nullptr,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
-	  std::optional<cls_rgw_fsio_lockf_queue> queue = std::nullopt,
+	  std::vector<cls_rgw_fsio_lockf_queue> queue = {},
 	  int8_t waiting = 0, boost::container::flat_set<uint64_t> expired = {},
 	  boost::container::flat_set<uint64_t> reclaims_from = {})
 {
@@ -5610,10 +5610,10 @@ void lockf_waiting()
 {
   auto h = head("C0");
   ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
-  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 1));
+  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, {}, 1));
   EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2}), h.lockf->waiting);
-  ASSERT_EQ(0, lockf(h, I3, {}, nullptr, nullptr, 0, std::nullopt, 1));
-  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, -1));
+  ASSERT_EQ(0, lockf(h, I3, {}, nullptr, nullptr, 0, {}, 1));
+  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, {}, -1));
   EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I3}), h.lockf->waiting);
   cls_rgw_fsio_lockf_delta rm;
   rm.remove_clients = {{I1, 1}};
@@ -5875,7 +5875,7 @@ void lockf_earlier()
   fsio::lockf_out out;
   fsio::lockf_out o;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, relock, 0, std::nullopt, ++lockf_seq,
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, relock, 0, {}, ++lockf_seq,
 				     {}, {unlock}}, out, fx));
   EXPECT_FALSE(out.refused);
   ASSERT_TRUE(h.lockf);
@@ -5889,7 +5889,7 @@ void lockf_earlier()
   un3.lock_ops = {{lock_op::UNLOCK, held, LR, {0, 2}}};
   cls_rgw_fsio_lockf_delta rm1;
   rm1.remove_clients = {{I1, 1}};
-  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, {}, 0, std::nullopt, ++lockf_seq,
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, {}, 0, {}, ++lockf_seq,
 				     {}, {un3, rm1}}, out, fx))
     << "no call of its own:  the re-check's";
   EXPECT_FALSE(h.lockf) << "both applied, the record emptied";
@@ -5913,13 +5913,13 @@ void lockf_earlier()
 				       I2)));
   const auto before = *h.lockf;
   const uint64_t seq = ++lockf_seq;
-  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, std::nullopt, seq, {},
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, {}, seq, {},
 				     {unw}}, out, fx));
   EXPECT_TRUE(out.refused) << "over another incarnation's lock";
   ASSERT_TRUE(out.conflict);
   EXPECT_EQ((rgw::fsio::lock_row{I2, 2}), out.conflict->owner);
   EXPECT_EQ(before, *h.lockf) << "the kept unlock not applied either";
-  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, std::nullopt, seq, {},
+  ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, {}, seq, {},
 				     {unw}}, o, fx));
   EXPECT_FALSE(o.already_applied)
     << "a resend judged again, not answered applied";
@@ -5928,7 +5928,7 @@ void lockf_earlier()
   /* each kept delta is its caller's own rows */
   cls_rgw_fsio_lockf_delta theirs;
   theirs.remove_clients = {{I2, 1}};
-  EXPECT_EQ(-EPERM, fsio::lockf_apply(h, {I1, {}, 0, std::nullopt,
+  EXPECT_EQ(-EPERM, fsio::lockf_apply(h, {I1, {}, 0, {},
 					  ++lockf_seq, {}, {theirs}}, out, fx));
 }
 
@@ -5943,21 +5943,29 @@ void lockf_queue_blocked()
 				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
   cls_rgw_fsio_lockf_queue q{lock_owner{{}, 1, 0, "w", false}, LW, {5, 10}};
   fsio::lockf_out out;
-  ASSERT_EQ(0, lockf(h, I2, {}, &out, nullptr, 0, q, 1));
+  ASSERT_EQ(0, lockf(h, I2, {}, &out, nullptr, 0, {q}, 1));
   EXPECT_TRUE(out.waiting.empty()) << "as the write found it";
   EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2}), h.lockf->waiting);
-  ASSERT_EQ(0, lockf(h, I3, {}, &out, nullptr, 0, q, 1));
+  ASSERT_EQ(0, lockf(h, I3, {}, &out, nullptr, 0, {q}, 1));
   EXPECT_EQ((rgw::fsio::lock_set<uint64_t>{I2}), out.waiting);
   const auto before = *h.lockf;
   cls_rgw_fsio_lockf_queue clear{lock_owner{{}, 1, 0, "w", false}, LW,
 				 {20, 10}};
-  EXPECT_EQ(-ESTALE, lockf(h, I3, {}, nullptr, nullptr, 0, clear, 1))
+  EXPECT_EQ(-ESTALE, lockf(h, I3, {}, nullptr, nullptr, 0, {clear}, 1))
     << "nothing blocks it";
   EXPECT_EQ(before, *h.lockf);
   cls_rgw_fsio_lockf_queue own{lock_owner{{I1, 1}, 1, 0, "o2", false}, LW,
 			       {5, 10}};
-  EXPECT_EQ(-ESTALE, lockf(h, I1, {}, nullptr, nullptr, 0, own, 1))
+  EXPECT_EQ(-ESTALE, lockf(h, I1, {}, nullptr, nullptr, 0, {own}, 1))
     << "only its own incarnation's lock in the way";
+  /* every request it carries is checked (2026-12-20):  one freed among
+   * those still blocked, and it plans again */
+  EXPECT_EQ(-ESTALE, lockf(h, I3, {}, nullptr, nullptr, 0, {q, clear}, 1))
+    << "one of two no longer blocked";
+  EXPECT_EQ(before, *h.lockf);
+  cls_rgw_fsio_lockf_queue q2{lock_owner{{}, 2, 0, "w2", false}, LR, {0, 3}};
+  ASSERT_EQ(0, lockf(h, I3, {}, &out, nullptr, 0, {q, q2}, 1))
+    << "both still blocked";
   cls_rgw_fsio_lockf_delta un;
   un.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LR, {0, 10}}};
   ASSERT_EQ(0, lockf(h, I1, un, &out));
@@ -6025,7 +6033,7 @@ void lockf_removes_dead_rows()
   ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
 				       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
   ASSERT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
-  ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, std::nullopt, 1));
+  ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, {}, 1));
   ASSERT_TRUE(h.lockf->waiting.contains(I1));
   const boost::container::flat_set<uint64_t> dead{I1};
   /* the rebind:  I1's lock, reclaimed into I2's own rows, in one write */
@@ -6033,7 +6041,7 @@ void lockf_removes_dead_rows()
 			  I2);
   rebind.remove_owners = {{I1, 2}};
   EXPECT_EQ(-EPERM, lockf(h, I2, rebind)) << "I1 not presumed dead";
-  ASSERT_EQ(0, lockf(h, I2, rebind, nullptr, nullptr, 0, std::nullopt, 0,
+  ASSERT_EQ(0, lockf(h, I2, rebind, nullptr, nullptr, 0, {}, 0,
 		     dead));
   EXPECT_FALSE(h.lockf->table.owners().contains({I1, 2}));
   EXPECT_FALSE(h.lockf->table.clients.contains({I1, 1}))
@@ -6044,15 +6052,15 @@ void lockf_removes_dead_rows()
   /* an add of the dead's is still another's */
   cls_rgw_fsio_lockf_delta add;
   add.add_delegs.push_back({{I1, 3}, deleg::WRITE});
-  EXPECT_EQ(-EPERM, lockf(h, I2, add, nullptr, nullptr, 0, std::nullopt, 0,
+  EXPECT_EQ(-EPERM, lockf(h, I2, add, nullptr, nullptr, 0, {}, 0,
 			  dead));
   /* the drop:  its last row, and its counter with it */
   cls_rgw_fsio_lockf_delta drop;
   drop.remove_clients = {{I1, 3}};
-  ASSERT_EQ(0, lockf(h, I2, drop, nullptr, nullptr, 0, std::nullopt, 0, dead));
+  ASSERT_EQ(0, lockf(h, I2, drop, nullptr, nullptr, 0, {}, 0, dead));
   EXPECT_TRUE(h.lockf->table.delegs.empty());
   EXPECT_FALSE(h.lockf->table.next_rows.contains(I1));
-  EXPECT_EQ(-EINVAL, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 0,
+  EXPECT_EQ(-EINVAL, lockf(h, I2, {}, nullptr, nullptr, 0, {}, 0,
 			   {I2})) << "no caller presumes itself dead";
 }
 
@@ -6066,8 +6074,8 @@ void lockf_waiting_follows_opens()
   ASSERT_EQ(0, lockf(h, I2, owner_ops(1, 2, false,
 				       {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}},
 				       I2)));
-  ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, std::nullopt, 1));
-  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, std::nullopt, 0, {I1}));
+  ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, {}, 1));
+  ASSERT_EQ(0, lockf(h, I2, {}, nullptr, nullptr, 0, {}, 0, {I1}));
   EXPECT_TRUE(h.lockf->waiting.contains(I1)) << "erased by name alone";
   auto left = h;
   fsio::leave_out lout;
@@ -6130,13 +6138,13 @@ void lockf_held_access()
   {
     auto c = h;
     EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
-	      lockf(c, I2, deny_read, nullptr, nullptr, 0, std::nullopt, 0,
+	      lockf(c, I2, deny_read, nullptr, nullptr, 0, {}, 0,
 		    {I1}))
       << "any write may name it dead";
     EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
-	      lockf(c, I2, deny_read, nullptr, nullptr, 0, std::nullopt, 0,
+	      lockf(c, I2, deny_read, nullptr, nullptr, 0, {}, 0,
 		    {}, {I3})) << "reclaimed from another";
-    EXPECT_EQ(0, lockf(c, I2, deny_read, nullptr, nullptr, 0, std::nullopt, 0,
+    EXPECT_EQ(0, lockf(c, I2, deny_read, nullptr, nullptr, 0, {}, 0,
 		       {}, {I1}))
       << "reclaimed from it:  held there beside its opens";
   }
@@ -6340,7 +6348,7 @@ void lockf_rebind_finds_dead()
 			 {{lock_op::UNLOCK, {I1, 2}, LW, {0, 5}},
 			  {lock_op::LOCK, {I2, 2}, LW, {0, 5}}}, I2);
   EXPECT_EQ(-EPERM, lockf(h, I2, first)) << "I1 not presumed dead";
-  ASSERT_EQ(0, lockf(h, I2, first, nullptr, nullptr, 0, std::nullopt, 0,
+  ASSERT_EQ(0, lockf(h, I2, first, nullptr, nullptr, 0, {}, 0,
 		     dead));
   EXPECT_EQ(1u, owner_at(h, 2, I1).write.num_intervals())
     << "the dead owner keeps what was not rebound";
@@ -6348,11 +6356,11 @@ void lockf_rebind_finds_dead()
   /* its window's end:  the dead rows dropped */
   cls_rgw_fsio_lockf_delta drop;
   drop.remove_clients = {{I1, 1}};
-  ASSERT_EQ(0, lockf(h, I2, drop, nullptr, nullptr, 0, std::nullopt, 0, dead));
+  ASSERT_EQ(0, lockf(h, I2, drop, nullptr, nullptr, 0, {}, 0, dead));
   cls_rgw_fsio_lockf_delta stale;
   stale.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LW, {5, 5}},
 		    {lock_op::LOCK, {I2, 2}, LW, {5, 5}}};
-  EXPECT_EQ(-ESTALE, lockf(h, I2, stale, nullptr, nullptr, 0, std::nullopt,
+  EXPECT_EQ(-ESTALE, lockf(h, I2, stale, nullptr, nullptr, 0, {},
 			   0, dead)) << "the dead owner gone";
   EXPECT_EQ(1u, owner_at(h, 2, I2).write.num_intervals())
     << "no fresh grant of the rest";
@@ -6368,8 +6376,8 @@ void lockf_rebind_finds_dead()
   rebind.add_denies.push_back({{I2, 1}, 9, deny::READ});
   cls_rgw_fsio_lockf_delta gone;
   gone.remove_clients = {{I1, 1}};
-  ASSERT_EQ(0, lockf(d, I2, gone, nullptr, nullptr, 0, std::nullopt, 0, dead));
-  EXPECT_EQ(-ESTALE, lockf(d, I2, rebind, nullptr, nullptr, 0, std::nullopt,
+  ASSERT_EQ(0, lockf(d, I2, gone, nullptr, nullptr, 0, {}, 0, dead));
+  EXPECT_EQ(-ESTALE, lockf(d, I2, rebind, nullptr, nullptr, 0, {},
 			   0, dead)) << "the dead deny gone";
   EXPECT_FALSE(d.lockf) << "no fresh deny";
 }
@@ -6396,7 +6404,7 @@ void lockf_deny_is_its_clients()
   rebind.add_denies.push_back({{I2, 1}, 9, deny::WRITE});
   rebind.remove_denies.push_back({{I1, 1}, 7, deny::WRITE});
   EXPECT_EQ(-EPERM, lockf(h, I2, rebind)) << "I1 not presumed dead";
-  ASSERT_EQ(0, lockf(h, I2, rebind, nullptr, nullptr, 0, std::nullopt, 0,
+  ASSERT_EQ(0, lockf(h, I2, rebind, nullptr, nullptr, 0, {}, 0,
 		     {I1}));
   EXPECT_EQ((std::vector<rgw::fsio::lock_deny>{{{I2, 1}, 9, deny::WRITE}}),
 	    h.lockf->table.denies);

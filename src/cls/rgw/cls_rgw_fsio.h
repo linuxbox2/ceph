@@ -828,7 +828,7 @@ struct lockf_in {
   uint64_t incarnation = 0;
   cls_rgw_fsio_lockf_delta delta;
   int8_t waiting = 0;               // cls_rgw_fsio_lockf_op's
-  std::optional<cls_rgw_fsio_lockf_queue> queue;
+  std::vector<cls_rgw_fsio_lockf_queue> queue;
   uint64_t seq = 0;                 // the caller's sequenced call
   /* presumed dead:  their rows removable */
   boost::container::flat_set<uint64_t> expired;

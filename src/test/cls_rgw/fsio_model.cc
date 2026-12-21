@@ -549,7 +549,7 @@ struct LkWrite {
   bool undoes = false;           // a mandatory lock not confirmed, taken out
   bool wakes = false;            // a wake's re-check of the waiting requests
   int8_t waiting = 0;            // cls_rgw_fsio_lockf_op's
-  std::optional<cls_rgw_fsio_lockf_queue> queue;   // and its request
+  std::vector<cls_rgw_fsio_lockf_queue> queue;   // and its requests
   bool fresh = false;            // planned from a read made in this call
   bool nowait = false;           // a lock without WAIT:  a refusal answers it
   std::optional<rgw::fsio::lock_request> req;   // a lock call's request
@@ -10619,17 +10619,16 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
 			 return b.incarnation != g.inc && t.owners().contains(b);
 		       });
   };
-  wr.queue.reset();
+  wr.queue.clear();
   wr.waiting = 0;
-  if (wr.plan.result == -EINPROGRESS &&
-      blocked_elsewhere(waits.requests().back())) {
-    const auto& q = waits.requests().back();
-    wr.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
-  } else if (!listed) {
+  /* it enters the set queueing a request another gateway blocks, or
+   * leaving one waiting unlisted:  carrying every such request, each of
+   * which the class checks (2026-12-20) */
+  if ((wr.plan.result == -EINPROGRESS &&
+       blocked_elsewhere(waits.requests().back())) || !listed) {
     for (const auto& q : waits.requests()) {
       if (blocked_elsewhere(q)) {
-	wr.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
-	break;
+	wr.queue.push_back(cls_rgw_fsio_lockf_queue{q.key, q.type, q.range});
       }
     }
   }
@@ -10645,7 +10644,7 @@ std::optional<std::string> lk_plan(World& w, Gw& g)
 					    });
 		       });
   };
-  if (wr.queue) {
+  if (!wr.queue.empty()) {
     wr.waiting = 1;
   } else if (listed && !any_other_blocker()) {
     wr.waiting = -1;
@@ -10885,8 +10884,20 @@ std::optional<std::string> lk_send(World& w, Gw& g, bool lose)
       wr.plan = rgw::fsio::plan_queue(
 	lk.rec ? lk.rec->table : rgw::fsio::lock_table{}, lk.waits, *wr.req,
 	{out.conflict->owner});
-      const auto& q = wr.plan.waits->requests().back();
-      wr.queue = cls_rgw_fsio_lockf_queue{q.key, q.type, q.range};
+      /* the queued one, its blocker the reply's;  and every other one a
+       * lock of another gateway's in the copy blocks */
+      const auto& rq = wr.plan.waits->requests();
+      wr.queue.clear();
+      for (const auto& q : rq) {
+	const bool other = std::any_of(
+	  q.blockers.begin(), q.blockers.end(), [&](const auto& b) {
+	    return b.incarnation != g.inc && lk.rec &&
+	      lk.rec->table.owners().contains(b);
+	  });
+	if (&q == &rq.back() || other) {
+	  wr.queue.push_back(cls_rgw_fsio_lockf_queue{q.key, q.type, q.range});
+	}
+      }
       wr.waiting = 1;
       ++lk.seq;
       wr.applied = 0;

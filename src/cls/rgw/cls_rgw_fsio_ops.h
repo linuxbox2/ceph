@@ -1669,9 +1669,9 @@ struct cls_rgw_fsio_lockf_op {
   cls_rgw_fsio_lockf_delta delta;
   int8_t waiting = 0;            // the caller enters the record's waiting
                                  // set (1), leaves it (-1), or neither
-  /* with waiting 1:  the request it waits on, which another incarnation's
-   * lock must still block */
-  std::optional<cls_rgw_fsio_lockf_queue> queue;
+  /* with waiting 1:  every request it leaves waiting that another
+   * incarnation's lock blocks, each of which that lock must still block */
+  std::vector<cls_rgw_fsio_lockf_queue> queue;
   std::string marker;            // the bucket's, for the head's effects
   uint64_t seq = 0;              // a sequenced call, the caller's:  one not
                                  // newer than its last applied is a resend
