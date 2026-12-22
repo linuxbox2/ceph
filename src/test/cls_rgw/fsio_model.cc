@@ -4806,6 +4806,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     acts.push_back({fmt::format("gw{} {}", glabel(g),
 				k ? "chown 0" : "chmod 4755"),
 	[gi, k](World& w) -> std::optional<std::string> {
+	  const World before = w;
 	  w.gws[gi].did_setattr = 1;
 	  oa::RgwFileChange c;
 	  c.privileged = true;
@@ -4824,6 +4825,12 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  in.now = fsio_attr::rt(c.now);
 	  in.head_mtime = fsio_attr::rt(c.now - 1);
 	  if (int r = m_setattrs(w.head, in); r < 0) {
+	    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	      /* DECISIONS 2026-12-20:  a shadow constructing;  librgw returns
+	       * EAGAIN, the client retries later:  nothing changed */
+	      w = before;
+	      return std::nullopt;
+	    }
 	    return fmt::format("an rgw_file change:  {}", r);
 	  }
 	  oa::apply(w.oattrs, c);

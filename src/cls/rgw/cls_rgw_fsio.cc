@@ -2801,15 +2801,6 @@ int setattrs_check(const cls_rgw_fsio_head& h,
       !stale(h.displaced_by, stale_tag)) {
     return -CLS_RGW_ERR_FSIO_BUSY;
   }
-  /* the recovery core 2.4:  while the current shadow is constructing:
-   * else the head's time moves past its record's before it is ready, and
-   * the change value goes back */
-  if (h.hdr && h.hdr->cur_shadow) {
-    if (const auto* e = h.hdr->find(*h.hdr->cur_shadow);
-	e && e->state == state::CONSTRUCTING) {
-      return -CLS_RGW_ERR_FSIO_BUSY;
-    }
-  }
   return 0;
 }
 
@@ -2961,6 +2952,16 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 {
   if (int r = setattrs_check(h, in.stale_tag); r < 0) {
     return r;
+  }
+  /* the recovery core 2.4 (DECISIONS 2026-12-20):  an NFS attribute change
+   * waits while the current shadow is constructing:  else the head's time
+   * moves past its record's before it is ready, and the change value goes
+   * back.  Never an S3 one, which NFS's rules do not reach */
+  if (h.hdr && h.hdr->cur_shadow) {
+    if (const auto* e = h.hdr->find(*h.hdr->cur_shadow);
+	e && e->state == state::CONSTRUCTING) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
   }
   if (stale(h.displaced_by, in.stale_tag)) {
     h.displaced_by.reset();		// a dead publish's:  removed
