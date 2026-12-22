@@ -341,6 +341,8 @@ struct fsio_publish_spec {
   /* the published ACL's owner, and the publish's time (§3.5, §4.6) */
   std::string owner;
   ceph::real_time now;
+  /* the session's last data write, its record's time (§3.5, A.4) */
+  std::optional<ceph::real_time> last_write;
 };
 
 /* FSIO_RADOS_DESIGN.md §4.2 step 4:  a versioned publish's instance

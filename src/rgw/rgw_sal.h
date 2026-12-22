@@ -1269,12 +1269,12 @@ struct FSIOAttrSet {
  *  caller's defaults applying to the rest */
 /* §4.6, A.5:  a handle's last publish, for its gateway's alias:  the head's
  * mtime it published (the version's, versioned), the head's before it (the
- * version it displaced), and whether its publisher was the only handle
- * that wrote the session */
+ * version it displaced), and whether the session's record named it its only
+ * recorder (DECISIONS 2026-12-22, W4 row 3) */
 struct FSIOPublished {
   ceph::real_time published;
   ceph::real_time prior;
-  bool sole_writer = false;
+  bool sole_recorder = false;
 };
 
 /* §4.6, stage 4:  the current overwrite of an object:  the session that
@@ -1419,17 +1419,9 @@ class Object {
       virtual bool before_first_write() const {
 	return false;
       }
-      /* §4.6, A.5:  the writer's overlay:  during the handle's write
-       * session a time that only increases, moved by each data write and
-       * by each head change the handle applies or observes;  the change
-       * value its gateway reports is the later of it and the head's.  Zero
-       * outside a session, and from a driver that keeps none */
       /* the recovery core 2.4:  this handle's writes not recorded yet,
        * which its change value counts */
       virtual uint64_t unrecorded() const { return 0; }
-      virtual ceph::real_time change_overlay() const {
-	return {};
-      }
       /* A.5:  the last publish this handle made, until its next write
        * session;  none from a driver that keeps none */
       virtual std::optional<FSIOPublished> last_publish() const {

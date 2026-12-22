@@ -1,8 +1,9 @@
-# skip: R4_RESUME_KEEPS_REPORT
 # env: FSIO_MODEL_REARM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=0 FSIO_MODEL_SIZES=1
-# R4 round 17:  a session resumed at a rearm still owes the size report it
-# owed.  Skipped, the head never learns that its writer wrote, and another's
-# publish says it was the only one.
+# R4 round 17:  a session resumed at a rearm, whose writer wrote before it:
+# the head knows it wrote from its first write's construct (the recovery
+# core 2.1), so another's publish never says it was the only one.  Found
+# when the head learned it from a size report the resumed session owed
+# (R4_RESUME_KEEPS_REPORT, gone with the report).
 gw1 open-write
 gw1 construct C0
 gw1 ready S1.12

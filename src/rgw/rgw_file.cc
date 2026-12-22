@@ -4679,8 +4679,12 @@ namespace rgw {
        * write_unix_attrs() marks the view stale before the publish, so
        * the next change reads it again, and leaves the mtime;  one never
        * read is zero, and no publish's prior is */
+      /* DECISIONS 2026-12-22, W4 row 3:  the head as this handle last
+       * observed it, and the session's record naming only this handle:
+       * another writer's data reaches the record, by its barriers or the
+       * shared-file cadence, and names it */
       auto p = f->fsio_hdl->last_publish();
-      if (p && p->sole_writer && p->prior == f->fsio_view.mtime &&
+      if (p && p->sole_recorder && p->prior == f->fsio_view.mtime &&
 	  f->reported.change != 0 &&
 	  f->reported.local_changes == local_changes.load()) {
 	f->alias = file::Alias{p->published, f->reported};
@@ -4688,10 +4692,10 @@ namespace rgw {
 	f->alias.reset();
       }
       ldout_fmt(fs->get_context(), 10,
-		"FSIO:  {}'s alias {}:  publish {}, sole {}, prior {}, "
-		"observed {}, reported {}, changed since {}", object_name(),
-		f->alias ? "recorded" : "none", !!p,
-		p && p->sole_writer,
+		"FSIO:  {}'s alias {}:  publish {}, sole recorder {}, prior {}, "
+		"observed {}, reported {}, changed since {}",
+		object_name(), f->alias ? "recorded" : "none", !!p,
+		p && p->sole_recorder,
 		p ? p->prior.time_since_epoch().count() : 0,
 		f->fsio_view.mtime.time_since_epoch().count(),
 		f->reported.change,

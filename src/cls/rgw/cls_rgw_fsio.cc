@@ -130,11 +130,6 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
       /* combined, `from` and `to` in either order */
       sa.data_written |= e.shadow->data_written;
       sa.unpriv_written |= e.shadow->unpriv_written;
-      if (e.shadow->data_written &&
-	  !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
-	sa.last_write = std::max(sa.last_write.value_or(ceph::real_time{}),
-				 e.shadow->mtime_hint);	// once reported
-      }
     } else if (h.bound(e.id).writers) {
       /* a retired entry's content is its lineage_tag's;  the published
        * one's the head's, or versioned the version's its join recorded */
@@ -161,8 +156,8 @@ void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
     return e && e->is_shadow() && e->shadow->data_written;
   };
   /* the caller's own session:  the shadow its writer is bound to, which
-   * a creation's has from its join, `data_written` coming only with its
-   * first size report (fsio_hint, a truncate, the leave) */
+   * a creation's has from its join, `data_written` coming with its first
+   * data write */
   auto shadow = [&](const cls_rgw_fsio_id& id) {
     const auto* e = hdr.find(id);
     return e && e->is_shadow();
@@ -182,8 +177,9 @@ void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
     out.view = stat_view_kind::SESSION;		// rule 13, Z3
     out.cs = in.session;
   }
-  /* the hints:  the view's session's;  over the S3 object, the current
-   * shadow's, ready or publishing (§3.3, rule 15) */
+  /* the size and time are a shadow's record's (the recovery core 2.5):
+   * the view's session's;  over the S3 object, the current shadow's,
+   * ready or publishing (rule 15) */
   const auto* e = out.view != stat_view_kind::NONE ?
     (out.cs ? hdr.find(*out.cs) : nullptr) :
     (hdr.cur_shadow ? hdr.find(*hdr.cur_shadow) : nullptr);
@@ -191,9 +187,8 @@ void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
       (out.view != stat_view_kind::NONE ||
        e->state == cls_rgw_fsio_cs_state::READY ||
        e->state == cls_rgw_fsio_cs_state::PUBLISHING)) {
-    out.hinted = true;
-    out.size_hint = e->shadow->size_hint;
-    out.mtime_hint = e->shadow->mtime_hint;
+    out.recorded = true;
+    out.cs = e->id;
     out.data_written = e->shadow->data_written;
     out.live = e->shadow->data_written &&
       e->state == cls_rgw_fsio_cs_state::READY;
@@ -203,7 +198,7 @@ void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
   }
   out.attrs = h.attrs;
   out.attrs.tags = h.tags;
-  if (out.hinted) {
+  if (out.recorded) {
     const auto v = attr_view(h);
     if (auto i = v.sessions.find(*out.cs); i != v.sessions.end()) {
       const auto l = attrs_live(v, *out.cs);
@@ -621,26 +616,13 @@ void applied(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c, uint64_t seq)
   }
 }
 
-/* §4.6, A.5 (DECISIONS 2026-12-07):  the handle that wrote, recorded on
- * the shadow by each call that sets data_written */
-void wrote(cls_rgw_fsio_shadow& sh, const cls_rgw_fsio_handle& caller)
-{
-  if (FSIO_SKIP_CHECK(ALIAS_SOLE_WRITER_BY_HANDLE)) {
-    if (!sh.sole_writer) {
-      sh.sole_writer = caller;		// the first writer counted the only one
-    }
-    return;
-  }
-  sh.wrote(caller);
-}
-
 int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	      cls_rgw_fsio_effects& fx);
 int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	       const cls_rgw_fsio_id& cs, bool writer, const expired_t& expired,
 	       leave_out& out, cls_rgw_fsio_effects& fx,
 	       const publish_intent* intent, bool handoff, bool discard,
-	       const size_report* report, bool kept);
+	       bool kept);
 int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		const cls_rgw_fsio_id& from, const cls_rgw_fsio_id& to,
 		uint32_t readers, rebind_out& out);
@@ -767,7 +749,7 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
 	  const expired_t& expired, leave_out& out, cls_rgw_fsio_effects& fx,
 	  const publish_intent* intent, bool handoff, bool discard,
-	  const size_report* report, bool kept)
+	  bool kept)
 {
   auto report_held = [&] {
     const auto i = h.opens.find(caller.incarnation);
@@ -780,13 +762,12 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   const bool had = holds_opens(h, caller.incarnation);
   int r = leave_once(h, caller, cs, writer, expired, out, fx, intent, handoff,
-		     discard, report, kept);
+		     discard, kept);
   if (r == 0 && had && !holds_opens(h, caller.incarnation) &&
       !FSIO_SKIP_CHECK(LOCKS_END_WITH_LAST_OPEN)) {
     end_locks(h, caller.incarnation, fx);
   }
-  /* a stale report applied nothing, so the call takes no sequence number */
-  if (r == 0 && !out.stale) {
+  if (r == 0) {
     applied(h, caller, seq);
   }
   report_held();
@@ -1281,9 +1262,6 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
   if (const auto* e = hdr.find(bind)) {
     out.state = e->state;
     if (e->shadow) {
-      out.trunc_epoch = e->shadow->trunc_epoch;
-      out.size_hint = e->shadow->size_hint;
-      out.mtime_hint = e->shadow->mtime_hint;
       if (!e->shadow->extent.empty()) {
 	out.last_run = e->shadow->extent.back();
       }
@@ -1462,6 +1440,10 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
       out.setid = attrs_clear_setid(w, to);	// a trial on a copy
     }
   }
+  /* versioned:  data_written, which the attribute core sets above */
+  if (auto* t = hdr.find(to); t && t->shadow) {
+    t->shadow->data_written = true;
+  }
   if (auto* c = h.find(in.caller)) {
     drop_moved(*c);			// it now reads its shadow
   }
@@ -1476,9 +1458,6 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
   if (const auto* t = h.hdr ? h.hdr->find(to) : nullptr) {
     out.state = t->state;
     if (t->shadow) {
-      out.trunc_epoch = t->shadow->trunc_epoch;
-      out.size_hint = t->shadow->size_hint;
-      out.mtime_hint = t->shadow->mtime_hint;
       if (!t->shadow->extent.empty()) {
 	out.last_run = t->shadow->extent.back();
       }
@@ -1527,8 +1506,7 @@ void add_run(std::vector<cls_rgw_fsio_run>& extent, cls_rgw_fsio_run run,
 
 int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  const cls_rgw_fsio_id& cs,
-	  const std::vector<cls_rgw_fsio_run>& runs,
-	  uint64_t size, ceph::real_time mtime, size_t max_runs,
+	  const std::vector<cls_rgw_fsio_run>& runs, size_t max_runs,
 	  std::optional<cls_rgw_fsio_id>* drained)
 {
   if (!h.hdr) {
@@ -1564,8 +1542,6 @@ int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     return -EINVAL;
   }
   e->state = state::READY;
-  e->shadow->size_hint = size;       // §3.2:  the published object's
-  e->shadow->mtime_hint = mtime;
   e->shadow->extent.clear();
   for (const auto& r : runs) {
     add_run(e->shadow->extent, r, max_runs);
@@ -1640,43 +1616,9 @@ cls_rgw_fsio_chunk_set* writer_shadow(cls_rgw_fsio_head& h,
 
 } // anonymous namespace
 
-int hint(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
-	 const cls_rgw_fsio_id& cs, uint64_t trunc_epoch_seen, uint64_t size,
-	 ceph::real_time mtime, hint_out& out)
-{
-  out = hint_out{};
-  auto* e = writer_shadow(h, caller, cs);
-  if (!e) {
-    return -EINVAL;
-  }
-  auto& sh = *e->shadow;
-  /* W14:  a publishing shadow's size is final;  the hint changes nothing
-   * and returns as usual */
-  if (e->state != state::PUBLISHING ||
-      FSIO_SKIP_CHECK(W14_PUBLISHING_FREEZES_SIZE)) {
-    if (trunc_epoch_seen == sh.trunc_epoch ||
-	FSIO_SKIP_CHECK(HINT_STALE_MERGES_NOTHING)) {
-      sh.size_hint = std::max(sh.size_hint, size);
-      sh.mtime_hint = std::max(sh.mtime_hint, mtime);
-      /* §3.5:  a report of a write's time is a data write, whether or not
-       * a construct built the shadow (a create's did not) */
-      if (!ceph::real_clock::is_zero(mtime)) {
-	sh.data_written = true;
-	wrote(sh, caller);
-      }
-    } else {
-      out.stale = true;
-    }
-  }
-  out.trunc_epoch = sh.trunc_epoch;
-  out.size = sh.size_hint;
-  out.others = others_bound(h, caller, cs);
-  return 0;
-}
-
 int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	     uint64_t seq, const cls_rgw_fsio_id& cs, uint64_t size,
-	     ceph::real_time mtime, truncate_out& out)
+	     truncate_out& out)
 {
   out = truncate_out{};
   auto is_view = [&] {
@@ -1698,14 +1640,8 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     return -CLS_RGW_ERR_FSIO_BUSY;    // W14, as fsio_extend
   }
   auto& sh = *e->shadow;
-  sh.size_hint = size;
-  sh.mtime_hint = mtime;
   sh.data_written = true;		// §4.1:  a size change is a data write
-  wrote(sh, caller);
   overwrote(h, sh, size);		// stage 4:  below the parent's size
-  ++sh.trunc_epoch;
-  sh.trunc_low = sh.trunc_low ? std::min(*sh.trunc_low, size) : size;
-  out.trunc_epoch = sh.trunc_epoch;
   applied(h, caller, seq);
   out.view = is_view();
   return 0;
@@ -1791,8 +1727,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	       const cls_rgw_fsio_id& named, bool writer,
 	       const expired_t& expired, leave_out& out,
 	       cls_rgw_fsio_effects& fx, const publish_intent* intent,
-	       bool handoff, bool discard, const size_report* report,
-	       bool kept)
+	       bool handoff, bool discard, bool kept)
 {
   /* §3.8:  a writer whose open an abandon removed, its generation gone
    * (`released`):  its close ends its last sequence number, which none of
@@ -1862,28 +1797,6 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     return -EINVAL;
   }
   cls_rgw_fsio_id cs = named;
-  /* §3.4, 2026-11-25:  a writer's size report first, under fsio_hint's
-   * rules (§3.3);  one naming another truncate epoch applies nothing, the
-   * leave included */
-  if (report && writer) {
-    if (auto* e = writer_shadow(h, caller, cs);
-	e && (e->state != state::PUBLISHING ||
-	      FSIO_SKIP_CHECK(W14_PUBLISHING_FREEZES_SIZE))) {
-      auto& sh = *e->shadow;
-      if (report->trunc_epoch == sh.trunc_epoch ||
-	  FSIO_SKIP_CHECK(HINT_STALE_MERGES_NOTHING)) {
-	sh.size_hint = std::max(sh.size_hint, report->size);
-	sh.mtime_hint = std::max(sh.mtime_hint, report->mtime);
-	if (!ceph::real_clock::is_zero(report->mtime)) {
-	  sh.data_written = true;	// as fsio_hint's report
-	  wrote(sh, caller);
-	}
-      } else {
-	out.stale = true;
-	return 0;
-      }
-    }
-  }
   lazy_expire(h, expired, caller.incarnation);
   auto* o = h.find(caller);
   /* §3.4:  a writer that named the chunk set it joined, moved since
@@ -2203,8 +2116,6 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
     return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   const auto sh_id = sh->id;
-  out.sole_writer = !in.complete && sh->shadow &&
-    sh->shadow->only_writer(in.caller);	// A.5
   hdr.created = false;               // the name is an S3 object (Z24, 8i)
   sh->state = state::PUBLISHED;
   sh->manifest_at = at::INSTANCE;
@@ -2288,7 +2199,6 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
     const auto sh_id = sh->id;
-    out.sole_writer = sh->shadow && sh->shadow->only_writer(in.caller);	// A.5
     /* §3.5, C1:  the tags kept must be the tags the publisher evaluated;
      * a tag write since its read fails the publish, which reads again */
     auto keep = fsio_publish_tags(h.lineage_tag, h.tags, h.replaced,
@@ -2303,6 +2213,9 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
      * replaced content's;  its tags C1's, as kept above */
     {
       auto v = attr_view(h);
+      if (in.last_write) {
+	v.sessions[sh_id].last_write = *in.last_write;	// the record's
+      }
       h.attrs = attrs_publish(v, sh_id, in.owner, in.now, "").attrs;
       h.replaced = std::move(v.replaced);
     }
@@ -2736,14 +2649,13 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   t.shadow.emplace();
   t.shadow->extent = f_extent;
   /* §3.7:  `to` continues the session of `from`:  its parent lineage
-   * tag, flags and last write (mtime_hint, C7);  while the record links
-   * them, attr_view() combines what `from` gains after */
+   * tag and flags (C7);  its record the gateway's copy;  while the
+   * finalize record links them, attr_view() combines what `from` gains
+   * after */
   if (f->shadow) {
-    t.shadow->mtime_hint = f->shadow->mtime_hint;
     t.shadow->parent_lineage_tag = f->shadow->parent_lineage_tag;
     t.shadow->data_written = f->shadow->data_written;
     t.shadow->unpriv_written = f->shadow->unpriv_written;
-    t.shadow->trunc_low = f->shadow->trunc_low;	// what a publish may miss
   }
   if (FSIO_SKIP_CHECK(W3_FINALIZE_CREATES_TO_PUBLISHING)) {
     t.state = state::CONSTRUCTING;

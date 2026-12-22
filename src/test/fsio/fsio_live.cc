@@ -36,9 +36,9 @@
  * S3 HEAD's stored time fields are checked always;  GETATTR's times
  * against the head's view (rule 15) while the gateway does not write the
  * object (rule 13:  a write open or a kept binding) and no session with
- * data written is live:  the writer's overlay (A.5) and the publish
- * alias (A.6) are not built, and when they are the writer's own view is
- * checked by them.  A self-copy's ctime (round 24) is attribute stage
+ * data written is live:  the writer's own unrecorded writes (the
+ * recovery core 2.4) and the publish alias (A.6) are not modelled here,
+ * and the writer's own view is left unchecked while they apply.  A self-copy's ctime (round 24) is attribute stage
  * 2's, with set_copy_attrs():  unchecked from one until the next event
  * that writes ctime.  An S3 PUT re-creating a removed key while the
  * gateway still holds opens on the removed content is a step since D2
@@ -69,9 +69,8 @@
  * fsio_model_runs.rs reads it:  the summary line, and the first
  * violation's steps, which are a vector.
  *
- * Sizes reach the head only at a writer's leave and a truncate:  the
- * checker sets rgw_fsio_hint_interval out of reach (the oracle's
- * "Reports"). */
+ * Sizes reach the shadow's record only at a writer's barriers and a
+ * truncate (the oracle's "Reports"). */
 
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -1021,8 +1020,8 @@ public:
 
     /* the gateway writes the object (rule 13:  a write open, or a kept
      * binding), or a session with data written is live:  the writer's own
-     * view is the overlay's (A.5), and the head's view carries
-     * the session's report */
+     * view counts its unrecorded writes (the recovery core 2.4), and other
+     * gateways' read the session's record */
     static bool live_data(const co::State& c) {
       if (auto h = c.handles.find(GW);
 	  h != c.handles.end() &&

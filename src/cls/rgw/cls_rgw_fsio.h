@@ -89,12 +89,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   JOIN_BINDS_LINKED_PUBLISH,           // fsio_join, §3.1 step 4
   A26_KEEP_TAIL_RECORDS_NO_MANIFEST,   // fsio_replace_head's supersede, §3.6
   SHARED_TAIL_AFTER_LAST_READER,       // fsio_replace_head, §3.6
-  HINT_STALE_MERGES_NOTHING,           // fsio_hint, §3.3
-  W14_PUBLISHING_FREEZES_SIZE,         // fsio_hint, fsio_truncate, §3.3
-  REBASE_READS_CHUNKS,                 // the gateway's stale size report (model)
+  W14_PUBLISHING_FREEZES_SIZE,         // fsio_truncate, §3.3
   LOST_REPLY_KEEPS_HINT,               // the gateway's lost reply (model)
   SETTLE_KEEPS_SIBLING_SEQ,            // settle():  per handle, Z4, Z22
-  LOST_TRUNCATE_KEEPS_EPOCH,           // the gateway's lost truncate (model)
   FINALIZE_RESEND_RETURNS_TO,          // fsio_fenced_finalize, §3.7
   FORGET_REPORTS_DRAIN_BY_STATE,       // fsio_forget, §3.4
   C1_PUBLISH_COMPARES_TAGS,            // fsio_replace_head's publish, §3.5
@@ -123,7 +120,6 @@ enum class cls_rgw_fsio_check : uint8_t {
   V_EXPIRER_COMPLETES_RETARGET,        // the model:  the expirer's completion computes
   V_JOIN_KEYS_UNCONSTRUCTED,           // join, setattrs_olh:  a writer before its first write
   V_STALE_TAG_CLEARED,                 // setattrs:  a dead publish's tag removed, not BUSY
-  ALIAS_SOLE_WRITER_BY_HANDLE,         // hint, truncate, leave:  every handle that wrote recorded
   V_EXPIRER_UNDISPLACES_AFTER_FINALIZE, // the model:  the tag cleared once the publisher is dead
   OVERWRITE_WRITE_ONCE,                // construct, truncate, overwrite:  the overwrite's identity set once
   V_IDENTITY_SEQ_GUARD,                // construct:  a stale read of the version's identity refused
@@ -173,7 +169,6 @@ enum class cls_rgw_fsio_check : uint8_t {
   RECLAIM_FINDS_OWN,                   // the model:  a reclaim tried again finds the range under its client's own row
   R4_RESUME_NEW_HANDLE,                // the model:  a rearm takes its opens up under a new handle (R4)
   R4_WRITER_RESUMES,                   // the model:  a writer that has written resumes its own session at a rearm, never the view (R4)
-  R4_RESUME_KEEPS_REPORT,              // the model:  a session resumed at a rearm still owes the size report it owed (R4)
   R4_WRITER_JOINS_SAME_CONTENT,        // the model:  a writer joining again at a rearm does so only over the content it joined (R4)
   R6_HELD_ACCESS,                      // the model:  a dead gateway's open access held to its window's end (R6's grace, (g-a))
   R6_END_RECORDS_ACT,                  // the model:  an end records its act in the key, conditional on rearms, and drops nothing if that fails (R6's T)
@@ -378,8 +373,8 @@ using expired_t = cls_rgw_fsio_expired;
 
 /* §3.5, §4.6:  the attribute core's view of a head:  its attributes,
  * lineage tag and replaced-content records, a write session per shadow
- * (its parent lineage tag and flags, its last write the shadow's
- * mtime_hint), and the lineages of the chunk sets writers not yet
+ * (its parent lineage tag and flags;  its last write the record's, which
+ * the publish passes), and the lineages of the chunk sets writers not yet
  * constructed are bound to;  and its results written back */
 attr_state attr_view(const cls_rgw_fsio_head& h);
 void attr_apply(cls_rgw_fsio_head& h, const attr_state& s);
@@ -391,7 +386,7 @@ void attr_apply(cls_rgw_fsio_head& h, const attr_state& s);
  * (`session`), which an NFS unlink left not the name's.  Its attributes are the session's live ones
  * (attrs_live()), a creation not yet written the head's.  NONE:  the S3
  * object path's (an object, a versioned bucket's, none), with the
- * current shadow's hints */
+ * current shadow's record named */
 enum class stat_view_kind : uint8_t { NONE, CREATION, SESSION };
 struct stat_in {
   std::optional<cls_rgw_fsio_id> session;
@@ -401,11 +396,10 @@ struct stat_out {
   stat_view_kind view = stat_view_kind::NONE;
   std::optional<cls_rgw_fsio_id> cs;
   cls_rgw_fsio_attrs attrs;
-  /* the hints:  the view's session's, or over the S3 object the current
-   * shadow's, ready or publishing (§3.3, rule 15);  none, not hinted */
-  bool hinted = false;
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
+  /* the size and time are `cs`'s record's (the recovery core 2.5):  the
+   * view's session's, or over the S3 object the current shadow's, ready
+   * or publishing (rule 15) */
+  bool recorded = false;
   bool data_written = false;
   bool live = false;			// data written and ready (§4.7 rules 7, 8)
   /* how the attributes were chosen:  the session's content replaced, and
@@ -463,9 +457,6 @@ struct join_out {
   /* §3.1:  what the joining gateway needs, as the join saw it */
   cls_rgw_fsio_cs_state state{};        // the bound chunk set's
   bool others = false;                  // another handle bound here (Z4)
-  uint64_t trunc_epoch = 0;             // a shadow's:  its record's
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
 };
 int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
@@ -513,9 +504,6 @@ struct construct_out {
   std::optional<cls_rgw_fsio_id> clone_from;
   cls_rgw_fsio_cs_state state{};
   bool others = false;
-  uint64_t trunc_epoch = 0;
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;
   /* a chunk set the move left with nothing bound:  a tail-keeping
    * supersede's retired one (§3.6) */
@@ -569,11 +557,10 @@ int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 std::optional<cls_rgw_fsio_overwrite> current_overwrite(const cls_rgw_fsio_head& h);
 
 /* the constructor's clones done:  the shadow is ready, its extent the
- * runs it cloned, its hint the published object's size and mtime */
+ * runs it cloned */
 int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  const cls_rgw_fsio_id& cs,
 	  const std::vector<cls_rgw_fsio_run>& runs,
-	  uint64_t size = 0, ceph::real_time mtime = {},
 	  size_t max_runs = extent_max_runs,
 	  std::optional<cls_rgw_fsio_id>* drained = nullptr);
 
@@ -582,25 +569,12 @@ int extend(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   const cls_rgw_fsio_id& cs, const cls_rgw_fsio_run& run,
 	   size_t max_runs = extent_max_runs);
 
-/* §3.3, §2.7:  a writer's size and mtime hint, merged by max within a
- * truncate epoch;  an older epoch merges nothing, and the writer rebases
- * from the current epoch and size returned */
-struct hint_out {
-  bool stale = false;          // the caller's epoch was older:  nothing merged
-  bool others = false;         // another handle has an open on the shadow or the published set
-  uint64_t trunc_epoch = 0;
-  uint64_t size = 0;
-};
-int hint(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
-	 const cls_rgw_fsio_id& cs, uint64_t trunc_epoch_seen, uint64_t size,
-	 ceph::real_time mtime, hint_out& out);
-
-/* §3.3:  ftruncate():  size and mtime set exactly, a new truncate epoch,
- * trunc_low lowered to the size;  after the chunks changed.  A sequenced
- * call (§2.2, Z22):  one no newer than the handle's last_seq changes
- * nothing and returns already applied */
+/* §3.3:  ftruncate(), after its record's intent and cuts (the recovery
+ * core 2.3):  a data write, and an overwrite below the parent's size;
+ * its size and time are the record's.  A sequenced call (§2.2, Z22):  one
+ * no newer than the handle's last_seq changes nothing and returns
+ * already applied */
 struct truncate_out {
-  uint64_t trunc_epoch = 0;    // the new epoch
   bool already_applied = false;
   /* §4.4 (2026-12-05):  the shadow is the name's view:  the gateway sends
    * the per-change invalidation, as for an fsio_setattrs */
@@ -608,7 +582,7 @@ struct truncate_out {
 };
 int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	     uint64_t seq, const cls_rgw_fsio_id& cs, uint64_t size,
-	     ceph::real_time mtime, truncate_out& out);
+	     truncate_out& out);
 
 /* versioned:  the publish the last writer's transition records (§4.2) */
 struct publish_intent {
@@ -620,15 +594,8 @@ struct publish_intent {
   std::string displaced;
 };
 
-/* §3.4, 2026-11-25:  a writer's size report, carried by its leave */
-struct size_report {
-  uint64_t trunc_epoch = 0;
-  uint64_t size = 0;
-  ceph::real_time mtime;
-};
 struct leave_out {
   bool already_applied = false;
-  bool stale = false;               // its report was stale:  nothing applied
   bool publishing = false;
   bool abandoned = false;           // a constructing shadow, its constructor gave up (§3.4)
   uint64_t olh_epoch = 0;           // versioned:  recorded at the transition
@@ -648,8 +615,7 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  uint64_t seq, const cls_rgw_fsio_id& cs, bool writer,
 	  const expired_t& expired, leave_out& out, cls_rgw_fsio_effects& fx,
 	  const publish_intent* intent = nullptr, bool handoff = false,
-	  bool discard = false, const size_report* report = nullptr,
-	  bool kept = false);
+	  bool discard = false, bool kept = false);
 
 /* §3.8, 8j:  the expirer takes an uncompleted publish:  a ready shadow
  * with uncompleted_publish and no writer bound becomes publishing, the
@@ -711,13 +677,14 @@ struct replace_in {
    * ownership setting, and the time it publishes at (§3.5, §4.6) */
   std::string owner;
   ceph::real_time now;
+  /* unversioned PUBLISH:  the session's last data write, its record's
+   * time (the recovery core 2.1) */
+  std::optional<ceph::real_time> last_write;
 };
 struct replace_out {
   bool keep_tail = false;           // else the caller collects the replaced chain
   bool born_drained = false;        // PUBLISH:  the replaced content named only by the hint
   std::optional<cls_rgw_fsio_id> drained;
-  /* PUBLISH (A.5):  the publisher the only handle that wrote the shadow */
-  bool sole_writer = false;
 };
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx);

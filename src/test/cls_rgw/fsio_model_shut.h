@@ -83,7 +83,9 @@
  * contents (the attributes, and the data as recorded, or as written at the
  * writer's gateway), and a client never sees it go back.
  * FSIO_MODEL_SHUT_ATTRS (0) attribute changes, each moving the head's time;
- * FSIO_MODEL_SHUT_S3_ATTRS (0) S3 changes in place, which wait for nothing.
+ * FSIO_MODEL_SHUT_S3_ATTRS (0) S3 changes in place, which wait for nothing;
+ * FSIO_MODEL_SHUT_TIMED (0) a writer's gateway recording on its own
+ * cadence while another client has the file open (W4 row 1).
  *
  * FSIO_MODEL_ROLES gives the gateways, a digit each, its clients.
  * FSIO_MODEL_SHUT_WRITES (1) a client's writes, FSIO_MODEL_SHUT_MOVES (1)
@@ -105,6 +107,7 @@ struct Cfg {
   bool change = false;
   int attrs = 0;
   int s3_attrs = 0;
+  int timed = 0;
 } conf;
 
 enum OpKind : u8 {
@@ -151,7 +154,8 @@ enum Reply : u8 { OK, REFUSED, BUSY, GONE, AGAIN, DENIED };
 
 /* what a request or a task does, as steps between its ops */
 enum TaskKind : u8 { ACQUIRE, WRITE_REQ, COMMIT, RELEASE, EXPIRE, CLOSE,
-		     TAKE_HANDLE, DECLARE, LET_GO, RETURN, GETATTR, SETATTR };
+		     TAKE_HANDLE, DECLARE, LET_GO, RETURN, GETATTR, SETATTR,
+		     RECORD_TIMED };
 
 /* what an ACQUIRE does:  NFSv3's both, NFSv4's one or the other */
 enum Part : u8 { BOTH, OPEN, LOCK_ONLY };
@@ -206,6 +210,8 @@ struct Proc {
   mask revoked = 0;		// to be told that their open here is gone
   uint16_t last_v = 0;		// the change value it last gave
   u8 alias_t = 0;		// after its own publish:  the head's time it left
+  bool changed = false;		// a local change since last_v (librgw's
+				// local_changes, which the alias needs)
   u8 last_ht = 0, last_ct = 0;	// the times it gave last_v for
   u8 unrec = 0;			// its newest write not yet recorded
   u8 nun = 0;			// how many of its writes are not recorded
@@ -270,6 +276,10 @@ struct State {
   u8 shadow = 0, next_shadow = 1;	// 0, none
   u8 phase = 0, builder = 0;	// the shadow's, and who builds or publishes
   u8 cell = 0, rec = 0;		// the shadow's content, and its record
+  /* W4 row 3:  the record's recorder (identity, handle), and whether
+   * another has recorded since */
+  u8 rec_by = 0, rec_by_h = 0;
+  bool rec_others = false;
   u8 rcell = 0;			// the content as last recorded
   std::map<u8, u8> clone_names, data_names;
   u8 pub = 0, pub_shadow = 0;
@@ -286,6 +296,7 @@ struct State {
   u8 ht = 1, ct = 0;		// the head's time, the attribute clone's
   u8 attrv = 0, setattrs = 0;	// the attributes' version;  changes made
   u8 s3attrs = 0;		// S3 changes made in place
+  u8 timed = 0;			// timed record updates taken
   /* ghost:  each value given, and of what;  a writer's own ("+2") by the
    * identity that gave it, since another writer's data not committed is not
    * owed to anybody elsewhere */
@@ -308,7 +319,7 @@ void State::key(ceph::buffer::list& bl) const
     p(g.up); p(g.cut); p(g.waits); p(g.ident); p(g.h); p(g.next_h); p(g.shadow);
     p(g.open_c); p(g.told); p(g.ended); p(g.seen); p(g.kept);
     p(g.noted); p(g.given); p(g.revoked); p(g.unrec); p(g.nun);
-    p(g.last_v); p(g.alias_t); p(g.last_ht); p(g.last_ct); p(g.refused); p(g.building); p(g.next_id);
+    p(g.last_v); p(g.alias_t); p(g.changed); p(g.last_ht); p(g.last_ct); p(g.refused); p(g.building); p(g.next_id);
     p(g.tasks.size());
     for (const auto& t : g.tasks) {
       p(t.kind); p(t.id); p(t.pc); p(t.c); p(t.serial); p(t.w); p(t.queued);
@@ -345,12 +356,12 @@ void State::key(ceph::buffer::list& bl) const
   for (const auto& [i, h] : held) { p(i); p(h.first); p(h.second); }
   p(notes.size());
   for (const auto& [i, n] : notes) { p(i); p(n); }
-  p(row); p(row_c); p(row_c != 0xff && row_reclaimed); p(shadow); p(phase); p(builder); p(next_shadow); p(cell); p(rec); p(rcell);
+  p(row); p(row_c); p(row_c != 0xff && row_reclaimed); p(shadow); p(phase); p(builder); p(next_shadow); p(cell); p(rec); p(rcell); p(rec_by); p(rec_by_h); p(rec_others);
   m(clone_names); m(data_names); p(pub); p(pub_shadow); m(pub_names);
   p(next_ident); p(next_w); p(answered); p(committed); p(ever_dead);
   p(broken);
   p(crashes); p(cuts); p(moves); p(restarts); p(left_behind); p(recall);
-  p(ht); p(ct); p(attrv); p(setattrs); p(s3attrs);
+  p(ht); p(ct); p(attrv); p(setattrs); p(s3attrs); p(timed);
   p(values.size());
   for (const auto& [v, w] : values) { p(v); p(w); }
   encode(s, bl);
@@ -431,6 +442,8 @@ void no_shadow(State& s)
 {
   s.shadow = s.phase = s.builder = 0;
   s.cell = s.rec = 0;
+  s.rec_by = s.rec_by_h = 0;
+  s.rec_others = false;
   s.clone_names.clear();
   s.data_names.clear();
 }
@@ -878,6 +891,9 @@ Viol land(State& s, const Op& o, Task* t)
       return fmt::format("w{} published, w{} in the shadow", o.w, s.cell);
     }
     a.r_pub = s.cell != s.rcell;	// a writer that did not record
+    /* W4 row 3:  the record named only the publisher, as its read of the
+     * record tells it */
+    a.r_given = s.rec_by == o.ident && s.rec_by_h == o.h && !s.rec_others;
     s.opens.erase(s.builder);
     s.pub = o.w;
     s.pub_shadow = s.shadow;
@@ -1031,6 +1047,12 @@ Viol land(State& s, const Op& o, Task* t)
     s.rec = std::max(s.rec, o.w);
     s.rcell = s.cell;
     s.ct += o.arg + 1;			// past what its gateway showed (2.4)
+    if (!s.rec_by) {			// W4 row 3:  the record names it
+      s.rec_by = o.ident;
+      s.rec_by_h = o.h;
+    } else if (s.rec_by != o.ident || s.rec_by_h != o.h) {
+      s.rec_others = true;
+    }
     break;
   }
   case INIT_RECORD: {			// N-7:  a first write's, again
@@ -1718,6 +1740,7 @@ Viol advance(State& s, u8 pi, u8 id)
       return std::nullopt;
     }
     g.unrec = std::max(g.unrec, t.w);
+    g.changed = true;			// a local change (librgw's)
     ++g.nun;
     return done(DID);
   case COMMIT:
@@ -1744,6 +1767,29 @@ Viol advance(State& s, u8 pi, u8 id)
     g.nun -= std::min(g.nun, t.th);
     if (g.unrec == t.back) {
       g.unrec = 0;			// recorded
+    }
+    return done(DID);
+  case RECORD_TIMED:
+    /* DECISIONS 2026-12-22, W4 row 1:  while another client has the file
+     * open, the gateway records its writes on its own cadence, a barrier
+     * no client asked for */
+    if (t.pc == 0) {
+      if (!g.h || g.refused || !g.unrec) {
+	return done(DID);
+      }
+      t.h = g.h;
+      t.pc = 1;
+      t.back = g.unrec;
+      t.th = g.nun;
+      send(s, pi, t, Op{.kind = RECORD, .w = t.back, .arg = t.th});
+      return std::nullopt;
+    }
+    if (t.r == REFUSED) {
+      return refused();
+    }
+    g.nun -= std::min(g.nun, t.th);
+    if (g.unrec == t.back) {
+      g.unrec = 0;
     }
     return done(DID);
   case RELEASE:
@@ -1838,10 +1884,13 @@ Viol advance(State& s, u8 pi, u8 id)
       }
       [[fallthrough]];
     case 6:
-      /* its own publish:  the value it gave stays, if the head and the
-       * clone were as it last saw them (2.4, A.6) */
-      g.alias_t = t.pc == 6 && t.r == OK && g.last_v && !t.r_pub &&
-	g.last_ht == t.r_shut && g.last_ct == t.r_row ? t.r_h : 0;
+      /* its own publish:  the value it gave stays, if the head was as it
+       * last saw it and the record named only it (A.6;  DECISIONS
+       * 2026-12-22, W4 row 3).  Only what the publisher knows:  the
+       * GETATTR check finds a value that stands for content its client
+       * lacks */
+      g.alias_t = t.pc == 6 && t.r == OK && g.last_v && !g.changed &&
+	t.r_given && g.last_ht == t.r_shut ? t.r_h : 0;
       forget_handle(s, pi);
       g.h = g.shadow = g.unrec = g.nun = 0;
       g.seen = 0;
@@ -1895,6 +1944,9 @@ Viol advance(State& s, u8 pi, u8 id)
       t.pc = 1;
       send(s, pi, t, Op{.kind = FSIO_SETATTRS});
       return std::nullopt;
+    }
+    if (t.r == OK) {
+      g.changed = true;			// a local change (librgw's)
     }
     return t.r == REFUSED ? refused() :
       t.r == BUSY ? done(ASK_AGAIN) : done(DID);
@@ -1965,6 +2017,7 @@ Viol advance(State& s, u8 pi, u8 id)
 	g.last_ct = t.lshadow ? t.r_h : 0;
       }
       g.last_v = v;
+      g.changed = false;
       t.w = data;
       t.lt = v & 0xff;
       t.ld = v >> 8;
@@ -2464,7 +2517,7 @@ void actions(const State& s0, const Add& add)
       }
       static const char* what[] = {"lock", "write", "commit", "unlock",
 				   "", "", "", "", "", "return", "GETATTR",
-				   "SETATTR"};
+				   "SETATTR", "timed record"};
       add(fmt::format("{} takes up c{}'s {}", name, t.c + 1,
 		      t.part == OPEN ? "open" : what[t.kind]),
 	  [pi, id = t.id](State& s) -> Viol {
@@ -2647,6 +2700,16 @@ void actions(const State& s0, const Add& add)
       }
       add(fmt::format("{} sweeps id{}", name, i), [pi, i](State& s) {
 	return run_task(s, pi, Task{.kind = DECLARE, .tgt = i});
+      }, false);
+    }
+    /* W4 row 1:  the shared-file cadence */
+    if (conf.change && s0.timed < conf.timed && g.up && !g.cut && g.h &&
+	g.unrec &&
+	std::count_if(s0.clients.begin(), s0.clients.end(),
+		      [](const Client& c) { return has_open(c); }) > 1) {
+      add(name + " records its writes (timed)", [pi](State& s) -> Viol {
+	++s.timed;
+	return run_task(s, pi, Task{.kind = RECORD_TIMED});
       }, false);
     }
     if (s0.crashes < conf.crashes) {

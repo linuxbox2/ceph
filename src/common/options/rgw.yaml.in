@@ -2984,14 +2984,16 @@ options:
   default: 30
   services:
   - rgw
-- name: rgw_fsio_hint_interval
+- name: rgw_fsio_record_interval
   type: secs
   level: advanced
-  desc: How often an FSIO writer reports its size while others watch
-  long_desc: While another handle has an FSIO open in its generation, a writer
-    reports its size and mtime hint at most this often as it writes;
-    otherwise only when it ends writing (FSIO design 7).  The default is
-    the Linux NFS client's acregmin.
+  desc: How often an FSIO writer records its writes while others have the file
+    open
+  long_desc: While another handle is bound to its write session, a writer
+    records what it has written on the shadow head at most this often as it
+    writes, so other gateways see the file grow;  otherwise only at the NFS
+    barriers (COMMIT, a stable write, close, unlock).  The default is the
+    Linux NFS client's acregmin.
   default: 3
   services:
   - rgw

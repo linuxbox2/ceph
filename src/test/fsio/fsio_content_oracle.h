@@ -39,9 +39,8 @@
  * So an answer is an Expect:  a size range and, per byte, what may be
  * read.  Opens on one handle share it and are exact among themselves.
  *
- * Sizes reach the head at a writer's leave and at a truncate:  the live
- * checker sets rgw_fsio_hint_interval out of reach, so no periodic
- * report runs.
+ * Sizes reach the shadow's record at a writer's barriers (its close among
+ * them) and at a truncate (the recovery core 2.2).
  *
  * Like the attribute oracle (fsio_attr_oracle.h), it depends on no RGW or
  * CLS type.  Scope:  RADOS, unversioned, no crashes. */

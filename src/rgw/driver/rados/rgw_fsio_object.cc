@@ -926,7 +926,6 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   in.caller = h;
   in.cs = id;
   in.runs = runs;
-  in.size = size;
   in.mtime = src.mtime;
   cls_rgw_fsio_ready_ret rret;
   int r;
@@ -959,7 +958,6 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
     }
   }
   if (r == 0) {
-    wsize = size;		// the join saw the shadow before fsio_ready set it
     know(runs);
     if (rret.drained) {
       drain(dpp, *rret.drained);	// §4.1, F5:  a parent no longer held
@@ -1056,18 +1054,6 @@ std::string xattr_names(const std::map<std::string, ceph::buffer::list>& x)
 }
 } // anonymous namespace
 
-void RadosFSIOObject::observe_head(ceph::real_time head)
-{
-  std::lock_guard l{state_lock};
-  if (head == observed_head || ceph::real_clock::is_zero(head)) {
-    return;
-  }
-  observed_head = head;
-  if (!ceph::real_clock::is_zero(overlay)) {
-    overlay = std::max(overlay + std::chrono::nanoseconds(1), head);
-  }
-}
-
 int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
 			       struct stat* st, Attrs* attrs, FSIOView* view,
 			       uint32_t flags)
@@ -1086,9 +1072,6 @@ int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
   auto obj = b->get_object(key);
   int sr = static_cast<RadosObject*>(obj.get())->stat_fsio_view(
     dpp, st, attrs, view, session, flags);
-  if (sr == 0 && view) {
-    observe_head(view->mtime);		// A.5
-  }
   if (sr < 0 || !info.versioned()) {
     return sr;
   }
@@ -1141,59 +1124,19 @@ int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
   st->st_mode = S_IFREG;
   st->st_nlink = 1;
   ceph::real_time mtime;
-  if (via_kept) {
-    std::lock_guard l{state_lock};
-    st->st_size = std::max(wsize, hwm);
-    mtime = std::max(wmtime_hint, wmtime);
-  } else if (writing && constructed) {
-    /* §3.3:  never a remembered length across a lost reply */
-    bool lost;
-    {
-      std::lock_guard l{state_lock};
-      lost = unsure;
-    }
-    if (lost) {
-      if (int r = report_hint(&*ndp); r < 0) {
-	return r;
-      }
-    }
-    /* the recovery core 2.5:  the record, which every gateway reads, and
-     * this handle's own writes not recorded yet [10] */
-    std::optional<cls_rgw_fsio_record> rec;
-    {
-      std::string oid;
-      neorados::IOContext ioc;
-      if (attr_clone_of(&*ndp, &oid, &ioc) == 0) {
-	ceph::buffer::list bl;
-	sys::error_code ec;
-	store->get_neorados().execute(
-	  neorados::Object{oid}, ioc,
-	  neorados::ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl), nullptr,
-	  ceph::async::use_blocked[ec]);
-	if (!ec) {
-	  try {
-	    auto it = bl.cbegin();
-	    decode(rec.emplace(), it);
-	  } catch (const ceph::buffer::error&) {
-	    rec.reset();
-	  }
-	}
-      }
+  if (via_kept || (writing && constructed) || reader_on_shadow) {
+    /* the recovery core 2.5:  the record, which every gateway reads;  a
+     * writer's own writes not recorded yet too [10].  A reader on the
+     * shadow, its handle's or a creation's, as its reads see it (preadv());
+     * a closed writer's own writes, recorded at its close (§4.1, C8 (b)) */
+    if (int r = reread_record(&*ndp); r < 0 && r != -ENOENT) {
+      ldpp_dout_fmt(&*ndp, 1, "FSIO:  the record of {} on {}:  {}",
+		    wcs.to_str(), head_oid, cpp_strerror(-r));
     }
     std::lock_guard l{state_lock};
-    if (rec) {
-      st->st_size = std::max(rec->size, unrec ? hwm : 0);
-      mtime = std::max(rec->mtime, unrec ? wmtime : ceph::real_time{});
-    } else {
-      st->st_size = std::max(wsize, hwm);
-      mtime = std::max(wmtime_hint, wmtime);
-    }
-  } else if (reader_on_shadow) {
-    /* a reader on the shadow, its handle's or a creation's, as its reads
-     * see it (preadv()):  after its handle's write ends too */
-    std::lock_guard l{state_lock};
-    st->st_size = std::max(wsize, hwm);
-    mtime = std::max(wmtime_hint, wmtime);
+    const bool own = writing && constructed && unrec;
+    st->st_size = std::max(rec_size, own ? hwm : 0);
+    mtime = std::max(rec_mtime, own ? wmtime : ceph::real_time{});
   } else {
     st->st_size = rgeo.size();
     mtime = rmtime;
@@ -1313,7 +1256,9 @@ int RadosFSIOObject::attr_clone_of(const DoutPrefixProvider* dpp,
   *ioc = counted ? inst_ioc : head_ioc;
   ioc->set_key(base);
   char role = attr_role.load();
-  for (const char r : {'d', 'a'}) {
+  /* 'a' first:  an 'a' object exists only as a shadow head (the head had
+   * no inline data), while f(head, id, 'd') is also data chunk 0's clone */
+  for (const char r : {'a', 'd'}) {
     if (role) {
       break;
     }
@@ -1370,10 +1315,52 @@ int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
     std::lock_guard l{state_lock};
     rec_tc = 0;
     unrec = 0;
+    rec_size = size;
+    rec_mtime = mtime;
   }
   return record_call(dpp, [&](neorados::WriteOp& op) {
     op.setxattr("user.rgw.fsio.rec", std::move(bl));
   });
+}
+
+int RadosFSIOObject::reread_record(const DoutPrefixProvider* dpp,
+				   cls_rgw_fsio_record* out)
+{
+  /* both roles, not attr_role:  a reader's binding moves without it */
+  const auto& base = counted ? inst_oid : head_oid;
+  neorados::IOContext ioc = counted ? inst_ioc : head_ioc;
+  ioc.set_key(base);
+  for (const char role : {'a', 'd'}) {
+    ceph::buffer::list bl;
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{cls_rgw_fsio_clone_name(info.bucket.marker, role, wcs,
+					       base)},
+      ioc, neorados::ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (ec == sys::errc::no_such_file_or_directory ||
+	ec == sys::errc::no_message_available) {
+      continue;
+    }
+    if (ec) {
+      return ceph::from_error_code(ec);
+    }
+    cls_rgw_fsio_record rec;
+    try {
+      auto it = bl.cbegin();
+      decode(rec, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    std::lock_guard l{state_lock};
+    rec_size = rec.size;
+    rec_mtime = rec.mtime;
+    if (out) {
+      *out = std::move(rec);
+    }
+    return 0;
+  }
+  return -ENOENT;
 }
 
 int RadosFSIOObject::finish_truncate(const DoutPrefixProvider* dpp,
@@ -1384,6 +1371,7 @@ int RadosFSIOObject::finish_truncate(const DoutPrefixProvider* dpp,
   }
   return record_call(dpp, [&](neorados::WriteOp& op) {
     cls_rgw_fsio_record_op in;
+    in.caller = h;			// W4 row 3:  the record names it
     in.n = t.n;
     in.mtime = ceph::real_clock::now();
     op.exec(neorados::cls::rgw_fsio::trunc_done(in));
@@ -1405,6 +1393,7 @@ int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
   static constexpr int tries = 4;	// each a truncate landing between
   for (int t = 0; t < tries; ++t) {
     cls_rgw_fsio_record_op in;
+    in.caller = h;			// W4 row 3:  the record names it
     uint64_t seen_unrec;
     {
       std::lock_guard l{state_lock};
@@ -1425,7 +1414,10 @@ int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
     }
     if (ret.result == cls_rgw_fsio_record_ret::DONE) {
       std::lock_guard l{state_lock};
+      last_record = ceph::mono_clock::now();
       unrec -= std::min(unrec, seen_unrec);
+      rec_size = ret.record.size;
+      rec_mtime = ret.record.mtime;
       return 0;
     }
     if (ret.result == cls_rgw_fsio_record_ret::INTENT) {
@@ -1435,8 +1427,7 @@ int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
       continue;
     }
     /* STALE:  a truncate finished since its data was sent:  what is left
-     * of its writes is at the chunk of its high-water mark, as for a size
-     * report (do_report_hint()) */
+     * of its writes is at the chunk of its high-water mark */
     uint64_t end = ret.record.size;
     if (in.size > 0) {
       const FSIOChunk c = wgeo.locate(dpp, in.size - 1);
@@ -1460,6 +1451,8 @@ int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
     std::lock_guard l{state_lock};
     hwm = hwm == in.size ? end : std::max(hwm, end);
     rec_tc = ret.record.tc;
+    rec_size = ret.record.size;
+    rec_mtime = ret.record.mtime;
   }
   return -EAGAIN;
 }
@@ -1482,6 +1475,7 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   for (int t = 0; ; ++t) {
     int r = record_call(dpp, [&](neorados::WriteOp& op) {
       cls_rgw_fsio_record_op in;
+      in.caller = h;			// W4 row 3:  the record names it
       in.size = size;
       op.exec(neorados::cls::rgw_fsio::trunc_begin(in, &rret));
     });
@@ -1503,30 +1497,38 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   if (int r = cut_chunks(dpp, size, intent.n); r < 0) {
     return r;
   }
-  /* then the head's record:  exactly this size, a new truncate epoch */
+  /* then the head's call, only when the session needs it (DECISIONS
+   * 2026-12-22, W4 row 5):  its first overwrite below the parent's size,
+   * and whether the session is the name's view.  The first data write's
+   * is the construct's, made above (ensure_constructed()) */
   const auto mtime = ceph::real_clock::now();
+  const bool head_call = size < parent_size && !overwriting;
   cls_rgw_fsio_truncate_ret ret;
-  int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
-    cls_rgw_fsio_truncate_op in;
-    in.caller = h;
-    in.seq = seq + 1;
-    in.cs = wcs;
-    in.size = size;
-    in.mtime = mtime;
-    op.exec(neorados::cls::rgw_fsio::truncate(in, &ret));
-  });
-  if (r == -CLS_RGW_ERR_FSIO_BUSY) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  "
-		  "publishing", wcs.to_str(), head_oid);
-    return -EIO;
-  }
-  if (r < 0) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  {}",
-		  wcs.to_str(), head_oid, cpp_strerror(-r));
-    return r;
+  if (head_call) {
+    int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
+      cls_rgw_fsio_truncate_op in;
+      in.caller = h;
+      in.seq = seq + 1;
+      in.cs = wcs;
+      in.size = size;
+      op.exec(neorados::cls::rgw_fsio::truncate(in, &ret));
+    });
+    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  "
+		    "publishing", wcs.to_str(), head_oid);
+      return -EIO;
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_truncate of {} on {}:  {}",
+		    wcs.to_str(), head_oid, cpp_strerror(-r));
+      return r;
+    }
+  } else {
+    ret.view = true;		// other gateways learn the size, as a barrier's
   }
   if (int d = record_call(dpp, [&](neorados::WriteOp& op) {
 	cls_rgw_fsio_record_op in;
+	in.caller = h;			// W4 row 3:  the record names it
 	in.n = intent.n;
 	in.mtime = mtime;
 	op.exec(neorados::cls::rgw_fsio::trunc_done(in));
@@ -1537,29 +1539,21 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
     std::lock_guard l{state_lock};
     rec_tc = intent.n;
     unrec = 0;			// recorded exactly, past whatever it wrote
+    rec_size = size;
+    rec_mtime = mtime;
   }
   hwm = size;
   wmtime = mtime;
-  {
-    std::lock_guard l{state_lock};
-    overlay_on_write_locked();
-  }
   if (ret.already_applied) {
-    /* §3.3:  applied, its reply lost:  the epoch it carried cannot be
-     * recovered from the head, which may show a later truncate's;  keep
-     * the one it knew, owe a report, and rebase before trusting a length */
+    /* §3.3:  applied, its reply lost:  the size and time are the record's,
+     * set above */
     ldpp_dout_fmt(dpp, 1, "FSIO:  fsio_truncate of {} was applied, its reply "
 		  "lost", wcs.to_str());
-    unsure = true;
-    dirty = true;
     if (ret.view) {
       notify_session(wcs);
     }
     return 0;
   }
-  trunc_epoch = ret.trunc_epoch;
-  wsize = size;
-  dirty = false;
   if (size < parent_size) {
     overwriting = true;			// stage 4:  fsio_truncate recorded it
   }
@@ -1765,7 +1759,7 @@ int RadosFSIOObject::preadv(const struct iovec* iov, int iovcnt, uint64_t ofs,
   uint64_t end;
   {
     std::lock_guard l{state_lock};
-    end = shadow ? std::max(wsize, hwm) : g.size();
+    end = shadow ? std::max(rec_size, hwm) : g.size();
   }
   return read_from(dpp, iov, iovcnt, ofs, bytes_read, shadow, g, end,
 		   nullptr);
@@ -2188,10 +2182,8 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
   if (good > ofs) {
     std::lock_guard l{state_lock};
     hwm = std::max(hwm, good);
-    dirty = true;
     ++unrec;
     wmtime = ceph::real_clock::now();
-    overlay_on_write_locked();
   }
   *bytes_written = good - ofs;
   if (r == -ECANCELED) {
@@ -2206,113 +2198,28 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
 		  failed_chunk, wcs.to_str(), cpp_strerror(-r));
     return r;
   }
-  /* §7:  periodically only while another handle watches;  §4.5:  never
-   * behind a report already running */
+  /* DECISIONS 2026-12-22, W4 row 1:  while another handle is bound to the
+   * session, a batched record update at most every
+   * rgw_fsio_record_interval, so other gateways see the file grow:  a
+   * barrier the gateway takes itself, of the writes done so far;  never
+   * behind a record update or truncate already running */
   const auto interval = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
-    "rgw_fsio_hint_interval");
+    "rgw_fsio_record_interval");
   bool due;
   {
     std::lock_guard l{state_lock};
-    due = others && ceph::mono_clock::now() - last_report >= interval;
+    due = others && unrec && ceph::mono_clock::now() - last_record >= interval;
   }
   if (due) {
-    std::unique_lock rl{report_lock, std::try_to_lock};
+    std::unique_lock rl{record_lock, std::try_to_lock};
     if (rl.owns_lock()) {
-      if (int e = do_report_hint(dpp); e < 0) {
-	ldpp_dout_fmt(dpp, 1, "FSIO:  a periodic size report on {} failed:  {}",
-		      head_oid, cpp_strerror(-e));
+      if (int e = record_barrier_locked(dpp); e < 0) {
+	ldpp_dout_fmt(dpp, 1, "FSIO:  a periodic record update on {} failed:  "
+		      "{}", wcs.to_str(), cpp_strerror(-e));
       }
     }
   }
   return 0;
-}
-
-int RadosFSIOObject::report_hint(const DoutPrefixProvider* dpp)
-{
-  Timed timed{*this, Phase::report};	// plan 9g
-  std::lock_guard rl{report_lock};
-  return do_report_hint(dpp);
-}
-
-int RadosFSIOObject::do_report_hint(const DoutPrefixProvider* dpp)
-{
-  if (!writing) {
-    return -EBADF;
-  }
-  static constexpr int tries = 3;	// each stale reply needs a truncate between
-  for (int t = 0; t < tries; ++t) {
-    cls_rgw_fsio_hint_size_op in;
-    in.caller = h;
-    in.cs = wcs;
-    uint64_t seen_hwm;
-    ceph::real_time seen_mtime;
-    {
-      std::lock_guard l{state_lock};
-      in.trunc_epoch = trunc_epoch;
-      in.size = seen_hwm = hwm;
-      in.mtime = seen_mtime = wmtime;
-    }
-    cls_rgw_fsio_hint_size_ret ret;
-    neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::hint(in, &ret));
-    /* §2.2:  a created head's size hint moves its mtime, so other
-     * gateways' change attribute moves as a new file grows */
-    if (int r = created_head ? exec(head_oid, head_ioc, std::move(op))
-			     : exec_head(head_oid, head_ioc, std::move(op));
-	r < 0) {
-      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_hint of {} on {}:  {}",
-		    wcs.to_str(), head_oid, cpp_strerror(-r));
-      return r;
-    }
-    {
-      std::lock_guard l{state_lock};
-      trunc_epoch = ret.trunc_epoch;
-      others = ret.others;
-      if (!ret.stale) {
-	wsize = ret.size;
-	/* §4.5:  a write since it read them is still to report */
-	if (hwm == seen_hwm && wmtime == seen_mtime) {
-	  dirty = false;
-	}
-	unsure = false;
-	last_report = ceph::mono_clock::now();
-	return 0;
-      }
-    }
-    /* §2.7:  a truncate landed since its last report, and it cannot tell
-     * which of its writes came after it:  the chunk at its high-water mark
-     * says;  what the truncate cut is not reported */
-    uint64_t end = ret.size;
-    if (seen_hwm > 0) {
-      const FSIOChunk c = wgeo.locate(dpp, seen_hwm - 1);
-      const rgw_raw_obj raw = FSIOGeometry::named(c, info.bucket.marker, wcs);
-      neorados::IOContext ioc;
-      if (int r = ioc_for(dpp, raw, &ioc); r < 0) {
-	return r;
-      }
-      uint64_t len = 0;
-      neorados::ReadOp sop;
-      sop.stat(&len, nullptr);
-      sys::error_code ec;
-      store->get_neorados().execute(neorados::Object{raw.oid}, ioc,
-				    std::move(sop), nullptr,
-				    ceph::async::use_blocked[ec]);
-      if (ec && ec != sys::errc::no_such_file_or_directory) {
-	return ceph::from_error_code(ec);
-      }
-      if (!ec) {
-	end = std::max(end, c.ofs + len);
-      }
-    }
-    std::lock_guard l{state_lock};
-    ldpp_dout_fmt(dpp, 10, "FSIO:  {} truncated since its last report:  "
-		  "rebased from {} to {} at epoch {}", wcs.to_str(), seen_hwm,
-		  end, trunc_epoch);
-    /* §4.5:  a write that landed since it read hwm wrote past the truncate */
-    hwm = hwm == seen_hwm ? end : std::max(hwm, end);
-    wsize = ret.size;
-  }
-  return -EAGAIN;
 }
 
 int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
@@ -2402,16 +2309,19 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     if (!counted && !writing &&
 	((!src.id_tag.length() && !src.manifest.length()) || session)) {
       ceph::buffer::list pm;
-      if (int r = shadow_pm(dpp, cs, &pm); r < 0) {
+      cls_rgw_fsio_record rec;
+      int rr = -ENOENT;
+      if (int r = shadow_head_read(dpp, cs, &pm, &rec, &rr); r < 0) {
 	return r;
+      }
+      if (rr < 0 && rr != -ENOENT) {
+	return rr;
       }
       if (int r = make_geometry(dpp, pm, &wgeo); r < 0) {
 	return r;
       }
       wcs = cs;
       publish_session();
-      wsize = ret.size_hint;
-      wmtime_hint = ret.mtime_hint;
       reader_on_shadow = true;
       binding = Binding::SHADOW;
     }
@@ -2421,15 +2331,11 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
   publish_session();
   /* §4.5:  the end of this handle's writes is its session's;  a handle an
    * earlier session's open kept open starts afresh, the session's size
-   * from the join's hint, which carries this handle's reports */
+   * from its record */
   hwm = 0;
   attr_role = 0;			// plan 9g:  a new shadow's clone
   parent_size = 0;			// stage 4:  its construct's
-  parent_size_exact = false;
   overwriting = false;
-  /* §7:  the periodic size report's starting gun:  the first one interval
-   * after the writer joins, whatever the host's uptime (2026-12-05) */
-  last_report = ceph::mono_clock::now();
   /* §4.1:  bound to the generation it joined;  its first data write
    * builds the shadow.  Until then it reads that content, as a reader */
   const auto st = static_cast<cls_rgw_fsio_cs_state>(ret.state);
@@ -2469,7 +2375,6 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
       seg_tag = src.tail_tag;
       seg_moved.reset();
     }
-    observe_head(src.mtime);
     {
       std::lock_guard l{state_lock};
       published.reset();		// A.5:  a new session's
@@ -2480,16 +2385,24 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
     return drained ? drain(dpp, *drained) : 0;
   }
   wgeo = g;
-  wsize = ret.size_hint;
   known.clear();
   if (ret.last_run) {
     know({*ret.last_run});
   }
-  trunc_epoch = ret.trunc_epoch;
-  others = ret.others;
-  dirty = false;
-  unsure = false;
-  wmtime_hint = ret.mtime_hint;
+  /* the recovery core 2.2:  a session's writes are recorded under the
+   * truncate count the record has when it joins */
+  {
+    cls_rgw_fsio_record rec;
+    const int r = reread_record(dpp, &rec);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
+    std::lock_guard l{state_lock};
+    rec_tc = r == 0 ? rec.tc : 0;
+    unrec = 0;
+    others = ret.others;		// W4 row 1:  the shared-file cadence,
+    last_record = ceph::mono_clock::now();	// from its binding
+  }
   writing = true;
   publish_session();
   binding = Binding::SHADOW;
@@ -2596,9 +2509,6 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
   cls_rgw_fsio_runs_op in;
   in.caller = h;
   in.cs = id;
-  in.size = 0;
-  in.mtime = ceph::real_clock::is_zero(wmtime) ? ceph::real_clock::now()
-					       : wmtime;
   /* §3.2, 2026-11-25:  the run its first write would reserve */
   const uint64_t base = dpp->get_cct()->_conf.get_val<uint64_t>(
     "rgw_fsio_extent_reserve");
@@ -2615,7 +2525,6 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
 		  id.to_str(), head_oid, cpp_strerror(-r));
     return r;
   }
-  wsize = 0;
   std::lock_guard l{state_lock};
   know(in.runs);
   return 0;
@@ -2627,7 +2536,7 @@ int RadosFSIOObject::shadow_pm(const DoutPrefixProvider* dpp,
 {
   auto aioc = head_ioc;
   aioc.set_key(head_oid);
-  for (const char role : {'d', 'a'}) {
+  for (const char role : {'a', 'd'}) {
     sys::error_code ec;
     store->get_neorados().execute(
       neorados::Object{cls_rgw_fsio_clone_name(info.bucket.marker, role, id,
@@ -2637,6 +2546,59 @@ int RadosFSIOObject::shadow_pm(const DoutPrefixProvider* dpp,
     if (!ec) {
       return 0;
     }
+  }
+  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
+		id.to_str(), head_oid);
+  return -EIO;
+}
+
+int RadosFSIOObject::shadow_head_read(const DoutPrefixProvider* dpp,
+				      const cls_rgw_fsio_id& id,
+				      ceph::buffer::list* pm,
+				      cls_rgw_fsio_record* rec, int* rr)
+{
+  if (counted) {
+    /* versioned:  the record is read by the instance's name */
+    if (int r = shadow_pm(dpp, id, pm); r < 0) {
+      return r;
+    }
+    *rr = reread_record(dpp, rec);
+    return 0;
+  }
+  auto aioc = head_ioc;
+  aioc.set_key(head_oid);
+  for (const char role : {'a', 'd'}) {
+    boost::container::flat_map<std::string, ceph::buffer::list> xa;
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{cls_rgw_fsio_clone_name(info.bucket.marker, role, id,
+					       head_oid)},
+      aioc, neorados::ReadOp{}.get_xattrs(&xa), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (ec) {
+      continue;
+    }
+    auto p = xa.find("user.rgw.fsio.pm");
+    if (p == xa.end()) {
+      continue;
+    }
+    *pm = std::move(p->second);
+    auto r = xa.find("user.rgw.fsio.rec");
+    if (r == xa.end()) {
+      *rr = -ENOENT;
+      return 0;
+    }
+    try {
+      auto it = r->second.cbegin();
+      decode(*rec, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    std::lock_guard l{state_lock};
+    rec_size = rec->size;
+    rec_mtime = rec->mtime;
+    *rr = 0;
+    return 0;
   }
   ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
 		id.to_str(), head_oid);
@@ -2655,7 +2617,7 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
   int r = leave(dpp, wcs, true, &ret);
   writing = false;
   publish_session();
-  overlay_end();
+  publish_session();
   if (r == 0 && !ret.abandoned) {
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_leave of the constructing {} "
 		  "did not abandon it", wcs.to_str());
@@ -2734,8 +2696,6 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
   in.caller = h;
   in.cs = id;
   in.runs = runs;
-  in.size = src->size;
-  in.mtime = src->mtime;
   if (int r = init_record(dpp, src->size, src->mtime); r < 0) {
     return r;
   }
@@ -2752,7 +2712,6 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
 		  id.to_str(), head_oid, cpp_strerror(-rr));
     return rr;
   }
-  wsize = src->size;
   know(runs);
   if (rret.drained) {
     drain(dpp, *rret.drained);		// §4.1, F5:  its parent, no longer held
@@ -2823,8 +2782,11 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     notify_session(ret.bound);
   }
   overwriting = ret.overwriting;
-  if (!parent_size_exact) {
-    parent_size = std::max(parent_size, ret.size_hint);
+  parent_size = ret.parent_size;
+  {
+    std::lock_guard l{state_lock};
+    others = ret.others;		// W4 row 1:  the shared-file cadence,
+    last_record = ceph::mono_clock::now();	// from its binding
   }
   first_written = true;
   return 0;
@@ -2856,7 +2818,6 @@ int RadosFSIOObject::overwrite_first(const DoutPrefixProvider* dpp,
   }
   overwriting = ret.overwriting;
   parent_size = ret.parent_size;
-  parent_size_exact = true;
   return 0;
 }
 
@@ -2991,13 +2952,8 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   publish_session();
   const bool began_overwrite = ret.overwriting && !overwriting;
   overwriting = ret.overwriting;
-  if (ret.construct) {
-    parent_size = src.size;		// versioned too (increment 6)
-    parent_size_exact = true;
-  } else {
-    parent_size = ret.size_hint;
-    parent_size_exact = false;
-  }
+  parent_size = ret.construct ? src.size		// versioned too (increment 6)
+			       : ret.parent_size;
   /* §4.6:  the session's first unprivileged write sends the conditional
    * clear when the head's mode has a bit for it -- this write, or a later
    * one when this one is privileged (pwritev()) */
@@ -3026,24 +2982,33 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   } else {
     /* a shadow another writer of the generation built:  its layout is its
      * attribute clone's */
+    /* the recovery core 2.2:  its writes recorded under the record's
+     * truncate count as it joins, none of them sent yet;  read with the
+     * pseudo-manifest */
     ceph::buffer::list pm;
-    if (int r = shadow_pm(dpp, wcs, &pm); r < 0) {
+    cls_rgw_fsio_record rec;
+    int rr = -ENOENT;
+    if (int r = shadow_head_read(dpp, wcs, &pm, &rec, &rr); r < 0) {
       return r;
     }
     if (int r = make_geometry(dpp, pm, &wgeo); r < 0) {
       return r;
     }
+    if (rr < 0 && rr != -ENOENT) {
+      return rr;
+    } else if (rr == 0) {
+      std::lock_guard l{state_lock};
+      rec_tc = rec.tc;
+    }
     std::lock_guard l{state_lock};
-    wsize = ret.size_hint;
-    wmtime_hint = ret.mtime_hint;
     if (ret.last_run) {
       know({*ret.last_run});
     }
   }
   {
     std::lock_guard l{state_lock};
-    trunc_epoch = ret.trunc_epoch;
-    others = ret.others;
+    others = ret.others;		// W4 row 1:  the shared-file cadence,
+    last_record = ceph::mono_clock::now();	// from its binding
   }
   constructed = true;
   first_written = true;
@@ -3297,16 +3262,24 @@ int RadosFSIOObject::rejoin(const DoutPrefixProvider* dpp)
       if (int a = adopt_shadow(dpp, ret.bound); a < 0) {
 	return a;
       }
+      /* the recovery core 2.2:  as a join, under the record's truncate
+       * count */
+      cls_rgw_fsio_record rec;
+      const int rr = reread_record(dpp, &rec);
+      if (rr < 0 && rr != -ENOENT) {
+	return rr;
+      }
       {
 	std::lock_guard l{state_lock};
-	wsize = ret.size_hint;
-	wmtime_hint = ret.mtime_hint;
 	known.clear();
 	if (ret.last_run) {
 	  know({*ret.last_run});
 	}
-	trunc_epoch = ret.trunc_epoch;
-	others = ret.others;
+	if (rr == 0) {
+	  rec_tc = rec.tc;
+	}
+	others = ret.others;		// W4 row 1:  the shared-file cadence,
+	last_record = ceph::mono_clock::now();	// from its binding
       }
       first_written = false;
       reader_on_shadow = reading;
@@ -3469,9 +3442,9 @@ int RadosFSIOObject::revalidate(const DoutPrefixProvider* dpp, uint32_t flags)
 	}
       }
     }
-    std::lock_guard l{state_lock};
-    wsize = cur->shadow->size_hint;
-    wmtime_hint = cur->shadow->mtime_hint;
+    if (int r = reread_record(dpp); r < 0 && r != -ENOENT) {
+      return r;
+    }
     return 0;
   }
   for (const auto& c : hdr.chunk_sets) {
@@ -3597,7 +3570,7 @@ int RadosFSIOObject::begin_create(const DoutPrefixProvider* dpp, bool excl,
   const auto old = wcs;
   writing = false;
   publish_session();
-  overlay_end();
+  publish_session();
   if (int r = open(dpp, true, writer); r < 0) {
     writing = true;
     publish_session();
@@ -3620,8 +3593,7 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_id& id, bool writer,
 			   cls_rgw_fsio_leave_ret* ret,
 			   const cls_rgw_fsio_intent* intent, bool handoff,
-			   bool discard, const cls_rgw_fsio_size_report* report,
-			   bool kept)
+			   bool discard, bool kept)
 {
   Timed timed{*this, Phase::leave};	// plan 9g
   int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
@@ -3635,9 +3607,6 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
     in.kept = kept;
     if (intent) {
       in.intent = *intent;	// §4.2 step 2:  the claim, the epoch returned
-    }
-    if (report) {
-      in.report = *report;	// §3.4:  applied first
     }
     op.exec(neorados::cls::rgw_fsio::leave(in, ret));
   });
@@ -3720,7 +3689,7 @@ int RadosFSIOObject::collect_shadow(const DoutPrefixProvider* dpp,
   aioc.set_key(base);
   ceph::buffer::list pm;
   sys::error_code ec;
-  for (const char role : {'d', 'a'}) {
+  for (const char role : {'a', 'd'}) {
     neorados::ReadOp op;
     op.get_xattr("user.rgw.fsio.pm", &pm, nullptr);
     ec.clear();
@@ -5828,7 +5797,27 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   }
   /* 2, 3:  each chunk fenced, then recloned unless a fenced hole;  EEXIST
    * a reclone a resumed finalize already made.  The attribute clone,
-   * inline as chunk 0 or apart, carries the old shadow's pseudo-manifest */
+   * inline as chunk 0 or apart, carries the old shadow's pseudo-manifest,
+   * and its record as it is once fenced (the recovery core 2.1) */
+  auto attr_sets = [&](const std::string& oid, const neorados::IOContext& ioc,
+		       std::map<std::string, ceph::buffer::list>* sets)
+    -> int {
+    (*sets)["user.rgw.fsio.pm"] = pm;
+    ceph::buffer::list rec;
+    sys::error_code ec;
+    store->get_neorados().execute(
+      neorados::Object{oid}, ioc,
+      neorados::ReadOp{}.get_xattr("user.rgw.fsio.rec", &rec), nullptr,
+      ceph::async::use_blocked[ec]);
+    if (ec && ec != sys::errc::no_message_available &&
+	ec != sys::errc::no_such_file_or_directory) {
+      return ceph::from_error_code(ec);
+    }
+    if (!ec) {
+      (*sets)["user.rgw.fsio.rec"] = std::move(rec);
+    }
+    return 0;
+  };
   bool attr_done = false;
   for (FSIOChunk c = wgeo.locate(dpp, 0); !extent.empty() && c.index <= last;
        c = wgeo.locate(dpp, c.ofs + c.capacity)) {
@@ -5854,8 +5843,12 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
     const bool is_attr = raw.oid == aoid;
     neorados::WriteOp cop;
     if (is_attr) {
+      std::map<std::string, ceph::buffer::list> sets;
+      if (int r = attr_sets(raw.oid, ioc, &sets); r < 0) {
+	return r;
+      }
       cop.clone_to(FSIOGeometry::named(c, marker, to).oid, CLONE_DROPS,
-		   {{"user.rgw.fsio.pm", pm}});
+		   std::move(sets));
       attr_done = true;
     } else {
       cop.clone_to(FSIOGeometry::named(c, marker, to).oid, CLONE_DROPS);
@@ -5874,9 +5867,13 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
       return r;
     }
     const auto& base = counted ? inst_oid : head_oid;
+    std::map<std::string, ceph::buffer::list> sets;
+    if (int r = attr_sets(aoid, aioc, &sets); r < 0) {
+      return r;
+    }
     neorados::WriteOp cop;
     cop.clone_to(cls_rgw_fsio_clone_name(marker, attr_role, to, base),
-		 CLONE_DROPS, {{"user.rgw.fsio.pm", pm}});
+		 CLONE_DROPS, std::move(sets));
     if (int r = exec(aoid, aioc, std::move(cop)); r < 0 && r != -EEXIST) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  recloning {}:  {}", aoid,
 		    cpp_strerror(-r));
@@ -6107,7 +6104,7 @@ int RadosFSIOObject::end_kept(const DoutPrefixProvider* dpp)
     return 0;
   }
   cls_rgw_fsio_leave_ret ret;
-  int r = leave(dpp, *k, false, &ret, nullptr, false, false, nullptr, true);
+  int r = leave(dpp, *k, false, &ret, nullptr, false, false, true);
   if (r < 0 && r != -EINVAL) {
     return r;
   }
@@ -6188,7 +6185,6 @@ int RadosFSIOObject::scan_chunks(const DoutPrefixProvider* dpp, Scan* scan)
   *scan = {};
   const FSIOChunk* top = nullptr;	// the last chunk
   std::vector<uint64_t> below;		// the indexes found under it, descending
-  std::optional<uint64_t> trunc_low;
   cls_rgw_fsio_hdr hdr;
   if (int r = read_header(dpp, &hdr); r < 0) {
     return r;
@@ -6197,7 +6193,6 @@ int RadosFSIOObject::scan_chunks(const DoutPrefixProvider* dpp, Scan* scan)
   for (const auto& e : hdr.chunk_sets) {
     if (e.id == wcs && e.shadow) {
       extent = e.shadow->extent;
-      trunc_low = e.shadow->trunc_low;
     }
   }
   uint64_t last = 0;
@@ -6314,10 +6309,9 @@ int RadosFSIOObject::scan_chunks(const DoutPrefixProvider* dpp, Scan* scan)
     scan->holes.add(c.ofs, c.capacity);
     open = true;
     inside = inside && reserved(c.index);
-    /* its source had one, and no truncate on record removed it:  lost, or a
-     * truncate stopped before its record.  Not told apart, so not failed */
-    if (!c.hole && c.ofs < wgeo.size() &&
-	(!trunc_low || c.ofs < *trunc_low)) {
+    /* its source had one, and a truncate empties a chunk, never removes it
+     * (the recovery core 2.3):  lost.  Published as zeros, not failed */
+    if (!c.hole && c.ofs < wgeo.size()) {
       ++scan->lost;
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  chunk {} of {} on {}, which its "
 		    "source had, is missing:  published as zeros", c.index,
@@ -6733,9 +6727,6 @@ int RadosFSIOObject::fsetattrs(const DoutPrefixProvider* dpp,
   }
   int r = fd->setattrs(dpp, key, set, remove, ctx, guard, st_out, change_out,
 		       flags);
-  if (r == 0) {
-    observe_head(guard.mtime);		// A.5:  its own change
-  }
   return r;
 }
 
@@ -6772,9 +6763,6 @@ int RadosFSIOObject::head_change(const DoutPrefixProvider* dpp,
   }
   int r = fd->setattrs(dpp, key, set, remove, nullptr, guard, nullptr,
 		       nullptr, 0);
-  if (r == 0) {
-    observe_head(guard.mtime);		// A.5:  its own change
-  }
   return r;
 }
 
@@ -6855,6 +6843,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   /* the publishing identity:  the publishing record's, which the freeze
    * copied from the freezing handle's write open (§3.5, Z14, Y16) */
   std::string who;
+  bool written = false;
   {
     cls_rgw_fsio_hdr hdr;
     if (int e = read_header(dpp, &hdr); e < 0) {
@@ -6867,10 +6856,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
       if (e.id == wcs && e.shadow) {
 	p->parent_lineage_tag = e.shadow->parent_lineage_tag;
 	p->unpriv_written = e.shadow->unpriv_written;
-	if (e.shadow->data_written &&
-	    !ceph::real_clock::is_zero(e.shadow->mtime_hint)) {
-	  p->last_write = e.shadow->mtime_hint;
-	}
+	written = e.shadow->data_written;
       }
     }
     p->publisher = who;
@@ -6933,9 +6919,10 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     return e;
   }
   p->policy.encode(attrs[RGW_ATTR_ACL]);
-  /* the strict publish mtime (A.5):  max(now, hint + 1 ns, head + 1 ns,
-   * overlay + 1 ns), the head's by the CLS head write's check and resend;
-   * S3's Last-Modified is the publish's (A.4) */
+  /* the strict publish mtime (A.5;  DECISIONS 2026-12-22, W4):  max(now,
+   * its last write + 1 ns, the record's + 1 ns), and above the head's by the
+   * CLS head write's check and resend;  S3's Last-Modified is the
+   * publish's (A.4) */
   ceph::real_time recorded;		// the recovery core 2.4:  past the record
   if (auto i = xattrs.find("user.rgw.fsio.rec"); i != xattrs.end()) {
     try {
@@ -6943,13 +6930,17 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
       auto it = i->second.cbegin();
       decode(rec, it);
       recorded = rec.mtime;
+      p->sole_recorder = rec.recorded_only_by(h);
     } catch (const ceph::buffer::error&) {
       return -EIO;
     }
   }
+  /* §3.5, A.4:  the session's last data write, its record's time */
+  if (written && !ceph::real_clock::is_zero(recorded)) {
+    p->last_write = recorded;
+  }
   p->mtime = std::max({ceph::real_clock::now(),
-		       std::max(wmtime_hint, wmtime) + std::chrono::nanoseconds(1),
-		       change_overlay() + std::chrono::nanoseconds(1),
+		       wmtime + std::chrono::nanoseconds(1),
 		       recorded + std::chrono::nanoseconds(1)});
   /* the ETag by the SAL's rule (§3.5, E1):  the content's MD5, read
    * through this handle up to the scanned size;  under rgw_non_md5_etag,
@@ -6960,7 +6951,10 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
     etag = rgw_make_opaque_etag(
       wcs.to_str(), uint64_t(ts.tv_sec) * 1000000000ull + ts.tv_nsec);
   } else {
-    wsize = size;
+    {
+      std::lock_guard l{state_lock};
+      rec_size = size;		// what the reads below may reach
+    }
     if (int e = rgw::sal::fsio_content_md5(dpp, *this, size, &etag); e < 0) {
       return e;
     }
@@ -7029,6 +7023,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
   fsio_publish_spec spec{h, wcs, r};
   spec.owner = to_string(policy.get_owner().id);
   spec.now = ceph::real_clock::now();
+  spec.last_write = p.last_write;
   cls_rgw_fsio_replace_ret ret;
   int w = -ECANCELED;
   for (int t = 0; t < 3 && w == -ECANCELED; ++t) {
@@ -7178,7 +7173,7 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
   log_publish(dpp, {}, &p);
   {
     std::lock_guard l{state_lock};
-    published = FSIOPublished{mtime, ret.prior_mtime, ret.sole_writer};
+    published = FSIOPublished{mtime, ret.prior_mtime, p.sole_recorder};
   }
   if (ret.drained) {
     drain(dpp, *ret.drained);
@@ -8078,7 +8073,8 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
   log_publish(dpp, intent.instance, p);
   {
     std::lock_guard l{state_lock};
-    published = FSIOPublished{p->mtime, p->displaced_mtime, ret.sole_writer};
+    published = FSIOPublished{p->mtime, p->displaced_mtime,
+			      p->sole_recorder};
   }
   if (ret.drained) {
     drain(dpp, *ret.drained);
@@ -8094,7 +8090,7 @@ void RadosFSIOObject::publish_taken_over(const DoutPrefixProvider* dpp,
   instance_hint(dpp, false, cls_rgw_fsio_hint_kind::PUBLISH, instance, h);
   writing = false;
   publish_session();
-  overlay_end();
+  publish_session();
   if (!reading) {
     ocnt_remove(dpp);
     hinted = false;
@@ -8141,7 +8137,7 @@ int RadosFSIOObject::handoff(const DoutPrefixProvider* dpp)
   }
   writing = false;
   publish_session();
-  overlay_end();
+  publish_session();
   if (ret.drained) {
     drain(dpp, *ret.drained);
   }
@@ -8253,7 +8249,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
   auto finished = [&] (const std::optional<cls_rgw_fsio_id>& drained) {
     writing = false;
     publish_session();
-    overlay_end();
+    publish_session();
     /* §4.3:  a publish hint not yet removed goes before a drain, and with
      * the open hint when the handle then holds nothing */
     auto pending = std::exchange(unhint, std::nullopt);
@@ -8354,7 +8350,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     uint64_t size;
     {
       std::lock_guard l{state_lock};
-      size = std::max(hwm, wsize);
+      size = std::max(hwm, rec_size);
     }
     if (quota_exceeded(dpp, size)) {
       over_quota = true;
@@ -8362,11 +8358,15 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     }
   }
   /* the recovery core 2.2:  a close is a barrier:  what it wrote recorded
-   * before its leave */
-  if (!(flags & WRITE_FLAG_DISCARD)) {
-    if (int r = record_barrier(dpp); r < 0) {
+   * before its leave.  A discarding one too (DECISIONS 2026-12-22, W4 row
+   * 3):  if other writers keep the shadow, they publish its bytes, and the
+   * record must name it, so their publish alias does not hold */
+  if (int r = record_barrier(dpp); r < 0) {
+    if (!(flags & WRITE_FLAG_DISCARD)) {
       return r;
     }
+    ldpp_dout_fmt(dpp, 1, "FSIO:  a discarding close's record update on {} "
+		  "failed:  {}", wcs.to_str(), cpp_strerror(-r));
   }
   if (flags & WRITE_FLAG_DISCARD) {
     /* §3.4, §3.5 item 4, 8h:  its publish refused before its leave:  the
@@ -8388,20 +8388,6 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     const int d = finished(ret.drained);
     return over_quota ? -EDQUOT : d;
   }
-  /* §3.4:  the size report rides the leave;  after a lost reply it goes
-   * on its own first, as it does when the leave finds it stale */
-  std::optional<cls_rgw_fsio_size_report> report;
-  {
-    std::lock_guard l{state_lock};
-    if (dirty && !unsure) {
-      report = cls_rgw_fsio_size_report{trunc_epoch, hwm, wmtime};
-    }
-  }
-  if (unsure) {
-    if (int r = report_hint(dpp); r < 0) {
-      return r;
-    }
-  }
   /* §4.2:  versioning enabled at the close makes the publish a new
    * version, its claim placed before the leave;  suspended, the null
    * version is written in place (§2.5a) */
@@ -8418,23 +8404,7 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     }
   }
   cls_rgw_fsio_leave_ret ret;
-  int lr = leave(dpp, wcs, true, &ret, intent ? &*intent : nullptr, false,
-		 false, report ? &*report : nullptr);
-  if (lr == 0 && ret.stale) {
-    /* §3.4:  a truncate since its last report:  nothing applied;  the
-     * report with its rebase, then the leave */
-    ldpp_dout_fmt(dpp, 10, "FSIO:  fsio_leave of {} on {}:  its size report "
-		  "stale, reporting first", wcs.to_str(), head_oid);
-    lr = report_hint(dpp);
-    if (lr == 0) {
-      ret = cls_rgw_fsio_leave_ret{};
-      lr = leave(dpp, wcs, true, &ret, intent ? &*intent : nullptr);
-    }
-  } else if (lr == 0 && report) {
-    std::lock_guard l{state_lock};
-    dirty = false;
-    last_report = ceph::mono_clock::now();
-  }
+  int lr = leave(dpp, wcs, true, &ret, intent ? &*intent : nullptr);
   if (int r = lr; r < 0) {
     if (intent) {
       unplace(dpp, *intent, intent->token);
@@ -9696,7 +9666,7 @@ static int read_record(const DoutPrefixProvider* dpp, RadosStore* store,
     return ceph::from_error_code(e.code());
   }
   ioc.set_key(raw.oid);
-  for (const char role : {'d', 'a'}) {
+  for (const char role : {'a', 'd'}) {
     ceph::buffer::list bl;
     sys::error_code ec;
     store->get_neorados().execute(
@@ -9790,10 +9760,12 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
       return -EAGAIN;
     }
   }
-  ldpp_dout_fmt(dpp, 10, "fsio_stat {}:  session {} view {} hinted {} "
+  ldpp_dout_fmt(dpp, 10, "fsio_stat {}:  session {} view {} record {} "
 		"xattrs {}", get_key().name,
 		session ? session->to_str() : std::string("none"),
-		ec ? -1 : int(ret.view), ret.hinted, xattr_names(ret.xattrs));
+		ec ? -1 : int(ret.view),
+		!ec && ret.cs ? ret.cs->to_str() : std::string("none"),
+		xattr_names(ret.xattrs));
   if (!ec && ret.view != static_cast<uint8_t>(
 	cls_rgw_fsio::stat_view_kind::NONE)) {
     /* a creation under way (§3.1, 2026-11-25), a removed name's session
@@ -9808,9 +9780,9 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 			   xa.count(std::string(rgw::unix_fields::ATTR_TYPE)),
 			   ret.head_mtime, st, &present);
     /* the recovery core 2.5:  the size and time from the shadow's record,
-     * the same for every gateway;  the head's hint until it has one */
-    uint64_t size = ret.size_hint;
-    ceph::real_time mtime = ret.mtime_hint;
+     * the same for every gateway;  none until it has one */
+    uint64_t size = 0;
+    ceph::real_time mtime;
     if (ret.cs) {
       const int r = rec_r;		// read above, with the head's time
       if (r == 0) {
@@ -9828,6 +9800,11 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
      * written shows its explicit times (§4.6, A.4) */
     if (ret.data_written && !ceph::real_clock::is_zero(mtime)) {
       st->st_mtim = ceph::real_clock::to_timespec(mtime);
+      /* a data write moves ctime (T9(2)):  at least the record's time */
+      const auto ctime = ceph::real_clock::from_timespec(st->st_ctim);
+      if (mtime > ctime) {
+	st->st_ctim = st->st_mtim;
+      }
     }
     if (view) {
       /* §4.7 rules 7, 8:  a session with data written, which readers
@@ -9909,15 +9886,24 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 			    i.gid, i.mode};
     }
   }
-  /* §3.3:  a current shadow, ready or publishing:  its hints */
-  if (!ec && ret.hinted) {
-    st->st_size = ret.size_hint;
-    if (ret.data_written && !ceph::real_clock::is_zero(ret.mtime_hint)) {
-      st->st_mtim = ceph::real_clock::to_timespec(ret.mtime_hint);
+  /* the recovery core 2.5:  a current shadow, ready or publishing:  its
+   * record's size and time */
+  if (!ec && ret.cs) {
+    cls_rgw_fsio_record rec;
+    const int r = read_record(dpp, store, info, get_key().name, *ret.cs,
+			      ret.base, &rec);
+    if (r < 0 && r != -ENOENT) {
+      return r;
     }
-    if (view && ret.live) {
-      view->live = true;
-      view->live_size = ret.size_hint;
+    if (r == 0) {
+      st->st_size = rec.size;
+      if (ret.data_written && !ceph::real_clock::is_zero(rec.mtime)) {
+	st->st_mtim = ceph::real_clock::to_timespec(rec.mtime);
+      }
+      if (view && ret.live) {
+	view->live = true;
+	view->live_size = rec.size;
+      }
     }
   }
   if (attrs) {

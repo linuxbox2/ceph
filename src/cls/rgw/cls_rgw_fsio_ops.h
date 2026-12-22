@@ -209,9 +209,6 @@ struct cls_rgw_fsio_join_ret {
   /* §3.1:  what the joining gateway needs, as the join saw it */
   uint8_t state = 0;             // cls_rgw_fsio_cs_state:  the bound chunk set's
   bool others = false;           // another handle bound here (Z4)
-  uint64_t trunc_epoch = 0;      // a shadow's:  its record's
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
   /* FSIO_LOCKING_DESIGN.md §6:  the head holds a lock record */
   bool lockf = false;
@@ -223,9 +220,6 @@ struct cls_rgw_fsio_join_ret {
     encode(already_applied, bl);
     encode(state, bl);
     encode(others, bl);
-    encode(trunc_epoch, bl);
-    encode(size_hint, bl);
-    encode(mtime_hint, bl);
     encode(last_run, bl);
     encode(lockf, bl);
     ENCODE_FINISH(bl);
@@ -237,9 +231,6 @@ struct cls_rgw_fsio_join_ret {
     decode(already_applied, bl);
     decode(state, bl);
     decode(others, bl);
-    decode(trunc_epoch, bl);
-    decode(size_hint, bl);
-    decode(mtime_hint, bl);
     decode(last_run, bl);
     decode(lockf, bl);
     DECODE_FINISH(bl);
@@ -325,15 +316,12 @@ struct cls_rgw_fsio_construct_ret {
   std::optional<cls_rgw_fsio_id> clone_from;
   uint8_t state = 0;             // cls_rgw_fsio_cs_state:  the shadow's
   bool others = false;
-  uint64_t trunc_epoch = 0;
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;
   std::optional<cls_rgw_fsio_id> drained;   // for the caller to send (§3.4)
   bool setid = false;            // the conditional clear has a bit (§4.6)
   bool view_switched = false;    // its session became the view (§4.4)
-  /* stage 4:  whether the session overwrites (its parent size is not
-   * carried:  the reply is at the 128-byte cap, §2.7 rule 4) */
+  /* stage 4:  the session's parent size, and whether it overwrites */
+  uint64_t parent_size = 0;
   bool overwriting = false;
 
   void encode(ceph::buffer::list& bl) const {
@@ -344,13 +332,11 @@ struct cls_rgw_fsio_construct_ret {
     encode(clone_from, bl);
     encode(state, bl);
     encode(others, bl);
-    encode(trunc_epoch, bl);
-    encode(size_hint, bl);
-    encode(mtime_hint, bl);
     encode(last_run, bl);
     encode(drained, bl);
     encode(setid, bl);
     encode(view_switched, bl);
+    encode(parent_size, bl);
     encode(overwriting, bl);
     ENCODE_FINISH(bl);
   }
@@ -362,13 +348,11 @@ struct cls_rgw_fsio_construct_ret {
     decode(clone_from, bl);
     decode(state, bl);
     decode(others, bl);
-    decode(trunc_epoch, bl);
-    decode(size_hint, bl);
-    decode(mtime_hint, bl);
     decode(last_run, bl);
     decode(drained, bl);
     decode(setid, bl);
     decode(view_switched, bl);
+    decode(parent_size, bl);
     decode(overwriting, bl);
     DECODE_FINISH(bl);
   }
@@ -592,7 +576,8 @@ struct cls_rgw_fsio_runs_op {
   cls_rgw_fsio_handle caller;
   cls_rgw_fsio_id cs;
   std::vector<cls_rgw_fsio_run> runs;   // ready:  the runs cloned;  extend:  one
-  uint64_t size = 0;                    // ready:  the starting hint (§3.2)
+  /* ready:  the head's time the constructor took into the record, which
+   * the head must still have (2026-12-22, N-7);  zero, none taken */
   ceph::real_time mtime;
 
   void encode(ceph::buffer::list& bl) const {
@@ -600,7 +585,6 @@ struct cls_rgw_fsio_runs_op {
     encode(caller, bl);
     encode(cs, bl);
     encode(runs, bl);
-    encode(size, bl);
     encode(mtime, bl);
     ENCODE_FINISH(bl);
   }
@@ -609,7 +593,6 @@ struct cls_rgw_fsio_runs_op {
     decode(caller, bl);
     decode(cs, bl);
     decode(runs, bl);
-    decode(size, bl);
     decode(mtime, bl);
     DECODE_FINISH(bl);
   }
@@ -619,31 +602,6 @@ struct cls_rgw_fsio_runs_op {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_runs_op)
 
 /* fsio_leave */
-/* §3.4, 2026-11-25:  a writer's size report, carried by its leave under
- * fsio_hint's rules (§3.3) */
-struct cls_rgw_fsio_size_report {
-  uint64_t trunc_epoch = 0;
-  uint64_t size = 0;
-  ceph::real_time mtime;
-
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(trunc_epoch, bl);
-    encode(size, bl);
-    encode(mtime, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(trunc_epoch, bl);
-    decode(size, bl);
-    decode(mtime, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const;
-};
-WRITE_CLASS_ENCODER(cls_rgw_fsio_size_report)
-
 struct cls_rgw_fsio_leave_op {
   cls_rgw_fsio_handle caller;
   uint64_t seq = 0;
@@ -653,8 +611,6 @@ struct cls_rgw_fsio_leave_op {
   std::optional<cls_rgw_fsio_intent> intent;
   bool handoff = false;          // a writer's:  its publish handed off (§3.4, 8j)
   bool discard = false;          // a writer's:  its publish refused (§3.4, 8h)
-  /* a writer's:  its size report, applied first (§3.4, 2026-11-25) */
-  std::optional<cls_rgw_fsio_size_report> report;
   /* §4.1, C8 (b):  a reader's:  the count its closed writer kept */
   bool kept = false;
 
@@ -668,7 +624,6 @@ struct cls_rgw_fsio_leave_op {
     encode(intent, bl);
     encode(handoff, bl);
     encode(discard, bl);
-    encode(report, bl);
     encode(kept, bl);
     ENCODE_FINISH(bl);
   }
@@ -682,7 +637,6 @@ struct cls_rgw_fsio_leave_op {
     decode(intent, bl);
     decode(handoff, bl);
     decode(discard, bl);
-    decode(report, bl);
     decode(kept, bl);
     DECODE_FINISH(bl);
   }
@@ -698,9 +652,6 @@ struct cls_rgw_fsio_leave_ret {
   uint64_t olh_epoch = 0;
   std::string instance;          // at most OBJ_INSTANCE_LEN, 32 bytes
   std::optional<cls_rgw_fsio_id> drained;
-  /* its report named another truncate epoch:  nothing applied, the leave
-   * included (§3.4) */
-  bool stale = false;
   /* the chunk set it applied to:  a writer's moved since it named it
    * (§3.4, S1 (a)) */
   cls_rgw_fsio_id left;
@@ -717,7 +668,6 @@ struct cls_rgw_fsio_leave_ret {
     encode(olh_epoch, bl);
     encode(instance, bl);
     encode(drained, bl);
-    encode(stale, bl);
     encode(left, bl);
     encode(kept, bl);
     encode(held, bl);
@@ -731,7 +681,6 @@ struct cls_rgw_fsio_leave_ret {
     decode(olh_epoch, bl);
     decode(instance, bl);
     decode(drained, bl);
-    decode(stale, bl);
     decode(left, bl);
     decode(kept, bl);
     decode(held, bl);
@@ -741,68 +690,6 @@ struct cls_rgw_fsio_leave_ret {
   static std::list<cls_rgw_fsio_leave_ret> generate_test_instances();
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_leave_ret)
-
-/* fsio_hint (§3.3):  a writer's size and mtime, with the truncate epoch
- * it last saw */
-struct cls_rgw_fsio_hint_size_op {
-  cls_rgw_fsio_handle caller;
-  cls_rgw_fsio_id cs;
-  uint64_t trunc_epoch = 0;
-  uint64_t size = 0;
-  ceph::real_time mtime;
-
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(caller, bl);
-    encode(cs, bl);
-    encode(trunc_epoch, bl);
-    encode(size, bl);
-    encode(mtime, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(caller, bl);
-    decode(cs, bl);
-    decode(trunc_epoch, bl);
-    decode(size, bl);
-    decode(mtime, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const;
-  static std::list<cls_rgw_fsio_hint_size_op> generate_test_instances();
-};
-WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_size_op)
-
-/* the current epoch and size, to rebase from;  whether the report was
- * stale, and whether another handle has an open bound to the shadow or
- * the published chunk set */
-struct cls_rgw_fsio_hint_size_ret {
-  bool stale = false;
-  bool others = false;
-  uint64_t trunc_epoch = 0;
-  uint64_t size = 0;
-
-  void encode(ceph::buffer::list& bl) const {
-    ENCODE_START(1, 1, bl);
-    encode(stale, bl);
-    encode(others, bl);
-    encode(trunc_epoch, bl);
-    encode(size, bl);
-    ENCODE_FINISH(bl);
-  }
-  void decode(ceph::buffer::list::const_iterator& bl) {
-    DECODE_START(1, bl);
-    decode(stale, bl);
-    decode(others, bl);
-    decode(trunc_epoch, bl);
-    decode(size, bl);
-    DECODE_FINISH(bl);
-  }
-  void dump(ceph::Formatter *f) const;
-  static std::list<cls_rgw_fsio_hint_size_ret> generate_test_instances();
-};
-WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_size_ret)
 
 /* the recovery core 2.2, 2.3:  on a shadow's attribute clone.  fsio_record:
  * the size if it grew, and the time forward by at least `steps`
@@ -816,6 +703,9 @@ struct cls_rgw_fsio_record_op {
   ceph::real_time mtime;
   uint64_t steps = 1;
   uint64_t n = 0;		// fsio_trunc_done's
+  /* the handle sending it, which the record names (W4 row 3);  none, a
+   * caller that records as nobody */
+  std::optional<cls_rgw_fsio_handle> caller;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -824,6 +714,7 @@ struct cls_rgw_fsio_record_op {
     encode(mtime, bl);
     encode(steps, bl);
     encode(n, bl);
+    encode(caller, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -833,6 +724,7 @@ struct cls_rgw_fsio_record_op {
     decode(mtime, bl);
     decode(steps, bl);
     decode(n, bl);
+    decode(caller, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -898,7 +790,6 @@ struct cls_rgw_fsio_truncate_op {
   uint64_t seq = 0;              // a sequenced call (§2.2, Z22)
   cls_rgw_fsio_id cs;
   uint64_t size = 0;
-  ceph::real_time mtime;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -906,7 +797,6 @@ struct cls_rgw_fsio_truncate_op {
     encode(seq, bl);
     encode(cs, bl);
     encode(size, bl);
-    encode(mtime, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -915,7 +805,6 @@ struct cls_rgw_fsio_truncate_op {
     decode(seq, bl);
     decode(cs, bl);
     decode(size, bl);
-    decode(mtime, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -924,20 +813,17 @@ struct cls_rgw_fsio_truncate_op {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_truncate_op)
 
 struct cls_rgw_fsio_truncate_ret {
-  uint64_t trunc_epoch = 0;      // the new epoch
   bool already_applied = false;
   bool view = false;             // §4.4:  the shadow is the name's view
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
-    encode(trunc_epoch, bl);
     encode(already_applied, bl);
     encode(view, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
-    decode(trunc_epoch, bl);
     decode(already_applied, bl);
     decode(view, bl);
     DECODE_FINISH(bl);
@@ -1115,9 +1001,6 @@ struct cls_rgw_fsio_rejoin_ret {
   bool already_applied = false;
   uint8_t state = 0;             // cls_rgw_fsio_cs_state:  the bound chunk set's
   bool others = false;           // another handle bound here (Z4)
-  uint64_t trunc_epoch = 0;      // a shadow's:  its record's
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
   std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
   std::optional<cls_rgw_fsio_id> drained;     // a chunk set it emptied (§3.4)
 
@@ -1127,9 +1010,6 @@ struct cls_rgw_fsio_rejoin_ret {
     encode(already_applied, bl);
     encode(state, bl);
     encode(others, bl);
-    encode(trunc_epoch, bl);
-    encode(size_hint, bl);
-    encode(mtime_hint, bl);
     encode(last_run, bl);
     encode(drained, bl);
     ENCODE_FINISH(bl);
@@ -1140,9 +1020,6 @@ struct cls_rgw_fsio_rejoin_ret {
     decode(already_applied, bl);
     decode(state, bl);
     decode(others, bl);
-    decode(trunc_epoch, bl);
-    decode(size_hint, bl);
-    decode(mtime_hint, bl);
     decode(last_run, bl);
     decode(drained, bl);
     DECODE_FINISH(bl);
@@ -1420,6 +1297,9 @@ struct cls_rgw_fsio_replace_op {
    * gateway's (§3.5, §4.6, A.4) */
   std::string owner;
   ceph::real_time now;
+  /* unversioned publish:  the session's last data write, its record's
+   * time (the recovery core 2.1);  none, nothing written */
+  std::optional<ceph::real_time> last_write;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1438,6 +1318,7 @@ struct cls_rgw_fsio_replace_op {
     encode(expected_tags, bl);
     encode(owner, bl);
     encode(now, bl);
+    encode(last_write, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1457,6 +1338,7 @@ struct cls_rgw_fsio_replace_op {
     decode(expected_tags, bl);
     decode(owner, bl);
     decode(now, bl);
+    decode(last_write, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1472,10 +1354,8 @@ struct cls_rgw_fsio_replace_ret {
    * view, or none for a removal;  a supersede or a publish leaving the new
    * object the view carries none here, its tail tag being the writer's */
   std::optional<cls_rgw_fsio_view_token> token;
-  /* a publish (A.5):  the head's RADOS mtime before it, and whether its
-   * publisher was the only handle that wrote the shadow */
+  /* a publish (A.5):  the head's RADOS mtime before it */
   ceph::real_time prior_mtime;
-  bool sole_writer = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1484,7 +1364,6 @@ struct cls_rgw_fsio_replace_ret {
     encode(drained, bl);
     encode(token, bl);
     encode(prior_mtime, bl);
-    encode(sole_writer, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1494,7 +1373,6 @@ struct cls_rgw_fsio_replace_ret {
     decode(drained, bl);
     decode(token, bl);
     decode(prior_mtime, bl);
-    decode(sole_writer, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1662,7 +1540,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_hint_list_ret)
 
 /* fsio_stat (§4.7 rules 13, 15;  Z3):  the view GETATTR shows of a name
  * when it is FSIO's:  `view` NONE is the S3 object path's, with the
- * current shadow's hints when `hinted`;  otherwise
+ * current shadow's size and time when `cs` names it;  otherwise
  * the head's xattrs as the view's attributes would leave them (the
  * session's live attributes, Z3), the session's size and last write,
  * and the head's RADOS mtime */
@@ -1692,9 +1570,6 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_stat_op)
 
 struct cls_rgw_fsio_stat_ret {
   uint8_t view = 0;			// cls_rgw_fsio::stat_view_kind
-  bool hinted = false;
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
   bool data_written = false;
   bool live = false;
   ceph::real_time head_mtime;
@@ -1703,17 +1578,15 @@ struct cls_rgw_fsio_stat_ret {
   std::map<std::string, ceph::buffer::list> xattrs;	// no FSIO records
   /* stage 4 (§4.6):  the current overwrite, read with the attributes */
   std::optional<cls_rgw_fsio_overwrite> overwrite;
-  /* the recovery core 2.5:  hinted, the shadow whose record holds the size
-   * and time, and the version it was built from (versioned) */
+  /* the recovery core 2.5:  the shadow whose record holds the size and
+   * time, and the version it was built from (versioned);  none, the
+   * object's own */
   std::optional<cls_rgw_fsio_id> cs;
   std::string base;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(view, bl);
-    encode(hinted, bl);
-    encode(size_hint, bl);
-    encode(mtime_hint, bl);
     encode(data_written, bl);
     encode(live, bl);
     encode(head_mtime, bl);
@@ -1728,9 +1601,6 @@ struct cls_rgw_fsio_stat_ret {
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(view, bl);
-    decode(hinted, bl);
-    decode(size_hint, bl);
-    decode(mtime_hint, bl);
     decode(data_written, bl);
     decode(live, bl);
     decode(head_mtime, bl);
@@ -1917,7 +1787,6 @@ constexpr auto fsio_s3_setattrs =
   ClsMethod<RdWrTag, ClassId>("fsio_s3_setattrs");
 constexpr auto fsio_ready = ClsMethod<RdWrTag, ClassId>("fsio_ready");
 constexpr auto fsio_extend = ClsMethod<RdWrTag, ClassId>("fsio_extend");
-constexpr auto fsio_hint = ClsMethod<RdWrTag, ClassId>("fsio_hint");
 constexpr auto fsio_truncate = ClsMethod<RdWrTag, ClassId>("fsio_truncate");
 constexpr auto fsio_leave = ClsMethod<RdWrTag, ClassId>("fsio_leave");
 constexpr auto fsio_rebind = ClsMethod<RdWrTag, ClassId>("fsio_rebind");

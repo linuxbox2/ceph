@@ -448,18 +448,31 @@ protected:
     return e->shadow->extent;
   }
 
-  /* a shadow's size hint, as its record on the head holds it */
-  std::optional<uint64_t> size_hint_of(const std::string& key,
-				       const cls_rgw_fsio_id& id) {
-    auto rec = records_of(head_of(key), 0);
-    if (!rec.hdr) {
-      return std::nullopt;
+  /* the recovery core 2.1:  a shadow's record, on its attribute clone,
+   * of the object `key`;  its size and its truncate count */
+  std::optional<cls_rgw_fsio_record> record_of(const std::string& key,
+					       const cls_rgw_fsio_id& id) {
+    const auto head = head_of(key);
+    for (const char role : {'a', 'd'}) {	// the driver's order
+      const rgw_raw_obj raw{head.pool,
+			    cls_rgw_fsio_clone_name(bucket->get_marker(), role,
+						    id, head.oid),
+			    head.oid};
+      if (auto r = record_on(raw)) {
+	return r;
+      }
     }
-    auto* e = entry_of(*rec.hdr, id);
-    if (!e || !e->shadow) {
-      return std::nullopt;
-    }
-    return e->shadow->size_hint;
+    return std::nullopt;
+  }
+  std::optional<uint64_t> recorded_size(const std::string& key,
+					const cls_rgw_fsio_id& id) {
+    auto r = record_of(key, id);
+    return r ? std::optional<uint64_t>(r->size) : std::nullopt;
+  }
+  std::optional<uint64_t> recorded_tc(const std::string& key,
+				      const cls_rgw_fsio_id& id) {
+    auto r = record_of(key, id);
+    return r ? std::optional<uint64_t>(r->tc) : std::nullopt;
   }
   /* a writer handle of the test's own on a head, as another gateway's:  a
    * raw fsio_join as writer, its first sequenced call;  its handle */
@@ -490,19 +503,6 @@ protected:
     }
     EXPECT_TRUE(S_ISREG(st.st_mode));
     return st.st_size;
-  }
-  /* a shadow's truncate epoch, as its record on the head holds it */
-  std::optional<uint64_t> epoch_of(const std::string& key,
-				   const cls_rgw_fsio_id& id) {
-    auto rec = records_of(head_of(key), 0);
-    if (!rec.hdr) {
-      return std::nullopt;
-    }
-    auto* e = entry_of(*rec.hdr, id);
-    if (!e || !e->shadow) {
-      return std::nullopt;
-    }
-    return e->shadow->trunc_epoch;
   }
 
   /* where got first differs from want, and whose bytes are there instead */
@@ -809,7 +809,7 @@ TEST_F(FSIORados, WriterConstructsShadow)
   ASSERT_NE(nullptr, e);
   EXPECT_EQ(cls_rgw_fsio_cs_state::READY, e->state);
   ASSERT_TRUE(e->shadow);
-  EXPECT_EQ(uint64_t(9 << 20), e->shadow->size_hint);
+  EXPECT_EQ(uint64_t(9 << 20), recorded_size("obj", id));
   ASSERT_EQ(1u, e->shadow->extent.size());
   EXPECT_EQ(0u, e->shadow->extent[0].first);
   EXPECT_EQ(2u, e->shadow->extent[0].last);
@@ -1798,7 +1798,6 @@ TEST_F(FSIORados, LateExpiryKeepsWhatARearmedGatewayMade)
 	      cls_rgw_fsio_runs_op rin;
 	      rin.caller = in.caller;
 	      rin.cs = cret.bound;
-	      rin.size = 9 * MiB;
 	      neorados::WriteOp rop;
 	      rop.exec(neorados::cls::rgw_fsio::ready(rin));
 	      ASSERT_EQ(0, gw.run(std::move(rop), head.oid, ioc));
@@ -1937,7 +1936,6 @@ TEST_F(FSIORados, AMandatoryLockWaitsForTheFence)
       rin.caller = cin.caller;
       rin.cs = cret.bound;
       rin.runs = {{0, 2}};
-      rin.size = 9 * MiB;
       neorados::WriteOp op;
       op.exec(neorados::cls::rgw_fsio::ready(rin));
       ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
@@ -2152,7 +2150,6 @@ void FSIORados::dead_gateways_open(bool writer)
     rin.caller = cin.caller;
     rin.cs = cret.bound;
     rin.runs = {{0, 0}};
-    rin.size = 4;
     neorados::WriteOp rop;
     rop.exec(neorados::cls::rgw_fsio::ready(rin));
     ASSERT_EQ(0, gw.run(std::move(rop), head.oid, ioc));
@@ -3501,12 +3498,13 @@ TEST_F(FSIORados, WriteToAFencedChunkFails)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
-/* the driver's step 4, element 4:  the size hint (FSIO design §2.7, §3.3,
- * §7) */
+/* the recovery core 2.2:  the record, which every writer's barrier
+ * updates */
 
-/* two writers' reports merge by max, whatever their order */
-TEST_F(FSIORados, HintMergesByMax)
+/* two writers' records merge by max, whatever their order */
+TEST_F(FSIORados, RecordMergesByMax)
 {
+  const auto* dpp = env->dpp.get();
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w1 = open("obj", true), w2 = open("obj", true);
   ASSERT_TRUE(w1 && w2);
@@ -3516,101 +3514,37 @@ TEST_F(FSIORados, HintMergesByMax)
   ASSERT_EQ(id, rados_fsio(w2)->writing_to());
   ASSERT_EQ(0, write(w1, 20 * MiB - 1, {"a"}));
   ASSERT_EQ(0, write(w2, 12 * MiB - 1, {"b"}));
-  ASSERT_EQ(0, rados_fsio(w1)->report_hint(env->dpp.get()));
-  EXPECT_EQ(20 * MiB, size_hint_of("obj", id));
-  ASSERT_EQ(0, rados_fsio(w2)->report_hint(env->dpp.get()));
-  EXPECT_EQ(20 * MiB, size_hint_of("obj", id));
-  ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
-  ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, w1->commit(dpp, 0));
+  EXPECT_EQ(20 * MiB, recorded_size("obj", id));
+  ASSERT_EQ(0, w2->commit(dpp, 0));
+  EXPECT_EQ(20 * MiB, recorded_size("obj", id));
+  ASSERT_EQ(0, w2->close(dpp, 0));
+  ASSERT_EQ(0, w1->close(dpp, 0));
 }
 
-/* §2.7:  a report after another handle's truncate is stale;  the writer
- * rebases from the chunk at its high-water mark, so a write the truncate
- * cut is not reported and one after it is */
-TEST_F(FSIORados, StaleHintRebasesFromTheChunk)
+/* §2.7:  a barrier after another handle's truncate finds the record's
+ * count stale;  the writer rebases from the chunk at its high-water mark,
+ * so a write the truncate cut is not recorded and one after it is */
+TEST_F(FSIORados, AStaleRecordRebasesFromTheChunk)
 {
+  const auto* dpp = env->dpp.get();
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
   auto w = open("obj", true);
-  ASSERT_TRUE(w);
+  auto t = open("obj", true);
+  ASSERT_TRUE(w && t);
   construct(w);
   ASSERT_EQ(0, write(w, 10 * MiB, {"x"}));	// chunk 2, [8, 12) MiB
   const auto id = rados_fsio(w)->writing_to();
-  /* another handle's ftruncate() to 9.5 MiB:  the chunk first, then
-   * fsio_truncate (§3.3) */
-  const auto head = head_of("obj");
-  const auto t = raw_writer(head, 999998);
-  const auto chunks = chunks_of("obj");
-  ASSERT_GE(chunks.size(), 3u);
-  {
-    const auto c2 = clone_of(chunks[2], id);
-    auto ioc = ioc_of(c2.pool);
-    ioc.set_key(c2.loc);
-    neorados::WriteOp op;
-    op.truncate(MiB + MiB / 2);
-    neo().execute(neorados::Object{c2.oid}, ioc, std::move(op),
-		  ceph::async::use_blocked);
-    cls_rgw_fsio_truncate_op in;
-    in.caller = t;
-    in.seq = 2;
-    in.cs = id;
-    in.size = 9 * MiB + MiB / 2;
-    neorados::WriteOp top;
-    top.exec(neorados::cls::rgw_fsio::truncate(in));
-    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
-		  std::move(top), ceph::async::use_blocked);
-  }
-  ASSERT_EQ(9 * MiB + MiB / 2, size_hint_of("obj", id));
+  /* another handle's ftruncate() to 9.5 MiB:  the record's intent, the
+   * cuts, then its count raised (the recovery core 2.3) */
+  ASSERT_EQ(0, t->ftruncate(dpp, 9 * MiB + MiB / 2, 0));
+  ASSERT_EQ(9 * MiB + MiB / 2, recorded_size("obj", id));
   ASSERT_EQ(0, write(w, 9 * MiB + 3 * MiB / 4, {"y"}));
-  ASSERT_EQ(0, rados_fsio(w)->report_hint(env->dpp.get()));
-  EXPECT_EQ(9 * MiB + 3 * MiB / 4 + 1, size_hint_of("obj", id));
+  ASSERT_EQ(0, w->commit(dpp, 0));
+  EXPECT_EQ(9 * MiB + 3 * MiB / 4 + 1, recorded_size("obj", id));
   EXPECT_EQ("", read(w, 10 * MiB, 1));
-  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
-}
-
-/* §7:  a writer reports as it writes only while another handle is open in
- * the generation */
-TEST_F(FSIORados, ReportsOnlyWhileWatched)
-{
-  g_conf().set_val_or_die("rgw_fsio_hint_interval", "0");
-  ASSERT_EQ(0, put("alone", pattern(9 * MiB, 1)));
-  auto w = open("alone", true);
-  ASSERT_TRUE(w);
-  ASSERT_EQ(0, write(w, 9 * MiB, {"q"}));
-  EXPECT_EQ(9 * MiB, size_hint_of("alone", rados_fsio(w)->writing_to()));
-
-  ASSERT_EQ(0, put("watched", pattern(9 * MiB, 1)));
-  auto r = open("watched", false);
-  auto w2 = open("watched", true);
-  ASSERT_TRUE(r && w2);
-  ASSERT_EQ(0, write(w2, 9 * MiB, {"q"}));
-  EXPECT_EQ(9 * MiB + 1,
-	    size_hint_of("watched", rados_fsio(w2)->writing_to()));
-  g_conf().set_val_or_die("rgw_fsio_hint_interval", "3");
-  ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
-  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
-  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
-}
-
-/* §7 (2026-12-05):  the periodic report's starting gun is the writer's
- * join:  a watched writer's first report comes one interval after it,
- * whatever the host's uptime, then one each interval */
-TEST_F(FSIORados, FirstPeriodicReportIsAnIntervalAfterTheJoin)
-{
-  g_conf().set_val_or_die("rgw_fsio_hint_interval", "2");
-  ASSERT_EQ(0, put("watched", pattern(9 * MiB, 1)));
-  auto r = open("watched", false);
-  auto w = open("watched", true);
-  ASSERT_TRUE(r && w);
-  ASSERT_EQ(0, write(w, 9 * MiB, {"q"}));
-  EXPECT_EQ(9 * MiB, size_hint_of("watched", rados_fsio(w)->writing_to()))
-    << "reported at once, not an interval after the join";
-  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
-  ASSERT_EQ(0, write(w, 9 * MiB + 1, {"r"}));
-  EXPECT_EQ(9 * MiB + 2, size_hint_of("watched", rados_fsio(w)->writing_to()))
-    << "not reported once the interval passed";
-  g_conf().set_val_or_die("rgw_fsio_hint_interval", "3");
-  ASSERT_EQ(0, w->close(env->dpp.get(), 0));
-  ASSERT_EQ(0, r->close(env->dpp.get(), 0));
+  ASSERT_EQ(0, t->close(dpp, 0));
+  ASSERT_EQ(0, w->close(dpp, 0));
 }
 
 /* the driver's step 5:  fstat and ftruncate (FSIO design §2.7, §3.3) */
@@ -3815,8 +3749,9 @@ TEST_F(FSIORados, ConcurrentWritersExtendOncePerRun)
 
 /* §3.3, the recovery core 2.3:  a truncate down cuts the end's chunk and
  * empties every reserved chunk past it, never removing one, then sets the
- * size exactly at a new epoch;  the published content is unchanged.  The
- * publish removes the emptied chunks, which its manifest does not name */
+ * record's size exactly at a new truncate count;  the published content
+ * is unchanged.  The publish removes the emptied chunks, which its
+ * manifest does not name */
 TEST_F(FSIORados, TruncateDownEmptiesChunksPastTheEnd)
 {
   const auto a = pattern(9 * MiB, 1);
@@ -3837,8 +3772,8 @@ TEST_F(FSIORados, TruncateDownEmptiesChunksPastTheEnd)
     EXPECT_TRUE(b && b->empty()) << c.oid << " not emptied, or removed";
   }
   const auto id = hdl->writing_to();
-  EXPECT_EQ(5 * MiB, size_hint_of("obj", id));
-  EXPECT_EQ(1u, epoch_of("obj", id));
+  EXPECT_EQ(5 * MiB, recorded_size("obj", id));
+  EXPECT_EQ(1u, recorded_tc("obj", id));
   EXPECT_EQ(int64_t(5 * MiB), size_of(w));
   EXPECT_EQ(MiB, read(w, 4 * MiB, 2 * MiB).size());
   std::string now;
@@ -3888,7 +3823,7 @@ TEST_F(FSIORados, TruncateUpExtendsTheEndChunk)
   ASSERT_TRUE(end) << "the new end's chunk was not made";
   EXPECT_EQ(30 * MiB - 28 * MiB, end->size());
   EXPECT_EQ(int64_t(30 * MiB), size_of(w));
-  EXPECT_EQ(30 * MiB, size_hint_of("obj", hdl->writing_to()));
+  EXPECT_EQ(30 * MiB, recorded_size("obj", hdl->writing_to()));
   EXPECT_EQ(std::string(4096, '\0'), read(w, 25 * MiB, 4096));
   EXPECT_EQ(std::string(10, '\0'), read(w, 30 * MiB - 10, 100));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
@@ -3947,10 +3882,10 @@ TEST_F(FSIORados, TruncateOfAFencedChunkFails)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
-/* §3.3:  a truncate applied but its reply lost (sent twice, the second
- * reply kept) leaves the handle unsure of its length;  it rebases from the
- * chunks before it answers fstat or reports, so a write after the
- * truncate is counted and the epoch it never heard is reached */
+/* §3.3:  a truncate whose head call is applied but its reply lost (sent
+ * twice, the second reply kept) applies once:  the record's count moves
+ * once, and a write after the truncate is shown by fstat and recorded at
+ * the next barrier */
 TEST_F(FSIORados, TruncateHeardTwiceRebases)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -3962,10 +3897,11 @@ TEST_F(FSIORados, TruncateHeardTwiceRebases)
   hdl->send_sequenced_twice(true);
   ASSERT_EQ(0, w->ftruncate(env->dpp.get(), 5 * MiB, 0));
   hdl->send_sequenced_twice(false);
-  EXPECT_EQ(1u, epoch_of("obj", id)) << "the truncate applied twice";
+  EXPECT_EQ(1u, recorded_tc("obj", id)) << "the truncate applied twice";
   ASSERT_EQ(0, write(w, 6 * MiB, {"z"}));
   EXPECT_EQ(int64_t(6 * MiB + 1), size_of(w));
-  EXPECT_EQ(6 * MiB + 1, size_hint_of("obj", id));
+  ASSERT_EQ(0, w->commit(env->dpp.get(), 0));
+  EXPECT_EQ(6 * MiB + 1, recorded_size("obj", id));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
@@ -5674,7 +5610,6 @@ protected:
     r.caller = ph;
     r.cs = shadow;
     r.runs = {cls_rgw_fsio_run{0, chunks.size() - 1}};
-    r.size = 9 * MiB;
     neorados::WriteOp rop;
     rop.exec(neorados::cls::rgw_fsio::ready(r));
     neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(rop),
@@ -6006,46 +5941,30 @@ TEST_F(FSIORadosAttrs, WriterRecordsItsIdentity)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
-/* §4.6, A.5:  the writer's overlay:  each data write moves it, past the
- * head;  a view read with the head unchanged does not;  its own change
- * moves it at least to the new head;  the publish's mtime passes it, and
- * it ends with the session */
-TEST_F(FSIORadosAttrs, WritersOverlay)
+/* DECISIONS 2026-12-22, W4:  the publish's mtime passes the session's
+ * record and the head:  max(now, its last write + 1 ns, the record's +
+ * 1 ns), above the head's */
+TEST_F(FSIORadosAttrs, PublishPassesTheRecord)
 {
   ASSERT_EQ(0, put("obj", pattern(MiB, 1)));
   const auto head0 = rados_mtime(head_of("obj"));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
-  EXPECT_TRUE(ceph::real_clock::is_zero(w->change_overlay()))
-    << "an overlay before any write";
   ASSERT_EQ(0, write(w, 0, {"A"}));
-  const auto o1 = w->change_overlay();
-  EXPECT_GT(o1, head0);
   ASSERT_EQ(0, write(w, 1, {"B"}));
-  const auto o2 = w->change_overlay();
-  EXPECT_GT(o2, o1);
-  struct stat st{};
-  rgw::sal::FSIOView view;
-  ASSERT_EQ(0, w->stat_view(env->dpp.get(), &st, nullptr, &view, 0));
-  EXPECT_EQ(o2, w->change_overlay()) << "an unchanged head moved it";
-  rgw::sal::FSIOAttrSet set;
-  set.mode = 0600;
-  ASSERT_EQ(0, w->fsetattrs(env->dpp.get(), set, {}, nullptr, view, nullptr,
-			    nullptr, 0));
-  const auto o3 = w->change_overlay();
-  EXPECT_GT(o3, o2);
-  EXPECT_GE(o3, rados_mtime(head_of("obj")));
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
-  EXPECT_GT(rados_mtime(head_of("obj")), o3)
-    << "the publish's mtime is not past the overlay";
-  EXPECT_TRUE(ceph::real_clock::is_zero(w->change_overlay()))
-    << "the overlay outlived the session";
+  auto p = w->last_publish();
+  ASSERT_TRUE(p);
+  EXPECT_TRUE(p->sole_recorder);
+  EXPECT_GT(p->published, head0);
+  EXPECT_EQ(rados_mtime(head_of("obj")), p->published);
 }
 
 /* §4.6, A.5:  a publish records its alias's inputs:  the head's mtime it
- * published, the head's before it, and whether its publisher was the only
- * handle that wrote;  a handle that wrote and closed first clears the bit,
- * one that opened to write and never wrote does not */
+ * published, the head's before it, and whether the session's record named
+ * it its only recorder (DECISIONS 2026-12-22, W4 row 3):  a handle that
+ * wrote and closed first is another recorder, one that opened to write and
+ * never wrote is not */
 /* stage 4 (§4.6), the read gate:  through the gateway's write path, a
  * first write below the published size records the session overwriting;
  * an appender's later write below it sends fsio_overwrite first */
@@ -6105,9 +6024,9 @@ TEST_F(FSIORadosAttrs, PublishRecordsTheAliasInputs)
     ASSERT_EQ(0, w->close(env->dpp.get(), 0));
     auto p = w->last_publish();
     ASSERT_TRUE(p);
-    EXPECT_TRUE(p->sole_writer);
     EXPECT_EQ(before, p->prior);
     EXPECT_EQ(rados_mtime(head_of("obj")), p->published);
+    EXPECT_TRUE(p->sole_recorder) << "its own close's barrier counted";
   }
   {
     auto w1 = open("obj", true);
@@ -6116,10 +6035,20 @@ TEST_F(FSIORadosAttrs, PublishRecordsTheAliasInputs)
     ASSERT_EQ(0, write(w1, 0, {"B"}));
     ASSERT_EQ(0, write(w2, 1, {"C"}));
     ASSERT_EQ(0, w2->close(env->dpp.get(), 0));
+    /* the joining writer's record reached the shadow head, not data chunk
+     * 0's clone, whose name is the 'd' role's (the head published has no
+     * inline data:  the shadow head is 'a') */
+    {
+      const auto hr = records_of(head_of("obj"), 0);
+      ASSERT_TRUE(hr.hdr && hr.hdr->cur_shadow);
+      const auto rec = record_of("obj", *hr.hdr->cur_shadow);
+      ASSERT_TRUE(rec);
+      EXPECT_TRUE(rec->recorder) << "w2's record update is not on it";
+    }
     ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
     auto p = w1->last_publish();
     ASSERT_TRUE(p);
-    EXPECT_FALSE(p->sole_writer) << "another handle wrote and closed first";
+    EXPECT_FALSE(p->sole_recorder) << "another handle wrote and closed first";
   }
   {
     auto w1 = open("obj", true);
@@ -6130,7 +6059,7 @@ TEST_F(FSIORadosAttrs, PublishRecordsTheAliasInputs)
     ASSERT_EQ(0, w1->close(env->dpp.get(), 0));
     auto p = w1->last_publish();
     ASSERT_TRUE(p);
-    EXPECT_TRUE(p->sole_writer) << "a writer that never wrote counted";
+    EXPECT_TRUE(p->sole_recorder) << "a writer that never wrote counted";
   }
 }
 
@@ -7979,7 +7908,6 @@ protected:
     in.caller = constructor();
     in.cs = constructing;
     in.runs = {cls_rgw_fsio_run{0, 2}};
-    in.size = 9 << 20;
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::ready(in));
     neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(op),
@@ -9334,7 +9262,6 @@ TEST_F(FSIORadosVersionedPublish, PublishRecordsTheDisplacedMtime)
   ASSERT_NE(i1, i2);
   auto p = w->last_publish();
   ASSERT_TRUE(p);
-  EXPECT_TRUE(p->sole_writer);
   EXPECT_EQ(displaced, p->prior);
   EXPECT_EQ(rados_mtime(instance_of("obj", i2)), p->published);
 }
@@ -10142,7 +10069,7 @@ TEST_F(FSIORadosStatView, PublishedObject)
   EXPECT_EQ(int64_t(9 * MiB), st.st_size);
 }
 
-/* a writer's truncate sets the shadow's size hint at once:  the view
+/* a writer's truncate sets the shadow's record at once:  the view
  * shows it before the close, the published object its own */
 TEST_F(FSIORadosStatView, CurrentShadowBeforeClose)
 {

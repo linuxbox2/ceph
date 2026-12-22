@@ -453,6 +453,7 @@ fsio::replace_in to_core(const cls_rgw_fsio_replace_op& op)
   in.expected_tags = op.expected_tags;
   in.owner = op.owner;
   in.now = op.now;
+  in.last_write = op.last_write;
   return in;
 }
 
@@ -603,9 +604,6 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.already_applied = jout.already_applied;
     ret.state = static_cast<uint8_t>(jout.state);
     ret.others = jout.others;
-    ret.trunc_epoch = jout.trunc_epoch;
-    ret.size_hint = jout.size_hint;
-    ret.mtime_hint = jout.mtime_hint;
     ret.last_run = jout.last_run;
     ret.lockf = h.lockf.has_value();	// FSIO_LOCKING_DESIGN.md §6
     return r;
@@ -647,13 +645,11 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.clone_from = cout.clone_from;
     ret.state = static_cast<uint8_t>(cout.state);
     ret.others = cout.others;
-    ret.trunc_epoch = cout.trunc_epoch;
-    ret.size_hint = cout.size_hint;
-    ret.mtime_hint = cout.mtime_hint;
     ret.last_run = cout.last_run;
     ret.drained = cout.drained;
     ret.setid = cout.setid;
     ret.view_switched = cout.view_switched;
+    ret.parent_size = cout.parent_size;
     ret.overwriting = cout.overwriting;
     return r;
   });
@@ -950,36 +946,8 @@ int rgw_fsio_ready(cls_method_context_t hctx, ceph::buffer::list* in,
 	return -CLS_RGW_ERR_FSIO_MTIME;
       }
     }
-    return fsio::ready(h, op.caller, op.cs, op.runs, op.size, op.mtime,
-		       fsio::extent_max_runs, &ret.drained);
-  });
-  if (r < 0) {
-    return r;
-  }
-  encode(ret, *out);
-  return 0;
-}
-
-int rgw_fsio_hint(cls_method_context_t hctx, ceph::buffer::list* in,
-		  ceph::buffer::list* out)
-{
-  cls_rgw_fsio_hint_size_op op;
-  if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
-  cls_rgw_fsio_hint_size_ret ret;
-  int r = on_head(hctx, {}, [&](auto& h, auto&) {
-    fsio::hint_out hout;
-    int r = fsio::hint(h, op.caller, op.cs, op.trunc_epoch, op.size,
-		       op.mtime, hout);
-    ret.stale = hout.stale;
-    ret.others = hout.others;
-    ret.trunc_epoch = hout.trunc_epoch;
-    ret.size = hout.size;
-    return r;
+    return fsio::ready(h, op.caller, op.cs, op.runs, fsio::extent_max_runs,
+		       &ret.drained);
   });
   if (r < 0) {
     return r;
@@ -1001,9 +969,7 @@ int rgw_fsio_truncate(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_truncate_ret ret;
   int r = on_head(hctx, {}, [&](auto& h, auto&) {
     fsio::truncate_out tout;
-    int r = fsio::truncate(h, op.caller, op.seq, op.cs, op.size, op.mtime,
-			   tout);
-    ret.trunc_epoch = tout.trunc_epoch;
+    int r = fsio::truncate(h, op.caller, op.seq, op.cs, op.size, tout);
     ret.already_applied = tout.already_applied;
     ret.view = tout.view;
     return r;
@@ -1089,16 +1055,10 @@ int rgw_fsio_leave(cls_method_context_t hctx, ceph::buffer::list* in,
       intent->now_epoch = osd_epoch();
     }
     fsio::leave_out lout;
-    std::optional<fsio::size_report> report;
-    if (op.report) {
-      report = fsio::size_report{op.report->trunc_epoch, op.report->size,
-				 op.report->mtime};
-    }
     int r = fsio::leave(h, op.caller, op.seq, op.cs, op.writer, op.expired,
 			lout, fx, intent ? &*intent : nullptr, op.handoff,
-			op.discard, report ? &*report : nullptr, op.kept);
+			op.discard, op.kept);
     ret.already_applied = lout.already_applied;
-    ret.stale = lout.stale;
     ret.publishing = lout.publishing;
     ret.abandoned = lout.abandoned;
     ret.olh_epoch = lout.olh_epoch;
@@ -1162,9 +1122,6 @@ int rgw_fsio_rejoin(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.already_applied = rout.already_applied;
     ret.state = static_cast<uint8_t>(rout.state);
     ret.others = rout.others;
-    ret.trunc_epoch = rout.trunc_epoch;
-    ret.size_hint = rout.size_hint;
-    ret.mtime_hint = rout.mtime_hint;
     ret.last_run = rout.last_run;
     ret.drained = rout.drained;
     return r;
@@ -1555,7 +1512,6 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
    * publisher was the only writer:  the alias's two conditions */
   if (in_core.mode == fsio::replace_mode::PUBLISH) {
     ret.prior_mtime = l.mtime;
-    ret.sole_writer = rout.sole_writer;
   }
   /* §4.4:  a supersede's or a publish's new tail tag is the head write's,
    * later in the op:  a published view carries no token, "changed" */
@@ -1865,12 +1821,9 @@ int rgw_fsio_stat(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_stat_ret ret;
   ret.overwrite = fsio::current_overwrite(h);
   ret.view = static_cast<uint8_t>(s.view);
-  ret.hinted = s.hinted;
-  ret.size_hint = s.size_hint;
-  ret.mtime_hint = s.mtime_hint;
   ret.data_written = s.data_written;
   ret.live = s.live;
-  if (s.hinted && s.cs && h.hdr) {
+  if (s.recorded && s.cs && h.hdr) {
     ret.cs = s.cs;
     if (const auto* e = h.hdr->find(*s.cs); e && e->shadow) {
       ret.base = e->shadow->base;
@@ -2069,6 +2022,9 @@ int rgw_fsio_record(cls_method_context_t hctx, ceph::buffer::list* in,
   return on_record(hctx, out, [&](cls_rgw_fsio_record_ret& ret) {
     ret.result = fsio::record_update(ret.record, op.tc, op.size, op.mtime,
 				     op.steps);
+    if (ret.result == cls_rgw_fsio_record_ret::DONE && op.caller) {
+      ret.record.recorded_by(*op.caller);	// W4 row 3
+    }
     return 0;
   });
 }
@@ -2082,6 +2038,9 @@ int rgw_fsio_trunc_begin(cls_method_context_t hctx, ceph::buffer::list* in,
   }
   return on_record(hctx, out, [&](cls_rgw_fsio_record_ret& ret) {
     ret.result = fsio::trunc_begin(ret.record, op.size);
+    if (ret.result == cls_rgw_fsio_record_ret::DONE && op.caller) {
+      ret.record.recorded_by(*op.caller);	// W4 row 3
+    }
     return 0;
   });
 }
@@ -2094,7 +2053,11 @@ int rgw_fsio_trunc_done(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   return on_record(hctx, out, [&](cls_rgw_fsio_record_ret& ret) {
-    return fsio::trunc_done(ret.record, op.n, op.mtime);
+    const int r = fsio::trunc_done(ret.record, op.n, op.mtime);
+    if (r == 0 && op.caller) {
+      ret.record.recorded_by(*op.caller);	// W4 row 3
+    }
+    return r;
   });
 }
 
@@ -2140,7 +2103,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[41];
+  static cls_method_handle_t h[40];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -2161,27 +2124,26 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_state_index_remove, rgw_fsio_state_index_remove,
 			  &h[17]);
   cls.register_cxx_method(fsio_state_index_list, rgw_fsio_state_index_list, &h[18]);
-  cls.register_cxx_method(fsio_hint, rgw_fsio_hint, &h[19]);
-  cls.register_cxx_method(fsio_truncate, rgw_fsio_truncate, &h[20]);
+  cls.register_cxx_method(fsio_truncate, rgw_fsio_truncate, &h[19]);
   cls.register_cxx_method(fsio_writer_identity, rgw_fsio_writer_identity,
-			  &h[21]);
-  cls.register_cxx_method(fsio_construct, rgw_fsio_construct, &h[22]);
-  cls.register_cxx_method(fsio_setattrs, rgw_fsio_setattrs, &h[23]);
-  cls.register_cxx_method(fsio_stat, rgw_fsio_stat, &h[24]);
-  cls.register_cxx_method(fsio_rejoin, rgw_fsio_rejoin, &h[25]);
-  cls.register_cxx_method(fsio_s3_setattrs, rgw_fsio_s3_setattrs, &h[26]);
-  cls.register_cxx_method(fsio_retarget, rgw_fsio_retarget, &h[27]);
-  cls.register_cxx_method(fsio_overwrite, rgw_fsio_overwrite, &h[28]);
-  cls.register_cxx_method(fsio_lockf, rgw_fsio_lockf, &h[29]);
-  cls.register_cxx_method(fsio_olh_clear, rgw_fsio_olh_clear, &h[30]);
-  cls.register_cxx_method(fsio_inc_open, rgw_fsio_inc_open, &h[31]);
-  cls.register_cxx_method(fsio_inc_succeed, rgw_fsio_inc_succeed, &h[32]);
-  cls.register_cxx_method(fsio_inc_adopt, rgw_fsio_inc_adopt, &h[33]);
-  cls.register_cxx_method(fsio_inc_end, rgw_fsio_inc_end, &h[34]);
-  cls.register_cxx_method(fsio_inc_remove, rgw_fsio_inc_remove, &h[35]);
-  cls.register_cxx_method(fsio_inc_rearm, rgw_fsio_inc_rearm, &h[36]);
-  cls.register_cxx_method(fsio_record, rgw_fsio_record, &h[37]);
-  cls.register_cxx_method(fsio_trunc_begin, rgw_fsio_trunc_begin, &h[38]);
-  cls.register_cxx_method(fsio_trunc_done, rgw_fsio_trunc_done, &h[39]);
-  cls.register_cxx_method(fsio_cut, rgw_fsio_cut, &h[40]);
+			  &h[20]);
+  cls.register_cxx_method(fsio_construct, rgw_fsio_construct, &h[21]);
+  cls.register_cxx_method(fsio_setattrs, rgw_fsio_setattrs, &h[22]);
+  cls.register_cxx_method(fsio_stat, rgw_fsio_stat, &h[23]);
+  cls.register_cxx_method(fsio_rejoin, rgw_fsio_rejoin, &h[24]);
+  cls.register_cxx_method(fsio_s3_setattrs, rgw_fsio_s3_setattrs, &h[25]);
+  cls.register_cxx_method(fsio_retarget, rgw_fsio_retarget, &h[26]);
+  cls.register_cxx_method(fsio_overwrite, rgw_fsio_overwrite, &h[27]);
+  cls.register_cxx_method(fsio_lockf, rgw_fsio_lockf, &h[28]);
+  cls.register_cxx_method(fsio_olh_clear, rgw_fsio_olh_clear, &h[29]);
+  cls.register_cxx_method(fsio_inc_open, rgw_fsio_inc_open, &h[30]);
+  cls.register_cxx_method(fsio_inc_succeed, rgw_fsio_inc_succeed, &h[31]);
+  cls.register_cxx_method(fsio_inc_adopt, rgw_fsio_inc_adopt, &h[32]);
+  cls.register_cxx_method(fsio_inc_end, rgw_fsio_inc_end, &h[33]);
+  cls.register_cxx_method(fsio_inc_remove, rgw_fsio_inc_remove, &h[34]);
+  cls.register_cxx_method(fsio_inc_rearm, rgw_fsio_inc_rearm, &h[35]);
+  cls.register_cxx_method(fsio_record, rgw_fsio_record, &h[36]);
+  cls.register_cxx_method(fsio_trunc_begin, rgw_fsio_trunc_begin, &h[37]);
+  cls.register_cxx_method(fsio_trunc_done, rgw_fsio_trunc_done, &h[38]);
+  cls.register_cxx_method(fsio_cut, rgw_fsio_cut, &h[39]);
 }

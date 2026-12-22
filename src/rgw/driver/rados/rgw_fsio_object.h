@@ -148,10 +148,6 @@ public:
   bool before_first_write() const override {
     return writing && !constructed;
   }
-  ceph::real_time change_overlay() const override {
-    std::lock_guard l{state_lock};
-    return overlay;
-  }
   std::optional<FSIOPublished> last_publish() const override {
     std::lock_guard l{state_lock};
     return published;
@@ -161,7 +157,7 @@ public:
     auto s = write_session.load(std::memory_order_acquire);
     return s && *s == session;
   }
-  /* §3.4:  the hint reported, then fsio_leave as writer;  the last
+  /* §3.4:  the record's barrier, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
    * completes;  until it lands the freeze is released and -ENOTSUP */
   int end_write(const DoutPrefixProvider* dpp, uint32_t flags) override;
@@ -262,10 +258,6 @@ public:
   /* where the bound content's inline head segment is read from, once an
    * overwrite or a rewrite moved it */
   const std::optional<std::string>& moved_segment() const { return seg_moved; }
-  /* §2.7, §3.3:  fsio_hint with this writer's epoch, high-water mark and
-   * mtime;  a stale epoch rebases from the chunk at the high-water mark
-   * and reports again.  end_write() calls it (the close, plan step 7) */
-  int report_hint(const DoutPrefixProvider* dpp);
 
   /* the shadow's chunk holding ofs, as named on RADOS */
   rgw_raw_obj shadow_chunk(uint64_t ofs) const;
@@ -482,12 +474,19 @@ private:
   /* Z24:  a created head's shadow:  its attribute clone written here,
    * the fresh layout as its pseudo-manifest, then fsio_ready */
   int construct_created(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id);
-  /* Z24:  joined a created head, whose size hint moves its mtime (§2.2,
-   * sixteenth review C3):  other gateways see a new file grow */
+  /* Z24:  joined a created head, whose first publish lists it (§4.4,
+   * A.5);  other gateways see it grow by its record (the recovery core
+   * 2.4) */
   bool created_head = false;
   /* §2.4:  a shadow's pseudo-manifest, from its attribute clone */
   int shadow_pm(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id,
 		ceph::buffer::list* pm);
+  /* DECISIONS 2026-12-22, W4 row 8:  the pseudo-manifest and the record
+   * in one read of the shadow head, where it is named by the head;  *rr
+   * the record's result, -ENOENT none yet */
+  int shadow_head_read(const DoutPrefixProvider* dpp,
+		       const cls_rgw_fsio_id& id, ceph::buffer::list* pm,
+		       cls_rgw_fsio_record* rec, int* rr);
   /* the OLH as the versioned join's guard reads it (§3.1) */
   struct Olh {
     std::string instance;
@@ -599,6 +598,9 @@ private:
     std::string publisher;
     bool unpriv_written = false;
     std::optional<ceph::real_time> last_write;
+    /* the session's record named this handle its only recorder (A.5;
+     * DECISIONS 2026-12-22, W4 row 3) */
+    bool sole_recorder = false;
     /* the bucket index OLH entry's current version as step 3a read it:
      * the link's expectation (§4.2) */
     std::optional<rgw_bucket_olh_current> expect;
@@ -659,9 +661,7 @@ private:
   int leave(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
 	    bool writer, cls_rgw_fsio_leave_ret* ret,
 	    const cls_rgw_fsio_intent* intent = nullptr, bool handoff = false,
-	    bool discard = false,
-	    const cls_rgw_fsio_size_report* report = nullptr,
-	    bool kept = false);
+	    bool discard = false, bool kept = false);
   /* §4.1, C8 (b):  the kept binding checked against the head:  `live`
    * while its shadow is unpublished;  else ended (end_kept()) */
   int check_kept(const DoutPrefixProvider* dpp, bool* live);
@@ -898,8 +898,6 @@ private:
     Quiesce(const Quiesce&) = delete;
     Quiesce& operator=(const Quiesce&) = delete;
   };
-  /* §2.7:  the size report, its caller holding report_lock */
-  int do_report_hint(const DoutPrefixProvider* dpp);
   /* the recovery core 2.2, 2.3:  the writer's attribute clone, which holds
    * the record;  the barrier's update;  the record's first value, on a new
    * shadow before its fsio_ready;  a truncate's intent finished, as found
@@ -912,6 +910,10 @@ private:
   int record_barrier_locked(const DoutPrefixProvider* dpp);
   int init_record(const DoutPrefixProvider* dpp, uint64_t size,
 		  ceph::real_time mtime);
+  /* rec_size and rec_mtime from the record on the bound shadow's
+   * attribute clone, and the record into `rec`:  ENOENT before it has one */
+  int reread_record(const DoutPrefixProvider* dpp,
+		    cls_rgw_fsio_record* rec = nullptr);
   int finish_truncate(const DoutPrefixProvider* dpp,
 		      const cls_rgw_fsio_trunc_intent& t);
   int cut_chunks(const DoutPrefixProvider* dpp, uint64_t size, uint64_t n);
@@ -947,19 +949,23 @@ private:
   std::string seg_oid;		// the bound content's inline head segment,
   ceph::buffer::list seg_tag;	//   guarded by its tail tag
   std::optional<std::string> seg_moved;	// where it went, once it moved
-  uint64_t wsize = 0;		// the shadow's size hint, as the join saw it
+  /* the recovery core 2.1:  the shadow's record's size and time, as this
+   * handle last read or wrote it */
+  uint64_t rec_size = 0;
+  ceph::real_time rec_mtime;
   uint64_t hwm = 0;		// the end of this handle's writes
   std::vector<cls_rgw_fsio_run> known;	// runs it knows are reserved, merged
-  uint64_t trunc_epoch = 0;	// the shadow's, as last heard
-  bool others = false;		// another handle is open in the generation
-  bool dirty = false;		// written since its last report
   /* the recovery core 2.2:  the record's truncate count as this handle
    * last heard it, and how many of its writes are not recorded */
   uint64_t rec_tc = 0;
   uint64_t unrec = 0;
+  /* DECISIONS 2026-12-22, W4 row 1:  another handle bound to the session,
+   * as the join, construct and rejoin replies say;  and when this handle
+   * last recorded, for the shared-file cadence */
+  bool others = false;
+  ceph::mono_time last_record;
   /* one record update or truncate at a time on the handle */
   std::mutex record_lock;
-  bool unsure = false;		// a sequenced call's reply was lost (§3.3)
   bool twice = false;		// test only:  send_sequenced_twice()
   bool lose_reply = false;	// test only:  lose_publish_reply()
   fu2::unique_function<void(const ceph::buffer::list&)> tags_read;	// test only
@@ -990,29 +996,9 @@ private:
   std::optional<cls_rgw_fsio_change> creation;
   ceph::real_time wmtime;	// its last write's
   ceph::real_time rmtime;	// the bound content's
-  ceph::real_time wmtime_hint;	// the shadow's, as the join saw it
-  /* §4.6, A.5:  the writer's overlay, zero outside a write session;  the
-   * head's mtime as last observed.  Under state_lock */
-  ceph::real_time overlay;
-  ceph::real_time observed_head;
   /* A.5:  the last publish this handle made, until its next write session.
    * Under state_lock */
   std::optional<FSIOPublished> published;
-  /* a data write:  max(overlay, head) + 1 ns.  Under state_lock */
-  void overlay_on_write_locked() {
-    overlay = std::max(overlay, observed_head) + std::chrono::nanoseconds(1);
-  }
-  /* a head mtime the handle applied or observed:  a new one moves the
-   * overlay to max(overlay + 1 ns, head) */
-  void observe_head(ceph::real_time head);
-  /* the end of the write session */
-  void overlay_end() {
-    {
-      std::lock_guard l{state_lock};
-      overlay = {};
-    }
-    publish_session();
-  }
   uint64_t origin = 0;		// the librgw mount, for notifications
   /* stage 4 (§4.6):  the session this handle writes, built, as
    * writes_session() reads it lock-free;  stored wherever `writing`,
@@ -1023,7 +1009,6 @@ private:
 			std::make_shared<const std::string>(wcs.to_str()) :
 			nullptr, std::memory_order_release);
   }
-  ceph::mono_time last_report;
   uint64_t n_extends = 0;
   std::map<rgw_pool, neorados::IOContext> iocs;
   std::optional<NoDoutPrefix> ndp;	// preadv and pwritev take no dpp
@@ -1055,13 +1040,9 @@ private:
 		  std::optional<uint64_t> offset);
   /* stage 4 (§4.6):  the session's parent size, and whether the head
    * records it overwriting;  a later write below the size sends
-   * fsio_overwrite first (overwrite_first()).  Exact from the
-   * constructor's guarded source read or fsio_overwrite's reply;  else the
-   * session's size hint, never below the parent size while the session
-   * does not overwrite (fsio_ready sets it to that size, writes raise it,
-   * a truncate below it overwrites) */
+   * fsio_overwrite first (overwrite_first()).  From the constructor's
+   * guarded source read, or the construct's or fsio_overwrite's reply */
   uint64_t parent_size = 0;
-  bool parent_size_exact = false;
   bool overwriting = false;
   int overwrite_first(const DoutPrefixProvider* dpp, uint64_t offset);
   void notify_session(const cls_rgw_fsio_id& session);
@@ -1073,7 +1054,7 @@ private:
 		  const std::set<std::string>& remove);
   ceph::mutex construct_lock = ceph::make_mutex("RadosFSIOObject::construct");
   /* §4.5:  what concurrent reads and writes share (the runs held, hwm,
-   * wsize, wmtime, trunc_epoch, others, dirty, unsure, last_report,
+   * rec_size, rec_mtime, wmtime, unrec, rec_tc,
    * n_extends, seg_moved, iocs), never held across a RADOS operation */
   mutable ceph::mutex state_lock = ceph::make_mutex("RadosFSIOObject::state");
   ceph::condition_variable io_cond;
@@ -1081,9 +1062,8 @@ private:
   unsigned quiesce_wanted = 0;		// Quiesce:  waiting to begin
   unsigned quiesce_depth = 0;		//   held, by quiesce_owner
   std::thread::id quiesce_owner;
-  /* §4.5:  fsio_extend calls one at a time;  one size report at a time */
+  /* §4.5:  fsio_extend calls one at a time */
   ceph::mutex extend_lock = ceph::make_mutex("RadosFSIOObject::extend");
-  ceph::mutex report_lock = ceph::make_mutex("RadosFSIOObject::report");
   /* §4.5:  the chunks' write queues, never held across a RADOS operation */
   ceph::mutex queue_lock = ceph::make_mutex("RadosFSIOObject::queue");
   std::map<uint64_t, ChunkQueue> chunkq;	// by chunk index

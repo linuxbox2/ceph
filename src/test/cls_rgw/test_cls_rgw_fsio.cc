@@ -65,9 +65,6 @@ int join_and_construct(cls_rgw_fsio_head& h, fsio::join_in in,
   out.construct = co.construct;
   out.state = co.state;
   out.others = co.others;
-  out.trunc_epoch = co.trunc_epoch;
-  out.size_hint = co.size_hint;
-  out.mtime_hint = co.mtime_hint;
   out.last_run = co.last_run;
   return 0;
 }
@@ -1345,10 +1342,8 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
     encode(r, bl);
     return bl.length();
   };
-  cls_rgw_fsio_join_ret j{big, true, true, 0xff, true, UINT64_MAX,
-			  UINT64_MAX,
-			  ceph::real_time(std::chrono::seconds(UINT32_MAX)),
-			  cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}};
+  cls_rgw_fsio_join_ret j{big, true, true, 0xff, true,
+			  cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, true};
   EXPECT_LE(size(j), cap);
   cls_rgw_fsio_leave_ret l{true, true, true, UINT64_MAX,
 			   std::string(32, 'i'), big};   // OBJ_INSTANCE_LEN
@@ -1361,14 +1356,12 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
   EXPECT_LE(size(cls_rgw_fsio_overwrite_ret{true, UINT64_MAX}), cap);
   l.left = big;
   EXPECT_LE(size(l), cap);
-  cls_rgw_fsio_construct_ret c{big, true, true, big, 0xff, true, UINT64_MAX,
-			       UINT64_MAX,
-			       ceph::real_time(std::chrono::seconds(UINT32_MAX)),
+  cls_rgw_fsio_construct_ret c{big, true, true, big, 0xff, true,
 			       cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
   c.setid = c.view_switched = c.overwriting = true;
+  c.parent_size = UINT64_MAX;
   EXPECT_LE(size(c), cap);
-  cls_rgw_fsio_rejoin_ret rj{big, true, 0xff, true, UINT64_MAX, UINT64_MAX,
-			     ceph::real_time(std::chrono::seconds(UINT32_MAX)),
+  cls_rgw_fsio_rejoin_ret rj{big, true, 0xff, true,
 			     cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
   EXPECT_LE(size(rj), cap);
   /* a tail tag:  32 random characters and the xattr's NUL */
@@ -2352,90 +2345,41 @@ ceph::real_time secs(uint64_t n)
   return ceph::real_time(std::chrono::seconds(n));
 }
 
-/* §3.3, §2.7:  a writer's size and mtime hint merges by max within a
- * truncate epoch */
-TEST(cls_rgw_fsio_size, hint_merges_by_max_within_an_epoch)
+/* DECISIONS 2026-12-22, W4 row 4:  a writer's first data write records
+ * the session written, at the construct;  a creation's shadow, built at
+ * its join, is written once its writer's first write constructs nothing */
+TEST(cls_rgw_fsio_size, a_first_write_records_the_session_written)
 {
   auto h = head("C0");
   const auto s = construct(h, GW1);
-  fsio::hint_out out;
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 100, secs(5), out));
-  EXPECT_FALSE(out.stale);
-  EXPECT_EQ(100u, out.size);
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 50, secs(9), out));
-  EXPECT_EQ(100u, out.size);           // a lower size does not lower it
-  const auto& sh = *h.hdr->find(s)->shadow;
-  EXPECT_EQ(100u, sh.size_hint);
-  EXPECT_EQ(secs(9), sh.mtime_hint);
-}
-
-/* §3.4, 2026-11-25:  a writer's leave carries its size report, merged
- * before the leave, the last writer's before its freeze */
-TEST(cls_rgw_fsio_size, leave_carries_the_report)
-{
-  auto h = head("C0");
-  const auto s = construct(h, GW1);
-  const fsio::size_report rep{0, 120, secs(8)};
-  fsio::leave_out lout;
+  EXPECT_TRUE(h.hdr->find(s)->shadow->data_written);
+  cls_rgw_fsio_head c;			// a create's shadow, not yet written
+  fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, true, {}, lout, fx, nullptr,
-			   false, false, &rep));
-  EXPECT_FALSE(lout.stale);
-  EXPECT_TRUE(lout.publishing);
-  const auto& sh = *h.hdr->find(s)->shadow;
-  EXPECT_EQ(120u, sh.size_hint);
-  EXPECT_EQ(secs(8), sh.mtime_hint);
+  ASSERT_EQ(0, create_join(c, GW1, fsio::create_mode::UNCHECKED, out, fx));
+  ASSERT_EQ(0, fsio::ready(c, GW1, out.bound, {{0, 0}}));
+  ASSERT_FALSE(c.hdr->find(out.bound)->shadow->data_written);
+  fsio::construct_out co;			// its first data write
+  ASSERT_EQ(0, fsio::construct(c, {GW1, next_seq(), out.bound, {}, true}, co,
+			       fx));
+  EXPECT_FALSE(co.construct) << "built already, at the join";
+  EXPECT_TRUE(c.hdr->find(out.bound)->shadow->data_written);
 }
 
-/* §3.4:  a report naming an earlier truncate epoch applies nothing, the
- * leave included, and takes no sequence number:  the gateway's plain
- * leave after its own report uses the same one */
-TEST(cls_rgw_fsio_size, stale_report_leaves_nothing_applied)
+/* §4.1:  a truncate is a data write;  its size and
+ * time are the record's (the recovery core 2.3), not the head's */
+TEST(cls_rgw_fsio_size, truncate_is_a_data_write)
 {
-  auto h = head("C0");
-  const auto s = construct(h, GW1);
-  fsio::truncate_out tout;
-  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 60, secs(6), tout));
-  ceph::buffer::list before;
-  encode(h, before);
-  const fsio::size_report rep{0, 120, secs(8)};	// before the truncate
-  const auto seq = next_seq();
-  fsio::leave_out lout;
+  cls_rgw_fsio_head h;			// a create's shadow, not yet written
+  fsio::join_out out;
   cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::leave(h, GW1, seq, s, true, {}, lout, fx, nullptr, false,
-			   false, &rep));
-  EXPECT_TRUE(lout.stale);
-  EXPECT_FALSE(lout.publishing);
-  ceph::buffer::list after;
-  encode(h, after);
-  EXPECT_TRUE(before.contents_equal(after)) << "a stale leave changed the head";
-  fsio::leave_out l2;
-  cls_rgw_fsio_effects fx2;
-  ASSERT_EQ(0, fsio::leave(h, GW1, seq, s, true, {}, l2, fx2));
-  EXPECT_FALSE(l2.already_applied) << "the stale leave took its number";
-  EXPECT_TRUE(l2.publishing);
-}
-
-/* a truncate sets the size exactly in a new epoch, and lowers trunc_low
- * only when smaller */
-TEST(cls_rgw_fsio_size, truncate_sets_exactly)
-{
-  auto h = head("C0");
-  const auto s = construct(h, GW1);
-  fsio::hint_out out;
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 100, secs(5), out));
+  ASSERT_EQ(0, create_join(h, GW1, fsio::create_mode::UNCHECKED, out, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
+  const auto s = out.bound;
+  ASSERT_FALSE(h.hdr->find(s)->shadow->data_written);
   fsio::truncate_out tout;
-  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 60, secs(6), tout));
-  EXPECT_EQ(1u, tout.trunc_epoch);
-  const auto& sh = *h.hdr->find(s)->shadow;
-  EXPECT_EQ(60u, sh.size_hint);
-  EXPECT_EQ(secs(6), sh.mtime_hint);
-  ASSERT_TRUE(sh.trunc_low);
-  EXPECT_EQ(60u, *sh.trunc_low);
-  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 80, secs(7), tout));
-  EXPECT_EQ(2u, tout.trunc_epoch);
-  EXPECT_EQ(80u, sh.size_hint);        // exactly, though larger
-  EXPECT_EQ(60u, *sh.trunc_low);       // the smallest size set
+  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 60, tout));
+  EXPECT_TRUE(h.hdr->find(s)->shadow->data_written);
 }
 
 /* A1, §2.2:  a sequenced call:  a resend of the same number changes
@@ -2446,12 +2390,15 @@ TEST(cls_rgw_fsio_size, truncate_is_sequenced)
   const auto s = construct(h, GW1);
   const auto seq = next_seq();
   fsio::truncate_out tout;
-  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
+  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, tout));
   EXPECT_FALSE(tout.already_applied);
-  EXPECT_EQ(1u, tout.trunc_epoch);
-  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
+  ceph::buffer::list before;
+  encode(h, before);
+  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, tout));
   EXPECT_TRUE(tout.already_applied);
-  EXPECT_EQ(1u, h.hdr->find(s)->shadow->trunc_epoch);
+  ceph::buffer::list after;
+  encode(h, after);
+  EXPECT_TRUE(before.contents_equal(after)) << "a resend changed the head";
 }
 
 /* §4.4 (2026-12-05):  a truncate of the session that is the name's view
@@ -2463,86 +2410,46 @@ TEST(cls_rgw_fsio_size, truncate_says_whether_it_is_the_view)
   const auto s = construct(h, GW1);
   const auto seq = next_seq();
   fsio::truncate_out tout;
-  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
+  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, tout));
   EXPECT_TRUE(tout.view);
-  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, secs(6), tout));
+  ASSERT_EQ(0, fsio::truncate(h, GW1, seq, s, 60, tout));
   EXPECT_TRUE(tout.already_applied);
   EXPECT_TRUE(tout.view);
 
   auto h2 = head("C0");
   const auto s2 = construct(h2, GW1);
   ASSERT_EQ(0, nfs_unlink(h2));
-  ASSERT_EQ(0, fsio::truncate(h2, GW1, next_seq(), s2, 10, secs(7), tout));
+  ASSERT_EQ(0, fsio::truncate(h2, GW1, next_seq(), s2, 10, tout));
   EXPECT_FALSE(tout.view);
 }
 
-/* a report from an older epoch merges nothing:  the writer gets the
- * current epoch and size to rebase from */
-TEST(cls_rgw_fsio_size, a_stale_hint_merges_nothing)
+/* W14:  a publishing shadow's size is final:  a truncate returns
+ * ERR_FSIO_BUSY and changes nothing */
+TEST(cls_rgw_fsio_size, publishing_refuses_a_truncate)
 {
   auto h = head("C0");
   const auto s = construct(h, GW1);
-  fsio::truncate_out tout;
-  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 40, secs(7), tout));
-  fsio::hint_out out;
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 500, secs(8), out));
-  EXPECT_TRUE(out.stale);
-  EXPECT_EQ(1u, out.trunc_epoch);
-  EXPECT_EQ(40u, out.size);
-  EXPECT_EQ(40u, h.hdr->find(s)->shadow->size_hint);
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, out.trunc_epoch, 500, secs(8), out));
-  EXPECT_FALSE(out.stale);             // rebased:  merged
-  EXPECT_EQ(500u, out.size);
-}
-
-/* the hint says whether another handle has an open on the shadow or the
- * published chunk set:  another gateway's, or a sibling's (Z4) */
-TEST(cls_rgw_fsio_size, hint_reports_other_opens)
-{
-  auto h = head("C0");
-  const auto s = construct(h, GW1);
-  fsio::hint_out out;
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 10, secs(1), out));
-  EXPECT_FALSE(out.others);
-  join_reader(h, GW2);                 // bound to the published set
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 10, secs(1), out));
-  EXPECT_TRUE(out.others);
-
-  auto h2 = head("C0");
-  const auto s2 = construct(h2, GW1);
-  join_reader(h2, cls_rgw_fsio_handle{I1, 2});   // GW1's sibling handle
-  ASSERT_EQ(0, fsio::hint(h2, GW1, s2, 0, 10, secs(1), out));
-  EXPECT_TRUE(out.others);
-}
-
-/* W14:  a publishing shadow's size is final:  the hint changes nothing
- * and returns as usual, the truncate returns ERR_FSIO_BUSY */
-TEST(cls_rgw_fsio_size, publishing_freezes_the_size)
-{
-  auto h = head("C0");
-  const auto s = construct(h, GW1);
-  fsio::hint_out out;
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 100, secs(5), out));
   leave_writer(h, GW1, s);             // the open stays, the shadow publishing
-  ASSERT_EQ(0, fsio::hint(h, GW1, s, 0, 500, secs(9), out));
-  EXPECT_EQ(100u, out.size);
-  EXPECT_EQ(100u, h.hdr->find(s)->shadow->size_hint);
+  ceph::buffer::list before;
+  encode(h, before);
   fsio::truncate_out tout;
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::truncate(h, GW1, next_seq(), s, 10, secs(9), tout));
-  EXPECT_EQ(0u, h.hdr->find(s)->shadow->trunc_epoch);
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::truncate(h, GW1, next_seq(), s, 10, tout));
+  ceph::buffer::list after;
+  encode(h, after);
+  EXPECT_TRUE(before.contents_equal(after));
 }
 
-/* only a handle with a writer open on the shadow reports on it */
-TEST(cls_rgw_fsio_size, only_a_writer_reports)
+/* only a handle with a writer open on the shadow truncates it */
+TEST(cls_rgw_fsio_size, only_a_writer_truncates)
 {
   auto h = head("C0");
   const auto s = construct(h, GW1);
   join_reader(h, GW2);
-  fsio::hint_out out;
-  EXPECT_EQ(-EINVAL, fsio::hint(h, GW2, s, 0, 10, secs(1), out));
   fsio::truncate_out tout;
-  EXPECT_EQ(-EINVAL, fsio::truncate(h, GW2, next_seq(), s, 10, secs(1), tout));
-  EXPECT_EQ(-EINVAL, fsio::hint(h, GW1, cls_rgw_fsio_id{999, 9}, 0, 10, secs(1), out));
+  EXPECT_EQ(-EINVAL, fsio::truncate(h, GW2, next_seq(), s, 10, tout));
+  EXPECT_EQ(-EINVAL, fsio::truncate(h, GW1, next_seq(),
+				    cls_rgw_fsio_id{999, 9}, 10, tout));
 }
 
 /* A2, §2.2:  fsio_ready is idempotent by its effect:  a repeat finds the
@@ -2556,20 +2463,6 @@ TEST(cls_rgw_fsio_repeat, ready_repeat_changes_nothing)
   EXPECT_EQ(0, fsio::ready(h, GW1, s, {{0, 0}}));
   EXPECT_EQ(cls_rgw_fsio_cs_state::READY, h.hdr->find(s)->state);
   EXPECT_EQ(extent, h.hdr->find(s)->shadow->extent);
-}
-
-/* §3.2, A20:  fsio_ready sets the starting hint, the published
- * object's size and mtime, which a writer joining the shadow is told */
-TEST(cls_rgw_fsio_repeat, ready_sets_the_starting_hint)
-{
-  auto h = head("C0");
-  fsio::join_out out;
-  cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
-  ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}, 42, secs(9)));
-  const auto& sh = *h.hdr->find(out.bound)->shadow;
-  EXPECT_EQ(42u, sh.size_hint);
-  EXPECT_EQ(secs(9), sh.mtime_hint);
 }
 
 /* …but a shadow that has moved on is a stale view:  EINVAL */
@@ -2943,7 +2836,7 @@ void rejoin_publishes_first()
     s1 = w.bound;
     ASSERT_EQ(0, fsio::ready(h, GW1, s1, {{0, 0}}));
     fsio::truncate_out tout;
-    ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s1, 5, secs(1), tout));
+    ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s1, 5, tout));
     ASSERT_EQ(1u, h.find(GW2)->chunk_sets[s1].writers) << "S1 (a)";
   };
   auto h = olh();
@@ -3086,7 +2979,7 @@ TEST(cls_rgw_fsio_identity, writer_identity_updates_a_writer)
 
 /* A11, §3.1:  the join's reply carries what the joining gateway needs,
  * as the join saw it:  the bound chunk set's state, whether another
- * handle is bound, and a shadow's epoch, hints and highest run */
+ * handle is bound, and a shadow's highest run */
 TEST(cls_rgw_fsio_join_reply, carries_what_the_gateway_needs)
 {
   auto h = head("C0");
@@ -3097,35 +2990,28 @@ TEST(cls_rgw_fsio_join_reply, carries_what_the_gateway_needs)
   EXPECT_EQ(cls_rgw_fsio_cs_state::CONSTRUCTING, w1.state);
   EXPECT_FALSE(w1.others);                         // alone
   EXPECT_FALSE(w1.last_run);                       // nothing reserved yet
-  ASSERT_EQ(0, fsio::ready(h, GW1, w1.bound, {{0, 3}}, 100, secs(5)));
+  ASSERT_EQ(0, fsio::ready(h, GW1, w1.bound, {{0, 3}}));
   ASSERT_EQ(0, fsio::extend(h, GW1, w1.bound, {8, 9}));
-  fsio::hint_out ho;
-  ASSERT_EQ(0, fsio::hint(h, GW1, w1.bound, 0, 300, secs(7), ho));
 
   fsio::join_out w2;
   ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, w2, fx));
   EXPECT_EQ(w1.bound, w2.bound);
   EXPECT_EQ(cls_rgw_fsio_cs_state::READY, w2.state);
   EXPECT_TRUE(w2.others);                          // GW1's writer
-  EXPECT_EQ(0u, w2.trunc_epoch);
-  EXPECT_EQ(300u, w2.size_hint);
-  EXPECT_EQ(secs(7), w2.mtime_hint);
   ASSERT_TRUE(w2.last_run);
   EXPECT_EQ((cls_rgw_fsio_run{8, 9}), *w2.last_run);
 
-  /* D4:  a reader joins the session with data written, its hints */
+  /* D4:  a reader joins the session with data written */
   fsio::join_out r;
   ASSERT_EQ(0, fsio::join(h, {GW3, next_seq(), false, 1, 10, {}}, r, fx));
   EXPECT_EQ(w1.bound, r.bound);
   EXPECT_EQ(cls_rgw_fsio_cs_state::READY, r.state);
-  EXPECT_EQ(300u, r.size_hint);
   /* a reader with no session:  the published chunk set, no shadow record */
   auto g = head("C0");
   fsio::join_out p;
   ASSERT_EQ(0, fsio::join(g, {GW3, next_seq(), false, 1, 10, {}}, p, fx));
   EXPECT_EQ(cls_rgw_fsio_cs_state::PUBLISHED, p.state);
   EXPECT_FALSE(p.last_run);
-  EXPECT_EQ(0u, p.size_hint);
 }
 
 /* §3.1 step 4:  a reader joining with the instance a publish in flight
@@ -3189,6 +3075,7 @@ TEST(cls_rgw_fsio_join, publish_onto_null_is_not_linked)
 TEST(cls_rgw_fsio_join, linked_publish_of_a_deferred_generation)
 {
   auto h = head("C0");
+  h.olh = true;				// a versioned bucket's:  no live session (D6)
   fsio::join_out jout;
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "v1"},
@@ -3303,7 +3190,7 @@ TEST(cls_rgw_fsio_construct, kept_leave_ends_what_the_publish_left)
   ASSERT_TRUE(l1.kept);
   fsio::leave_out lw;
   EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, true, {}, lw, fx,
-				 nullptr, false, false, nullptr, true));
+				 nullptr, false, false, true));
   leave_writer(h, GW2, s);
   ASSERT_EQ(0, publish(h, GW2, s));
   ASSERT_TRUE(h.opens.count(I1));
@@ -3311,11 +3198,11 @@ TEST(cls_rgw_fsio_construct, kept_leave_ends_what_the_publish_left)
     << "the publish kept no sequence number";
   fsio::leave_out lk;
   ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, false, {}, lk, fx, nullptr,
-			   false, false, nullptr, true));
+			   false, false, true));
   EXPECT_FALSE(h.opens.count(I1) && h.opens.at(I1).seqs.count(GW1.handle));
   fsio::leave_out lk2;
   EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, false, {}, lk2, fx,
-				 nullptr, false, false, nullptr, true));
+				 nullptr, false, false, true));
 }
 
 TEST(cls_rgw_fsio, each_check_is_detected)
@@ -5287,7 +5174,7 @@ TEST(cls_rgw_fsio, stat_a_removed_names_session_shows_its_parents_attributes)
   fsio::stat(h, {}, out);
   EXPECT_EQ(fsio::stat_view_kind::SESSION, out.view);
   EXPECT_EQ(std::optional(s1), out.cs);
-  EXPECT_TRUE(out.hinted);
+  EXPECT_TRUE(out.recorded);
   EXPECT_EQ(1000u, out.attrs.identity.uid);
   EXPECT_EQ(0100640u, out.attrs.identity.mode);
   EXPECT_EQ("blue", out.attrs.user_meta["user.rgw.x-amz-meta-color"]);
@@ -5337,7 +5224,7 @@ TEST(cls_rgw_fsio, stat_unreplaced_session_shows_the_heads_attributes)
   fsio::stat(h, {}, any);
   EXPECT_EQ(fsio::stat_view_kind::SESSION, any.view);
   EXPECT_EQ("round", any.attrs.user_meta["user.rgw.x-amz-meta-shape"]);
-  EXPECT_TRUE(any.hinted);
+  EXPECT_TRUE(any.recorded);
   EXPECT_TRUE(any.live);
 }
 
@@ -5409,7 +5296,7 @@ cls_rgw_fsio_id overwrite_session(cls_rgw_fsio_head& h,
   fsio::construct_out co;
   EXPECT_EQ(0, fsio::construct(h, ci, co, fx));
   EXPECT_TRUE(co.construct);
-  EXPECT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}, size));
+  EXPECT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
   if (out) {
     *out = co;
   }
@@ -5477,9 +5364,9 @@ TEST(cls_rgw_fsio, overwrite_by_a_truncate_below_the_size)
   auto h = overwrite_head();
   const auto s = overwrite_session(h, 10, 10);
   fsio::truncate_out tout;
-  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 10, {}, tout));
+  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 10, tout));
   EXPECT_FALSE(fsio::current_overwrite(h)) << "to the size";
-  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 4, {}, tout));
+  ASSERT_EQ(0, fsio::truncate(h, GW1, next_seq(), s, 4, tout));
   EXPECT_TRUE(fsio::current_overwrite(h));
 }
 
@@ -5553,7 +5440,7 @@ cls_rgw_fsio_head versioned_session(uint32_t mode, uint64_t seq, int* rc,
   fsio::construct_out co;
   *rc = fsio::construct(h, ci, co, fx);
   if (*rc == 0) {
-    EXPECT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}, 10));
+    EXPECT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
     if (cs) {
       *cs = co.bound;
     }

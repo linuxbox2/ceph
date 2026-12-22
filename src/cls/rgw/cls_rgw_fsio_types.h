@@ -177,10 +177,6 @@ struct cls_rgw_fsio_expired {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_expired)
 
 struct cls_rgw_fsio_shadow {
-  uint64_t size_hint = 0;
-  ceph::real_time mtime_hint;
-  uint64_t trunc_epoch = 0;
-  std::optional<uint64_t> trunc_low;
   /* reserved runs:  sorted, disjoint, merged when they touch, at most
    * rgw_fsio_extent_max_runs (§3.7, Z11) */
   std::vector<cls_rgw_fsio_run> extent;
@@ -199,24 +195,9 @@ struct cls_rgw_fsio_shadow {
   cls_rgw_fsio_handle constructor;
   /* §2.7, §4.6:  the session's attribute flags:  a writer wrote data (none,
    * no publish), and an unprivileged one did (the publish's setid mask);
-   * its last data write is mtime_hint */
+   * its size and last data write are its record's (the recovery core 2.1) */
   bool data_written = false;
   bool unpriv_written = false;
-  /* §4.6, A.5 (DECISIONS 2026-12-07):  the handles that wrote data, as the
-   * calls that set data_written record them:  the first, and whether
-   * another did too;  a publish's alias needs the publisher the only one */
-  std::optional<cls_rgw_fsio_handle> sole_writer;
-  bool many_writers = false;
-  void wrote(const cls_rgw_fsio_handle& h) {
-    if (!sole_writer) {
-      sole_writer = h;
-    } else if (*sole_writer != h) {
-      many_writers = true;
-    }
-  }
-  bool only_writer(const cls_rgw_fsio_handle& h) const {
-    return sole_writer && *sole_writer == h && !many_writers;
-  }
   /* §4.6, stage 4 (the overwrite access check):  the published object's size when the
    * session was built from it, which fsio_construct's guarded source read
    * gives;  and once a write or truncate of the session started below it,
@@ -236,10 +217,6 @@ struct cls_rgw_fsio_shadow {
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
-    encode(size_hint, bl);
-    encode(mtime_hint, bl);
-    encode(trunc_epoch, bl);
-    encode(trunc_low, bl);
     encode(extent, bl);
     encode(base, bl);
     encode(parent, bl);
@@ -247,8 +224,6 @@ struct cls_rgw_fsio_shadow {
     encode(constructor, bl);
     encode(data_written, bl);
     encode(unpriv_written, bl);
-    encode(sole_writer, bl);
-    encode(many_writers, bl);
     encode(parent_size, bl);
     encode(overwrite_identity, bl);
     encode(tracked_identity, bl);
@@ -257,10 +232,6 @@ struct cls_rgw_fsio_shadow {
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
-    decode(size_hint, bl);
-    decode(mtime_hint, bl);
-    decode(trunc_epoch, bl);
-    decode(trunc_low, bl);
     decode(extent, bl);
     decode(base, bl);
     decode(parent, bl);
@@ -268,8 +239,6 @@ struct cls_rgw_fsio_shadow {
     decode(constructor, bl);
     decode(data_written, bl);
     decode(unpriv_written, bl);
-    decode(sole_writer, bl);
-    decode(many_writers, bl);
     decode(parent_size, bl);
     decode(overwrite_identity, bl);
     decode(tracked_identity, bl);
@@ -952,6 +921,21 @@ struct cls_rgw_fsio_record {
   ceph::real_time mtime;
   uint64_t tc = 0;
   std::optional<cls_rgw_fsio_trunc_intent> intent;
+  /* DECISIONS 2026-12-22, W4 row 3:  the handle that recorded into it, and
+   * whether another one has since:  the publish alias holds only for its
+   * one recorder (A.6) */
+  std::optional<cls_rgw_fsio_handle> recorder;
+  bool other_recorders = false;
+  void recorded_by(const cls_rgw_fsio_handle& h) {
+    if (!recorder) {
+      recorder = h;
+    } else if (*recorder != h) {
+      other_recorders = true;
+    }
+  }
+  bool recorded_only_by(const cls_rgw_fsio_handle& h) const {
+    return recorder && *recorder == h && !other_recorders;
+  }
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -959,6 +943,8 @@ struct cls_rgw_fsio_record {
     encode(mtime, bl);
     encode(tc, bl);
     encode(intent, bl);
+    encode(recorder, bl);
+    encode(other_recorders, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -967,6 +953,8 @@ struct cls_rgw_fsio_record {
     decode(mtime, bl);
     decode(tc, bl);
     decode(intent, bl);
+    decode(recorder, bl);
+    decode(other_recorders, bl);
     DECODE_FINISH(bl);
   }
   bool operator==(const cls_rgw_fsio_record&) const = default;

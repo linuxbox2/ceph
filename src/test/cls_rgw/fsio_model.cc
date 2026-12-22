@@ -744,10 +744,7 @@ struct Gw {
   uint8_t owe_head_hint = 0;     // OPEN_HINT_BEFORE_JOIN skipped:  to add
   uint8_t release_failed = 0;    // a release call failed:  keeps its hint (H1)
   std::string owe_ih_hint;       // OPEN_HINT_BEFORE_OCNT skipped:  to add
-  /* §3.3, FSIO_MODEL_SIZES:  a writer's local high-water mark, the
-   * truncate epoch it has seen, whether it owes a report */
-  uint64_t hwm = 0, hwm_epoch = 0;
-  uint8_t owe_report = 0, did_trunc = 0;
+  uint8_t did_trunc = 0;		// FSIO_MODEL_SIZES:  its one truncate
   /* FSIO_MODEL_LOST_REPLY:  the lost call's number and role */
   uint64_t lost_seq = 0;
   uint8_t lost_writer = 0, did_lose = 0;
@@ -823,7 +820,6 @@ struct Gw {
     encode(did_read, bl); encode(did_write, bl); encode(did_io, bl);
     encode(did_follow, bl); encode(did_crash, bl); encode(zombie, bl);
     encode(did_reopen, bl); encode(read_tok, bl);
-    encode(hwm, bl); encode(hwm_epoch, bl); encode(owe_report, bl);
     encode(did_trunc, bl);
     encode(lost_seq, bl); encode(lost_writer, bl); encode(did_lose, bl);
     encode(lost_check, bl); encode(lost_nonce, bl); encode(did_lose_join, bl);
@@ -1141,9 +1137,7 @@ int m_join(cls_rgw_fsio_head& h, const fsio::join_in& in, fsio::join_out& out,
 	ret && (ret->bound != out.bound || ret->construct != out.construct ||
 		ret->already_applied != out.already_applied ||
 		ret->state != static_cast<uint8_t>(out.state) ||
-		ret->others != out.others || ret->trunc_epoch != out.trunc_epoch ||
-		ret->size_hint != out.size_hint ||
-		ret->mtime_hint != out.mtime_hint ||
+		ret->others != out.others ||
 		ret->last_run != out.last_run)) {
       cl.reply_mismatch("fsio_join", fmt::format(
 	"bound {} construct {:d} already_applied {:d};  the core {} {:d} {:d}",
@@ -1330,8 +1324,7 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	    uint64_t seq, const fid_t& cs, bool writer,
 	    const fsio::expired_t& expired, fsio::leave_out& out,
 	    cls_rgw_fsio_effects& fx, const fsio::publish_intent* intent,
-	    bool handoff = false, bool discard = false,
-	    const fsio::size_report* report = nullptr, bool kept = false)
+	    bool handoff = false, bool discard = false, bool kept = false)
 {
   cls_rgw_fsio_leave_op op;
   op.caller = caller;
@@ -1343,14 +1336,10 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   op.handoff = handoff;
   op.discard = discard;
   op.kept = kept;
-  if (report) {
-    op.report = cls_rgw_fsio_size_report{report->trunc_epoch, report->size,
-					 report->mtime};
-  }
   ceph::buffer::list reply;
   const int r = on_cluster_head("fsio_leave", cls::rgw::method::fsio_leave, h, fx, op, [&] {
       return fsio::leave(h, caller, seq, cs, writer, expired, out, fx, intent,
-			 handoff, discard, report, kept);
+			 handoff, discard, kept);
     }, &reply);
   if (cl.on && r == 0 && reply.length()) {
     if (auto ret = dec<cls_rgw_fsio_leave_ret>("fsio_leave", reply);
@@ -1361,7 +1350,7 @@ int m_leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		(out.olh_epoch ? !cl.in_call(ret->olh_epoch) :
 		 ret->olh_epoch != 0) ||
 		ret->instance != out.instance || ret->drained != out.drained ||
-		ret->stale != out.stale || ret->left != out.left ||
+		ret->left != out.left ||
 		ret->held != out.held)) {
       cl.reply_mismatch("fsio_leave", "differs from the core's leave_out");
     }
@@ -1439,7 +1428,7 @@ int m_ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     d.reset();
     return on_cluster_head("fsio_ready", cls::rgw::method::fsio_ready, h, fx, op,
 			   [&] {
-			     return fsio::ready(h, caller, cs, runs, 0, {},
+			     return fsio::ready(h, caller, cs, runs,
 						fsio::extent_max_runs, &d);
 			   });
   });
@@ -1503,47 +1492,19 @@ int m_forget(cls_rgw_fsio_head& h, const fid_t& cs, cls_rgw_fsio_effects& fx,
   return r;
 }
 
-/* §3.3:  a writer's size report, and ftruncate()'s call */
-int m_hint_size(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
-		const fid_t& cs, uint64_t epoch, uint64_t size,
-		fsio::hint_out& out, ceph::real_time mtime = {})
-{
-  cls_rgw_fsio_hint_size_op op;
-  op.caller = caller;
-  op.cs = cs;
-  op.trunc_epoch = epoch;
-  op.size = size;
-  op.mtime = mtime;
-  cls_rgw_fsio_effects fx;
-  return twice("fsio_hint", fx, [&] {
-    ceph::buffer::list reply;
-    const int r = on_cluster_head("fsio_hint", cls::rgw::method::fsio_hint, h, fx, op, [&] {
-	return fsio::hint(h, caller, cs, epoch, size, mtime, out);
-      }, &reply);
-    if (cl.on && r == 0 && reply.length()) {
-      if (auto ret = dec<cls_rgw_fsio_hint_size_ret>("fsio_hint", reply);
-	  ret && (ret->stale != out.stale || ret->trunc_epoch != out.trunc_epoch ||
-		  ret->size != out.size)) {
-	cl.reply_mismatch("fsio_hint", "stale, trunc_epoch or size differs");
-      }
-    }
-    return r;
-  });
-}
-
+/* §3.3:  ftruncate()'s call */
 int m_truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	       uint64_t seq, const fid_t& cs, uint64_t size,
-	       fsio::truncate_out& out, ceph::real_time mtime = {})
+	       fsio::truncate_out& out)
 {
   cls_rgw_fsio_truncate_op op;
   op.caller = caller;
   op.seq = seq;
   op.cs = cs;
   op.size = size;
-  op.mtime = mtime;
   cls_rgw_fsio_effects fx;
   return on_cluster_head("fsio_truncate", cls::rgw::method::fsio_truncate, h, fx, op, [&] {
-      return fsio::truncate(h, caller, seq, cs, size, mtime, out);
+      return fsio::truncate(h, caller, seq, cs, size, out);
     });
 }
 
@@ -1561,17 +1522,20 @@ int m_overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 			 });
 }
 
-/* §3.3, W14:  a call on a publishing shadow changes no size */
+/* §3.3, W14:  a call on a publishing shadow changes nothing of it */
 std::optional<std::string> frozen_check(const cls_rgw_fsio_head& before,
 					const cls_rgw_fsio_head& after,
 					const fid_t& cs, const char* who)
 {
   const auto* b = before.hdr ? before.hdr->find(cs) : nullptr;
   const auto* a = after.hdr ? after.hdr->find(cs) : nullptr;
-  if (b && a && b->state == state::PUBLISHING && b->shadow && a->shadow &&
-      (a->shadow->size_hint != b->shadow->size_hint ||
-       a->shadow->trunc_epoch != b->shadow->trunc_epoch)) {
-    return fmt::format("{} changed publishing {}'s size", who, sname(cs));
+  if (b && a && b->state == state::PUBLISHING && b->shadow && a->shadow) {
+    ceph::buffer::list bb, ab;
+    encode(*b->shadow, bb);
+    encode(*a->shadow, ab);
+    if (!bb.contents_equal(ab)) {
+      return fmt::format("{} changed publishing {}", who, sname(cs));
+    }
   }
   return std::nullopt;
 }
@@ -1924,12 +1888,11 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
 		  const boost::container::flat_set<uint64_t>& expired, fsio::leave_out& out,
 		  cls_rgw_fsio_effects& fx,
 		  const fsio::publish_intent* intent = nullptr,
-		  bool handoff = false, bool discard = false,
-		  const fsio::size_report* report = nullptr, bool kept = false)
+		  bool handoff = false, bool discard = false, bool kept = false)
 {
   const auto seq = g.seq + 1;
   int r = m_leave(h, hd(g), seq, cs, writer, expired, out, fx, intent,
-		  handoff, discard, report, kept);
+		  handoff, discard, kept);
   if (r == 0 && out.drained && !FSIO_SKIP_CHECK(MULTI_DRAIN_HEADER_READ)) {
     g.owe_reread = 1;		// §3.4:  after the reply's drain, the header
   }
@@ -1938,10 +1901,6 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
 				// hint kept (`access_held`)
   }
   g.resend.reset();
-  /* §3.4:  a stale report applied nothing, and took no sequence number */
-  if (r == 0 && out.stale) {
-    return r;
-  }
   if (r == 0) {
     g.seq = seq;
   }
@@ -2193,10 +2152,9 @@ struct World {
    * (§2.5, Y6).  What a reader sees compares data;  what must stay alive
    * compares storage */
   std::map<std::string, std::string> same_data;
-  /* §3.3:  per shadow, the size its last truncate set, and each writer's
-   * writes in its current truncate epoch (handle index -> end offset) */
-  std::map<std::string, uint64_t> trunc_size;
-  std::map<std::string, std::map<size_t, uint64_t>> ep_writes;
+  /* the recovery core 2.1:  per shadow, its record's time:  its writers'
+   * last data write, which the publish takes (FSIO_MODEL_ATTRS) */
+  std::map<std::string, oa::Time> rec_time;
   std::string data(const std::string& s) const {
     auto i = same_data.find(s);
     return i == same_data.end() ? s : i->second;
@@ -2244,9 +2202,6 @@ struct World {
   /* ghost:  drained chunk set -> the action that set its drained, which
    * a leak's message names */
   std::map<fid_t, std::string> drain_origin;
-  /* ghost (A.5):  per shadow, the handles a data write was acknowledged
-   * to:  a publish's sole-writer bit holds only when no other is here */
-  std::map<fid_t, boost::container::flat_set<cls_rgw_fsio_handle>> data_writers;
   /* ghost (FSIO_MODEL_OVERWRITE):  per shadow, the parent size it was built
    * with, and the head's identity (the oracle's) when a call of the
    * session's first started below it */
@@ -2352,7 +2307,7 @@ struct World {
     encode(acked, bl); encode(data_acked, bl); encode(base, bl);
     encode(recloned, bl);
     encode(same_data, bl);
-    encode(trunc_size, bl); encode(ep_writes, bl);
+    encode(rec_time, bl);
     encode(published, bl);
     encode(content_tags, bl); encode(parent_content, bl);
     encode(rcontent, bl);
@@ -2411,7 +2366,6 @@ struct World {
       encode(osession, bl); encode(next_osession, bl); encode(clock, bl);
     }
     encode(drain_origin, bl);
-    encode(data_writers, bl);
     encode(overwrite_parent, bl);
     encode(static_cast<uint32_t>(overwrite_ident.size()), bl);
     for (const auto& [s, i] : overwrite_ident) {
@@ -2465,9 +2419,6 @@ struct World {
   std::string head_tok() const { return head_real() ? tok(head.manifest) : ""; }
 };
 
-/* A.5:  a publish's sole-writer bit against the ghost (defined below) */
-std::optional<std::string> sole_writer_check(World& w, const Gw& g,
-					     const fid_t& cs, bool sole);
 
 struct Action {
   std::string name;
@@ -2738,16 +2689,16 @@ std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
     return std::nullopt;
   }
   const auto now = tick(w);
-  /* the write's report carries its time as the shadow's mtime hint, the
-   * session's last write, as fsio_hint (§3.3);  a writer no longer bound,
-   * its report refused */
-  bool reported = false;
-  if (auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
-      e && e->shadow) {
-    fsio::hint_out hout;
-    reported = m_hint_size(w.head, hd(g), cs, e->shadow->trunc_epoch,
-			   e->shadow->size_hint, hout,
-			   fsio_attr::rt(now)) == 0 && !hout.stale;
+  /* the recovery core 2.1:  the write's time reaches the session's record
+   * at its writer's next barrier, the close among them:  the session's last
+   * write.  A writer no longer bound to the shadow records nothing there */
+  const auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
+  const auto* oc = w.head.find(hd(g));
+  const bool reported = e && e->shadow && oc && oc->chunk_sets.count(cs) &&
+    oc->chunk_sets.at(cs).writers > 0;
+  if (reported) {
+    auto& t = w.rec_time[sname(cs)];
+    t = std::max(t, now);
   }
   /* §4.6, A.8:  an unprivileged one's conditional clear, a call of its
    * own, sent whatever the gateway's cache shows */
@@ -3561,10 +3512,6 @@ void rejoin_action(const World& w0, size_t gi, size_t oi,
 	}
 	o.cs = out.bound;
 	o.storage = storage;
-	if (cfg.sizes) {
-	  g.hwm = out.size_hint;
-	  g.hwm_epoch = out.trunc_epoch;
-	}
 	if (out.drained) {
 	  g.step = DRAIN_SEND;		// §3.4:  the caller's to send
 	  g.step_cs = *out.drained;
@@ -3659,48 +3606,6 @@ void fail_actions(const Gw& g, size_t gi, std::vector<Action>& acts)
 	  return std::nullopt;
 	}, true});
   }
-}
-
-/* the writer's report, rebasing on a stale reply (§3.3):  from the
- * current epoch and the size returned */
-/* a report's write time, as the gateway sends its last write's (zero
- * if it never wrote):  any nonzero time, the model keeping no clock here;
- * with attributes the write path reports with the model's clock */
-ceph::real_time report_mtime(const Gw& g)
-{
-  return !cfg.attrs && g.did_write ? fsio_attr::rt(1) : ceph::real_time{};
-}
-
-std::optional<std::string> report_size(World& w, Gw& g, const fid_t& cs)
-{
-  auto before = w.head;
-  fsio::hint_out out;
-  if (m_hint_size(w.head, hd(g), cs, g.hwm_epoch, g.hwm, out,
-		  report_mtime(g)) < 0) {
-    return std::nullopt;
-  }
-  if (auto v = frozen_check(before, w.head, cs, "fsio_hint")) {
-    return v;
-  }
-  if (out.stale) {
-    /* §2.7:  the rebase reads the chunk at its high-water mark, so a
-     * write that survived the truncate stays;  the model's file is one
-     * chunk, which ends at the truncate's size or the epoch's writes */
-    const auto s = sname(cs);
-    uint64_t end = w.trunc_size.count(s) ? w.trunc_size.at(s) : 0;
-    if (auto i = w.ep_writes.find(s); i != w.ep_writes.end()) {
-      for (const auto& [k, e] : i->second) {
-	end = std::max(end, e);
-      }
-    }
-    g.hwm_epoch = out.trunc_epoch;
-    g.hwm = FSIO_SKIP_CHECK(REBASE_READS_CHUNKS) ? out.size :
-      std::max(out.size, end);
-    g.owe_report = 1;                // reports again
-  } else {
-    g.owe_report = 0;
-  }
-  return std::nullopt;
 }
 
 /* §3, Z22:  a join applied and its reply lost:  the gateway keeps what it
@@ -3897,11 +3802,6 @@ void m_take_up(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& from,
   if (now.chunk_sets.empty()) {
     return;
   }
-  for (auto& e : h.hdr->chunk_sets) {
-    if (e.shadow && e.shadow->sole_writer == from) {
-      e.shadow->sole_writer = to;
-    }
-  }
   h.opens[to.incarnation].handles[to.handle] = std::move(now);
 }
 
@@ -3936,13 +3836,6 @@ void rearm_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	n.did_write = g.did_write;
 	n.did_follow = g.did_follow;
 	n.wrote = g.wrote;
-	/* the size report it owes, with which the head learns that it wrote
-	 * (§3.3):  owed still by a session resumed */
-	if (!FSIO_SKIP_CHECK(R4_RESUME_KEEPS_REPORT)) {
-	  n.hwm = g.hwm;
-	  n.hwm_epoch = g.hwm_epoch;
-	  n.owe_report = g.owe_report;
-	}
 	n.did_trunc = g.did_trunc;
 	for (auto o : g.opens) {
 	  o.ended = 1;
@@ -4009,10 +3902,6 @@ void take_up_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    continue;
 	  }
 	  o.ended = 0;
-	  if (auto d = w.data_writers.find(at);
-	      d != w.data_writers.end() && d->second.erase(from)) {
-	    d->second.insert(hd(g));
-	  }
 	}
 	/* a closed writer's kept count:  its release finds out, and ends
 	 * the sequence number the take-up left where a publish took it */
@@ -4195,6 +4084,11 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    const oa::Time pnow = cfg.attrs ? tick(w) : 0;
 	    in.owner = "nfs";
 	    in.now = fsio_attr::rt(pnow);
+	    /* the session's last write, its record's (prepare_publish()) */
+	    if (auto t = w.rec_time.find(sname(g.step_cs));
+		cfg.attrs && t != w.rec_time.end()) {
+	      in.last_write = fsio_attr::rt(t->second);
+	    }
 	    const auto want_tags = design_tags(w, sname(g.step_cs));
 	    fsio::replace_out out;
 	    cls_rgw_fsio_effects fx;
@@ -4210,9 +4104,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    apply_clones(w, fx, old);
-	    if (auto v = sole_writer_check(w, g, g.step_cs, out.sole_writer)) {
-	      return v;
-	    }
 	    auto s = sname(g.step_cs);
 	    w.head.exists = true;
 	    w.head.manifest = tok_bl(s);
@@ -4411,10 +4302,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      reads = p ? entry_tail(w, *p) : w.head_tok();
 	    }
 	    g.opens.push_back(LOpen{true, *bound, reads});
-	    if (cfg.sizes && e->shadow) {
-	      g.hwm = e->shadow->size_hint;
-	      g.hwm_epoch = e->shadow->trunc_epoch;
-	    }
 	    if (e->state == state::CONSTRUCTING && w.head.hdr->created &&
 		e->shadow && e->shadow->constructor == hd(g)) {
 	      /* a create's join constructs (§3.1 step 0):  the shadow built
@@ -4495,14 +4382,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    if (r < 0) {
 	      w.head = save;
-	    }
-	    if (FSIO_SKIP_CHECK(LOST_TRUNCATE_KEEPS_EPOCH)) {
-	      /* the re-read:  the head's current epoch, maybe a later
-	       * truncate's by another gateway */
-	      const auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
-	      if (e && e->shadow) {
-		g.hwm_epoch = e->shadow->trunc_epoch;
-	      }
 	    }
 	    g.lost_check = 1;         // the hint (open_hints())
 	    return std::nullopt;
@@ -4775,10 +4654,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      g.opens.back().joined = g.opens.back().storage;
 	    }
 	  }
-	  if (cfg.sizes) {
-	    g.hwm = out.size_hint;
-	    g.hwm_epoch = out.trunc_epoch;
-	  }
 	  if (out.construct) {
 	    w.storage.insert(s);
 	    w.base[s] = w.head_tok();
@@ -4904,7 +4779,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    ++w.acked[o.storage];
 	    w.data_acked.insert(o.storage);
-	    w.data_writers[o.cs].insert(hd(g));
 	    if (cfg.rearm) {
 	      if (!g.wrote.empty() && !continues(w, o.storage, g.wrote)) {
 		return fmt::format("gw{} writes to {}, which lacks its earlier "
@@ -4913,23 +4787,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	      g.wrote = o.storage;
 	    }
-	    if (cfg.sizes) {
-	      /* §3.3:  writer k extends the file to 10k, in the shadow's
-	       * current truncate epoch, whatever epoch it has seen */
-	      const uint64_t end = 10 * (gi + 1);
-	      g.hwm = std::max(g.hwm, end);
-	      auto& ew = w.ep_writes[o.storage][gi];
-	      ew = std::max(ew, end);
-	      g.owe_report = 1;
-	    }
 	    return attr_write(w, g, o.cs, !up);
-	  }});
-    }
-    if (cfg.sizes && o.writer && g.owe_report) {
-      acts.push_back({fmt::format("gw{} report {}", glabel(g), o.storage),
-	  [gi, oi](World& w) -> std::optional<std::string> {
-	    auto& g = w.gws[gi];
-	    return report_size(w, g, g.opens[oi].cs);
 	  }});
     }
     for (int lost = 0; lost < 2 && cfg.sizes && o.writer && !g.did_trunc &&
@@ -4945,17 +4803,14 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    auto& o = g.opens[oi];
 	    auto before = w.head;
 	    const auto seq = g.seq + 1;
-	    /* each writer truncates to its own size, so a later truncate's
-	     * epoch is not a smaller one's by accident */
+	    /* each writer truncates to its own size */
 	    const uint64_t size = 5 - 2 * std::min<size_t>(gi, 2);
-	    /* with attributes, the truncate's time, as ftruncate() sends:  a
+	    /* with attributes, the truncate's time, which its record takes:  a
 	     * size change is a data write (§4.1), the session's last */
 	    const oa::Time now = cfg.attrs ? tick(w) : 0;
 	    fsio::truncate_out out;
 	    name_olh(w);
-	    const int r = m_truncate(w.head, hd(g), seq, o.cs, size, out,
-				     cfg.attrs ? fsio_attr::rt(now)
-					       : ceph::real_time{});
+	    const int r = m_truncate(w.head, hd(g), seq, o.cs, size, out);
 	    if (auto v = frozen_check(before, w.head, o.cs, "fsio_truncate")) {
 	      return v;
 	    }
@@ -4968,25 +4823,20 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      oa::apply(w.oattrs, oa::DataWrite{osid(w, o.cs),
 				  static_cast<oa::HandleId>(g.inc), true, now,
 				  now - 1, true});
+	      auto& t = w.rec_time[sname(o.cs)];
+	      t = std::max(t, now);
 	    }
-	    w.trunc_size[o.storage] = size;
-	    w.ep_writes[o.storage].clear();
-	    g.hwm = size;
 	    g.lost_to = fid_t{size, 0};        // the size, for its resend
 	    if (lost) {
-	      /* §3.3:  applied, its reply lost:  the gateway keeps the epoch
-	       * it knew and owes a report, which is stale and rebases from
-	       * the chunks */
+	      /* §3.3:  applied, its reply lost:  resent;  its size and time are
+	       * the record's, which the reply does not carry */
 	      g.did_lose_trunc = 1;
 	      g.resend.reset();
 	      g.step = LOST_TRUNC;
 	      g.step_cs = o.cs;
 	      g.lost_seq = seq;
-	      g.owe_report = 1;
 	      return std::nullopt;
 	    }
-	    g.hwm_epoch = out.trunc_epoch;
-	    g.owe_report = 0;
 	    g.resend.reset();
 	    if (g.resent < cfg.resends) {
 	      Resend rs{Counted::TRUNCATE, seq};
@@ -5105,31 +4955,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	[gi, oi, lost, refused](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  auto o = g.opens[oi];
-	  /* only while it is still a writer of the shadow:  a fenced finalize
-	   * that took a presumed-dead writer's shadow published its writes,
-	   * or fenced them;  after its leave, the hint covers its writes in
-	   * the current epoch (§2.7, close-to-open) */
-	  auto hint_short = [&w, &g, &o, gi] (bool writer, bool publishing)
-	    -> std::optional<std::string> {
-	    const auto* e = w.head.hdr ? w.head.hdr->find(o.cs) : nullptr;
-	    auto ew = w.ep_writes[o.storage].find(gi);
-	    if (writer && e && e->shadow && !publishing &&
-		ew != w.ep_writes[o.storage].end() &&
-		e->shadow->size_hint < ew->second) {
-	      return fmt::format("gw{} closes {}, its hint {} short of its "
-				 "write to {}", glabel(g), o.storage,
-				 e->shadow->size_hint, ew->second);
-	    }
-	    return std::nullopt;
-	  };
-	  bool was_writer = false, was_publishing = false;
-	  if (cfg.sizes && o.writer && !refused) {
-	    const auto* e = w.head.hdr ? w.head.hdr->find(o.cs) : nullptr;
-	    const auto* oc = w.head.find(hd(g));
-	    was_writer = oc && oc->chunk_sets.count(o.cs) &&
-	      oc->chunk_sets.at(o.cs).writers > 0;
-	    was_publishing = e && e->state == state::PUBLISHING;
-	  }
 	  g.opens.erase(g.opens.begin() + oi);
 	  /* §3.4, S1 (a):  a writer moved since its open, as the gateway
 	   * reads it from its record before the leave */
@@ -5137,44 +4962,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  fsio::leave_out out;
 	  cls_rgw_fsio_effects fx;
 	  auto save = w.head;
-	  /* end_write():  its size report rides the leave (§3.4, 2026-11-25) */
-	  std::optional<fsio::size_report> rep;
-	  if (cfg.sizes && o.writer && !refused && g.owe_report) {
-	    rep = fsio::size_report{g.hwm_epoch, g.hwm, report_mtime(g)};
-	  }
 	  int lr = counted_leave(w.head, g, o.cs, o.writer, w.dead_for(g), out,
-				 fx, nullptr, false, refused,
-				 rep ? &*rep : nullptr);
-	  if (lr == 0 && out.stale) {
-	    /* nothing applied:  the report on its own, rebasing once if
-	     * stale, then the leave */
-	    {
-	      ceph::buffer::list now, was;
-	      encode(w.head, now);
-	      encode(save, was);
-	      if (!now.contents_equal(was)) {
-		return fmt::format("gw{}'s stale leave of {} changed the head",
-				   glabel(g), o.storage);
-	      }
-	    }
-	    for (int k = 0; k < 2 && g.owe_report; ++k) {
-	      if (auto v = report_size(w, g, o.cs)) {
-		return v;
-	      }
-	    }
-	    if (auto v = hint_short(was_writer, was_publishing)) {
-	      return v;
-	    }
-	    out = fsio::leave_out{};
-	    save = w.head;
-	    lr = counted_leave(w.head, g, o.cs, o.writer, w.dead_for(g), out, fx,
-			       nullptr, false, refused);
-	  } else if (lr == 0 && rep) {
-	    g.owe_report = 0;
-	    if (auto v = hint_short(was_writer, was_publishing)) {
-	      return v;
-	    }
-	  }
+				 fx, nullptr, false, refused);
 	  if (lr < 0) {
 	    w.head = save;
 	    if (!o.writer && !FSIO_SKIP_CHECK(CLOSE_EINVAL_REREADS)) {
@@ -5443,30 +5232,6 @@ void give_back_draws(World& w, Gw& g)
   --w.next_i;
   --w.next_tag;
   --w.next_epoch;
-}
-
-/* A.5 (DECISIONS 2026-12-07):  a publish's reply says its publisher was
- * the only handle that wrote the shadow only when no other handle had a
- * data write acknowledged on it;  the ghost goes with the publish */
-std::optional<std::string> sole_writer_check(World& w, const Gw& g,
-					     const fid_t& cs, bool sole)
-{
-  auto i = w.data_writers.find(cs);
-  std::optional<std::string> v;
-  if (sole && i != w.data_writers.end()) {
-    for (const auto& h : i->second) {
-      if (h != hd(g)) {
-	v = fmt::format("gw{}'s publish of {} says it was the only writer, "
-			"but {}.{} wrote", glabel(g), sname(cs), h.incarnation,
-			h.handle);
-	break;
-      }
-    }
-  }
-  if (i != w.data_writers.end()) {
-    w.data_writers.erase(i);
-  }
-  return v;
 }
 
 /* §4.2 step 2:  the version a publish displaces:  the one the OLH names,
@@ -6622,9 +6387,6 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return std::nullopt;
 	    }
 	    apply_remove_head(w, fx);
-	    if (auto v = sole_writer_check(w, g, g.step_cs, out.sole_writer)) {
-	      return v;
-	    }
 	    if (out.drained) {
 	      if (g.step_drained && *g.step_drained != *out.drained) {
 		send_drains(w, {*g.step_drained});	// its leave's, first
@@ -7106,7 +6868,6 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    ++w.acked[o.storage];
 	    w.data_acked.insert(o.storage);
-	    w.data_writers[o.cs].insert(hd(g));
 	    return std::nullopt;
 	  }});
     }
@@ -7724,6 +7485,9 @@ void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
 	  }
 	  w.base[ts] = w.base[fs];
 	  w.pms[ts] = w.pms[fs];
+	  if (auto t = w.rec_time.find(fs); t != w.rec_time.end()) {
+	    w.rec_time[ts] = t->second;	// the record, as recloned
+	  }
 	  if (auto p = w.parent_content.find(fs); p != w.parent_content.end()) {
 	    w.parent_content[ts] = p->second;	// the session continues
 	  }
@@ -7758,6 +7522,11 @@ void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
 	  const oa::Time pnow = cfg.attrs ? tick(w) : 0;
 	  in.owner = "nfs";
 	  in.now = fsio_attr::rt(pnow);
+	  /* the session's last write, its record's, as the reclone carried it */
+	  if (auto t = w.rec_time.find(sname(w.xs[xi].to));
+	      cfg.attrs && t != w.rec_time.end()) {
+	    in.last_write = fsio_attr::rt(t->second);
+	  }
 	  const auto want_tags = design_tags(w, sname(w.xs[xi].to));
 	  fsio::replace_out out;
 	  cls_rgw_fsio_effects fx;
@@ -8435,6 +8204,9 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	    }
 	    w.base[ts] = w.base[fs];
 	    w.pms[ts] = w.pms[fs];
+	    if (auto t = w.rec_time.find(fs); t != w.rec_time.end()) {
+	      w.rec_time[ts] = t->second;	// the record, as recloned
+	    }
 	    w.recloned[ts] = fs;
 	    w.xs[xi].ex = VF_WRITE;
 	    return std::nullopt;
@@ -8983,7 +8755,7 @@ void kept_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	 * head decides the hint (§3, Z22), over any earlier failure the
 	 * kept leave ended */
 	if (counted_leave(w.head, g, k, false, w.dead_for(g), out, fx,
-			  nullptr, false, false, nullptr, true) < 0) {
+			  nullptr, false, false, true) < 0) {
 	  w.head = save;
 	} else {
 	  apply_remove_head(w, fx);
@@ -9036,7 +8808,7 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  fsio::leave_out out;
 	  ret = m_leave(w.head, hd(g), r.seq, r.cs, r.writer, r.expired,
 			    out, fx, r.intent ? &*r.intent : nullptr, false,
-			    false, nullptr, r.kept);
+			    false, r.kept);
 	  if (ret == 0) {
 	    apply_remove_head(w, fx);
 	  }
@@ -15765,27 +15537,6 @@ std::optional<std::string> check_state(const World& w)
 		       "having made the name again (D6 amended)",
 		       sname(*w.head.hdr->cur_shadow));
   }
-  /* §3.3:  no stale report raises a hint past what the current truncate
-   * epoch holds:  its truncate's size, or a write made in it */
-  if (cfg.sizes && w.head.hdr) {
-    for (const auto& e : w.head.hdr->chunk_sets) {
-      if (!e.is_shadow() || !e.shadow) {
-	continue;
-      }
-      const auto s = sname(e.id);
-      uint64_t bound = w.trunc_size.count(s) ? w.trunc_size.at(s) : 0;
-      if (auto i = w.ep_writes.find(s); i != w.ep_writes.end()) {
-	for (const auto& [k, end] : i->second) {
-	  bound = std::max(bound, end);
-	}
-      }
-      if (e.shadow->size_hint > bound) {
-	return fmt::format("{}'s hint {} exceeds what its truncate epoch {} "
-			   "holds, {}", s, e.shadow->size_hint,
-			   e.shadow->trunc_epoch, bound);
-      }
-    }
-  }
   for (const auto& g : w.gws) {
     if (!g.alive || g.zombie) continue;   // a zombie's read fails:  a reopen
     for (const auto& o : g.opens) {
@@ -16938,11 +16689,8 @@ TEST(FSIOModel, Explore)
       {"A29_CLEAR_RECHECKS_CONSTRUCTOR", cls_rgw_fsio_check::A29_CLEAR_RECHECKS_CONSTRUCTOR},
       {"A13_REWRITE_DEFERS", cls_rgw_fsio_check::A13_REWRITE_DEFERS},
       {"JOIN_BINDS_LINKED_PUBLISH", cls_rgw_fsio_check::JOIN_BINDS_LINKED_PUBLISH},
-      {"HINT_STALE_MERGES_NOTHING", cls_rgw_fsio_check::HINT_STALE_MERGES_NOTHING},
-      {"REBASE_READS_CHUNKS", cls_rgw_fsio_check::REBASE_READS_CHUNKS},
       {"LOST_REPLY_KEEPS_HINT", cls_rgw_fsio_check::LOST_REPLY_KEEPS_HINT},
       {"SETTLE_KEEPS_SIBLING_SEQ", cls_rgw_fsio_check::SETTLE_KEEPS_SIBLING_SEQ},
-      {"LOST_TRUNCATE_KEEPS_EPOCH", cls_rgw_fsio_check::LOST_TRUNCATE_KEEPS_EPOCH},
       {"FINALIZE_RESEND_RETURNS_TO", cls_rgw_fsio_check::FINALIZE_RESEND_RETURNS_TO},
       {"FORGET_REPORTS_DRAIN_BY_STATE", cls_rgw_fsio_check::FORGET_REPORTS_DRAIN_BY_STATE},
       {"W14_PUBLISHING_FREEZES_SIZE", cls_rgw_fsio_check::W14_PUBLISHING_FREEZES_SIZE},
@@ -17030,8 +16778,6 @@ TEST(FSIOModel, Explore)
       {"V_STALE_TAG_CLEARED", cls_rgw_fsio_check::V_STALE_TAG_CLEARED},
       {"V_EXPIRER_UNDISPLACES_AFTER_FINALIZE",
        cls_rgw_fsio_check::V_EXPIRER_UNDISPLACES_AFTER_FINALIZE},
-      {"ALIAS_SOLE_WRITER_BY_HANDLE",
-       cls_rgw_fsio_check::ALIAS_SOLE_WRITER_BY_HANDLE},
       {"OVERWRITE_WRITE_ONCE", cls_rgw_fsio_check::OVERWRITE_WRITE_ONCE},
       {"V_IDENTITY_SEQ_GUARD", cls_rgw_fsio_check::V_IDENTITY_SEQ_GUARD},
       {"V_IDENTITY_TRACKED", cls_rgw_fsio_check::V_IDENTITY_TRACKED},
@@ -17116,7 +16862,6 @@ TEST(FSIOModel, Explore)
       {"RECLAIM_FINDS_OWN", cls_rgw_fsio_check::RECLAIM_FINDS_OWN},
       {"R4_RESUME_NEW_HANDLE", cls_rgw_fsio_check::R4_RESUME_NEW_HANDLE},
       {"R4_WRITER_RESUMES", cls_rgw_fsio_check::R4_WRITER_RESUMES},
-      {"R4_RESUME_KEEPS_REPORT", cls_rgw_fsio_check::R4_RESUME_KEEPS_REPORT},
       {"R4_WRITER_JOINS_SAME_CONTENT",
        cls_rgw_fsio_check::R4_WRITER_JOINS_SAME_CONTENT},
       {"R6_HELD_ACCESS", cls_rgw_fsio_check::R6_HELD_ACCESS},
@@ -17176,6 +16921,7 @@ TEST(FSIOModel, Explore)
   shut::conf.change = env_int("FSIO_MODEL_SHUT_CHANGE", 0) != 0;
   shut::conf.attrs = env_int("FSIO_MODEL_SHUT_ATTRS", 0);
   shut::conf.s3_attrs = env_int("FSIO_MODEL_SHUT_S3_ATTRS", 0);
+  shut::conf.timed = env_int("FSIO_MODEL_SHUT_TIMED", 0);
   shut::conf.crashes = cfg.crashes;
   shut::conf.cuts = cfg.zombies;
   cfg.lock_ops = env_int("FSIO_MODEL_LOCK_OPS", 2);

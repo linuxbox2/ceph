@@ -1129,12 +1129,6 @@ fn skip_table() -> Vec<Check> {
         /* the model's expirer clears only a dead constructor's shadow;  the
          * unit test detects it */
         ("A29_CLEAR_RECHECKS_CONSTRUCTOR", unv, NARROW, false),
-        /* §3.3:  a lost truncate reply's epoch re-read from the head
-         * (kept as a vector) */
-        ("LOST_TRUNCATE_KEEPS_EPOCH", unv,
-         &[("FSIO_MODEL_ROLES", "w+w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SIZES", "1"),
-           ("FSIO_MODEL_LOST_REPLY", "1"), ("FSIO_MODEL_RESENDS", "0"),
-           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
         /* §3.7:  a versioned fenced finalize's resend returning a
          * conflict, its placeholder then deleted (kept as a vector) */
         ("FINALIZE_RESEND_RETURNS_TO", ver,
@@ -1162,15 +1156,6 @@ fn skip_table() -> Vec<Check> {
         ("LOST_REPLY_KEEPS_HINT", unv,
          &[("FSIO_MODEL_ROLES", "w+r"), ("FSIO_MODEL_S3_OPS", "0"),
            ("FSIO_MODEL_LOST_REPLY", "1"), ("FSIO_MODEL_RESENDS", "0")], true),
-        /* §3.3:  a stale report merged past a truncate;  a rebase that
-         * loses a write made after it (kept as a vector) */
-        ("HINT_STALE_MERGES_NOTHING", unv,
-         &[("FSIO_MODEL_ROLES", "w+w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SIZES", "1"),
-           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
-           ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
-        ("REBASE_READS_CHUNKS", unv,
-         &[("FSIO_MODEL_ROLES", "w+w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SIZES", "1"),
-           ("FSIO_MODEL_RESENDS", "0")], true),
         /* W14:  the model's writers have all left a publishing shadow, so
          * no call reaches it;  the unit and neorados tests cover it */
         ("W14_PUBLISHING_FREEZES_SIZE", unv,
@@ -1232,12 +1217,6 @@ fn skip_table() -> Vec<Check> {
         ("V_EXPIRER_COMPLETES_RETARGET", ver, V_ATTRS_WW_CRASH, true),
         /* the expirer clears the dead publisher's tag only after its
          * fenced finalize (a sample walk found it, 2026-12-07) */
-        /* A.5:  every handle that wrote recorded on the shadow, so a
-         * publish's sole-writer bit holds (kept as a vector) */
-        ("ALIAS_SOLE_WRITER_BY_HANDLE", unv,
-         &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_SIZES", "1"), ("FSIO_MODEL_S3_OPS", "0"),
-           ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
-           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
         /* stage 4:  the overwrite's identity set once, so fsio_overwrite
          * needs no sequence number (kept as a vector) */
         ("OVERWRITE_WRITE_ONCE", unv,
@@ -1342,9 +1321,6 @@ fn skip_table() -> Vec<Check> {
         ("R4_WRITER_RESUMES", REARM_SKIP, none, true),
         ("R4_WRITER_JOINS_SAME_CONTENT", REARM_SKIP,
          &[("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_UNLINK", "1")], true),
-        ("R4_RESUME_KEEPS_REPORT", REARM_SKIP,
-         &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0"),
-           ("FSIO_MODEL_SIZES", "1")], true),
         /* R4 round 15, M1 and item 25:  an op that names an incarnation which
          * rearmed since (each kept as a vector) */
         ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),
@@ -1492,6 +1468,11 @@ fn shut_quick() -> Vec<Run> {
                                                      ("FSIO_MODEL_SHUT_MOVES", "0")]]),
         ("quick-shut-11-change-attrs", "11", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
                                                        ("FSIO_MODEL_SHUT_ATTRS", "1"),
+                                                       ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+        /* W4 row 1:  the shared-file cadence, beside a reader's GETATTRs */
+        ("quick-shut-11-change-timed", "11", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
+                                                       ("FSIO_MODEL_SHUT_WRITES", "2"),
+                                                       ("FSIO_MODEL_SHUT_TIMED", "2"),
                                                        ("FSIO_MODEL_SHUT_MOVES", "0")]]),
     ];
     configs

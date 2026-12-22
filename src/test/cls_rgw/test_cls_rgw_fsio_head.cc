@@ -124,9 +124,6 @@ protected:
       ret.construct = c.construct;
       ret.state = c.state;
       ret.others = c.others;
-      ret.trunc_epoch = c.trunc_epoch;
-      ret.size_hint = c.size_hint;
-      ret.mtime_hint = c.mtime_hint;
       ret.last_run = c.last_run;
     }
     return ret;
@@ -1098,8 +1095,8 @@ TEST_F(FsioHead, PublishingRecordNamesTheIdentity)
 }
 
 /* A11, §3.1:  the join's reply, from the OSD, carries what the joining
- * gateway needs:  a second writer learns the shadow's state, its hint
- * and its highest run, and that another handle is bound */
+ * gateway needs:  a second writer learns the shadow's state and its
+ * highest run, and that another handle is bound */
 TEST_F(FsioHead, JoinReplyCarriesTheShadow)
 {
   std::string key;
@@ -1111,12 +1108,6 @@ TEST_F(FsioHead, JoinReplyCarriesTheShadow)
   rop.caller = GW1;
   rop.cs = w1.bound;
   rop.runs = {{0, 2}};
-  rop.size = 42;
-  /* the head's time, as the constructor took it (2026-12-22, N-7) */
-  uint64_t size;
-  struct timespec cur;
-  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
-  rop.mtime = ceph::real_clock::from_timespec(cur);
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
 		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   const auto w2 = join(head, 32, true, GW2);
@@ -1124,86 +1115,8 @@ TEST_F(FsioHead, JoinReplyCarriesTheShadow)
   EXPECT_FALSE(w2.construct);
   EXPECT_EQ(static_cast<uint8_t>(cls_rgw_fsio_cs_state::READY), w2.state);
   EXPECT_TRUE(w2.others);
-  EXPECT_EQ(42u, w2.size_hint);
-  EXPECT_EQ(rop.mtime, w2.mtime_hint);
   ASSERT_TRUE(w2.last_run);
   EXPECT_EQ((cls_rgw_fsio_run{0, 2}), *w2.last_run);
-}
-
-/* §3.4, 2026-11-25:  through the OSD, a writer's leave carries its size
- * report:  merged before the freeze;  stale, nothing applied, the call's
- * number left for the plain leave that follows */
-TEST_F(FsioHead, LeaveCarriesTheSizeReport)
-{
-  auto hdr_of = [this] (const std::string& head) {
-    std::string hb;
-    EXPECT_LE(0, getxattr(head, HDR, &hb));
-    cls_rgw_fsio_hdr hdr;
-    buffer::list bl;
-    bl.append(hb);
-    auto it = bl.cbegin();
-    decode(hdr, it);
-    return std::make_pair(hdr, hb);
-  };
-  auto ready = [this] (const std::string& head, const cls_rgw_fsio_id& cs) {
-    cls_rgw_fsio_runs_op rop;
-    rop.caller = GW1;
-    rop.cs = cs;
-    rop.runs = {{0, 0}};
-    ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
-		      static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
-  };
-  auto leave = [this] (const std::string& head, const cls_rgw_fsio_id& cs,
-		       uint64_t seq, std::optional<cls_rgw_fsio_size_report> rep,
-		       cls_rgw_fsio_leave_ret* ret) {
-    cls_rgw_fsio_leave_op lop;
-    lop.caller = GW1;
-    lop.seq = seq;
-    lop.cs = cs;
-    lop.writer = true;
-    lop.report = rep;
-    return call(head, cls::rgw::method::fsio_leave, lop, ret);
-  };
-  {
-    std::string key;
-    const auto head = make_head(key);
-    const auto w = join(head, 41, true);	// constructs as 42
-    ready(head, w.bound);
-    cls_rgw_fsio_leave_ret ret;
-    ASSERT_EQ(0, leave(head, w.bound, 43,
-		       cls_rgw_fsio_size_report{0, 77,
-			 ceph::real_time(std::chrono::seconds(11))}, &ret));
-    EXPECT_FALSE(ret.stale);
-    EXPECT_TRUE(ret.publishing);
-    const auto hdr = hdr_of(head).first;
-    const auto* e = hdr.find(w.bound);
-    ASSERT_TRUE(e && e->shadow);
-    EXPECT_EQ(77u, e->shadow->size_hint);
-  }
-  {
-    std::string key;
-    const auto head = make_head(key);
-    const auto w = join(head, 51, true);	// constructs as 52
-    ready(head, w.bound);
-    cls_rgw_fsio_truncate_op top;
-    top.caller = GW1;
-    top.seq = 53;
-    top.cs = w.bound;
-    top.size = 5;
-    cls_rgw_fsio_truncate_ret tret;
-    ASSERT_EQ(0, call(head, cls::rgw::method::fsio_truncate, top, &tret));
-    const auto before = hdr_of(head).second;
-    cls_rgw_fsio_leave_ret ret;
-    ASSERT_EQ(0, leave(head, w.bound, 54,
-		       cls_rgw_fsio_size_report{0, 77, {}}, &ret));
-    EXPECT_TRUE(ret.stale);
-    EXPECT_FALSE(ret.publishing);
-    EXPECT_EQ(before, hdr_of(head).second) << "a stale leave changed the header";
-    cls_rgw_fsio_leave_ret again;
-    ASSERT_EQ(0, leave(head, w.bound, 54, std::nullopt, &again));
-    EXPECT_FALSE(again.already_applied) << "the stale leave took its number";
-    EXPECT_TRUE(again.publishing);
-  }
 }
 
 /* §3, §4.3:  fsio_ocnt_add on a version that is gone adds nothing and
@@ -1800,11 +1713,11 @@ TEST_F(FsioHead, OverwriteRecordsItsIdentity)
     cls_rgw_fsio_construct_ret c;
     EXPECT_EQ(0, call(head, cls::rgw::method::fsio_construct, cop, &c));
     EXPECT_TRUE(c.construct);
+    EXPECT_EQ(10u, c.parent_size);	// the reply carries it
     cls_rgw_fsio_runs_op rop;
     rop.caller = GW1;
     rop.cs = c.bound;
     rop.runs = {{0, 0}};
-    rop.size = 10;
     EXPECT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
 		      static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
     return c;
