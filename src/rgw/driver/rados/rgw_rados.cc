@@ -7548,7 +7548,7 @@ int RGWRados::expand_gc_entry(const DoutPrefixProvider *dpp,
   }
   /* §8:  an FSIO shadow:  every index in its extent, past the manifest's
    * end by the last rule's stripes, named f(anchor, id);  and its
-   * attribute clone, which is chunk 0 when the head holds data */
+   * shadow head, which is chunk 0 when the head holds data */
   cls_rgw_fsio_gc_shadow sh;
   try {
     auto si = info.fsio.cbegin();

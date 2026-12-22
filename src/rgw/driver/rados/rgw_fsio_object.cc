@@ -857,7 +857,7 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
 			       const Source& src, const cls_rgw_fsio_id& id)
 {
   Timed timed{*this, Phase::construct};	// plan 9g
-  attr_role = src.head_size ? 'd' : 'a';	// the clone it makes (§2.4)
+  shadow_head_role = src.head_size ? 'd' : 'a';	// the clone it makes (§2.4)
   const auto& marker = info.bucket.marker;
   const FSIOGeometry* g = &wgeo;
   FSIOGeometry deferred;
@@ -1249,13 +1249,13 @@ int RadosFSIOObject::fstat_held(BindingId id, struct stat* st,
   return 0;
 }
 
-int RadosFSIOObject::attr_clone_of(const DoutPrefixProvider* dpp,
+int RadosFSIOObject::shadow_head_of(const DoutPrefixProvider* dpp,
 				   std::string* oid, neorados::IOContext* ioc)
 {
   const auto& base = counted ? inst_oid : head_oid;
   *ioc = counted ? inst_ioc : head_ioc;
   ioc->set_key(base);
-  char role = attr_role.load();
+  char role = shadow_head_role.load();
   /* 'a' first:  an 'a' object exists only as a shadow head (the head had
    * no inline data), while f(head, id, 'd') is also data chunk 0's clone */
   for (const char r : {'a', 'd'}) {
@@ -1270,11 +1270,11 @@ int RadosFSIOObject::attr_clone_of(const DoutPrefixProvider* dpp,
       ceph::async::use_blocked[ec]);
     if (!ec) {
       role = r;
-      attr_role = r;
+      shadow_head_role = r;
     }
   }
   if (!role) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no shadow head for {} on {}",
 		  wcs.to_str(), base);
     return -EIO;
   }
@@ -1288,7 +1288,7 @@ int RadosFSIOObject::record_call(
 {
   std::string oid;
   neorados::IOContext ioc;
-  if (int r = attr_clone_of(dpp, &oid, &ioc); r < 0) {
+  if (int r = shadow_head_of(dpp, &oid, &ioc); r < 0) {
     return r;
   }
   neorados::WriteOp op;
@@ -1304,7 +1304,7 @@ int RadosFSIOObject::record_call(
 int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
 				 uint64_t size, ceph::real_time mtime)
 {
-  /* a new shadow's attribute clone, which no other writer reaches before
+  /* a new shadow's shadow head, which no other writer reaches before
    * its fsio_ready:  set, not updated */
   cls_rgw_fsio_record rec;
   rec.size = size;
@@ -1326,7 +1326,7 @@ int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::reread_record(const DoutPrefixProvider* dpp,
 				   cls_rgw_fsio_record* out)
 {
-  /* both roles, not attr_role:  a reader's binding moves without it */
+  /* both roles, not shadow_head_role:  a reader's binding moves without it */
   const auto& base = counted ? inst_oid : head_oid;
   neorados::IOContext ioc = counted ? inst_ioc : head_ioc;
   ioc.set_key(base);
@@ -2333,7 +2333,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
    * earlier session's open kept open starts afresh, the session's size
    * from its record */
   hwm = 0;
-  attr_role = 0;			// plan 9g:  a new shadow's clone
+  shadow_head_role = 0;			// plan 9g:  a new shadow's clone
   parent_size = 0;			// stage 4:  its construct's
   overwriting = false;
   /* §4.1:  bound to the generation it joined;  its first data write
@@ -2416,7 +2416,7 @@ int RadosFSIOObject::open(const DoutPrefixProvider* dpp, bool writer,
       return abandon(dpp, src);
     }
   } else if (created) {
-    /* another create's shadow:  its layout is its attribute clone's */
+    /* another create's shadow:  its layout is its shadow head's */
     ceph::buffer::list pm;
     if (int r = shadow_pm(dpp, wcs, &pm); r < 0) {
       return r;
@@ -2478,7 +2478,7 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
 				       const cls_rgw_fsio_id& id)
 {
   Timed timed{*this, Phase::construct};	// plan 9g
-  attr_role = 'a';			// attributes only (§3.1 step 7)
+  shadow_head_role = 'a';			// attributes only (§3.1 step 7)
   ceph::buffer::list pm;
   if (int r = fresh_layout(dpp, &pm); r < 0) {
     return r;
@@ -2495,10 +2495,10 @@ int RadosFSIOObject::construct_created(const DoutPrefixProvider* dpp,
   }
   auto aioc = head_ioc;
   aioc.set_key(head_oid);
-  const auto attr_oid = cls_rgw_fsio_clone_name(info.bucket.marker, 'a', id,
+  const auto shadow_head_oid = cls_rgw_fsio_clone_name(info.bucket.marker, 'a', id,
 						head_oid);
-  if (int r = exec(attr_oid, aioc, std::move(op)); r < 0 && r != -EEXIST) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  writing {}:  {}", attr_oid,
+  if (int r = exec(shadow_head_oid, aioc, std::move(op)); r < 0 && r != -EEXIST) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  writing {}:  {}", shadow_head_oid,
 		  cpp_strerror(-r));
     return r;
   }
@@ -2547,7 +2547,7 @@ int RadosFSIOObject::shadow_pm(const DoutPrefixProvider* dpp,
       return 0;
     }
   }
-  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
+  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no shadow head for {} on {}",
 		id.to_str(), head_oid);
   return -EIO;
 }
@@ -2600,7 +2600,7 @@ int RadosFSIOObject::shadow_head_read(const DoutPrefixProvider* dpp,
     *rr = 0;
     return 0;
   }
-  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
+  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no shadow head for {} on {}",
 		id.to_str(), head_oid);
   return -EIO;
 }
@@ -2609,7 +2609,7 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
 {
   /* §3.4, W15:  what the expirer does for a dead constructor:  every
    * chunk construction would have cloned, the clones made so far among
-   * them (ENOENT for the rest), and the attribute clone;  construction's
+   * them (ENOENT for the rest), and the shadow head;  construction's
    * pseudo-manifest is the source's */
   const uint64_t last = wgeo.locate(dpp, std::max<uint64_t>(wgeo.size(), 1) - 1).index;
   collect_shadow(dpp, wcs, {cls_rgw_fsio_run{0, last}}, &src.manifest);
@@ -2673,7 +2673,7 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
   src->oid = leaf;
   src->manifest = gen.manifest;
   src->head_size = leaf_size;
-  attr_role = leaf_size ? 'd' : 'a';
+  shadow_head_role = leaf_size ? 'd' : 'a';
   if (int e = make_geometry(dpp, gen.manifest, &wgeo); e < 0) {
     return e;
   }
@@ -2981,7 +2981,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     }
   } else {
     /* a shadow another writer of the generation built:  its layout is its
-     * attribute clone's */
+     * shadow head's */
     /* the recovery core 2.2:  its writes recorded under the record's
      * truncate count as it joins, none of them sent yet;  read with the
      * pseudo-manifest */
@@ -3676,7 +3676,7 @@ int RadosFSIOObject::collect_shadow(const DoutPrefixProvider* dpp,
       dpp, *given, rgw_obj(info.bucket, key),
       cls_rgw_fsio_gc_shadow{id, extent}, id.to_str(), null_yield);
   }
-  /* its pseudo-manifest, on its attribute clone:  the head's data chunk
+  /* its pseudo-manifest, on its shadow head:  the head's data chunk
    * when the head holds data, else the attributes-only clone (§2.4) */
   const auto& marker = info.bucket.marker;
   std::string base = head_oid;
@@ -5466,7 +5466,7 @@ int RadosFSIOObject::bind_shadow(const DoutPrefixProvider* dpp,
   wcs = cs;
   counted = false;			// the last candidate's, on this head
   inst.clear();
-  attr_role = 0;
+  shadow_head_role = 0;
   if (info.versioned()) {
     cls_rgw_fsio_hdr hdr;
     if (int r = read_header(dpp, &hdr); r < 0) {
@@ -5484,7 +5484,7 @@ int RadosFSIOObject::bind_shadow(const DoutPrefixProvider* dpp,
     }
   }
   boost::container::flat_map<std::string, ceph::buffer::list> ax;
-  if (int r = attr_clone(dpp, aoid, aioc, &ax); r < 0) {
+  if (int r = shadow_head(dpp, aoid, aioc, &ax); r < 0) {
     return r;
   }
   *pm = ax["user.rgw.fsio.pm"];
@@ -5498,7 +5498,7 @@ int RadosFSIOObject::abandon_own(const DoutPrefixProvider* dpp,
 {
   int r = collect_shadow(dpp, cs, extent, nullptr, base);
   if (r == -EIO) {
-    /* no attribute clone yet:  the source's manifest names the same
+    /* no shadow head yet:  the source's manifest names the same
      * chunks;  none (a new file's), nothing was cloned */
     std::string soid = head_oid;
     auto sioc = head_ioc;
@@ -5770,7 +5770,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   if (finalize_hook) {
     finalize_hook();
   }
-  /* the old shadow's geometry, from its attribute clone's pseudo-manifest,
+  /* the old shadow's geometry, from its shadow head's pseudo-manifest,
    * and its extent, frozen by the call */
   const auto& marker = info.bucket.marker;
   std::string aoid;
@@ -5796,7 +5796,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
     last = std::max(last, run.last);
   }
   /* 2, 3:  each chunk fenced, then recloned unless a fenced hole;  EEXIST
-   * a reclone a resumed finalize already made.  The attribute clone,
+   * a reclone a resumed finalize already made.  The shadow head,
    * inline as chunk 0 or apart, carries the old shadow's pseudo-manifest,
    * and its record as it is once fenced (the recovery core 2.1) */
   auto attr_sets = [&](const std::string& oid, const neorados::IOContext& ioc,
@@ -5860,7 +5860,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
     }
   }
   if (!attr_done) {
-    /* the attribute clone apart from the chunks:  fenced too (Y29), then
+    /* the shadow head apart from the chunks:  fenced too (Y29), then
      * recloned */
     bool hole = false;
     if (int r = fence_chunk(dpp, aoid, aioc, &hole); r < 0) {
@@ -5872,7 +5872,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
       return r;
     }
     neorados::WriteOp cop;
-    cop.clone_to(cls_rgw_fsio_clone_name(marker, attr_role, to, base),
+    cop.clone_to(cls_rgw_fsio_clone_name(marker, shadow_head_role, to, base),
 		 CLONE_DROPS, std::move(sets));
     if (int r = exec(aoid, aioc, std::move(cop)); r < 0 && r != -EEXIST) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  recloning {}:  {}", aoid,
@@ -5882,7 +5882,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   }
   /* 4:  the new shadow published as its publisher, through the ordinary
    * publish, which reads it as the writer's own:  its chunks, its
-   * attribute clone, its size over the holes;  versioned, §4.2's under
+   * shadow head, its size over the holes;  versioned, §4.2's under
    * the claim the call recorded */
   wcs = to;
   writing = true;
@@ -6402,7 +6402,7 @@ int RadosFSIOObject::make_whole(const DoutPrefixProvider* dpp,
   return 0;
 }
 
-int RadosFSIOObject::attr_clone(
+int RadosFSIOObject::shadow_head(
   const DoutPrefixProvider* dpp, std::string* oid, neorados::IOContext* ioc,
   boost::container::flat_map<std::string, ceph::buffer::list>* xattrs)
 {
@@ -6415,7 +6415,7 @@ int RadosFSIOObject::attr_clone(
   aioc.set_key(base);
   /* plan 9g:  the role its construction recorded first;  probed, and
    * recorded, only when unknown */
-  const char known_role = attr_role;
+  const char known_role = shadow_head_role;
   const char other = known_role == 'a' ? 'd' : 'a';
   for (const char role : {known_role ? known_role : 'd', other}) {
     boost::container::flat_map<std::string, ceph::buffer::list> x;
@@ -6426,7 +6426,7 @@ int RadosFSIOObject::attr_clone(
 				  neorados::ReadOp{}.get_xattrs(&x), nullptr,
 				  ceph::async::use_blocked[ec]);
     if (!ec && x.count("user.rgw.fsio.pm")) {
-      attr_role = role;
+      shadow_head_role = role;
       if (oid) {
 	*oid = name;
       }
@@ -6439,7 +6439,7 @@ int RadosFSIOObject::attr_clone(
       return 0;
     }
   }
-  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no attribute clone for {} on {}",
+  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no shadow head for {} on {}",
 		wcs.to_str(), base);
   return -EIO;
 }
@@ -6794,7 +6794,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
 {
   Timed timed{*this, Phase::prepare};	// plan 9g
   /* 2:  the size from the chunks, final while the shadow is publishing;
-   * the attributes and the pseudo-manifest from its attribute clone, the
+   * the attributes and the pseudo-manifest from its shadow head, the
    * source instance's in a versioned bucket (§4.1) */
   Scan scan;
   if (int e = scan_chunks(dpp, &scan); e < 0) {
@@ -6821,7 +6821,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   }
   const uint64_t size = scan.size;
   boost::container::flat_map<std::string, ceph::buffer::list> xattrs;
-  if (int r = attr_clone(dpp, nullptr, nullptr, &xattrs); r < 0) {
+  if (int r = shadow_head(dpp, nullptr, nullptr, &xattrs); r < 0) {
     return r;
   }
   /* 3:  the manifest:  the pseudo-manifest under the shadow's id */
@@ -9646,7 +9646,7 @@ std::string displaced_of(const DoutPrefixProvider* dpp, RadosStore* store,
   return {};
 }
 
-/* the recovery core 2.5:  shadow `cs`'s record, on its attribute clone, of
+/* the recovery core 2.5:  shadow `cs`'s record, on its shadow head, of
  * object `name` built from version `base` (none, or "null":  the head) */
 static int read_record(const DoutPrefixProvider* dpp, RadosStore* store,
 		       const RGWBucketInfo& info, const std::string& name,

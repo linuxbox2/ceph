@@ -1975,7 +1975,7 @@ int rgw_fsio_olh_clear(cls_method_context_t hctx, ceph::buffer::list* in,
 constexpr std::string_view RECORD = "user.rgw.fsio.rec";
 constexpr std::string_view CUT_N = "user.rgw.fsio.tn";
 
-/* the attribute clone's record, its transition, the record stored and
+/* the shadow head's record, its transition, the record stored and
  * returned;  absent, an empty one.  The clone must exist */
 template <typename F>
 int on_record(cls_method_context_t hctx, ceph::buffer::list* out, F&& f)

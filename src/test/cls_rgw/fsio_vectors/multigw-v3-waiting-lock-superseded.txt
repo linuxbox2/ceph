@@ -1,7 +1,7 @@
 # NFSv3.  c1's lock waits at gw1 behind c2's.  c1 moves to gw2 and is granted it
 # there;  gw2 dies and is declared dead.  gw1 then tries the waiting lock:
 # superseded, it is not granted.
-# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_SHUT_V3=1 FSIO_MODEL_ROLES=200 FSIO_MODEL_SHUT_WRITES=1 FSIO_MODEL_SHUT_MOVES=2 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=800
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MULTIGW_V3=1 FSIO_MODEL_ROLES=200 FSIO_MODEL_MULTIGW_WRITES=1 FSIO_MODEL_MULTIGW_MOVES=2 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=800
 c2 locks
 gw1 takes up c2's lock
 gw1 hint-add by id1
@@ -34,10 +34,10 @@ gw3 key-read of id2 by id3
 gw3 key-declare of id2 by id3
 gw3 hint-read of id2 by id3
 gw3 hint-add by id3
-gw3 shut-begin of id2 by id3
+gw3 fence-begin of id2 by id3
 gw3 name-clone of id2 by id3
 gw3 name-data of id2 by id3
-gw3 shut-done of id2 by id3
+gw3 fence-done of id2 by id3
 gw3 clear of id2 by id3
 gw3 hint-drop of id2 by id3
 gw3 key-remove of id2 by id3

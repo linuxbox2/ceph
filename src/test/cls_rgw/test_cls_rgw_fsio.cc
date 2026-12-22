@@ -851,7 +851,7 @@ TEST(cls_rgw_fsio, W3_resumed_finalize_takes_over)
   w3_resumed_finalize_takes_over();
 }
 
-/* W1:  a shadow's pseudo-manifest is written with its attribute clone, at
+/* W1:  a shadow's pseudo-manifest is written with its shadow head, at
  * construction, so it does not depend on its base's record:  a supersede
  * with only writers bound makes no record clone, and the shadow still
  * publishes (design §2.2, §2.4) */

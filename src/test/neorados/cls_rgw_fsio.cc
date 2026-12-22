@@ -203,7 +203,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, WriterJoinClonesTheHead, FsioTest) {
 }
 
 /* §2.7:  a head holding no data (a multipart object's, or one an FSIO
- * publish wrote) is cloned as the shadow's attribute clone, role 'a',
+ * publish wrote) is cloned as the shadow's shadow head, role 'a',
  * with the pseudo-manifest and no data */
 CORO_TEST_F(NeoRadosClsRgwFsio, WriterJoinClonesAnAttributesOnlyHead, FsioTest) {
   const auto head = head_of(oid);
@@ -586,7 +586,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyRefusesAMovedHead, FsioTest) {
 /* R6 (§4.2):  a key of fsio.incarnations, as a gateway adds it, through a
  * window's life:  stored under its incarnation and generation;  a change
  * that fails leaves it, and other keys, alone;  removed with its window */
-/* the recovery core 2.2, 2.3:  the record on an attribute clone, through
+/* the recovery core 2.2, 2.3:  the record on a shadow head, through
  * the OSD:  an update, a truncate's two steps, and an absent clone */
 CORO_TEST_F(NeoRadosClsRgwFsio, RecordOnTheAttributeClone, FsioTest) {
   using R = cls_rgw_fsio_record_ret;

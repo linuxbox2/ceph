@@ -1,14 +1,14 @@
-# SHUT_GETATTR_HEAD_HOLDS:  found 2026-12-22 by a cold review of the change
+# MULTIGW_GETATTR_HEAD_HOLDS:  found 2026-12-22 by a cold review of the change
 # value (F9;  inflight/fsio-change-value-form.md §7, N-6).  A GETATTR reads
-# the head and then the attribute clone, two objects, and sums their times.
+# the head and then the shadow head, two objects, and sums their times.
 # c2's GETATTR at gw2 reads the head;  c1 changes two attributes, then its
 # GETATTR at gw1 reads both objects;  c1 writes again and commits, the
 # record moving its time two;  c2's GETATTR then reads the clone.  The two
 # sums are equal for different contents:  attributes v2 with data w1 at
 # gw1, v0 with w2 at gw2.  With the check, a GETATTR reads the head again
 # after the clone, and takes the pair only if the head held still.
-# skip: SHUT_GETATTR_HEAD_HOLDS
-# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_CHANGE=1 FSIO_MODEL_SHUT_ATTRS=2 FSIO_MODEL_SHUT_WRITES=2 FSIO_MODEL_SHUT_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0
+# skip: MULTIGW_GETATTR_HEAD_HOLDS
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_CHANGE=1 FSIO_MODEL_MULTIGW_ATTRS=2 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0
 c1 opens
 gw1 takes up c1's open
 gw1 hint-add by id1

@@ -176,19 +176,19 @@ enum class cls_rgw_fsio_check : uint8_t {
   R6_WINDOW_IN_KEY,                    // the model:  a reclaim window is part of its incarnation's key (R6's T)
   R6_SUCCESSOR_ENDS,                   // the model:  a successor records ended_by in its predecessor's key as it starts (R6's T)
   R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not ended (R6's G)
-  SHUT_DECLARE_CHECKS_RETURN,          // the model:  declaring a gateway dead fails if it has come back since its key was read
-  SHUT_LOCK_NAMES_HANDLE,              // the model:  the head refuses a lock call whose handle is not open there or is shut out
-  SHUT_BEFORE_RECLAIM,                 // the model:  a client's old gateway is shut out of the file before its reclaim is answered
-  SHUT_RECLAIM_ONLY_MOVES,             // the model:  a reclaim moves a lock from another gateway, never finds one its client asked for here
-  SHUT_NEW_IDENTITY,                   // the model:  a process declared dead goes on under a new identity
-  SHUT_DEAD_MET,                       // the model:  an identity declared dead, met at the head, is shut out and cleared
-  SHUT_CLEARS_SHUT_ONLY,               // the model:  only an open shut out is cleared
-  SHUT_KEEPS_LISTING,                  // the model:  a dead identity's listing that led to nothing is kept for a later sweep
-  SHUT_NAMES_DATA,                     // the model:  a handle shut out is named in the shadow's data
-  SHUT_UNLOCK_IS_A_BARRIER,            // the model:  an unlock records what its gateway has written
-  SHUT_CLOSE_LOOKS,                    // the model:  a last close looks for identities declared dead
-  SHUT_MOVED_CLIENT_ENDS,              // the model:  a gateway shut out takes up nothing of the moved client's under its new handle
-  SHUT_GETATTR_HEAD_HOLDS,             // the model:  a GETATTR's two times are a pair, the head holding still across the clone's read
+  MULTIGW_DECLARE_CHECKS_RETURN,          // the model:  declaring a gateway dead fails if it has come back since its key was read
+  MULTIGW_LOCK_NAMES_HANDLE,              // the model:  the head refuses a lock call whose handle is not open there or is fenced
+  MULTIGW_BEFORE_RECLAIM,                 // the model:  a client's old gateway is fenced of the file before its reclaim is answered
+  MULTIGW_RECLAIM_ONLY_MOVES,             // the model:  a reclaim moves a lock from another gateway, never finds one its client asked for here
+  MULTIGW_NEW_IDENTITY,                   // the model:  a process declared dead goes on under a new identity
+  MULTIGW_DEAD_MET,                       // the model:  an identity declared dead, met at the head, is fenced and cleared
+  MULTIGW_CLEARS_FENCED_ONLY,               // the model:  only a fenced open is cleared
+  MULTIGW_KEEPS_LISTING,                  // the model:  a dead identity's listing that led to nothing is kept for a later sweep
+  MULTIGW_NAMES_DATA,                     // the model:  a handle fenced is named in the shadow's data
+  MULTIGW_UNLOCK_IS_A_BARRIER,            // the model:  an unlock records what its gateway has written
+  MULTIGW_CLOSE_LOOKS,                    // the model:  a last close looks for identities declared dead
+  MULTIGW_MOVED_CLIENT_ENDS,              // the model:  a gateway fenced takes up nothing of the moved client's under its new handle
+  MULTIGW_GETATTR_HEAD_HOLDS,             // the model:  a GETATTR's two times are a pair, the head holding still across the clone's read
   READY_HEAD_UNMOVED,                  // fsio_ready:  the head's time is still the one the clone took
 };
 
@@ -500,7 +500,7 @@ struct construct_out {
   bool construct = false;           // the caller builds it, then fsio_ready
   bool already_applied = false;
   /* a deferred generation's shadow:  the leaf clone f(head, r) the
-   * gateway clones into its attribute clone (F5) */
+   * gateway clones into its shadow head (F5) */
   std::optional<cls_rgw_fsio_id> clone_from;
   cls_rgw_fsio_cs_state state{};
   bool others = false;

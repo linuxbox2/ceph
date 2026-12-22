@@ -155,8 +155,8 @@
  * write made with its open:  a shadow, ready, published at its close, or
  * by a takeover's fenced finalize.  One session at a time, the model's
  * limit.  Not with R4, mandatory locks or lost replies.
- * FSIO_MODEL_SHUT=1 runs the recovery core's design on its own:
- * fsio_model_shut.h;  FSIO_MODEL_REC=1 its recording of size, time and
+ * FSIO_MODEL_MULTIGW=1 runs the recovery core's design on its own:
+ * fsio_model_multigw.h;  FSIO_MODEL_REC=1 its recording of size, time and
  * truncates:  fsio_model_rec.h.
  * FSIO_MODEL_SKIP_CHECK names one check of the core to skip
  * (cls_rgw_fsio_check), to show the model finds its absence.
@@ -866,7 +866,7 @@ std::string glabel(const Gw& g)
 
 
 /* what a run explores (the header comment) */
-#include "fsio_model_shut.h"
+#include "fsio_model_multigw.h"
 #include "fsio_model_rec.h"
 
 struct Config {
@@ -2101,7 +2101,7 @@ struct R4Key {
 };
 
 struct World {
-  std::optional<shut::State> shut;	// FSIO_MODEL_SHUT
+  std::optional<multigw::State> multigw;	// FSIO_MODEL_MULTIGW
   std::optional<rec::State> rec;	// FSIO_MODEL_REC
   cls_rgw_fsio_head head;
   std::set<std::string> storage;
@@ -2230,8 +2230,8 @@ struct World {
       rec->key(bl);
       return bl.to_str();
     }
-    if (shut) {
-      shut->key(bl);
+    if (multigw) {
+      multigw->key(bl);
       return bl.to_str();
     }
     if (cfg.locks) {
@@ -2468,7 +2468,7 @@ struct MarkPass {
 };
 
 /* the manifest a shadow's chunks are named by, found as the design says
- * (§2.2, §2.4):  the pseudo-manifest on its attribute clone */
+ * (§2.2, §2.4):  the pseudo-manifest on its shadow head */
 std::optional<std::string> design_manifest(const World& w,
 					   const cls_rgw_fsio_chunk_set& e)
 {
@@ -4633,7 +4633,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }
 	  auto s = sname(out.bound);
 	  if (out.construct && w.head.hdr && w.head.hdr->created) {
-	    /* Z24:  the gateway writes the attribute clone, a fresh layout
+	    /* Z24:  the gateway writes the shadow head, a fresh layout
 	     * as its pseudo-manifest:  no content */
 	    w.pms[s] = "";
 	    w.creates.insert(s);
@@ -6027,7 +6027,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    }
 	    if (g.pending.empty()) {
 	      /* 8i:  a create of a name with no current version:  the null
-	       * path, nothing cloned, the attribute clone the gateway's */
+	       * path, nothing cloned, the shadow head the gateway's */
 	      auto sn = sname(out.bound);
 	      if (oracle_on(w)) {
 		oa::apply(w.oattrs, oa::Join{osid(w, out.bound),
@@ -15514,8 +15514,8 @@ std::optional<std::string> check_state(const World& w)
   if (w.rec) {
     return std::nullopt;		// each step checks its own
   }
-  if (w.shut) {
-    return shut::check_state(*w.shut);
+  if (w.multigw) {
+    return multigw::check_state(*w.multigw);
   }
   if (cfg.locks) {
     return lock_check_state(w);
@@ -15817,8 +15817,8 @@ std::optional<std::string> check_end(const World& w)
   if (w.rec) {
     return rec::check_end(*w.rec);
   }
-  if (w.shut) {
-    return shut::check_end(*w.shut);
+  if (w.multigw) {
+    return multigw::check_end(*w.multigw);
   }
   if (cfg.locks) {
     return lock_check_end(w);
@@ -15975,11 +15975,11 @@ struct Explorer {
       });
       return acts;
     }
-    if (w.shut) {
-      shut::actions(*w.shut, [&acts](std::string name, shut::Run run,
+    if (w.multigw) {
+      multigw::actions(*w.multigw, [&acts](std::string name, multigw::Run run,
 				     bool failure) {
 	acts.push_back(Action{std::move(name), [run = std::move(run)](World& n) {
-	  return run(*n.shut);
+	  return run(*n.multigw);
 	}, failure});
       });
       return acts;
@@ -16229,9 +16229,9 @@ struct Explorer {
 			       w.rec->show());
       return;
     }
-    if (w.shut) {
+    if (w.multigw) {
       std::cerr << fmt::format("[fsio-model] after {}:\n  {}\n", step,
-			       w.shut->show());
+			       w.multigw->show());
       return;
     }
     std::string s = fmt::format("[fsio-model] after {}:\n  chunk sets:", step);
@@ -16503,8 +16503,8 @@ World initial(const std::string& roles, int s3_ops)
     w.rec = rec::initial(roles);
     return w;
   }
-  if (shut::conf.on) {
-    w.shut = shut::initial(roles);
+  if (multigw::conf.on) {
+    w.multigw = multigw::initial(roles);
     return w;
   }
   w.storage.insert("C0");
@@ -16671,19 +16671,19 @@ TEST(FSIOModel, Explore)
   if (auto c = std::getenv("FSIO_MODEL_SKIP_CHECK")) {
     const std::map<std::string, cls_rgw_fsio_check> checks = {
       {"W5_FINALIZE_RECHECKS_STATE", cls_rgw_fsio_check::W5_FINALIZE_RECHECKS_STATE},
-      {"SHUT_DECLARE_CHECKS_RETURN", cls_rgw_fsio_check::SHUT_DECLARE_CHECKS_RETURN},
-      {"SHUT_LOCK_NAMES_HANDLE", cls_rgw_fsio_check::SHUT_LOCK_NAMES_HANDLE},
-      {"SHUT_BEFORE_RECLAIM", cls_rgw_fsio_check::SHUT_BEFORE_RECLAIM},
-      {"SHUT_RECLAIM_ONLY_MOVES", cls_rgw_fsio_check::SHUT_RECLAIM_ONLY_MOVES},
-      {"SHUT_NEW_IDENTITY", cls_rgw_fsio_check::SHUT_NEW_IDENTITY},
-      {"SHUT_DEAD_MET", cls_rgw_fsio_check::SHUT_DEAD_MET},
-      {"SHUT_CLEARS_SHUT_ONLY", cls_rgw_fsio_check::SHUT_CLEARS_SHUT_ONLY},
-      {"SHUT_KEEPS_LISTING", cls_rgw_fsio_check::SHUT_KEEPS_LISTING},
-      {"SHUT_NAMES_DATA", cls_rgw_fsio_check::SHUT_NAMES_DATA},
-      {"SHUT_UNLOCK_IS_A_BARRIER", cls_rgw_fsio_check::SHUT_UNLOCK_IS_A_BARRIER},
-      {"SHUT_CLOSE_LOOKS", cls_rgw_fsio_check::SHUT_CLOSE_LOOKS},
-      {"SHUT_MOVED_CLIENT_ENDS", cls_rgw_fsio_check::SHUT_MOVED_CLIENT_ENDS},
-      {"SHUT_GETATTR_HEAD_HOLDS", cls_rgw_fsio_check::SHUT_GETATTR_HEAD_HOLDS},
+      {"MULTIGW_DECLARE_CHECKS_RETURN", cls_rgw_fsio_check::MULTIGW_DECLARE_CHECKS_RETURN},
+      {"MULTIGW_LOCK_NAMES_HANDLE", cls_rgw_fsio_check::MULTIGW_LOCK_NAMES_HANDLE},
+      {"MULTIGW_BEFORE_RECLAIM", cls_rgw_fsio_check::MULTIGW_BEFORE_RECLAIM},
+      {"MULTIGW_RECLAIM_ONLY_MOVES", cls_rgw_fsio_check::MULTIGW_RECLAIM_ONLY_MOVES},
+      {"MULTIGW_NEW_IDENTITY", cls_rgw_fsio_check::MULTIGW_NEW_IDENTITY},
+      {"MULTIGW_DEAD_MET", cls_rgw_fsio_check::MULTIGW_DEAD_MET},
+      {"MULTIGW_CLEARS_FENCED_ONLY", cls_rgw_fsio_check::MULTIGW_CLEARS_FENCED_ONLY},
+      {"MULTIGW_KEEPS_LISTING", cls_rgw_fsio_check::MULTIGW_KEEPS_LISTING},
+      {"MULTIGW_NAMES_DATA", cls_rgw_fsio_check::MULTIGW_NAMES_DATA},
+      {"MULTIGW_UNLOCK_IS_A_BARRIER", cls_rgw_fsio_check::MULTIGW_UNLOCK_IS_A_BARRIER},
+      {"MULTIGW_CLOSE_LOOKS", cls_rgw_fsio_check::MULTIGW_CLOSE_LOOKS},
+      {"MULTIGW_MOVED_CLIENT_ENDS", cls_rgw_fsio_check::MULTIGW_MOVED_CLIENT_ENDS},
+      {"MULTIGW_GETATTR_HEAD_HOLDS", cls_rgw_fsio_check::MULTIGW_GETATTR_HEAD_HOLDS},
       {"READY_HEAD_UNMOVED", cls_rgw_fsio_check::READY_HEAD_UNMOVED},
       {"W6_EXPIRE_TAKES_OVER_PUBLISH", cls_rgw_fsio_check::W6_EXPIRE_TAKES_OVER_PUBLISH},
       {"A29_CLEAR_RECHECKS_CONSTRUCTOR", cls_rgw_fsio_check::A29_CLEAR_RECHECKS_CONSTRUCTOR},
@@ -16911,19 +16911,19 @@ TEST(FSIOModel, Explore)
   cfg.deleg = env_int("FSIO_MODEL_DELEG", 0) != 0;
   cfg.rearm = env_int("FSIO_MODEL_REARM", 0) != 0;
   cfg.locks = env_int("FSIO_MODEL_LOCKS", 0) != 0;
-  shut::conf.on = env_int("FSIO_MODEL_SHUT", 0) != 0;
-  shut::conf.writes = env_int("FSIO_MODEL_SHUT_WRITES", 1);
-  shut::conf.moves = env_int("FSIO_MODEL_SHUT_MOVES", 1);
-  shut::conf.v3 = env_int("FSIO_MODEL_SHUT_V3", 0) != 0;
-  shut::conf.restarts = env_int("FSIO_MODEL_SHUT_RESTARTS", 0);
-  shut::conf.deny = env_int("FSIO_MODEL_SHUT_DENY", 0) != 0;
-  shut::conf.deleg = env_int("FSIO_MODEL_SHUT_DENY", 0) == 2;
-  shut::conf.change = env_int("FSIO_MODEL_SHUT_CHANGE", 0) != 0;
-  shut::conf.attrs = env_int("FSIO_MODEL_SHUT_ATTRS", 0);
-  shut::conf.s3_attrs = env_int("FSIO_MODEL_SHUT_S3_ATTRS", 0);
-  shut::conf.timed = env_int("FSIO_MODEL_SHUT_TIMED", 0);
-  shut::conf.crashes = cfg.crashes;
-  shut::conf.cuts = cfg.zombies;
+  multigw::conf.on = env_int("FSIO_MODEL_MULTIGW", 0) != 0;
+  multigw::conf.writes = env_int("FSIO_MODEL_MULTIGW_WRITES", 1);
+  multigw::conf.moves = env_int("FSIO_MODEL_MULTIGW_MOVES", 1);
+  multigw::conf.v3 = env_int("FSIO_MODEL_MULTIGW_V3", 0) != 0;
+  multigw::conf.restarts = env_int("FSIO_MODEL_MULTIGW_RESTARTS", 0);
+  multigw::conf.deny = env_int("FSIO_MODEL_MULTIGW_DENY", 0) != 0;
+  multigw::conf.deleg = env_int("FSIO_MODEL_MULTIGW_DENY", 0) == 2;
+  multigw::conf.change = env_int("FSIO_MODEL_MULTIGW_CHANGE", 0) != 0;
+  multigw::conf.attrs = env_int("FSIO_MODEL_MULTIGW_ATTRS", 0);
+  multigw::conf.s3_attrs = env_int("FSIO_MODEL_MULTIGW_S3_ATTRS", 0);
+  multigw::conf.timed = env_int("FSIO_MODEL_MULTIGW_TIMED", 0);
+  multigw::conf.crashes = cfg.crashes;
+  multigw::conf.cuts = cfg.zombies;
   cfg.lock_ops = env_int("FSIO_MODEL_LOCK_OPS", 2);
   cfg.lock_fails = env_int("FSIO_MODEL_LOCK_FAILS", 0) != 0;
   cfg.lock_lost = env_int("FSIO_MODEL_LOCK_LOST", 0) != 0;
@@ -16989,12 +16989,12 @@ TEST(FSIOModel, Explore)
   }
   rec::conf.on = env_int("FSIO_MODEL_REC", 0) != 0;
   rec::conf.crashes = cfg.crashes;
-  ASSERT_FALSE(rec::conf.on && shut::conf.on);
-  if (shut::conf.on || rec::conf.on) {
-    ASSERT_FALSE(cl.on || cfg.locks) << "FSIO_MODEL_SHUT runs on its own";
+  ASSERT_FALSE(rec::conf.on && multigw::conf.on);
+  if (multigw::conf.on || rec::conf.on) {
+    ASSERT_FALSE(cl.on || cfg.locks) << "FSIO_MODEL_MULTIGW runs on its own";
     ASSERT_TRUE(!roles.empty() && std::all_of(roles.begin(), roles.end(), [](char c) {
       return c >= '0' && c <= '9';
-    })) << "FSIO_MODEL_SHUT takes a digit per gateway, its clients";
+    })) << "FSIO_MODEL_MULTIGW takes a digit per gateway, its clients";
   }
   if (cfg.locks) {
     ASSERT_FALSE(cl.on) << "FSIO_MODEL_LOCKS is not for the cluster tier";

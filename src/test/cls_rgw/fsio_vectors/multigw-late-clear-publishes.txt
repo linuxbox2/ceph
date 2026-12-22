@@ -1,4 +1,4 @@
-# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_ROLES=110 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_SHUT_RESTARTS=1 FSIO_MODEL_SHUT_MOVES=4 FSIO_MODEL_SHUT_WRITES=2
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_ROLES=110 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MULTIGW_RESTARTS=1 FSIO_MODEL_MULTIGW_MOVES=4 FSIO_MODEL_MULTIGW_WRITES=2
 # gw2, declared dead meanwhile, clears gw1's open, the last, which leaves the
 # shadow being published, and does not go on with it.  Its own listing is gone
 # already.  gw1's replacement, sweeping the same listing, finds the publish
@@ -37,7 +37,7 @@ gw2 key-declare of id1 by id2
 gw1 is replaced
 gw2 hint-read of id1 by id2
 gw2 is cut off
-gw2 shut-begin of id1 by id2
+gw2 fence-begin of id1 by id2
 gw2 name-clone of id1 by id2
 gw3 declares id2 dead
 gw3 key-read of id2 by id3
@@ -47,13 +47,13 @@ gw3 key-declare of id2 by id3
 gw1 hint-read of id1 by id4
 gw3 hint-read of id2 by id3
 gw3 hint-add by id3
-gw3 shut-begin of id2 by id3
+gw3 fence-begin of id2 by id3
 gw3 name-clone of id2 by id3
 gw1 hint-add by id4
-gw1 shut-begin of id1 by id4
+gw1 fence-begin of id1 by id4
 gw3 name-data of id2 by id3
-gw3 shut-done of id2 by id3
-gw2 shut-done of id1 by id2
+gw3 fence-done of id2 by id3
+gw2 fence-done of id1 by id2
 gw3 clear of id2 by id3
 gw3 hint-drop of id2 by id3
 gw3 key-remove of id2 by id3
@@ -62,5 +62,5 @@ gw2 is back in contact
 gw3 hint-drop of id3 by id3
 gw1 name-data of id1 by id4
 gw2 clear of id1 by id2
-gw1 shut-done of id1 by id4
+gw1 fence-done of id1 by id4
 gw1 clear of id1 by id4

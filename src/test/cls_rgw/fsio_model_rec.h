@@ -2,9 +2,9 @@
 // vim: ts=8 sw=2 smarttab
 
 /* FSIO_MODEL_REC=1:  recording what a write changed (the recovery core's
- * design, part 2):  the shadow's size and time on its attribute clone, the
+ * design, part 2):  the shadow's size and time on its shadow head, the
  * truncate's intent beside them, and the change value.  On its own, as
- * fsio_model_shut.h;  shutting a gateway out is there.
+ * fsio_model_multigw.h;  fencing a gateway is there.
  *
  * One shadow of two data objects, each a cell holding one write or nothing.
  * Every gateway has a client with FSIO_MODEL_ROLES' digit of calls to make,
@@ -36,7 +36,7 @@ struct Cfg {
 } conf;
 
 enum OpKind : u8 { HEAD_READ, SETATTR, PUBLISH,	// the head
-		   CLONE_READ, RECORD, TBEGIN, TDONE,	// the attribute clone
+		   CLONE_READ, RECORD, TBEGIN, TDONE,	// the shadow head
 		   WRITE, CUT, EXTEND, LOOK };			// a cell
 
 const char* op_name(u8 k)

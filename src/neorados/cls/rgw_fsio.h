@@ -360,7 +360,7 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_inc_rearm, in, ret, ec);
 }
 
-/* the recovery core 2.2, 2.3:  on a shadow's attribute clone */
+/* the recovery core 2.2, 2.3:  on a shadow's shadow head */
 [[nodiscard]] inline auto record(const cls_rgw_fsio_record_op& in,
                                  cls_rgw_fsio_record_ret* ret = nullptr,
                                  boost::system::error_code* ec = nullptr)

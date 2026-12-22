@@ -309,7 +309,7 @@ protected:
     return bl.to_str();
   }
 
-  /* the recovery core 2.2:  the record on a writer's attribute clone (the
+  /* the recovery core 2.2:  the record on a writer's shadow head (the
    * head's data chunk's clone, for an object with data in its head) */
   std::optional<cls_rgw_fsio_record> record_on(const rgw_raw_obj& raw) {
     auto ioc = ioc_of(raw.pool);
@@ -448,7 +448,7 @@ protected:
     return e->shadow->extent;
   }
 
-  /* the recovery core 2.1:  a shadow's record, on its attribute clone,
+  /* the recovery core 2.1:  a shadow's record, on its shadow head,
    * of the object `key`;  its size and its truncate count */
   std::optional<cls_rgw_fsio_record> record_of(const std::string& key,
 					       const cls_rgw_fsio_id& id) {
@@ -4147,7 +4147,7 @@ TEST_F(FSIORadosGC, ExpandedWhenTheFeatureIsOff)
 /* with the feature on, a discarded shadow's collection queues one
  * manifest-form entry, tagged with its id;  GC expands it while it
  * deletes:  the shadow's chunks over its extent, past the manifest's end
- * too, and its attribute clone, the published content untouched */
+ * too, and its shadow head, the published content untouched */
 TEST_F(FSIORadosGC, ManifestEntryWhenTheFeatureIsOn)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -6092,7 +6092,7 @@ TEST_F(FSIORadosAttrs, PublishOwnerFollowsBucketOwnerPreferred)
 }
 
 /* Y18, C1:  tags set on the head after the writer opened survive the
- * publish:  the attribute clone's older tags are not written over them */
+ * publish:  the shadow head's older tags are not written over them */
 TEST_F(FSIORadosAttrs, PublishKeepsTheHeadsCurrentTags)
 {
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1)));
@@ -7751,7 +7751,7 @@ TEST_F(FSIORadosCreate, ScanSizeOfACreateIsTheWrittenEnd)
   EXPECT_EQ(4096, size);
 }
 
-/* plan 9g:  the attribute clone's role, recorded at construction:  the
+/* plan 9g:  the shadow head's role, recorded at construction:  the
  * publish reads the clone once;  an attribute set through the handle goes
  * to the object, not the clone (A.1, §7) */
 TEST_F(FSIORadosCreate, AttrCloneRoleIsRemembered)
@@ -9344,7 +9344,7 @@ TEST_F(FSIORadosVersionedPublish, ReleaseBeforeTheInstanceWrite)
   const auto h = rados_fsio(w)->handle();
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
   const auto id = rados_fsio(w)->writing_to();
-  /* its attribute clone unreadable:  the publish cannot read its
+  /* its shadow head unreadable:  the publish cannot read its
    * attributes */
   rados_fsio(w)->fail_attr_read();
   EXPECT_GT(0, w->end_write(env->dpp.get(), 0));
@@ -10306,7 +10306,7 @@ TEST_F(FSIORadosExplicitPool, ECWithOverwritesServes)
 }
 
 /* §2.4, plan step 9b:  a handle's attributes.  A writer's are its
- * shadow's attribute clone's, carried to the head by the publish;  a
+ * shadow's shadow head's, carried to the head by the publish;  a
  * reader's are its bound content's, and it sets none;  FSIO's own records
  * are neither shown nor set */
 class FSIORadosAttrOps : public FSIORadosStatView {

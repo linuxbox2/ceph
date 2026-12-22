@@ -1339,7 +1339,7 @@ fn skip_table() -> Vec<Check> {
            ("FSIO_MODEL_RESENDS", "0")], true),
         /* the change value's pair and the construction race (2026-12-22,
          * N-6, N-7):  the recovery model's, kept as vectors */
-        ("SHUT_GETATTR_HEAD_HOLDS", none, none, true),
+        ("MULTIGW_GETATTR_HEAD_HOLDS", none, none, true),
         ("READY_HEAD_UNMOVED", none, none, true),
     ]
 }
@@ -1427,13 +1427,13 @@ fn sample(seed: u64) -> Vec<Run> {
     v
 }
 
-/* the recovery core's shutting out (FSIO_MODEL_SHUT, fsio_model_shut.h;
+/* the recovery core's fencing (FSIO_MODEL_MULTIGW, fsio_model_multigw.h;
  * inflight/fsio-recovery-core.md, fsio-shut-model-findings.md), 2026-12-20:
  * a client moving between gateways, crashes, cut-offs and replacements,
  * share denies (DENY=1) and delegations (DENY=2), the change value
  * (CHANGE).  The searches here finish;  NFSv3 is in its vectors only, its
  * random runs meeting its accepted limits */
-const SHUT: Env = &[("FSIO_MODEL_SHUT", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
+const SHUT: Env = &[("FSIO_MODEL_MULTIGW", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
 
 fn shut_run(name: &str, roles: &str, env: Env) -> Run {
     let mut r = run(name, SHUT);
@@ -1446,34 +1446,34 @@ fn shut_quick() -> Vec<Run> {
     const NONE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")];
     const CRASH: Env = &[("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "0")];
     let configs: &[(&str, &str, &[Env])] = &[
-        ("quick-shut-10-m1", "10", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "1")]]),
-        ("quick-shut-10-m2", "10", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "2")]]),
-        ("quick-shut-10-m3", "10", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "3")]]),
-        ("quick-shut-10-m1-crash", "10", &[CRASH, &[("FSIO_MODEL_SHUT_MOVES", "1")]]),
-        ("quick-shut-11-m1", "11", &[NONE, &[("FSIO_MODEL_SHUT_MOVES", "1")]]),
-        ("quick-shut-1-replaced", "1", &[CRASH, &[("FSIO_MODEL_SHUT_MOVES", "0"),
-                                                  ("FSIO_MODEL_SHUT_RESTARTS", "1")]]),
-        ("quick-shut-11-denies-m1", "11", &[NONE, &[("FSIO_MODEL_SHUT_DENY", "1"),
-                                                    ("FSIO_MODEL_SHUT_MOVES", "1")]]),
-        ("quick-shut-2-denies-replaced", "2", &[CRASH, &[("FSIO_MODEL_SHUT_DENY", "1"),
-                                                         ("FSIO_MODEL_SHUT_MOVES", "1"),
-                                                         ("FSIO_MODEL_SHUT_RESTARTS", "1")]]),
-        ("quick-shut-11-delegs-crash", "11", &[CRASH, &[("FSIO_MODEL_SHUT_DENY", "2"),
-                                                        ("FSIO_MODEL_SHUT_MOVES", "0")]]),
-        ("quick-shut-1-change-writes", "1", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
-                                                      ("FSIO_MODEL_SHUT_WRITES", "2"),
-                                                      ("FSIO_MODEL_SHUT_MOVES", "0")]]),
-        ("quick-shut-2-change-attrs", "2", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
-                                                     ("FSIO_MODEL_SHUT_ATTRS", "2"),
-                                                     ("FSIO_MODEL_SHUT_MOVES", "0")]]),
-        ("quick-shut-11-change-attrs", "11", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
-                                                       ("FSIO_MODEL_SHUT_ATTRS", "1"),
-                                                       ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+        ("quick-multigw-10-m1", "10", &[NONE, &[("FSIO_MODEL_MULTIGW_MOVES", "1")]]),
+        ("quick-multigw-10-m2", "10", &[NONE, &[("FSIO_MODEL_MULTIGW_MOVES", "2")]]),
+        ("quick-multigw-10-m3", "10", &[NONE, &[("FSIO_MODEL_MULTIGW_MOVES", "3")]]),
+        ("quick-multigw-10-m1-crash", "10", &[CRASH, &[("FSIO_MODEL_MULTIGW_MOVES", "1")]]),
+        ("quick-multigw-11-m1", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_MOVES", "1")]]),
+        ("quick-multigw-1-replaced", "1", &[CRASH, &[("FSIO_MODEL_MULTIGW_MOVES", "0"),
+                                                  ("FSIO_MODEL_MULTIGW_RESTARTS", "1")]]),
+        ("quick-multigw-11-denies-m1", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_DENY", "1"),
+                                                    ("FSIO_MODEL_MULTIGW_MOVES", "1")]]),
+        ("quick-multigw-2-denies-replaced", "2", &[CRASH, &[("FSIO_MODEL_MULTIGW_DENY", "1"),
+                                                         ("FSIO_MODEL_MULTIGW_MOVES", "1"),
+                                                         ("FSIO_MODEL_MULTIGW_RESTARTS", "1")]]),
+        ("quick-multigw-11-delegs-crash", "11", &[CRASH, &[("FSIO_MODEL_MULTIGW_DENY", "2"),
+                                                        ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        ("quick-multigw-1-change-writes", "1", &[NONE, &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                                      ("FSIO_MODEL_MULTIGW_WRITES", "2"),
+                                                      ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        ("quick-multigw-2-change-attrs", "2", &[NONE, &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                                     ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
+                                                     ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        ("quick-multigw-11-change-attrs", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                                       ("FSIO_MODEL_MULTIGW_ATTRS", "1"),
+                                                       ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
         /* W4 row 1:  the shared-file cadence, beside a reader's GETATTRs */
-        ("quick-shut-11-change-timed", "11", &[NONE, &[("FSIO_MODEL_SHUT_CHANGE", "1"),
-                                                       ("FSIO_MODEL_SHUT_WRITES", "2"),
-                                                       ("FSIO_MODEL_SHUT_TIMED", "2"),
-                                                       ("FSIO_MODEL_SHUT_MOVES", "0")]]),
+        ("quick-multigw-11-change-timed", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                                       ("FSIO_MODEL_MULTIGW_WRITES", "2"),
+                                                       ("FSIO_MODEL_MULTIGW_TIMED", "2"),
+                                                       ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
     ];
     configs
         .iter()
@@ -1489,22 +1489,22 @@ fn shut_quick() -> Vec<Run> {
 
 fn shut_sample(seed: u64) -> Vec<Run> {
     const ALL: Env = &[("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "1"),
-                       ("FSIO_MODEL_SHUT_RESTARTS", "1"), ("FSIO_MODEL_SHUT_MOVES", "4"),
-                       ("FSIO_MODEL_SHUT_WRITES", "2")];
+                       ("FSIO_MODEL_MULTIGW_RESTARTS", "1"), ("FSIO_MODEL_MULTIGW_MOVES", "4"),
+                       ("FSIO_MODEL_MULTIGW_WRITES", "2")];
     let configs: &[(&str, &str, Env)] = &[
-        ("sample-shut-100", "100", &[]),
-        ("sample-shut-110", "110", &[]),
-        ("sample-shut-11", "11", &[]),
-        ("sample-shut-2", "2", &[("FSIO_MODEL_SHUT_RESTARTS", "2")]),
-        ("sample-shut-11-denies", "11", &[("FSIO_MODEL_SHUT_DENY", "1")]),
-        ("sample-shut-110-denies", "110", &[("FSIO_MODEL_SHUT_DENY", "1")]),
-        ("sample-shut-11-delegs", "11", &[("FSIO_MODEL_SHUT_DENY", "2")]),
-        ("sample-shut-101-delegs", "101", &[("FSIO_MODEL_SHUT_DENY", "2")]),
-        ("sample-shut-11-change", "11", &[("FSIO_MODEL_SHUT_CHANGE", "1"),
-                                          ("FSIO_MODEL_SHUT_ATTRS", "2")]),
-        ("sample-shut-1-change", "1", &[("FSIO_MODEL_SHUT_CHANGE", "1"),
-                                        ("FSIO_MODEL_SHUT_ATTRS", "2"),
-                                        ("FSIO_MODEL_SHUT_RESTARTS", "2")]),
+        ("sample-multigw-100", "100", &[]),
+        ("sample-multigw-110", "110", &[]),
+        ("sample-multigw-11", "11", &[]),
+        ("sample-multigw-2", "2", &[("FSIO_MODEL_MULTIGW_RESTARTS", "2")]),
+        ("sample-multigw-11-denies", "11", &[("FSIO_MODEL_MULTIGW_DENY", "1")]),
+        ("sample-multigw-110-denies", "110", &[("FSIO_MODEL_MULTIGW_DENY", "1")]),
+        ("sample-multigw-11-delegs", "11", &[("FSIO_MODEL_MULTIGW_DENY", "2")]),
+        ("sample-multigw-101-delegs", "101", &[("FSIO_MODEL_MULTIGW_DENY", "2")]),
+        ("sample-multigw-11-change", "11", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                          ("FSIO_MODEL_MULTIGW_ATTRS", "2")]),
+        ("sample-multigw-1-change", "1", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                        ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
+                                        ("FSIO_MODEL_MULTIGW_RESTARTS", "2")]),
     ];
     configs
         .iter()

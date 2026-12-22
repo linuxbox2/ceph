@@ -312,7 +312,7 @@ struct cls_rgw_fsio_construct_ret {
   bool construct = false;        // the caller builds it, then fsio_ready
   bool already_applied = false;
   /* a deferred generation's shadow:  the leaf clone f(head, r) to clone
-   * into its attribute clone (F5) */
+   * into its shadow head (F5) */
   std::optional<cls_rgw_fsio_id> clone_from;
   uint8_t state = 0;             // cls_rgw_fsio_cs_state:  the shadow's
   bool others = false;
@@ -691,7 +691,7 @@ struct cls_rgw_fsio_leave_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_leave_ret)
 
-/* the recovery core 2.2, 2.3:  on a shadow's attribute clone.  fsio_record:
+/* the recovery core 2.2, 2.3:  on a shadow's shadow head.  fsio_record:
  * the size if it grew, and the time forward by at least `steps`
  * nanoseconds, under the truncate count `tc` the data was sent with.
  * fsio_trunc_begin:  a truncate's intent, to `size`.  fsio_trunc_done:

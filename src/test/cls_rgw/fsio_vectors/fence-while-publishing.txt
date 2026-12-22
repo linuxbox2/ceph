@@ -2,7 +2,7 @@
 # c2 opens the file at gw2:  the shadow is being published by a gateway
 # presumed dead, so gw2 publishes it first [18], and gw1's own publish, when
 # it lands, finds it done.
-# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_WRITES=1 FSIO_MODEL_SHUT_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_WRITES=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
 c1 opens
 gw1 takes up c1's open
 gw1 hint-add by id1

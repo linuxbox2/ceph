@@ -268,7 +268,7 @@ public:
    * applied, 2 without sending it;  the publish decides from the
    * instance head (§4.2) */
   void lose_instance_reply(int how) { lose_instance = how; }
-  /* test only:  the next read of its attribute clone returns -EIO, as
+  /* test only:  the next read of its shadow head returns -EIO, as
    * if unreadable, so a publish fails before its instance write (W10) */
   void fail_attr_read() { fail_attrs = true; }
   /* test only:  called between the instance write and the link (Z34) */
@@ -355,7 +355,7 @@ public:
    * `from`, a shadow whose writers, or whose publisher, were this
    * incarnation's:  fsio_fenced_finalize, then every chunk in its extent
    * fenced (an absent one a fenced hole) and recloned to the finalize's
-   * new shadow, its attribute clone with it, then the new shadow
+   * new shadow, its shadow head with it, then the new shadow
    * published.  CONFLICT from the call:  not this pass's to finalize (the
    * call rechecks every condition, W5), 0.  Unversioned;  a versioned
    * bucket's is increment 3b */
@@ -370,7 +370,7 @@ public:
   int resolve_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from);
   /* the pass's handle bound to `cs`, as its writer was:  versioned, to the
    * version it was built from (its shadow's `base`), beside which its
-   * clones are placed;  its attribute clone read (`pm` its pseudo-
+   * clones are placed;  its shadow head read (`pm` its pseudo-
    * manifest) and its geometry made from it */
   int bind_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
 		  std::string* aoid, neorados::IOContext* aioc,
@@ -440,7 +440,7 @@ public:
   std::optional<Phases> phases() const;
   /* test only:  ops sent to the index shard (§4.3) */
   uint64_t hint_ops() const { return n_hint_ops; }
-  /* test only:  reads of the attribute clone (plan 9g) */
+  /* test only:  reads of the shadow head (plan 9g) */
   uint64_t clone_reads() const { return n_clone_reads; }
   /* test only:  write ops sent to chunks (§4.5) */
   uint64_t chunk_writes() const { return n_chunk_writes; }
@@ -471,14 +471,14 @@ private:
   /* Z24:  a created name's layout:  a random tail prefix, the
    * placement's stripe size, head size 0 and object size 0 (§3.1 step 7) */
   int fresh_layout(const DoutPrefixProvider* dpp, ceph::buffer::list* pm);
-  /* Z24:  a created head's shadow:  its attribute clone written here,
+  /* Z24:  a created head's shadow:  its shadow head written here,
    * the fresh layout as its pseudo-manifest, then fsio_ready */
   int construct_created(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id);
   /* Z24:  joined a created head, whose first publish lists it (§4.4,
    * A.5);  other gateways see it grow by its record (the recovery core
    * 2.4) */
   bool created_head = false;
-  /* §2.4:  a shadow's pseudo-manifest, from its attribute clone */
+  /* §2.4:  a shadow's pseudo-manifest, from its shadow head */
   int shadow_pm(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id,
 		ceph::buffer::list* pm);
   /* DECISIONS 2026-12-22, W4 row 8:  the pseudo-manifest and the record
@@ -513,7 +513,7 @@ private:
   int construct(const DoutPrefixProvider* dpp, const Source& src,
 		const cls_rgw_fsio_id& id);
   /* §4.1, F5:  a deferred generation's shadow:  the leaf clone f(head, r)
-   * cloned into its attribute clone, its record's manifest the
+   * cloned into its shadow head, its record's manifest the
    * pseudo-manifest, then its chunks and fsio_ready */
   int construct_deferred(const DoutPrefixProvider* dpp,
 			 const cls_rgw_fsio_id& r, const cls_rgw_fsio_id& id,
@@ -523,7 +523,7 @@ private:
   int follow_own_shadow(const DoutPrefixProvider* dpp);
   /* §3.4, S1 (a):  a writer that never wrote, moved since into a shadow
    * another writer of its generation built:  that shadow adopted as its
-   * own, its layout from the attribute clone */
+   * own, its layout from the shadow head */
   int adopt_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id);
   /* §4.7 rule 6 (2026-12-05):  a write open before its first write
    * follows the view as a new open would, its reader with it
@@ -644,7 +644,7 @@ private:
   int make_whole(const DoutPrefixProvider* dpp,
 		 const std::vector<FSIOChunk>& chunks);
 
-  /* §4.1, W15:  a shadow's chunks and attribute clone to GC;  in a
+  /* §4.1, W15:  a shadow's chunks and shadow head to GC;  in a
    * versioned bucket its clones are beside `base`, the version it was
    * built from (§2.2) */
   int collect_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& id,
@@ -778,7 +778,7 @@ private:
    * op when nothing comes between them */
   int unhint_both(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& r);
   /* a write op, synchronously;  0 or its error */
-  /* §2.4:  the writer's attribute clone f(head_oid, id), role 'd' where
+  /* §2.4:  the writer's shadow head f(head_oid, id), role 'd' where
    * the head segment is inline, else 'a', beside the instance head it was
    * cloned from in a versioned bucket (§4.1);  its xattrs, if asked */
   /* stage 3 (§2.5):  the attributes of the version the handle joined, a
@@ -794,7 +794,7 @@ private:
   int versioned_live_attrs(
     const DoutPrefixProvider* dpp,
     boost::container::flat_map<std::string, ceph::buffer::list>* x);
-  int attr_clone(const DoutPrefixProvider* dpp, std::string* oid,
+  int shadow_head(const DoutPrefixProvider* dpp, std::string* oid,
 		 neorados::IOContext* ioc,
 		 boost::container::flat_map<std::string, ceph::buffer::list>* xattrs);
   int exec(const std::string& oid, const neorados::IOContext& ioc,
@@ -898,11 +898,11 @@ private:
     Quiesce(const Quiesce&) = delete;
     Quiesce& operator=(const Quiesce&) = delete;
   };
-  /* the recovery core 2.2, 2.3:  the writer's attribute clone, which holds
+  /* the recovery core 2.2, 2.3:  the writer's shadow head, which holds
    * the record;  the barrier's update;  the record's first value, on a new
    * shadow before its fsio_ready;  a truncate's intent finished, as found
    * by whoever finds it [P9];  the cuts of ftruncate() */
-  int attr_clone_of(const DoutPrefixProvider* dpp, std::string* oid,
+  int shadow_head_of(const DoutPrefixProvider* dpp, std::string* oid,
 		    neorados::IOContext* ioc);
   int record_call(const DoutPrefixProvider* dpp,
 		  fu2::function_view<void(neorados::WriteOp&)> f);
@@ -911,7 +911,7 @@ private:
   int init_record(const DoutPrefixProvider* dpp, uint64_t size,
 		  ceph::real_time mtime);
   /* rec_size and rec_mtime from the record on the bound shadow's
-   * attribute clone, and the record into `rec`:  ENOENT before it has one */
+   * shadow head, and the record into `rec`:  ENOENT before it has one */
   int reread_record(const DoutPrefixProvider* dpp,
 		    cls_rgw_fsio_record* rec = nullptr);
   int finish_truncate(const DoutPrefixProvider* dpp,
@@ -1068,9 +1068,9 @@ private:
   ceph::mutex queue_lock = ceph::make_mutex("RadosFSIOObject::queue");
   std::map<uint64_t, ChunkQueue> chunkq;	// by chunk index
   std::atomic<uint64_t> n_chunk_writes{0};
-  /* plan 9g:  the writer's attribute clone's role, 'd' or 'a', once its
+  /* plan 9g:  the writer's shadow head's role, 'd' or 'a', once its
    * construction or a probe found it;  0 unknown */
-  std::atomic<char> attr_role{0};
+  std::atomic<char> shadow_head_role{0};
   /* §4.3:  a publish hint still to remove, with the open hint */
   std::optional<cls_rgw_fsio_id> unhint;
   std::atomic<uint64_t> n_hint_ops{0};

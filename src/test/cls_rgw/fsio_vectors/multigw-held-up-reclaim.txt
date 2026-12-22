@@ -2,7 +2,7 @@
 # before gw2 has taken that up, reclaiming its open and lock there.  gw2 then
 # gets round to the request:  gw1 is listed, so nothing is taken from it.  It is
 # left a note, and c1, whose lease there lasts, keeps its lock.
-# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_WRITES=1 FSIO_MODEL_SHUT_MOVES=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=600
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_WRITES=1 FSIO_MODEL_MULTIGW_MOVES=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=600
 c1 opens
 gw1 takes up c1's open
 gw1 hint-add by id1

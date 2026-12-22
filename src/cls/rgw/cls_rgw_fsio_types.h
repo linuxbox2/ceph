@@ -865,7 +865,7 @@ inline std::string cls_rgw_fsio_client_open_key(uint64_t incarnation,
 
 /* FSIO_RADOS_DESIGN.md §8:  the FSIO part of a manifest-form GC entry,
  * opaque to cls_rgw_gc:  the shadow whose chunks f(anchor, id) and
- * attribute clone it collects, over its reserved runs */
+ * shadow head it collects, over its reserved runs */
 struct cls_rgw_fsio_gc_shadow {
   cls_rgw_fsio_id id;
   std::vector<cls_rgw_fsio_run> extent;
@@ -910,7 +910,7 @@ struct cls_rgw_fsio_trunc_intent {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_trunc_intent)
 
 /* the recovery core 2.1:  what the shadow's writes changed, on its
- * attribute clone (user.rgw.fsio.rec):  its size and modification time,
+ * shadow head (user.rgw.fsio.rec):  its size and modification time,
  * true for every gateway;  the count of truncates finished, and one under
  * way */
 struct cls_rgw_fsio_record {

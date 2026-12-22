@@ -1,9 +1,11 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
 
-/* FSIO_MODEL_SHUT=1:  shutting a gateway out of a file (the recovery core's
- * design;  docs/FSIO_INVARIANTS.md), before its object class is built, so
- * this part runs on its own abstract head, shadow and keys, not the core.
+/* FSIO_MODEL_MULTIGW=1:  the multi-gateway model:  gateways and their
+ * NFS clients coordinating through the head over one file -- opens, locks,
+ * delegations, reclaims, the record and the change value -- and fencing a
+ * gateway that fails (the recovery core's design;  docs/FSIO_INVARIANTS.md).
+ * It runs on its own abstract head, shadow and keys, not the core.
  *
  * One file.  Each client takes a lock on all of it, writes, commits,
  * unlocks and closes, at one gateway, and may move to another at any time,
@@ -15,7 +17,7 @@
  *
  * A shadow is built at the first write, and published by the last writer's
  * gateway, in steps:  on the head it is being built, ready, or being
- * published, by whom.  Who shuts out a gateway building one abandons it;  one
+ * published, by whom.  Who fences a gateway building one abandons it;  one
  * being published is published first.
  *
  * Checked:
@@ -27,7 +29,7 @@
  *    and is never told a lock is gone that has been on the head throughout;
  *  - nobody is granted a lock a client still goes by, at a gateway in
  *    contact;
- *  - (a lock granted to a client at one gateway, or a gateway shut out in its
+ *  - (a lock granted to a client at one gateway, or a gateway fenced in its
  *    name, supersedes what it asked for before through another:  Open::past)
  *  - nothing is published while an identity not declared dead has a writer;
  *  - a commit or an unlock answered, what was written is in the shadow's
@@ -50,12 +52,12 @@
  * the client asks elsewhere, and the client told "try again".  Once the
  * client's lease there has ended, the gateway gives it up (Open::given):
  * its lock is held for its reclaim, and let go in time.  A gateway presumed
- * dead is shut out for the client.  Back, its ganesha drops the open, and
+ * dead is fenced for the client.  Back, its ganesha drops the open, and
  * tells the client, if that is there and has not just recovered
  * (Proc::revoked;  RECLAIM_COMPLETE forgets it).
  *
  * An NFSv4 client's open is answered before it sends its lock, and a lock
- * in the way is an answer.  FSIO_MODEL_SHUT_V3=1:  an NFSv3 client's one
+ * in the way is an answer.  FSIO_MODEL_MULTIGW_V3=1:  an NFSv3 client's one
  * request opens and locks, and waits at its gateway for a lock in the way.
  * It has no lease:  its old gateway gives it up for its silence, and only
  * with a note.  Not modelled, and a limit:  the note of a request held up,
@@ -65,16 +67,16 @@
  * its process, cut off, still runs:  a gateway more, then, its clients free
  * to go there or to stay.
  *
- * FSIO_MODEL_SHUT_DENY=1:  c1 opens with a share deny, NFSv4 only.  Its
+ * FSIO_MODEL_MULTIGW_DENY=1:  c1 opens with a share deny, NFSv4 only.  Its
  * gateway writes it on the head after the join (Open::deny), where every
  * client's open is counted too (Open::cl), and another client's open meets
  * it.  A dead gateway's are held until its clients' time is over
  * (State::held, 12-17);  a gateway that gives a client up keeps them.
- * FSIO_MODEL_SHUT_DENY=2:  the same as a write delegation, which a
+ * FSIO_MODEL_MULTIGW_DENY=2:  the same as a write delegation, which a
  * conflicting open recalls and waits for, in place of failing;  c1 returns
  * it when recalled, through the gateway it has its open at.
  *
- * FSIO_MODEL_SHUT_CHANGE=1:  clients send GETATTR, and the change value
+ * FSIO_MODEL_MULTIGW_CHANGE=1:  clients send GETATTR, and the change value
  * (2.4) is checked:  four times the sum of the head's time and the attribute
  * clone's, the clone's being the head's with no shadow;  two more at a
  * gateway with writes of its own not recorded;  after its own publish, the
@@ -82,18 +84,18 @@
  * head and then the clone, two objects.  One value never stands for two
  * contents (the attributes, and the data as recorded, or as written at the
  * writer's gateway), and a client never sees it go back.
- * FSIO_MODEL_SHUT_ATTRS (0) attribute changes, each moving the head's time;
- * FSIO_MODEL_SHUT_S3_ATTRS (0) S3 changes in place, which wait for nothing;
- * FSIO_MODEL_SHUT_TIMED (0) a writer's gateway recording on its own
+ * FSIO_MODEL_MULTIGW_ATTRS (0) attribute changes, each moving the head's time;
+ * FSIO_MODEL_MULTIGW_S3_ATTRS (0) S3 changes in place, which wait for nothing;
+ * FSIO_MODEL_MULTIGW_TIMED (0) a writer's gateway recording on its own
  * cadence while another client has the file open (W4 row 1).
  *
  * FSIO_MODEL_ROLES gives the gateways, a digit each, its clients.
- * FSIO_MODEL_SHUT_WRITES (1) a client's writes, FSIO_MODEL_SHUT_MOVES (1)
- * the moves in all, FSIO_MODEL_SHUT_RESTARTS (0) the dead gateways replaced
+ * FSIO_MODEL_MULTIGW_WRITES (1) a client's writes, FSIO_MODEL_MULTIGW_MOVES (1)
+ * the moves in all, FSIO_MODEL_MULTIGW_RESTARTS (0) the dead gateways replaced
  * on their nodes, FSIO_MODEL_CRASHES and FSIO_MODEL_ZOMBIES (a gateway
  * cut off) the failures. */
 
-namespace shut {
+namespace multigw {
 
 using u8 = uint8_t;
 using mask = uint16_t;
@@ -114,21 +116,21 @@ enum OpKind : u8 {
   HINT_ADD, HINT_DROP, HINT_READ,		// the index
   KEY_READ, KEY_DECLARE, KEY_END_WINDOW, KEY_REMOVE,		// the identities' keys
   JOIN, MEET, LOCK, UNLOCK, LEAVE,		// the head
-  SHUT_BEGIN, SHUT_DONE, READMIT, GIVE_UP, LET_GIVEN,
+  FENCE_BEGIN, FENCE_DONE, READMIT, GIVE_UP, LET_GIVEN,
   CONSTRUCT, READY, PUBLISH, CLEAR,
-  NAME_CLONE, RECORD, INIT_RECORD,		// the attribute clone
+  NAME_CLONE, RECORD, INIT_RECORD,		// the shadow head
   NAME_DATA, WRITE, CLONE, SCAN,		// the data
   NOTE,						// a gateway's inbox
   SHARE, UNSHARE, UNDENY,			// the head:  a client's open
-  FSIO_SETATTRS, STATH, STATC			// the head;  the attribute clone
+  FSIO_SETATTRS, STATH, STATC			// the head;  the shadow head
 };
 
 const char* op_name(u8 k)
 {
   static const char* n[] = {
     "hint-add", "hint-drop", "hint-read", "key-read", "key-declare",
-    "key-end-window", "key-remove", "join", "meet", "lock", "unlock", "leave", "shut-begin",
-    "shut-done", "readmit", "give-up", "let-given", "construct",
+    "key-end-window", "key-remove", "join", "meet", "lock", "unlock", "leave", "fence-begin",
+    "fence-done", "readmit", "give-up", "let-given", "construct",
     "ready", "publish", "clear", "name-clone", "record", "init-record",
     "name-data", "write",
     "clone", "scan", "note", "share", "unshare", "undeny",
@@ -242,7 +244,7 @@ struct Client {
 };
 
 struct Open {
-  u8 h = 0, shut = 0;		// 1 begun, 2 done
+  u8 h = 0, fence = 0;		// fenced:  1 begun, 2 done
   mask moved = 0;
   mask past = 0;		// clients granted the lock, or opening to reclaim
 				// it, elsewhere since:  what they asked under
@@ -293,7 +295,7 @@ struct State {
   int crashes = 0, cuts = 0, moves = 0, restarts = 0;
   bool left_behind = false;	// a client moved with a request not answered
   bool recall = false;		// c1's delegation, wanted by another
-  u8 ht = 1, ct = 0;		// the head's time, the attribute clone's
+  u8 ht = 1, ct = 0;		// the head's time, the shadow head's
   u8 attrv = 0, setattrs = 0;	// the attributes' version;  changes made
   u8 s3attrs = 0;		// S3 changes made in place
   u8 timed = 0;			// timed record updates taken
@@ -350,7 +352,7 @@ void State::key(ceph::buffer::list& bl) const
   p(hints.size());
   for (auto i : hints) { p(i); }
   p(opens.size());
-  for (const auto& [i, o] : opens) { p(i); p(o.h); p(o.shut); p(o.moved); p(o.past); p(o.given);
+  for (const auto& [i, o] : opens) { p(i); p(o.h); p(o.fence); p(o.moved); p(o.past); p(o.given);
     p(o.cl); p(o.deny); p(o.hcl); p(o.hdeny); }
   p(held.size());
   for (const auto& [i, h] : held) { p(i); p(h.first); p(h.second); }
@@ -375,8 +377,8 @@ std::string State::show() const
 			      row_c == 0xff ? std::string("-") :
 			      fmt::format("c{}", row_c));
   for (const auto& [i, o] : opens) {
-    s += fmt::format(" id{}:h{}{}", i, o.h, o.shut ? fmt::format(
-		       " shut{} moved {:b}", o.shut, o.moved) : "");
+    s += fmt::format(" id{}:h{}{}", i, o.h, o.fence ? fmt::format(
+		       " fence{} moved {:b}", o.fence, o.moved) : "");
   }
   s += "\n  keys:";
   for (const auto& [i, k] : keys) {
@@ -456,11 +458,11 @@ void abandon(State& s, u8 ident)
   }
 }
 
-/* the head's check:  the call's handle is open there and not shut out */
+/* the head's check:  the call's handle is open there and not fenced */
 bool admitted(const State& s, const Op& o)
 {
   const auto i = s.opens.find(o.ident);
-  return i != s.opens.end() && i->second.h == o.h && !i->second.shut;
+  return i != s.opens.end() && i->second.h == o.h && !i->second.fence;
 }
 
 void fill(const State& s, const Op& o, Task& t)
@@ -489,7 +491,7 @@ void fill(const State& s, const Op& o, Task& t)
   const auto i = s.opens.find(o.tgt ? o.tgt : o.ident);
   if (i != s.opens.end()) {
     t.r_h = i->second.h;
-    t.r_shut = i->second.shut;
+    t.r_shut = i->second.fence;
     t.r_moved = i->second.moved;
     t.r_past = i->second.past;
   }
@@ -604,7 +606,7 @@ Viol land(State& s, const Op& o, Task* t)
       a.r = GONE;
     } else if (!k->second.declared) {
       if (k->second.returns != o.arg &&
-	  !FSIO_SKIP_CHECK(SHUT_DECLARE_CHECKS_RETURN)) {
+	  !FSIO_SKIP_CHECK(MULTIGW_DECLARE_CHECKS_RETURN)) {
 	a.r = REFUSED;
 	break;
       }
@@ -635,7 +637,7 @@ Viol land(State& s, const Op& o, Task* t)
   case JOIN: {
     const auto i = s.opens.find(o.ident);
     if (i != s.opens.end()) {
-      a.r = REFUSED;			// its own, shut out
+      a.r = REFUSED;			// its own, fenced
       break;
     }
     if (o.c != 0xff && share_conflict(s, o.c, false)) {
@@ -675,7 +677,7 @@ Viol land(State& s, const Op& o, Task* t)
     }
     break;
   case LOCK:
-    if (!admitted(s, o) && !FSIO_SKIP_CHECK(SHUT_LOCK_NAMES_HANDLE)) {
+    if (!admitted(s, o) && !FSIO_SKIP_CHECK(MULTIGW_LOCK_NAMES_HANDLE)) {
       a.r = REFUSED;
       break;
     }
@@ -696,7 +698,7 @@ Viol land(State& s, const Op& o, Task* t)
       const auto i = s.opens.find(o.ident);
       if (o.arg && !s.row_reclaimed && i != s.opens.end() &&
 	  (i->second.moved & bit(o.c)) &&
-	  !FSIO_SKIP_CHECK(SHUT_RECLAIM_ONLY_MOVES)) {
+	  !FSIO_SKIP_CHECK(MULTIGW_RECLAIM_ONLY_MOVES)) {
 	a.r = GONE;
 	break;
       }
@@ -714,7 +716,7 @@ Viol land(State& s, const Op& o, Task* t)
     }
     if (s.row_c == o.c) {
       /* its client's, at another identity:  only from one that has given the
-       * client up, or was shut out for it */
+       * client up, or was fenced for it */
       const auto i = s.opens.find(s.row);
       if (!conf.v3 && !o.arg &&
 	  (i == s.opens.end() || !(i->second.moved & bit(o.c)))) {
@@ -722,8 +724,8 @@ Viol land(State& s, const Op& o, Task* t)
 	break;
       }
       if (i != s.opens.end() && !a.r_given &&
-	  (i->second.shut == 1 || !(i->second.moved & bit(o.c))) &&
-	  !FSIO_SKIP_CHECK(SHUT_BEFORE_RECLAIM)) {
+	  (i->second.fence == 1 || !(i->second.moved & bit(o.c))) &&
+	  !FSIO_SKIP_CHECK(MULTIGW_BEFORE_RECLAIM)) {
 	a.r = AGAIN;
 	break;
       }
@@ -906,7 +908,7 @@ Viol land(State& s, const Op& o, Task* t)
     s.ct = 0;
     a.r_h = s.ht;
     break;
-  case SHUT_BEGIN:
+  case FENCE_BEGIN:
     if (const auto me = s.opens.find(o.ident); o.c != 0xff &&
 	me != s.opens.end() && (me->second.past & bit(o.c))) {
       a.r = REFUSED;			// its client has asked elsewhere since
@@ -922,8 +924,8 @@ Viol land(State& s, const Op& o, Task* t)
       /* its client's moved once already, and its gateway has taken a new
        * handle since, under which it takes up nothing of that client's */
       if (o.c == 0xff || !(i->second.moved & bit(o.c)) ||
-	  i->second.shut) {
-	i->second.shut = std::max<u8>(i->second.shut, 1);
+	  i->second.fence) {
+	i->second.fence = std::max<u8>(i->second.fence, 1);
 	abandon(s, o.tgt);
       }
       if (o.c != 0xff) {
@@ -931,30 +933,30 @@ Viol land(State& s, const Op& o, Task* t)
 	supersede(s, o.ident, o.c);
       }
       a.r_h = i->second.h;
-      a.r_shut = i->second.shut;
+      a.r_shut = i->second.fence;
     } else {
       a.r = GONE;
     }
     /* one being built has been shown to nobody:  nothing to name in */
     a.r_arg = s.phase == READY_NOW ? s.shadow : 0;
     break;
-  case SHUT_DONE:
+  case FENCE_DONE:
     if (auto i = s.opens.find(o.tgt);
-	i != s.opens.end() && i->second.h == o.th && i->second.shut == 1) {
-      i->second.shut = 2;
+	i != s.opens.end() && i->second.h == o.th && i->second.fence == 1) {
+      i->second.fence = 2;
     }
     break;
   case READMIT:
     if (auto i = s.opens.find(o.ident);
 	i != s.opens.end() && i->second.h == o.th &&
-	(i->second.shut == 2 || (!i->second.shut && i->second.past))) {
+	(i->second.fence == 2 || (!i->second.fence && i->second.past))) {
       if ((i->second.moved & ~mask(o.arg)) || (i->second.past & ~mask(o.w))) {
 	a.r = AGAIN;			// another client moved since it looked
 	break;
       }
       abandon(s, o.ident);		// under the handle that goes
       i->second.h = o.h;		// who moved stays
-      i->second.shut = 0;
+      i->second.fence = 0;
       i->second.past = 0;
     } else {
       a.r = REFUSED;
@@ -987,9 +989,9 @@ Viol land(State& s, const Op& o, Task* t)
       return fmt::format("id{}'s opens and locks cleared, not declared dead",
 			 o.tgt);
     }
-    /* only what is shut out:  an open that landed since is not */
+    /* only what is fenced:  an open that landed since is not */
     if (const auto i = s.opens.find(o.tgt); i != s.opens.end() &&
-	i->second.shut != 2 && !FSIO_SKIP_CHECK(SHUT_CLEARS_SHUT_ONLY)) {
+	i->second.fence != 2 && !FSIO_SKIP_CHECK(MULTIGW_CLEARS_FENCED_ONLY)) {
       a.r = AGAIN;
       break;
     }
@@ -1335,7 +1337,7 @@ void start_again(State& s, u8 pi)
   if (g.waits) {
     return;				// its watches first
   }
-  if (!FSIO_SKIP_CHECK(SHUT_NEW_IDENTITY)) {
+  if (!FSIO_SKIP_CHECK(MULTIGW_NEW_IDENTITY)) {
     g.ident = s.next_ident++;
   }
   s.keys[g.ident] = Key{};
@@ -1367,12 +1369,12 @@ bool met_step(State& s, u8 pi, Task& t)
 {
   switch (t.sub) {
   case SUB_KEY: {
-    const bool dead = t.r == GONE && !FSIO_SKIP_CHECK(SHUT_DEAD_MET);
+    const bool dead = t.r == GONE && !FSIO_SKIP_CHECK(MULTIGW_DEAD_MET);
     /* what it reclaims, held for it there already, is there to take */
     const bool reclaims = t.kind == ACQUIRE && t.reclaim &&
       ((t.r_row_c == t.c && t.r_row == t.tgt && (dead || !t.r_given)) ||
        (t.part != LOCK_ONLY && (t.r_dident & bit(t.tgt)))) &&
-      !FSIO_SKIP_CHECK(SHUT_BEFORE_RECLAIM);
+      !FSIO_SKIP_CHECK(MULTIGW_BEFORE_RECLAIM);
     const bool gone = t.kind == ACQUIRE && t.joined && !listed(s, t.tgt);
     t.tgt_dead = dead;
     t.keep = dead && t.r_arg;
@@ -1388,7 +1390,7 @@ bool met_step(State& s, u8 pi, Task& t)
       t.moving = t.c;
     }
     t.sub = SUB_BEGIN;
-    send(s, pi, t, Op{.kind = SHUT_BEGIN, .c = t.moving, .tgt = t.tgt});
+    send(s, pi, t, Op{.kind = FENCE_BEGIN, .c = t.moving, .tgt = t.tgt});
     return true;
   }
   case SUB_BEGIN:
@@ -1416,7 +1418,7 @@ bool met_step(State& s, u8 pi, Task& t)
     return true;
   case SUB_CLONE:
     t.sub = SUB_DATA;
-    if (!FSIO_SKIP_CHECK(SHUT_NAMES_DATA)) {
+    if (!FSIO_SKIP_CHECK(MULTIGW_NAMES_DATA)) {
       send(s, pi, t, Op{.kind = NAME_DATA, .tgt = t.tgt, .th = t.th,
 			.shadow = t.back});
       return true;
@@ -1424,7 +1426,7 @@ bool met_step(State& s, u8 pi, Task& t)
     [[fallthrough]];
   case SUB_DATA:
     t.sub = SUB_DONE;
-    send(s, pi, t, Op{.kind = SHUT_DONE, .tgt = t.tgt, .th = t.th});
+    send(s, pi, t, Op{.kind = FENCE_DONE, .tgt = t.tgt, .th = t.th});
     return true;
   case SUB_DONE:
     if (t.tgt_dead) {
@@ -1436,7 +1438,7 @@ bool met_step(State& s, u8 pi, Task& t)
   case SUB_CLEAR:
     if (t.r == AGAIN) {
       t.sub = SUB_BEGIN;
-      send(s, pi, t, Op{.kind = SHUT_BEGIN, .tgt = t.tgt});
+      send(s, pi, t, Op{.kind = FENCE_BEGIN, .tgt = t.tgt});
       return true;
     }
     if (t.r_pub) {
@@ -1454,7 +1456,7 @@ bool met_step(State& s, u8 pi, Task& t)
   case SUB_PUBLISH:
     if (t.tgt_dead) {
       t.sub = SUB_BEGIN;		// what is left there
-      send(s, pi, t, Op{.kind = SHUT_BEGIN, .tgt = t.tgt});
+      send(s, pi, t, Op{.kind = FENCE_BEGIN, .tgt = t.tgt});
       return true;
     }
     return next_met(s, pi, t);
@@ -1605,7 +1607,7 @@ Viol advance(State& s, u8 pi, u8 id)
       return std::nullopt;
     case 5:
       if (t.r == REFUSED && t.waited && t.h != g.h && g.h &&
-	  !(s.opens.contains(g.ident) && s.opens.at(g.ident).shut)) {
+	  !(s.opens.contains(g.ident) && s.opens.at(g.ident).fence)) {
 	/* P12:  a waiting request goes with its gateway's new handle */
 	return fmt::format("c{}'s waiting lock refused under its gateway's old "
 			   "handle", t.c + 1);
@@ -1814,7 +1816,7 @@ Viol advance(State& s, u8 pi, u8 id)
     case 10:
       t.h = g.h;
       t.pc = 1;
-      if (g.unrec && !FSIO_SKIP_CHECK(SHUT_UNLOCK_IS_A_BARRIER)) {
+      if (g.unrec && !FSIO_SKIP_CHECK(MULTIGW_UNLOCK_IS_A_BARRIER)) {
 	t.w = g.unrec;
 	t.th = g.nun;
 	send(s, pi, t, Op{.kind = RECORD, .w = t.w, .arg = t.th});
@@ -1863,7 +1865,7 @@ Viol advance(State& s, u8 pi, u8 id)
 	return refused();
       }
       t.pc = 2;
-      t.others = FSIO_SKIP_CHECK(SHUT_CLOSE_LOOKS) ? 0 : t.r_others;
+      t.others = FSIO_SKIP_CHECK(MULTIGW_CLOSE_LOOKS) ? 0 : t.r_others;
       if (next_met(s, pi, t)) {
 	return std::nullopt;
       }
@@ -1990,7 +1992,7 @@ Viol advance(State& s, u8 pi, u8 id)
 	  t.pc = 0;
 	  return advance(s, pi, id);
 	}
-	if (!FSIO_SKIP_CHECK(SHUT_GETATTR_HEAD_HOLDS)) {
+	if (!FSIO_SKIP_CHECK(MULTIGW_GETATTR_HEAD_HOLDS)) {
 	  t.lc = t.r_h;
 	  t.lcell = t.r_arg;
 	  t.pc = 3;
@@ -2060,7 +2062,7 @@ Viol advance(State& s, u8 pi, u8 id)
 	return advance(s, pi, id);
       }
       if (t.r == GONE || !t.r_shut) {
-	/* not shut out, or nothing there:  its open never made, or its
+	/* not fenced, or nothing there:  its open never made, or its
 	 * identity cleared since the key was read */
 	if (t.r == GONE) {
 	  if (g.h) {
@@ -2086,7 +2088,7 @@ Viol advance(State& s, u8 pi, u8 id)
       return std::nullopt;
     case 4:
       t.pc = 5;
-      send(s, pi, t, Op{.kind = SHUT_DONE, .tgt = g.ident, .th = t.th});
+      send(s, pi, t, Op{.kind = FENCE_DONE, .tgt = g.ident, .th = t.th});
       return std::nullopt;
     case 5:
       t.pc = 2;
@@ -2095,7 +2097,7 @@ Viol advance(State& s, u8 pi, u8 id)
     case 6:
       /* the clients that moved since it last looked:  the open each has
        * here is gone, and ganesha is to drop it */
-      if (!FSIO_SKIP_CHECK(SHUT_MOVED_CLIENT_ENDS)) {
+      if (!FSIO_SKIP_CHECK(MULTIGW_MOVED_CLIENT_ENDS)) {
 	g.ended |= t.r_moved & ~g.seen & g.open_c;
       }
       g.seen |= t.r_moved;
@@ -2201,7 +2203,7 @@ Viol advance(State& s, u8 pi, u8 id)
       t.tgt_dead = true;
       t.moving = 0xff;
       t.sub = SUB_BEGIN;
-      send(s, pi, t, Op{.kind = SHUT_BEGIN, .tgt = t.tgt});
+      send(s, pi, t, Op{.kind = FENCE_BEGIN, .tgt = t.tgt});
       return std::nullopt;
     case 4:
       if (t.keep) {
@@ -2212,7 +2214,7 @@ Viol advance(State& s, u8 pi, u8 id)
       t.pc = 6;
       /* nothing there:  its open may be on its way, so the listing stays
        * for a later sweep */
-      if (t.found || FSIO_SKIP_CHECK(SHUT_KEEPS_LISTING)) {
+      if (t.found || FSIO_SKIP_CHECK(MULTIGW_KEEPS_LISTING)) {
 	send(s, pi, t, Op{.kind = HINT_DROP, .tgt = t.tgt});
 	return std::nullopt;
       }
@@ -2633,7 +2635,7 @@ void actions(const State& s0, const Add& add)
     /* refused, or told by its inbox;  and each pass reads its own key */
     const auto mine = s0.opens.find(g.ident);
     if (!busy && (g.refused || (g.h && mine != s0.opens.end() &&
-				mine->second.shut) ||
+				mine->second.fence) ||
 		  (!g.waits && declared(s0, g.ident)))) {
       add(name + " takes a new handle", [pi](State& s) {
 	s.procs[pi].refused = true;
@@ -2767,7 +2769,7 @@ Viol check_state(const State& s)
       continue;
     }
     const auto& g = s.procs[c.gw];
-    /* shut out for it while presumed dead:  its gateway is about to find
+    /* fenced for it while presumed dead:  its gateway is about to find
      * out, to drop the open or to tell it */
     const auto o = s.opens.find(g.ident);
     if (((g.ended | g.revoked) & bit(ci)) ||
@@ -2779,7 +2781,7 @@ Viol check_state(const State& s)
       return fmt::format("c{} has the lock, and c{}, at gw{} in contact, goes "
 			 "by it still", s.row_c + 1, ci + 1, c.gw + 1);
     }
-    /* its gateway shut out for it, and yet to drop its open, or to answer
+    /* its gateway fenced for it, and yet to drop its open, or to answer
      * its next call that it has none */
     if ((o != s.opens.end() && (o->second.moved & bit(ci))) ||
 	!(g.told & bit(ci)) || (g.ended & bit(ci))) {
@@ -2860,4 +2862,4 @@ State initial(const std::string& roles)
   return s;
 }
 
-} // namespace shut
+} // namespace multigw

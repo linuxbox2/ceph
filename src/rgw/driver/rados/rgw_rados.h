@@ -1921,7 +1921,7 @@ public:
    * manifest-form entry where the gc-manifest zone feature is set and the
    * shard is the queue;  otherwise the same objects, expanded, as
    * send_chain_to_gc().  fsio, an FSIO shadow's id and extent, collects
-   * its chunks and attribute clone */
+   * its chunks and shadow head */
   int send_manifest_to_gc(const DoutPrefixProvider *dpp,
                           const ceph::buffer::list& manifest,
                           const rgw_obj& head,

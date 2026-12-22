@@ -1,7 +1,7 @@
-# NFSv4:  as shut-old-lock-superseded.  The client's open at gw1 is answered
+# NFSv4:  as multigw-old-lock-superseded.  The client's open at gw1 is answered
 # before it sends the lock, so gw1's open is on the head whatever becomes of
 # that lock:  granted elsewhere since, it is superseded, and not granted.
-# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=10 FSIO_MODEL_SHUT_WRITES=2 FSIO_MODEL_SHUT_MOVES=3 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=10 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_MOVES=3 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
 c1 opens
 gw1 takes up c1's open
 gw1 hint-add by id1

@@ -852,7 +852,7 @@ cls_rgw_fsio_id bind_published(cls_rgw_fsio_hdr& hdr, bool versioned)
  * named by cur_shadow and, unversioned and not created, has the head
  * cloned in this op;  versioned the OLH holds no content and the gateway
  * clones the instance head itself (§4.1), and a created head holds none
- * either:  the gateway writes the shadow's attribute clone (Z24) */
+ * either:  the gateway writes the shadow's shadow head (Z24) */
 cls_rgw_fsio_id new_shadow(cls_rgw_fsio_head& h,
 			   const cls_rgw_fsio_handle& constructor,
 			   bool versioned, bool head_data, bool current,
