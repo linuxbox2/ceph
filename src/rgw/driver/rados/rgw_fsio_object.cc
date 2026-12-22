@@ -928,13 +928,35 @@ int RadosFSIOObject::construct(const DoutPrefixProvider* dpp,
   in.runs = runs;
   in.size = size;
   in.mtime = src.mtime;
-  neorados::WriteOp op;
   cls_rgw_fsio_ready_ret rret;
-  op.exec(neorados::cls::rgw_fsio::ready(in, &rret));
   int r;
-  {
-    Timed timed{*this, Phase::ready};	// plan 9g
-    r = exec_head(head_oid, head_ioc, std::move(op));
+  for (int tries = 0; ; ++tries) {
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::ready(in, &rret));
+    {
+      Timed timed{*this, Phase::ready};	// plan 9g
+      r = exec_head(head_oid, head_ioc, std::move(op));
+    }
+    if (r != -CLS_RGW_ERR_FSIO_MTIME || tries > 0) {
+      break;
+    }
+    /* the change value (2026-12-22, N-7):  an S3 change in place moved
+     * the head since the record took its time:  the record takes the
+     * head's time now, once;  moved again, the caller abandons the shadow
+     * and the client tries again (EAGAIN) */
+    neorados::ReadOp sop;
+    sop.stat(nullptr, &in.mtime);
+    sys::error_code ec;
+    store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				  std::move(sop), nullptr,
+				  ceph::async::use_blocked[ec]);
+    if (ec) {
+      r = ceph::from_error_code(ec);
+      break;
+    }
+    if (r = init_record(dpp, size, in.mtime); r < 0) {
+      break;
+    }
   }
   if (r == 0) {
     wsize = size;		// the join saw the shadow before fsio_ready set it
@@ -9717,19 +9739,56 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
   in.versioned = info.versioned();
   cls_rgw_fsio_stat_ret ret;
   sys::error_code ec;
-  try {
-    auto ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
-				   ceph::async::use_blocked);
-    neorados::ReadOp op;
-    op.exec(neorados::cls::rgw_fsio::stat(in, &ret));
+  cls_rgw_fsio_record rec;
+  int rec_r = -ENOENT;
+  for (int tries = 0; ; ++tries) {
+    ret = cls_rgw_fsio_stat_ret{};
+    ec.clear();
+    neorados::IOContext ioc;
+    try {
+      ioc = rgw::init_iocontext(dpp, store->get_neorados(), raw.pool,
+				ceph::async::use_blocked);
+      neorados::ReadOp op;
+      op.exec(neorados::cls::rgw_fsio::stat(in, &ret));
+      store->get_neorados().execute(neorados::Object{raw.oid}, ioc,
+				    std::move(op), nullptr,
+				    ceph::async::use_blocked[ec]);
+    } catch (const sys::system_error& e) {
+      return ceph::from_error_code(e.code());
+    }
+    if (ec && ec != sys::errc::no_such_file_or_directory) {
+      return ceph::from_error_code(ec);
+    }
+    if (ec || !ret.cs || ret.view == static_cast<uint8_t>(
+	  cls_rgw_fsio::stat_view_kind::NONE)) {
+      break;
+    }
+    rec_r = read_record(dpp, store, info, get_key().name, *ret.cs, ret.base,
+			&rec);
+    if (rec_r != 0) {
+      break;
+    }
+    /* the change value (2026-12-22, N-6):  the head's time and the
+     * record's are read by two operations;  the pair is one that existed
+     * at once only if the head held still across the record's read.
+     * Moved, they are read again, once;  moved again, the caller is told
+     * to try again (EAGAIN, NFS's delay) */
+    ceph::real_time head_mtime;
+    sys::error_code sec;
     store->get_neorados().execute(neorados::Object{raw.oid}, ioc,
-				  std::move(op), nullptr,
-				  ceph::async::use_blocked[ec]);
-  } catch (const sys::system_error& e) {
-    return ceph::from_error_code(e.code());
-  }
-  if (ec && ec != sys::errc::no_such_file_or_directory) {
-    return ceph::from_error_code(ec);
+				  neorados::ReadOp{}.stat(nullptr, &head_mtime),
+				  nullptr, ceph::async::use_blocked[sec]);
+    if (sec) {
+      return ceph::from_error_code(sec);
+    }
+    if (head_mtime == ret.head_mtime) {
+      break;
+    }
+    if (tries > 0) {
+      ldpp_dout_fmt(dpp, 10, "fsio_stat {}:  the head moved across the "
+		    "record's read, twice", get_key().name);
+      return -EAGAIN;
+    }
   }
   ldpp_dout_fmt(dpp, 10, "fsio_stat {}:  session {} view {} hinted {} "
 		"xattrs {}", get_key().name,
@@ -9753,9 +9812,7 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
     uint64_t size = ret.size_hint;
     ceph::real_time mtime = ret.mtime_hint;
     if (ret.cs) {
-      cls_rgw_fsio_record rec;
-      const int r = read_record(dpp, store, info, get_key().name, *ret.cs,
-				ret.base, &rec);
+      const int r = rec_r;		// read above, with the head's time
       if (r == 0) {
 	size = rec.size;
 	mtime = rec.mtime;

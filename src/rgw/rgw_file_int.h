@@ -477,6 +477,8 @@ namespace rgw {
     static constexpr uint32_t FLAG_IN_CB = 0x2000;
     /* stat():  the head's view, not the FSIO handle's (R6) */
     static constexpr uint32_t FLAG_STAT_HEAD = 0x8000;
+    /* stat_leaf()'s result:  no handle, and the name may exist:  EAGAIN */
+    static constexpr uint32_t FLAG_RETRY = 0x10000;
 
 #define CREATE_FLAGS(x) \
     ((x) & ~(RGWFileHandle::FLAG_CREATE|RGWFileHandle::FLAG_LOCK))
@@ -1117,8 +1119,8 @@ namespace rgw {
 
     /* the recovery core 2.4:  the change value of an FSIO-served file:
      * four times the sum of the head's RADOS mtime (the current instance
-     * head's, versioned) and its shadow's record's, in ns since 2020, as
-     * the view last read them;  with no shadow, the head's twice.  A change
+     * head's, versioned) and its shadow's record's, in ns, as the view
+     * last read them;  with no shadow, the head's twice.  A change
      * to either moves it, and it is always a multiple of four.  This
      * handle's n writes not recorded yet add n, and 2, a form no recorded
      * state has;  a record update moves the record's time n + 1, past it.
@@ -1133,15 +1135,13 @@ namespace rgw {
       if (! f || ! f->fsio_view.valid) {
 	return 0;
       }
-      auto since_2020 = [](ceph::real_time t) -> uint64_t {
-	static constexpr auto epoch = std::chrono::seconds(1577836800);
-	const auto d = t.time_since_epoch();
-	return d > epoch ? std::chrono::duration_cast<
-	  std::chrono::nanoseconds>(d - epoch).count() : 0;
+      auto ns = [](ceph::real_time t) -> uint64_t {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	  t.time_since_epoch()).count();
       };
-      const uint64_t head = since_2020(f->fsio_view.mtime);
+      const uint64_t head = ns(f->fsio_view.mtime);
       const uint64_t shadow = ceph::real_clock::is_zero(
-	f->fsio_view.record_mtime) ? head : since_2020(f->fsio_view.record_mtime);
+	f->fsio_view.record_mtime) ? head : ns(f->fsio_view.record_mtime);
       const uint64_t n = f->fsio_hdl ? f->fsio_hdl->unrecorded() : 0;
       return 4 * (head + shadow + n) + (n ? 2 : 0);
     }

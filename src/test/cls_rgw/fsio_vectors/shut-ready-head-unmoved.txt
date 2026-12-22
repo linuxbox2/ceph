@@ -1,0 +1,37 @@
+# N-7 (inflight/fsio-change-value-form.md §7):  skip-ready-head-unmoved's
+# sequence with the check.  gw1's fsio_ready fails, the head having moved;
+# it sets the record's time to the head's and is ready the second time.
+# c2's value does not go back.
+# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_CHANGE=1 FSIO_MODEL_SHUT_S3_ATTRS=1 FSIO_MODEL_SHUT_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0
+c2 opens
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+c2 sends GETATTR
+gw2 takes up c2's GETATTR
+gw2 stat-head by id2
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+gw1 key-read of id2 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+S3 changes the object in place
+c2 sends GETATTR
+gw2 takes up c2's GETATTR
+gw2 stat-head by id2
+gw1 ready by id1
+gw1 init-record by id1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+c2 sends GETATTR
+gw2 takes up c2's GETATTR
+gw2 stat-head by id2
+gw2 stat-clone by id2
+gw2 stat-head by id2

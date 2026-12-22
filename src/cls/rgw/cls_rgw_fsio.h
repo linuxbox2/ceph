@@ -193,6 +193,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   SHUT_UNLOCK_IS_A_BARRIER,            // the model:  an unlock records what its gateway has written
   SHUT_CLOSE_LOOKS,                    // the model:  a last close looks for identities declared dead
   SHUT_MOVED_CLIENT_ENDS,              // the model:  a gateway shut out takes up nothing of the moved client's under its new handle
+  SHUT_GETATTR_HEAD_HOLDS,             // the model:  a GETATTR's two times are a pair, the head holding still across the clone's read
+  READY_HEAD_UNMOVED,                  // fsio_ready:  the head's time is still the one the clone took
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

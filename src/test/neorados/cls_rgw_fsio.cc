@@ -542,7 +542,10 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyAndReleaseRepeat, FsioTest) {
   rop.cs = jret.bound;
   rop.runs = {{0, 0}};
   rop.size = 42;                       // A20:  the starting hint
-  rop.mtime = ceph::real_time(std::chrono::seconds(9));
+  /* the head's time, as the constructor took it (N-7) */
+  uint64_t head_size = 0;
+  co_await execute(head, ReadOp{}.stat(&head_size, &rop.mtime));
+  const auto took = rop.mtime;
   co_await execute(head, WriteOp{}.exec(f::ready(rop)));
   co_await execute(head, WriteOp{}.exec(f::ready(rop)));   // a repeat:  0
 
@@ -573,7 +576,50 @@ CORO_TEST_F(NeoRadosClsRgwFsio, ReadyAndReleaseRepeat, FsioTest) {
   EXPECT_EQ(cls_rgw_fsio_cs_state::READY, e->state);
   EXPECT_FALSE(e->publishing);
   EXPECT_EQ(42u, e->shadow->size_hint);
-  EXPECT_EQ(ceph::real_time(std::chrono::seconds(9)), e->shadow->mtime_hint);
+  EXPECT_EQ(took, e->shadow->mtime_hint);
+  co_return;
+}
+
+/* the change value (2026-12-22, N-7):  fsio_ready of a shadow built from
+ * the head fails while the head's time is not the one the constructor
+ * took, the head having moved by an S3 change in place;  ready with the
+ * head's time */
+CORO_TEST_F(NeoRadosClsRgwFsio, ReadyRefusesAMovedHead, FsioTest) {
+  const auto head = head_of(oid);
+  co_await execute(head, make_head());
+  cls_rgw_fsio_join_ret jret;
+  co_await execute(head, WriteOp{}.exec(f::join(join_op(1, true), &jret)));
+  cls_rgw_fsio_construct_ret cret;
+  co_await execute(head, WriteOp{}.exec(
+                     f::construct(construct_op(2, jret.bound), &cret)));
+  EXPECT_TRUE(cret.construct);
+  if (!cret.construct) {
+    co_return;
+  }
+  uint64_t head_size = 0;
+  ceph::real_time now_t;
+  co_await execute(head, ReadOp{}.stat(&head_size, &now_t));
+  cls_rgw_fsio_runs_op rop;
+  rop.caller = GW1;
+  rop.cs = cret.bound;
+  rop.runs = {{0, 0}};
+  rop.mtime = now_t - std::chrono::seconds(1);   // took before a move
+  int refused = 0;
+  try {
+    co_await execute(head, WriteOp{}.exec(f::ready(rop)));
+  } catch (const sys::system_error& e) {
+    refused = e.code().value();
+  }
+  EXPECT_EQ(CLS_RGW_ERR_FSIO_MTIME, refused);
+  rop.mtime = now_t;
+  co_await execute(head, WriteOp{}.exec(f::ready(rop)));
+  ceph::buffer::list v;
+  co_await execute(head, ReadOp{}.get_xattr(HDR, &v));
+  cls_rgw_fsio_hdr hdr;
+  auto it = v.cbegin();
+  decode(hdr, it);
+  const auto* e = hdr.find(cret.bound);
+  EXPECT_TRUE(e && e->state == cls_rgw_fsio_cs_state::READY);
   co_return;
 }
 

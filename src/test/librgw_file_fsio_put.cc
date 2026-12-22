@@ -418,8 +418,8 @@ TEST(FsioPut, AttributesHideFsioRecords) {
 }
 
 /* the recovery core 2.4:  librgw's change value for a file FSIO serves,
- * with no shadow, is four times twice its head's RADOS mtime in ns since
- * 2020, so a multiple of four, and moves with every change;  a directory
+ * with no shadow, is eight times its head's RADOS mtime in ns, so a
+ * multiple of four, and moves with every change;  a directory
  * has none (0), the caller deriving its own */
 TEST(FsioPut, ChangeValueIsFromTheHeadsMtime) {
   if (!ready) {
@@ -440,9 +440,7 @@ TEST(FsioPut, ChangeValueIsFromTheHeadsMtime) {
     uint64_t size;
     struct timespec ts{};
     EXPECT_EQ(0, data.stat2(head, &size, &ts));
-    const uint64_t ns = (uint64_t(ts.tv_sec) - 1577836800ull) * 1000000000ull +
-      uint64_t(ts.tv_nsec);		// since 2020
-    return 8 * ns;
+    return 8 * (uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec));
   };
   uint64_t c1 = 0;
   ASSERT_EQ(0, rgw_getattr2(fs, fh, &st, &c1, RGW_GETATTR_FLAG_NONE));

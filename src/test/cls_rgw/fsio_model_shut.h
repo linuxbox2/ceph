@@ -74,15 +74,16 @@
  * conflicting open recalls and waits for, in place of failing;  c1 returns
  * it when recalled, through the gateway it has its open at.
  *
- * FSIO_MODEL_SHUT_CHANGE=1:  clients look at the file, and the change value
+ * FSIO_MODEL_SHUT_CHANGE=1:  clients send GETATTR, and the change value
  * (2.4) is checked:  four times the sum of the head's time and the attribute
  * clone's, the clone's being the head's with no shadow;  two more at a
  * gateway with writes of its own not recorded;  after its own publish, the
- * value it last gave, while nobody else changed the file.  A look reads the
+ * value it last gave, while nobody else changed the file.  A GETATTR reads the
  * head and then the clone, two objects.  One value never stands for two
  * contents (the attributes, and the data as recorded, or as written at the
  * writer's gateway), and a client never sees it go back.
- * FSIO_MODEL_SHUT_ATTRS (0) attribute changes, each moving the head's time.
+ * FSIO_MODEL_SHUT_ATTRS (0) attribute changes, each moving the head's time;
+ * FSIO_MODEL_SHUT_S3_ATTRS (0) S3 changes in place, which wait for nothing.
  *
  * FSIO_MODEL_ROLES gives the gateways, a digit each, its clients.
  * FSIO_MODEL_SHUT_WRITES (1) a client's writes, FSIO_MODEL_SHUT_MOVES (1)
@@ -103,6 +104,7 @@ struct Cfg {
   bool deleg = false;
   bool change = false;
   int attrs = 0;
+  int s3_attrs = 0;
 } conf;
 
 enum OpKind : u8 {
@@ -111,11 +113,11 @@ enum OpKind : u8 {
   JOIN, MEET, LOCK, UNLOCK, LEAVE,		// the head
   SHUT_BEGIN, SHUT_DONE, READMIT, GIVE_UP, LET_GIVEN,
   CONSTRUCT, READY, PUBLISH, CLEAR,
-  NAME_CLONE, RECORD,				// the attribute clone
+  NAME_CLONE, RECORD, INIT_RECORD,		// the attribute clone
   NAME_DATA, WRITE, CLONE, SCAN,		// the data
   NOTE,						// a gateway's inbox
   SHARE, UNSHARE, UNDENY,			// the head:  a client's open
-  SETATTR, STATH, STATC			// the head;  the attribute clone
+  FSIO_SETATTRS, STATH, STATC			// the head;  the attribute clone
 };
 
 const char* op_name(u8 k)
@@ -124,16 +126,17 @@ const char* op_name(u8 k)
     "hint-add", "hint-drop", "hint-read", "key-read", "key-declare",
     "key-end-window", "key-remove", "join", "meet", "lock", "unlock", "leave", "shut-begin",
     "shut-done", "readmit", "give-up", "let-given", "construct",
-    "ready", "publish", "clear", "name-clone", "record", "name-data", "write",
+    "ready", "publish", "clear", "name-clone", "record", "init-record",
+    "name-data", "write",
     "clone", "scan", "note", "share", "unshare", "undeny",
-    "setattr", "stat-head", "stat-clone"};
+    "fsio_setattrs", "stat-head", "stat-clone"};
   return n[k];
 }
 
 u8 object_of(u8 k)
 {
   return k <= HINT_READ ? 0 : k <= KEY_REMOVE ? 1 : k <= CLEAR ? 2 :
-    k <= RECORD ? 3 : k <= SCAN ? 4 : k == NOTE ? 5 : k == STATC ? 3 : 2;
+    k <= INIT_RECORD ? 3 : k <= SCAN ? 4 : k == NOTE ? 5 : k == STATC ? 3 : 2;
 }
 
 struct Op {
@@ -148,7 +151,7 @@ enum Reply : u8 { OK, REFUSED, BUSY, GONE, AGAIN, DENIED };
 
 /* what a request or a task does, as steps between its ops */
 enum TaskKind : u8 { ACQUIRE, WRITE_REQ, COMMIT, RELEASE, EXPIRE, CLOSE,
-		     TAKE_HANDLE, DECLARE, LET_GO, RETURN, LOOK, SETA };
+		     TAKE_HANDLE, DECLARE, LET_GO, RETURN, GETATTR, SETATTR };
 
 /* what an ACQUIRE does:  NFSv3's both, NFSv4's one or the other */
 enum Part : u8 { BOTH, OPEN, LOCK_ONLY };
@@ -173,9 +176,12 @@ struct Task {
   bool failover = false;	// its client's old gateway was gone by then
   bool ends = false;		// DECLARE:  its clients' time is over
   bool nodeleg = false;		// its delegation not reclaimed
-  bool aliased = false;		// LOOK:  the alias's value (A.6)
-  u8 lt = 0, lv = 0, ld = 0, lshadow = 0;	// LOOK:  the head's time, attributes,
+  bool aliased = false;		// GETATTR:  the alias's value (A.6)
+  u8 lt = 0, lv = 0, ld = 0, lshadow = 0;	// GETATTR:  the head's time, attributes,
 				// data and shadow, as read
+  u8 lc = 0, lcell = 0;		// GETATTR:  the clone's time and data, as read
+  u8 tries = 0;			// GETATTR, a first write's ready:  retried
+  u8 copied = 0;		// a first write:  the head's time the clone took
   /* its last op's reply */
   u8 r = OK, r_arg = 0, r_h = 0, r_shut = 0;
   mask r_others = 0, r_moved = 0, r_past = 0;
@@ -279,6 +285,7 @@ struct State {
   bool recall = false;		// c1's delegation, wanted by another
   u8 ht = 1, ct = 0;		// the head's time, the attribute clone's
   u8 attrv = 0, setattrs = 0;	// the attributes' version;  changes made
+  u8 s3attrs = 0;		// S3 changes made in place
   /* ghost:  each value given, and of what;  a writer's own ("+2") by the
    * identity that gave it, since another writer's data not committed is not
    * owed to anybody elsewhere */
@@ -310,6 +317,7 @@ void State::key(ceph::buffer::list& bl) const
       p(t.r_row); p(t.r_row_c); p(t.r_given); p(t.r_dident); p(t.found); p(t.joined);
       p(t.failover); p(t.ends); p(t.nodeleg);
       p(t.lt); p(t.lv); p(t.ld); p(t.lshadow); p(t.aliased);
+      p(t.lc); p(t.lcell); p(t.tries); p(t.copied);
       p(t.replaces); p(t.keep);
     }
   }
@@ -342,7 +350,7 @@ void State::key(ceph::buffer::list& bl) const
   p(next_ident); p(next_w); p(answered); p(committed); p(ever_dead);
   p(broken);
   p(crashes); p(cuts); p(moves); p(restarts); p(left_behind); p(recall);
-  p(ht); p(ct); p(attrv); p(setattrs);
+  p(ht); p(ct); p(attrv); p(setattrs); p(s3attrs);
   p(values.size());
   for (const auto& [v, w] : values) { p(v); p(w); }
   encode(s, bl);
@@ -768,7 +776,7 @@ Viol land(State& s, const Op& o, Task* t)
     }
     break;
   }
-  case SETATTR:
+  case FSIO_SETATTRS:
     if (!admitted(s, o)) {
       a.r = REFUSED;
       break;
@@ -826,7 +834,8 @@ Viol land(State& s, const Op& o, Task* t)
       break;
     }
     a.r_shut = s.phase == READY_NOW;
-    if (s.phase == BUILDING || s.phase == PUBLISHING) {
+    if (s.phase == PUBLISHING ||
+	(s.phase == BUILDING && s.builder != o.ident)) {
       a.r = BUSY;
       break;
     }
@@ -838,10 +847,20 @@ Viol land(State& s, const Op& o, Task* t)
       s.ct = s.ht;			// so making one changes nothing
     }
     a.r_arg = s.shadow;
+    a.r_h = s.ct;			// the head's time the clone took;  its
+					// own builder's, resumed (N-7)
     break;
   case READY:
     if (!admitted(s, o) || s.shadow != o.shadow || s.phase != BUILDING) {
       a.r = REFUSED;
+      break;
+    }
+    /* N-7:  the head moved since the clone took its time, by an S3
+     * change in place, which waits for nothing:  else the value goes
+     * back once the shadow is ready */
+    if (o.arg != s.ht && !FSIO_SKIP_CHECK(READY_HEAD_UNMOVED)) {
+      a.r = AGAIN;
+      a.r_h = s.ht;
       break;
     }
     s.phase = READY_NOW;
@@ -1012,6 +1031,19 @@ Viol land(State& s, const Op& o, Task* t)
     s.rec = std::max(s.rec, o.w);
     s.rcell = s.cell;
     s.ct += o.arg + 1;			// past what its gateway showed (2.4)
+    break;
+  }
+  case INIT_RECORD: {			// N-7:  a first write's, again
+    if (o.shadow != s.shadow || s.phase != BUILDING) {
+      a.r = REFUSED;
+      break;
+    }
+    const auto n = s.clone_names.find(o.ident);
+    if (n != s.clone_names.end() && o.h <= n->second) {
+      a.r = REFUSED;
+      break;
+    }
+    s.ct = o.arg;
     break;
   }
   case WRITE: {
@@ -1195,7 +1227,7 @@ Viol answer(State& s, u8 pi, const Task& t, u8 a)
     c.returning = false;
     s.recall = false;
     break;
-  case LOOK: {
+  case GETATTR: {
     const uint16_t v = t.lt | (uint16_t(t.ld) << 8);
     const uint16_t what = uint16_t(t.lv) << 8 | t.w;
     const bool own = v % 4 == 2;
@@ -1218,7 +1250,7 @@ Viol answer(State& s, u8 pi, const Task& t, u8 a)
     s.values[k] = what;
     break;
   }
-  case SETA:
+  case SETATTR:
     break;
   case RELEASE:
     if (s.shadow && s.rec < c.unc) {
@@ -1238,7 +1270,7 @@ Viol answer(State& s, u8 pi, const Task& t, u8 a)
  * mutex) */
 bool exclusive(u8 k)
 {
-  return k != WRITE_REQ && k != COMMIT && k != LOOK;
+  return k != WRITE_REQ && k != COMMIT && k != GETATTR;
 }
 
 bool file_busy(const Proc& g, u8 but)
@@ -1643,6 +1675,22 @@ Viol advance(State& s, u8 pi, u8 id)
       send(s, pi, t, Op{.kind = WRITE, .c = t.c, .w = t.w});
       return std::nullopt;
     }
+    if (t.pc == 4 && t.r == AGAIN) {
+      /* N-7:  an S3 change moved the head:  the record takes its time,
+       * once;  moved again, the client is told to try again.  The driver
+       * abandons the shadow then and builds another;  the model resumes
+       * it, which reaches the same values */
+      if (!t.tries) {
+	t.tries = 1;
+	t.copied = t.r_h;
+	t.pc = 5;
+	send(s, pi, t, Op{.kind = INIT_RECORD, .shadow = t.back,
+			  .arg = t.copied});
+	return std::nullopt;
+      }
+      g.building = false;
+      return done(ASK_AGAIN);
+    }
     if (t.pc >= 2 && t.r != OK) {
       g.building = false;
       return t.r == BUSY ? done(ASK_AGAIN) : refused();
@@ -1652,13 +1700,14 @@ Viol advance(State& s, u8 pi, u8 id)
     }
     if (t.pc == 2 && !t.r_shut) {
       t.back = t.r_arg;
+      t.copied = t.r_h;
       t.pc = 3;
       send(s, pi, t, Op{.kind = CLONE, .shadow = t.back});
       return std::nullopt;
     }
-    if (t.pc == 3) {
+    if (t.pc == 3 || t.pc == 5) {
       t.pc = 4;
-      send(s, pi, t, Op{.kind = READY, .shadow = t.back});
+      send(s, pi, t, Op{.kind = READY, .shadow = t.back, .arg = t.copied});
       return std::nullopt;
     }
     if (t.pc == 2 || t.pc == 4) {
@@ -1837,24 +1886,39 @@ Viol advance(State& s, u8 pi, u8 id)
       return done(DID);
     }
     break;
-  case SETA:
+  case SETATTR:
     if (t.pc == 0) {
       if (!g.h || g.refused) {
 	return done(ASK_AGAIN);
       }
       t.h = g.h;
       t.pc = 1;
-      send(s, pi, t, Op{.kind = SETATTR});
+      send(s, pi, t, Op{.kind = FSIO_SETATTRS});
       return std::nullopt;
     }
     return t.r == REFUSED ? refused() :
       t.r == BUSY ? done(ASK_AGAIN) : done(DID);
-  case LOOK:
+  case GETATTR:
     switch (t.pc) {
     case 0:
       t.pc = 1;
       send(s, pi, t, Op{.kind = STATH});
       return std::nullopt;
+    case 3:
+      /* N-6:  the head held still across the clone's read:  the two
+       * times are a pair that existed at once */
+      if (t.r_h == t.lt && t.r_row == t.lshadow) {
+	t.r_h = t.lc;
+	t.r_arg = t.lcell;
+	t.pc = 4;
+	return advance(s, pi, id);
+      }
+      if (t.tries) {
+	return done(ASK_AGAIN);		// moved again:  EAGAIN, the client
+					// told to try again (O-a)
+      }
+      t.tries = 1;
+      [[fallthrough]];
     case 1:
       t.lt = t.r_h;
       t.lv = t.r_arg;
@@ -1866,12 +1930,24 @@ Viol advance(State& s, u8 pi, u8 id)
 	return std::nullopt;
       }
       t.r_h = t.lt;			// no shadow:  the clone's is the head's
+      t.pc = 4;
       [[fallthrough]];
-    case 2: {
-      if (t.r == GONE) {
-	t.pc = 0;
-	return advance(s, pi, id);
+    case 2:
+      if (t.pc == 2) {
+	if (t.r == GONE) {
+	  t.pc = 0;
+	  return advance(s, pi, id);
+	}
+	if (!FSIO_SKIP_CHECK(SHUT_GETATTR_HEAD_HOLDS)) {
+	  t.lc = t.r_h;
+	  t.lcell = t.r_arg;
+	  t.pc = 3;
+	  send(s, pi, t, Op{.kind = STATH});
+	  return std::nullopt;
+	}
       }
+      [[fallthrough]];
+    case 4: {
       u8 data = t.lshadow ? t.r_arg : t.ld;
       uint16_t v = 4 * (uint16_t(t.lt) + t.r_h);
       if (t.lshadow && g.unrec && g.shadow == t.lshadow) {
@@ -2245,14 +2321,14 @@ void actions(const State& s0, const Add& add)
       }
     }
     if (conf.change && c.st == IDLE && has_open(c) && !reclaims(c)) {
-      add(name + " looks", [ci](State& s) -> Viol {
-	ask(s, ci, Task{.kind = LOOK});
+      add(name + " sends GETATTR", [ci](State& s) -> Viol {
+	ask(s, ci, Task{.kind = GETATTR});
 	return std::nullopt;
       }, false);
       if (s0.setattrs < conf.attrs) {
-	add(name + " changes an attribute", [ci](State& s) -> Viol {
+	add(name + " sends SETATTR", [ci](State& s) -> Viol {
 	  ++s.setattrs;
-	  ask(s, ci, Task{.kind = SETA});
+	  ask(s, ci, Task{.kind = SETATTR});
 	  return std::nullopt;
 	}, false);
       }
@@ -2387,8 +2463,8 @@ void actions(const State& s0, const Add& add)
 	continue;
       }
       static const char* what[] = {"lock", "write", "commit", "unlock",
-				   "", "", "", "", "", "return", "look",
-				   "attribute change"};
+				   "", "", "", "", "", "return", "GETATTR",
+				   "SETATTR"};
       add(fmt::format("{} takes up c{}'s {}", name, t.c + 1,
 		      t.part == OPEN ? "open" : what[t.kind]),
 	  [pi, id = t.id](State& s) -> Viol {
@@ -2591,6 +2667,17 @@ void actions(const State& s0, const Add& add)
 	return std::nullopt;
       }, true);
     }
+  }
+  /* an S3 change in place (a copy onto itself with REPLACE, an ACL, tags):
+   * the head's time and attributes move, and S3 waits for nothing
+   * (invariant 14) */
+  if (s0.s3attrs < conf.s3_attrs) {
+    add("S3 changes the object in place", [](State& s) -> Viol {
+      ++s.s3attrs;
+      ++s.ht;
+      ++s.attrv;
+      return std::nullopt;
+    }, false);
   }
 }
 

@@ -16929,6 +16929,8 @@ TEST(FSIOModel, Explore)
       {"SHUT_UNLOCK_IS_A_BARRIER", cls_rgw_fsio_check::SHUT_UNLOCK_IS_A_BARRIER},
       {"SHUT_CLOSE_LOOKS", cls_rgw_fsio_check::SHUT_CLOSE_LOOKS},
       {"SHUT_MOVED_CLIENT_ENDS", cls_rgw_fsio_check::SHUT_MOVED_CLIENT_ENDS},
+      {"SHUT_GETATTR_HEAD_HOLDS", cls_rgw_fsio_check::SHUT_GETATTR_HEAD_HOLDS},
+      {"READY_HEAD_UNMOVED", cls_rgw_fsio_check::READY_HEAD_UNMOVED},
       {"W6_EXPIRE_TAKES_OVER_PUBLISH", cls_rgw_fsio_check::W6_EXPIRE_TAKES_OVER_PUBLISH},
       {"A29_CLEAR_RECHECKS_CONSTRUCTOR", cls_rgw_fsio_check::A29_CLEAR_RECHECKS_CONSTRUCTOR},
       {"A13_REWRITE_DEFERS", cls_rgw_fsio_check::A13_REWRITE_DEFERS},
@@ -17170,6 +17172,7 @@ TEST(FSIOModel, Explore)
   shut::conf.deleg = env_int("FSIO_MODEL_SHUT_DENY", 0) == 2;
   shut::conf.change = env_int("FSIO_MODEL_SHUT_CHANGE", 0) != 0;
   shut::conf.attrs = env_int("FSIO_MODEL_SHUT_ATTRS", 0);
+  shut::conf.s3_attrs = env_int("FSIO_MODEL_SHUT_S3_ATTRS", 0);
   shut::conf.crashes = cfg.crashes;
   shut::conf.cuts = cfg.zombies;
   cfg.lock_ops = env_int("FSIO_MODEL_LOCK_OPS", 2);

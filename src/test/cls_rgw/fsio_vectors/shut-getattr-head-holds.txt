@@ -1,0 +1,51 @@
+# N-6 (inflight/fsio-change-value-form.md §7):  skip-shut-getattr-head-holds'
+# sequence with the check.  c1's GETATTR at gw1 reads the head again after
+# the clone, unmoved;  c2's at gw2 finds the head moved, reads the clone
+# and the head once more, and takes the pair that held still.  No value
+# stands for two contents.
+# env: FSIO_MODEL_SHUT=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_SHUT_CHANGE=1 FSIO_MODEL_SHUT_ATTRS=2 FSIO_MODEL_SHUT_WRITES=2 FSIO_MODEL_SHUT_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+c1 commits
+gw1 takes up c1's commit
+gw1 record w1 by id1
+c2 opens
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 key-read of id1 by id2
+c2 sends GETATTR
+gw2 takes up c2's GETATTR
+gw2 stat-head by id2
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1 stat-clone by id1
+gw1 stat-head by id1
+c1 writes
+gw1 takes up c1's write
+gw1 write c1 w2 by id1
+c1 commits
+gw1 takes up c1's commit
+gw1 record w2 by id1
+gw2 stat-clone by id2
+gw2 stat-head by id2
+gw2 stat-clone by id2
+gw2 stat-head by id2

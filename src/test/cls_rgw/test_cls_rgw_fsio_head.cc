@@ -1112,7 +1112,11 @@ TEST_F(FsioHead, JoinReplyCarriesTheShadow)
   rop.cs = w1.bound;
   rop.runs = {{0, 2}};
   rop.size = 42;
-  rop.mtime = ceph::real_time(std::chrono::seconds(9));
+  /* the head's time, as the constructor took it (2026-12-22, N-7) */
+  uint64_t size;
+  struct timespec cur;
+  ASSERT_EQ(0, ioctx.stat2(head, &size, &cur));
+  rop.mtime = ceph::real_clock::from_timespec(cur);
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_ready, rop,
 		    static_cast<cls_rgw_fsio_flags_ret*>(nullptr)));
   const auto w2 = join(head, 32, true, GW2);
@@ -1121,7 +1125,7 @@ TEST_F(FsioHead, JoinReplyCarriesTheShadow)
   EXPECT_EQ(static_cast<uint8_t>(cls_rgw_fsio_cs_state::READY), w2.state);
   EXPECT_TRUE(w2.others);
   EXPECT_EQ(42u, w2.size_hint);
-  EXPECT_EQ(ceph::real_time(std::chrono::seconds(9)), w2.mtime_hint);
+  EXPECT_EQ(rop.mtime, w2.mtime_hint);
   ASSERT_TRUE(w2.last_run);
   EXPECT_EQ((cls_rgw_fsio_run{0, 2}), *w2.last_run);
 }

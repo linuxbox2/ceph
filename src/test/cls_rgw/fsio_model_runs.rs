@@ -1361,6 +1361,10 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
            ("FSIO_MODEL_RESENDS", "0")], true),
+        /* the change value's pair and the construction race (2026-12-22,
+         * N-6, N-7):  the recovery model's, kept as vectors */
+        ("SHUT_GETATTR_HEAD_HOLDS", none, none, true),
+        ("READY_HEAD_UNMOVED", none, none, true),
     ]
 }
 

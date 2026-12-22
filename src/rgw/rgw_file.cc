@@ -356,6 +356,13 @@ namespace rgw {
 	  }
 	  return fhr;
 	}
+	if (rc == -EAGAIN) {
+	  /* the name's view moved twice while it was read (the change
+	   * value's pair, 2026-12-22):  it exists;  the client is told to
+	   * try again, never that it does not */
+	  get<1>(fhr) |= RGWFileHandle::FLAG_RETRY;
+	  return fhr;
+	}
 	if (rc != -ENOTSUP) {
 	  /* the name does not exist in the NFS view */
 	  return fhr;
@@ -5712,6 +5719,9 @@ int rgw_lookup(struct rgw_fs *rgw_fs,
 	fhr = fs->stat_leaf(parent, path, fh_type, sl_flags);
       }
       if (! get<0>(fhr)) {
+	if (get<1>(fhr) & RGWFileHandle::FLAG_RETRY) {
+	  return -EAGAIN;
+	}
 	if (! (flags & RGW_LOOKUP_FLAG_CREATE))
 	  return -ENOENT;
 	else {

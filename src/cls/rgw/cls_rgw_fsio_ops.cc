@@ -934,7 +934,22 @@ int rgw_fsio_ready(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   cls_rgw_fsio_ready_ret ret;
-  int r = on_head(hctx, {}, [&](auto& h, auto&) {
+  int r = on_head(hctx, {}, [&](cls_rgw_fsio_head& h, cls_rgw_fsio_effects&,
+				const loaded& l) {
+    /* the change value (2026-12-22, N-7):  a shadow built from this head
+     * took its time into the record;  an S3 change in place since, which
+     * waits for nothing, moved it, and the value would go back once the
+     * shadow is ready.  The constructor takes the head's time again.
+     * A caller that sends no time (zero) took none */
+    if (h.hdr && !h.olh && !h.hdr->created &&
+	!FSIO_SKIP_CHECK(READY_HEAD_UNMOVED)) {
+      if (const auto* e = h.hdr->find(op.cs);
+	  e && e->state == cls_rgw_fsio_cs_state::CONSTRUCTING && e->shadow &&
+	  !e->shadow->parent && !ceph::real_clock::is_zero(op.mtime) &&
+	  op.mtime != l.mtime) {
+	return -CLS_RGW_ERR_FSIO_MTIME;
+      }
+    }
     return fsio::ready(h, op.caller, op.cs, op.runs, op.size, op.mtime,
 		       fsio::extent_max_runs, &ret.drained);
   });
