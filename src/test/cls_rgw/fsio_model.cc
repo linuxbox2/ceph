@@ -801,6 +801,7 @@ struct Gw {
    * identity, its mtime and the OLH header's identity_seq, before the
    * construct that passes them */
   uint8_t did_vread = 0;
+  std::string vread_inst;	// the version it read:  only its own construct uses it
   cls_rgw_fsio_identity vread_ident;
   std::optional<uint64_t> vread_seq;
   ceph::real_time vread_mtime;
@@ -814,7 +815,8 @@ struct Gw {
     using ceph::encode;
     encode(inc, bl); encode(handle, bl); encode(alive, bl);
     encode(did_over, bl); encode(over_cs, bl);
-    encode(did_vread, bl); encode(vread_ident, bl); encode(vread_seq, bl);
+    encode(did_vread, bl); encode(vread_inst, bl); encode(vread_ident, bl);
+    encode(vread_seq, bl);
     encode(vread_mtime, bl);
     encode(static_cast<uint32_t>(opens.size()), bl);
     for (auto& o : opens) o.encode(bl);
@@ -3284,13 +3286,14 @@ void construct_action(const World& w0, size_t gi, size_t oi,
    * header's identity_seq, then the joined version's identity, before its
    * construct:  an identity change can land between */
   const bool vread = cfg.overwrite && cfg.vattrs && !o.instance.empty();
-  if (vread && !g.did_vread) {
+  if (vread && !(g.did_vread && g.vread_inst == o.instance)) {
     acts.push_back({fmt::format("gw{} read {}'s identity", glabel(g),
 				o.instance),
 	[gi, oi](World& w) -> std::optional<std::string> {
 	  auto& g = w.gws[gi];
 	  const auto& o = g.opens[oi];
 	  g.did_vread = 1;
+	  g.vread_inst = o.instance;
 	  g.vread_seq.reset();
 	  if (w.head.hdr) {
 	    g.vread_seq = w.head.hdr->identity_seq;

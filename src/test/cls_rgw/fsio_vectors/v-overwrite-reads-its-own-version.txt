@@ -1,0 +1,60 @@
+# Found 2026-12-22 by dev-walks-overwrite-v-ww (walk 59493 of seed
+# 1797955566):  "the current overwrite's mode is 711, a linearization
+# allows 493".  gw1 read I1's identity for a construct gw2 then made;
+# the session published as I4;  gw1 opened I4 and constructed without
+# reading I4, passing I1's identity, as its read was kept per gateway, not
+# per version.  The driver reads the version it constructs on each time
+# (read_source);  the model's gateway now uses a read only for that
+# version, so gw1 reads I4's identity before its construct.
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_OVERWRITE=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0
+gw2 read-olh-write
+gw2 ocnt-add I1
+gw1 read-olh-write
+gw1 ocnt-add I1
+gw1 chmod 4755 (I1)
+gw2 chmod 4711 (I1)
+gw2 open-write I1
+gw1 open-write I1
+s3 put
+gw2 setattrs-olh I1
+gw1 read I1's identity
+gw1 rejoin-read-olh
+gw2 read I1's identity
+gw2 construct C0
+gw1 setattrs-olh I1
+gw1 ocnt-add I2
+gw2 ready S1.13
+gw2 close-write S1.13
+gw1 setattrs-olh I2
+gw2 setattrs-olh I2
+gw2 publish-hint
+gw2 placeholder I3
+gw2 close-leave S1.13
+gw1 rejoin I2
+gw1 adopt-release S1.13
+gw1 publish-hint
+gw1 placeholder I4
+gw2 unplace I3
+gw2 release-kept S1.13
+gw2 ocnt-remove I1
+gw1 close-leave S1.13
+gw1 release-abort I4
+gw1 publish-release S1.13
+gw1 unplace-aborted I4
+gw1 publish-hint
+gw1 placeholder I4
+gw1 close-leave S1.13
+gw1 publish-read S1.13
+gw1 displace I2
+gw1 publish-attrs S1.13
+gw1 instance-write I4
+gw1 link I4
+gw1 undisplace I2
+gw1 publish S1.13
+gw1 publish-unhint I4
+gw1 read-olh-write
+gw1 ocnt-add I4
+gw1 open-write I4
+gw1 ocnt-remove I2
+gw1 read I4's identity
+gw1 construct S1.13
