@@ -4729,8 +4729,9 @@ TEST(cls_rgw_fsio, setattrs_on_an_olh_head_by_what_it_names)
 }
 
 /* stage 3 (§4.2 step 3a):  a publish displacing the null version tags the
- * OLH head, the null version's own;  both head forms return BUSY,
- * nothing changed */
+ * OLH head, the null version's own;  NFS's change returns BUSY, nothing
+ * changed;  an S3 change lands on the displaced version, the tag kept
+ * (invariants 9, 14;  DECISIONS 2026-12-22) */
 void v_null_displaced_busy()
 {
   auto h = head("C0");
@@ -4739,19 +4740,34 @@ void v_null_displaced_busy()
   h.displaced_by = "tok";
   const auto before = h;
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::setattrs(h, chmod_in(h, 0600)));
-  const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
-  fsio::s3_setattrs_out out;
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
-	    fsio::s3_setattrs(h, x, tagging_in(x), out));
   ceph::buffer::list a, b;
   encode(before, a);
   encode(h, b);
   EXPECT_TRUE(a.contents_equal(b));
+  const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
+  fsio::s3_setattrs_out out;
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, tagging_in(x), out));
+  EXPECT_FALSE(out.tracking_only);
+  EXPECT_TRUE(out.set.count("user.rgw.x-amz-tagging"));
+  EXPECT_EQ(std::optional<std::string>("tok"), h.displaced_by);
 }
 
-TEST(cls_rgw_fsio_versioned, null_displaced_head_is_busy)
+TEST(cls_rgw_fsio_versioned, null_displaced_head_is_busy_to_nfs)
 {
   v_null_displaced_busy();
+}
+
+/* a real version's instance head, as fsio_s3_setattrs loads it:  the S3
+ * change applies, the tag kept */
+TEST(cls_rgw_fsio_versioned, displaced_instance_takes_an_s3_change)
+{
+  auto h = head("C0");
+  h.displaced_by = "tok";
+  const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
+  fsio::s3_setattrs_out out;
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, tagging_in(x), out));
+  EXPECT_TRUE(out.set.count("user.rgw.x-amz-tagging"));
+  EXPECT_EQ(std::optional<std::string>("tok"), h.displaced_by);
 }
 
 TEST(cls_rgw_fsio, v_null_displaced_busy_is_detected)

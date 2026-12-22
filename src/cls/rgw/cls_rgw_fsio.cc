@@ -2707,12 +2707,6 @@ int setattrs_check(const cls_rgw_fsio_head& h,
   if (h.olh && !h.olh_names_null()) {
     return -EINVAL;
   }
-  /* step 1, stage 3:  a versioned publish displacing the null version,
-   * this head, from its step 3a to its link (§4.2) */
-  if (h.displaced_by && !FSIO_SKIP_CHECK(V_NULL_DISPLACED_BUSY) &&
-      !stale(h.displaced_by, stale_tag)) {
-    return -CLS_RGW_ERR_FSIO_BUSY;
-  }
   return 0;
 }
 
@@ -2874,6 +2868,14 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 	e && e->state == state::CONSTRUCTING) {
       return -CLS_RGW_ERR_FSIO_BUSY;
     }
+  }
+  /* step 1, stage 3:  a versioned publish displacing the null version,
+   * this head, from its step 3a to its link (§4.2):  NFS waits;  an S3
+   * change lands on the displaced version, as one racing a PUT does
+   * (invariant 9;  DECISIONS 2026-12-22) */
+  if (h.displaced_by && !FSIO_SKIP_CHECK(V_NULL_DISPLACED_BUSY) &&
+      !stale(h.displaced_by, in.stale_tag)) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
   }
   if (stale(h.displaced_by, in.stale_tag)) {
     h.displaced_by.reset();		// a dead publish's:  removed

@@ -7126,8 +7126,11 @@ void s3_tagging_write(const World& w0, std::vector<Action>& acts)
 	  }
 	  return std::nullopt;
 	}
+	/* S3 waits for no FSIO state (invariant 14;  DECISIONS 2026-12-22):
+	 * a versioned publish displacing the head is no conflict */
 	if (r == -CLS_RGW_ERR_FSIO_BUSY) {
-	  return std::nullopt;			// 503:  the client retries
+	  return fmt::format("S3 tagging returned BUSY{}",
+			     w.head.displaced_by ? ", the head displaced" : "");
 	}
 	if ((r == -ECANCELED) != changed) {
 	  return fmt::format("S3 tagging returned {}, the tags {}changed since "
@@ -8018,10 +8021,12 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  return std::nullopt;
 	}});
   }
-  /* item 7 (stage 3):  S3's tagging write on a version, routed:  BUSY
-   * while a live publish displaces it (the op's conflict, nothing
-   * written), a dead publish's tag removed;  the version's tags set and a
-   * new ID tag (fsio_s3_setattrs, modelled at the protocol) */
+  /* item 7 (stage 3):  S3's tagging write on a version, routed:  a live
+   * publish displacing it is no conflict, the write landing on the
+   * displaced version as one racing a PUT does, its tag kept, the new
+   * version keeping what it inherited (invariants 9, 14;  DECISIONS
+   * 2026-12-22);  a dead publish's tag removed;  the version's tags set
+   * and a new ID tag (fsio_s3_setattrs, modelled at the protocol) */
   if (cfg.vattrs) {
     for (const auto& [i, v] : w0.versions) {
       if (!v.ih.exists || v.ih.id_tag.empty() || v.unlinked ||
@@ -8033,21 +8038,9 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  [inst](World& w) -> std::optional<std::string> {
 	    --w.s3_budget;
 	    auto& v = w.versions.at(inst);
-	    if (v.ih.displaced_by) {
-	      if (live_tag(w, *v.ih.displaced_by) ||
-		  FSIO_SKIP_CHECK(V_STALE_TAG_CLEARED)) {
-		return std::nullopt;	// BUSY:  503, nothing written
-	      }
+	    if (v.ih.displaced_by && !live_tag(w, *v.ih.displaced_by) &&
+		!FSIO_SKIP_CHECK(V_STALE_TAG_CLEARED)) {
 	      v.ih.displaced_by.reset();
-	    }
-	    for (const auto& p : w.gws) {
-	      const bool live = publish_live(w, p);
-	      if (live && p.pub_displaced == inst &&
-		  (p.step == V_PUB_WRITE || p.step == V_PUB_LINK)) {
-		return fmt::format("an S3 tagging write landed on {}, which "
-				   "gw{}'s publish displaces, after its step 3a "
-				   "read", inst, glabel(p));
-	      }
 	    }
 	    const auto t = fmt::format("s{}", w.next_tag++);
 	    v.ih.attrs.tags.clear();

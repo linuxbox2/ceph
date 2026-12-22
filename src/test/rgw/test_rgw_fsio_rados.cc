@@ -8896,25 +8896,36 @@ TEST_F(FSIORadosVersionedAttrs, S3TaggingGoesToTheVersion)
   EXPECT_EQ("cur", xattr_of(instance_of("obj", i2), RGW_ATTR_TAGS)->to_str());
 }
 
-/* item 7, §4.2 step 3a:  a tagging write to the version a publish
- * displaces, between its step 3a and its link, is held off (the op's
- * conflict status) and writes nothing;  after the publish it lands on the
- * new version */
-TEST_F(FSIORadosVersionedAttrs, S3TaggingWhileDisplacingIsHeldOff)
+/* item 7, §4.2 step 3a (DECISIONS 2026-12-22):  a tagging write to the
+ * version a publish displaces, between its step 3a and its link, lands on
+ * the displaced version, as one racing a PUT does (invariants 9, 14);
+ * the publish completes, the new version keeping what it inherited, and
+ * the tag is gone after */
+TEST_F(FSIORadosVersionedAttrs, S3TaggingWhileDisplacingLandsOnIt)
 {
   std::string i1;
   ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
   auto w = open("obj", true);
   ASSERT_TRUE(w);
   ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
-  int during = 0;
-  rados_fsio(w)->after_instance_write([&] { during = s3_tag("obj", i1, "x"); });
+  int during = -1;
+  bool tagged = false;
+  rados_fsio(w)->after_instance_write([&] {
+    tagged = xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by")
+      .has_value();
+    during = s3_tag("obj", i1, "x");
+  });
   ASSERT_EQ(0, w->end_write(env->dpp.get(), 0));
-  EXPECT_EQ(-ECANCELED, during);
-  EXPECT_FALSE(xattr_of(instance_of("obj", i1), RGW_ATTR_TAGS))
-    << "written to the displaced version";
+  EXPECT_TRUE(tagged) << "the tagging write did not meet the displacement";
+  EXPECT_EQ(0, during);
+  auto t = xattr_of(instance_of("obj", i1), RGW_ATTR_TAGS);
+  ASSERT_TRUE(t) << "not written to the displaced version";
+  EXPECT_EQ("x", t->to_str());
+  EXPECT_FALSE(xattr_of(instance_of("obj", i1), "user.rgw.fsio.displaced_by"));
   const auto mine = olh_instance("obj");
   ASSERT_NE(i1, mine);
+  EXPECT_FALSE(xattr_of(instance_of("obj", mine), RGW_ATTR_TAGS))
+    << "the new version took a change made after its read";
   ASSERT_EQ(0, s3_tag("obj", "", "after"));
   EXPECT_EQ("after", xattr_of(instance_of("obj", mine), RGW_ATTR_TAGS)
 	    ->to_str());
