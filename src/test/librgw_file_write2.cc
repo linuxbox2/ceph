@@ -1861,10 +1861,10 @@ TEST(OPEN2, FLAGS_OUT_OF_NAMESPACE_REFUSED)
   ASSERT_EQ(rgw_lookup(fs, bucket_fh, name.c_str(), &fh, nullptr, 0,
 		       RGW_LOOKUP_FLAG_CREATE), 0);
 
-  /* rgw_open / rgw_open2:  mask is CREATE|V3 */
-  EXPECT_EQ(rgw_open(fs, fh, O_RDWR, 0x0004), -EINVAL);
+  /* rgw_open / rgw_open2:  a bit outside RGW_OPEN_FLAG_MASK */
+  EXPECT_EQ(rgw_open(fs, fh, O_RDWR, 0x0080), -EINVAL);
   rgw_open_fd ofd = nullptr;
-  EXPECT_EQ(rgw_open2(fs, fh, &ofd, nullptr, O_RDWR, 0x0004), -EINVAL);
+  EXPECT_EQ(rgw_open2(fs, fh, &ofd, nullptr, O_RDWR, 0x0080), -EINVAL);
 
   /* now open it for real, so close2 and reopen2 have something to refuse on */
   ASSERT_EQ(rgw_open2(fs, fh, &ofd, nullptr, O_RDWR,
