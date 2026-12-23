@@ -547,7 +547,8 @@ namespace rgw {
   }
 
   int RGWLibFS::unlink(RGWFileHandle* rgw_fh, const char* name, uint32_t flags,
-		       const struct rgw_call_ctx* ctx)
+		       const struct rgw_call_ctx* ctx,
+		       const rgw::sal::FSIORenameUnlink* rename)
   {
     int rc = 0;
     BucketStats bs;
@@ -649,6 +650,9 @@ namespace rgw {
       RGWDeleteObjRequest req(cct, user->clone(), parent->bucket_name(), oname);
       req.set_fsio_unlink();	/* the client's own removal hides the name */
       req.set_fsio_origin(mount_id);
+      if (rename) {
+	req.set_fsio_rename(rename);
+      }
       rc = g_rgwlib->get_fe()->execute_req(&req);
       if (! rc) {
 	rc = req.get_ret();
@@ -723,8 +727,24 @@ namespace rgw {
       goto unlock;
     }
 
-    /* forbid renaming open files (violates intent, for now) */
-    if (rgw_fh->is_open()) {
+    /* inflight/fsio-rename.md P-2.2:  onto itself, nothing to do (the copy
+     * would copy the file onto itself and the delete remove it) */
+    if (src_fh == dst_fh && src_name == dst_name) {
+      rc = 0;
+      goto unlock;
+    }
+
+    /* forbid renaming files open for writing (design 6.3);  a reader does
+     * not block it (Z27, P-2.3) where FSIO serves the bucket, whose hold
+     * leaves readers their content */
+    if (rgw_fh->is_open() &&
+	(rgw_fh->has_write_open() || [&] {
+	  const DoutPrefix dp(cct, dout_subsys, "rgw rename: ");
+	  std::unique_ptr<rgw::sal::Bucket> b;
+	  return g_rgwlib->get_driver()->load_bucket(
+	    &dp, rgw_bucket(user->get_tenant(), src_fh->bucket_name()),
+	    &b, null_yield) < 0 || ! fsio_driver(b.get());
+	}())) {
       ldpp_dout_fmt(this, 12, "{} rejecting attempt to rename open file path={}",
 		    __func__, rgw_fh->full_object_name());
       rc = -EPERM;
@@ -814,6 +834,14 @@ namespace rgw {
       /* driver cannot move a name;  fall through */
     }
 
+    /* inflight/fsio-rename.md P-2, P-3:  where FSIO serves both buckets,
+     * alike in versioning, its steps;  -ENOTSUP from them, today's copy
+     * and delete below */
+    if (int fr = fsio_rename(rgw_fh, src_fh, dst_fh, src_name, dst_name, t);
+	fr != -ENOTSUP) {
+      return fr;		/* !LOCKED, -ref:  the steps' unlink, or theirs */
+    }
+
     for (int ix : {0, 1}) {
       switch (ix) {
       case 0:
@@ -868,6 +896,135 @@ namespace rgw {
   out:
     return rc;
   } /* RGWLibFS::rename */
+
+  void RGWLibFS::rename_inject_delay(std::string_view pattern)
+  {
+    if (cct->_conf->rgw_inject_delay_sec > 0 &&
+	std::string_view(cct->_conf->rgw_inject_delay_pattern) == pattern) {
+      std::this_thread::sleep_for(
+	ceph::make_timespan(cct->_conf->rgw_inject_delay_sec));
+    }
+  }
+
+  /* inflight/fsio-rename.md P-3, unversioned:  the hold, the copy guarded
+   * on the destination its renamer read before the hold (Q5), the unlink
+   * guarded on the hold and the copy's source (P-7, Q4), the release.
+   * rgw_fh LOCKED;  on any return but -ENOTSUP it is unlocked and its
+   * reference returned */
+  int RGWLibFS::fsio_rename(RGWFileHandle* rgw_fh, RGWFileHandle* src_fh,
+			    RGWFileHandle* dst_fh, const std::string& src_name,
+			    const std::string& dst_name, real_time t)
+  {
+    const DoutPrefix dp(cct, dout_subsys, "rgw rename: ");
+    auto* driver = g_rgwlib->get_driver();
+    std::unique_ptr<rgw::sal::Bucket> sb, db;
+    if (driver->load_bucket(&dp, rgw_bucket(user->get_tenant(),
+					     src_fh->bucket_name()),
+			    &sb, null_yield) < 0 ||
+	driver->load_bucket(&dp, rgw_bucket(user->get_tenant(),
+					     dst_fh->bucket_name()),
+			    &db, null_yield) < 0) {
+      return -ENOTSUP;
+    }
+    auto* fd = fsio_driver(sb.get());
+    /* P-9:  the source bucket's driver;  the destination FSIO-served too,
+     * its versioning the same */
+    if (! fd || ! fsio_driver(db.get()) ||
+	sb->versioned() != db->versioned()) {
+      return -ENOTSUP;
+    }
+    const rgw_obj_key src_key{src_fh->format_child_name(src_name, false)};
+    const rgw_obj_key dst_key{dst_fh->format_child_name(dst_name, false)};
+    if (int r = fd->rename(&dp, src_key, db.get(), dst_key); r != -ENOTSUP) {
+      if (r == 0) {
+	dst_fh->set_times(t);
+	src_fh->set_times(t);
+      }
+      rgw_fh->mtx.unlock();
+      unref(rgw_fh);
+      return r;
+    }
+    auto renamer = fd->renamer(&dp, src_key);
+    if (! renamer) {
+      return -ENOTSUP;
+    }
+    /* P-3.4:  the destination's ID tag before the hold;  absent (or a
+     * tracking-only head, absent to S3), none */
+    rgw::sal::FSIORenameCopy copy;
+    {
+      auto dobj = db->get_object(dst_key);
+      if (int r = dobj->load_obj_state(&dp, null_yield); r < 0 && r != -ENOENT) {
+	rgw_fh->mtx.unlock();
+	unref(rgw_fh);
+	return r == -ENOTSUP ? -EIO : r;
+      }
+      if (dobj->exists()) {
+	if (auto i = dobj->get_attrs().find(RGW_ATTR_ID_TAG);
+	    i != dobj->get_attrs().end()) {
+	  copy.dst_id_tag = i->second;
+	}
+      }
+    }
+    if (int r = renamer->rename_hold(&dp); r < 0) {
+      if (r == -ENOTSUP) {
+	return r;			/* versioned (Q6):  the caller's path */
+      }
+      rgw_fh->mtx.unlock();
+      unref(rgw_fh);
+      return r;
+    }
+    /* for testing:  hold the rename after its hold, before its copy */
+    rename_inject_delay("delay_rename_copy");
+    int rc = 0;
+    {
+      RGWCopyObjRequest req(cct, user->clone(), src_fh, dst_fh, src_name,
+			    dst_name);
+      req.set_fsio_origin(mount_id);
+      req.set_fsio_rename(&copy);
+      rc = g_rgwlib->get_fe()->execute_req(&req);
+      if (! rc) {
+	rc = req.get_ret();
+      }
+    }
+    if (rc < 0) {
+      /* Q5:  the destination not the one read before the hold:  the
+       * rename fails, the source in place, not retried (DECISIONS
+       * 2026-12-23) */
+      ldpp_dout_fmt(&dp, 1, "{} copy failed src={} {} dst={} {} rc {}",
+		    __func__, src_fh->full_object_name(), src_name,
+		    dst_fh->full_object_name(), dst_name, rc);
+      if (rc == -ECANCELED || rc == -EEXIST) {
+	rc = -EAGAIN;
+      }
+      (void) renamer->rename_release(&dp);
+      rgw_fh->mtx.unlock();
+      unref(rgw_fh);
+      return rc;
+    }
+    dst_fh->set_times(t);
+    /* for testing:  hold the rename after its copy, before its unlink */
+    rename_inject_delay("delay_rename_unlink");
+    rgw::sal::FSIORenameUnlink un;
+    renamer->rename_unlink(&un);
+    un.src_id_tag = copy.src_id_tag;
+    rc = this->unlink(rgw_fh /* LOCKED */, src_name.c_str(),
+		      RGWFileHandle::FLAG_UNLINK_THIS, nullptr, &un);
+    /* !LOCKED, -ref */
+    if (rc == -ENOENT) {
+      rc = 0;			/* P-3.5:  the source deleted after the copy */
+    } else if (rc == -ERR_FSIO_CONFLICT) {
+      rc = -EAGAIN;		/* P-7:  the hold or the copy's source gone */
+    }
+    if (rc == 0) {
+      src_fh->set_times(t);
+    } else {
+      ldpp_dout_fmt(&dp, 1, "{} unlink failed src={} {} dst={} {} rc {}",
+		    __func__, src_fh->full_object_name(), src_name,
+		    dst_fh->full_object_name(), dst_name, rc);
+    }
+    (void) renamer->rename_release(&dp);
+    return rc;
+  } /* RGWLibFS::fsio_rename */
 
   MkObjResult RGWLibFS::mkdir(RGWFileHandle* parent, const char *name,
 			      struct stat *st, uint32_t mask, uint32_t flags)

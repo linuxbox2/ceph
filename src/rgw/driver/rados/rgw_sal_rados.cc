@@ -4213,6 +4213,7 @@ int RadosObject::RadosDeleteOp::delete_obj(const DoutPrefixProvider* dpp, option
   parent_op.params.parts_accounted_size = params.parts_accounted_size;
   parent_op.params.null_verid = params.null_verid;
   parent_op.params.fsio_unlink = params.fsio_unlink;
+  parent_op.params.fsio_rename = params.fsio_rename;
   if (params.objv_tracker) {
       parent_op.params.check_objv = params.objv_tracker->version_for_check();
   }
@@ -4314,7 +4315,8 @@ int RadosObject::copy_object(const ACLOwner& owner,
 				     dpp,
 				     y,
                                      dest_object->get_trace(),
-				     dest_object->get_fsio_origin());
+				     dest_object->get_fsio_origin(),
+				     dest_object->get_fsio_rename());
 }
 
 int RadosObject::RadosReadOp::iterate(const DoutPrefixProvider* dpp, int64_t ofs, int64_t end, RGWGetDataCB* cb, optional_yield y)

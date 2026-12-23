@@ -419,6 +419,7 @@ int AtomicObjectProcessor::complete(
   obj_op.meta.modify_tail = true;
   obj_op.meta.guard_instance = guard_instance;
   obj_op.meta.content_guard = content_guard;
+  obj_op.meta.fsio_rename = fsio_rename;
 
   r = read_cloudtier_info_from_attrs(attrs, obj_op.meta.category, obj_op.meta.olh_epoch, manifest);
 

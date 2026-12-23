@@ -4930,6 +4930,119 @@ int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp, bool removal)
   return 0;
 }
 
+namespace {
+/* inflight/fsio-rename.md:  the hold's own call on the head */
+cls_rgw_fsio_replace_op hold_op(cls_rgw_fsio::replace_mode mode,
+				const cls_rgw_fsio_handle& h,
+				const std::string& marker)
+{
+  cls_rgw_fsio_replace_op in;
+  in.mode = static_cast<uint8_t>(mode);
+  in.caller = h;
+  in.marker = marker;
+  return in;
+}
+} // anonymous namespace
+
+int RadosFSIOObject::rename_hold(const DoutPrefixProvider* dpp)
+{
+  /* a versioned rename's unlink is guarded on the OLH head (Q6), not
+   * built yet:  the caller keeps today's copy and delete */
+  if (info.versioned()) {
+    return -ENOTSUP;
+  }
+  /* P-3.1:  listed first, so a dead renamer's hold is found */
+  if (int r = open_hint(dpp, true, false); r < 0) {
+    return r;
+  }
+  rename_hinted = true;
+  auto drop_hint = [&] {
+    if (open_hint(dpp, false, false) == 0) {
+      rename_hinted = false;
+    }
+  };
+  /* P-3.2:  its own key, as each pass reads it:  declared dead, it takes
+   * no hold, which nothing would then release */
+  std::optional<cls_rgw_fsio_window> w;
+  if (int r = store->getRados()->fsio_window(dpp, h.incarnation, &w); r < 0) {
+    drop_hint();
+    return r == -ENOENT ? -EAGAIN : r;
+  }
+  /* P-3.3, design 6.3 step 1:  BUSY while a writer is there, retried as a
+   * join waits, then EPERM */
+  const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
+    "rgw_fsio_join_wait");
+  const auto until = ceph::mono_clock::now() + wait;
+  auto backoff = std::chrono::milliseconds(50);
+  for (;;) {
+    cls_rgw_fsio_replace_ret ret;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::replace_head(
+      hold_op(cls_rgw_fsio::replace_mode::RENAME_HOLD, h, info.bucket.marker),
+      &ret));
+    int r = exec_head(head_oid, head_ioc, std::move(op));
+    const auto now = ceph::mono_clock::now();
+    if (r == -CLS_RGW_ERR_FSIO_BUSY && now < until) {
+      std::this_thread::sleep_for(std::min<ceph::timespan>(backoff,
+							   until - now));
+      backoff = std::min(backoff * 2, std::chrono::milliseconds(1000));
+      continue;
+    }
+    if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+      r = -EPERM;
+    }
+    if (r < 0) {
+      drop_hint();
+      return r;
+    }
+    rename_held = true;
+    return 0;
+  }
+}
+
+int RadosFSIOObject::rename_release(const DoutPrefixProvider* dpp)
+{
+  /* P-3.6:  retried;  the hint stays until it succeeds, so that if this
+   * gateway dies first the expirer releases the hold (P-3.7) */
+  if (rename_held) {
+    int r = 0;
+    auto backoff = std::chrono::milliseconds(50);
+    for (int t = 0; t < 5; ++t) {
+      cls_rgw_fsio_replace_ret ret;
+      neorados::WriteOp op;
+      op.exec(neorados::cls::rgw_fsio::replace_head(
+	hold_op(cls_rgw_fsio::replace_mode::RELEASE_HOLD, h,
+		info.bucket.marker), &ret));
+      r = exec_head(head_oid, head_ioc, std::move(op));
+      if (r == 0 || r == -ENOENT) {	// ENOENT:  the head gone with it
+	break;
+      }
+      std::this_thread::sleep_for(backoff);
+      backoff *= 2;
+    }
+    if (r < 0 && r != -ENOENT) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  releasing the rename hold of "
+		    "{}.{} on {}:  {}", h.incarnation, h.handle, head_oid,
+		    cpp_strerror(-r));
+      return r;
+    }
+    rename_held = false;
+  }
+  if (rename_hinted) {
+    if (int r = open_hint(dpp, false, false); r < 0) {
+      return r;
+    }
+    rename_hinted = false;
+  }
+  return 0;
+}
+
+void RadosFSIOObject::rename_unlink(FSIORenameUnlink* u) const
+{
+  u->incarnation = h.incarnation;
+  u->handle = h.handle;
+}
+
 int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
 				  const LockClient& client,
 				  const std::string& owner,
@@ -8941,6 +9054,28 @@ int RadosFSIODriver::reclaim_hold(const DoutPrefixProvider* dpp,
   RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
 		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
   return o.reclaim_hold(dpp, removal);
+}
+
+/* inflight/fsio-rename.md P-3:  the rename's handle, drawn for it (Z4) */
+std::unique_ptr<Object::FSIOObject> RadosFSIODriver::renamer(
+  const DoutPrefixProvider* dpp, const rgw_obj_key& key)
+{
+  auto* rados = store->getRados();
+  const auto& info = bucket->get_info();
+  rgw_raw_obj head;
+  rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &head);
+  neorados::IOContext ioc;
+  try {
+    ioc = rgw::init_iocontext(dpp, store->get_neorados(), head.pool,
+			      ceph::async::use_blocked);
+  } catch (const sys::system_error& e) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  the renamer of {}:  {}", head.oid,
+		  e.what());
+    return nullptr;
+  }
+  return std::make_unique<RadosFSIOObject>(
+    store, info, key, head.oid, std::move(ioc),
+    cls_rgw_fsio_handle{rados->fsio_incarnation(), rados->fsio_next_handle++});
 }
 
 int RadosFSIODriver::reclaim_open(const DoutPrefixProvider* dpp,

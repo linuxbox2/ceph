@@ -872,6 +872,11 @@ namespace rgw {
     }
 
     bool is_open() const { return flags & FLAG_OPEN; }
+    /* mtx held:  an open for writing (file::write_opens) */
+    bool has_write_open() const {
+      auto* f = std::get_if<file>(&variant_type);
+      return f && f->write_opens > 0;
+    }
     bool is_root() const { return flags & FLAG_ROOT; }
     bool is_mount() const { return flags & FLAG_MOUNT; }
     bool is_bucket() const { return flags & FLAG_BUCKET; }
@@ -2112,6 +2117,11 @@ namespace rgw {
     int rename(RGWFileHandle* old_fh, RGWFileHandle* new_fh,
 	       const char *old_name, const char *new_name,
 	       uint32_t flags);
+    int fsio_rename(RGWFileHandle* rgw_fh, RGWFileHandle* src_fh,
+		    RGWFileHandle* dst_fh, const std::string& src_name,
+		    const std::string& dst_name, real_time t);
+    /* for testing:  rgw_inject_delay_sec, at `pattern`'s point */
+    void rename_inject_delay(std::string_view pattern);
 
     MkObjResult create(RGWFileHandle* parent, const char *name, struct stat *st,
 		      uint32_t mask, uint32_t flags);
@@ -2126,7 +2136,8 @@ namespace rgw {
      * (rgw_unlink2());  NULL is "unknown" */
     int unlink(RGWFileHandle* rgw_fh, const char *name,
 	       uint32_t flags = FLAG_NONE,
-	       const struct rgw_call_ctx* ctx = nullptr);
+	       const struct rgw_call_ctx* ctx = nullptr,
+	       const rgw::sal::FSIORenameUnlink* rename = nullptr);
 
     /* find existing RGWFileHandle */
     /* §4.4:  the FSIO receiver's lookup:  a reference taken under the
@@ -3082,6 +3093,9 @@ public:
 
   /* FSIO:  an NFS unlink, not an S3 DELETE (design §3.6, D6 amended) */
   void set_fsio_unlink() { fsio_unlink = true; }
+  /* FSIO:  an NFS rename's unlink of its source (inflight/fsio-rename.md
+   * P-7) */
+  void set_fsio_rename(const rgw::sal::FSIORenameUnlink* r) { fsio_rename = r; }
   /* FSIO:  the mount it serves, which skips its notification */
   void set_fsio_origin(uint64_t mount) { fsio_origin = mount; }
 
@@ -3740,6 +3754,11 @@ class RGWCopyObjRequest : public RGWLibRequest,
 public:
   /* FSIO:  the mount it serves, which skips its notification */
   void set_fsio_origin(uint64_t mount) { fsio_origin = mount; }
+  /* FSIO:  an NFS rename's copy (inflight/fsio-rename.md P-3.4, P-4) */
+  void set_fsio_rename(rgw::sal::FSIORenameCopy* r) {
+    fsio_rename = r;
+    attrs_mod = rgw::sal::ATTRSMOD_RENAME;
+  }
   RGWFileHandle* src_parent;
   RGWFileHandle* dst_parent;
   const std::string& src_name;

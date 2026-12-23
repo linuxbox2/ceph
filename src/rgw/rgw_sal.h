@@ -167,7 +167,27 @@ class RGWRole;
 enum AttrsMod {
   ATTRSMOD_NONE    = 0,
   ATTRSMOD_REPLACE = 1,
-  ATTRSMOD_MERGE   = 2
+  ATTRSMOD_MERGE   = 2,
+  ATTRSMOD_RENAME  = 3		/* an NFS rename's copy:  MERGE, the source's ACL */
+};
+
+/** inflight/fsio-rename.md P-3.4:  an NFS rename's copy, from RGWCopyObj to
+ *  the driver's head write.  The destination's ID tag as the renamer read
+ *  it before its hold, which the write requires (empty:  the name absent);
+ *  and the source's, as the copy read it, which the unlink requires */
+struct FSIORenameCopy {
+  ceph::buffer::list dst_id_tag;
+  ceph::buffer::list src_id_tag;	// set by the copy
+};
+
+/** inflight/fsio-rename.md P-7:  an NFS rename's unlink of its source:  the
+ *  renamer's handle, whose hold the unlink requires, and the source's ID
+ *  tag as the copy read it, which it requires in place of the one read
+ *  now;  a failed guard fails the unlink, not retried */
+struct FSIORenameUnlink {
+  uint64_t incarnation = 0;
+  uint64_t handle = 0;
+  ceph::buffer::list src_id_tag;
 };
 
 static constexpr uint32_t FLAG_LOG_OP = 0x0001;
@@ -1587,6 +1607,19 @@ class Object {
        * has left, until they move or end.  At most one writer binding,
        * always on the view.  A driver holding one binding returns
        * -ENOTSUP from these */
+      /* inflight/fsio-rename.md P-3:  a renamer's handle (FSIODriver::
+       * renamer()) holds its object for the rename:  the hint, its own
+       * key (declared dead:  -EAGAIN, no hold), then the hold, BUSY
+       * retried for rgw_fsio_join_wait and then -EPERM;  the release,
+       * retried, the hint going after it;  and the unlink's context,
+       * naming this handle.  A driver without them returns -ENOTSUP */
+      virtual int rename_hold(const DoutPrefixProvider* dpp) {
+	return -ENOTSUP;
+      }
+      virtual int rename_release(const DoutPrefixProvider* dpp) {
+	return -ENOTSUP;
+      }
+      virtual void rename_unlink(FSIORenameUnlink* u) const {}
       using BindingId = uint32_t;
       static constexpr BindingId VIEW = 0;
       /* the view binding's readers, as they stand, become a held binding:
@@ -1704,6 +1737,7 @@ class Object {
 	uint64_t parts_accounted_size{0};
         RGWObjVersionTracker* objv_tracker = nullptr;
         bool fsio_unlink{false}; //< an NFS client's own unlink (FSIO)
+        const FSIORenameUnlink* fsio_rename{nullptr}; //< an NFS rename's (FSIO)
       } params;
 
       struct Result {
@@ -2019,6 +2053,9 @@ class Object {
      *  0 for none */
     virtual void set_fsio_origin(uint64_t mount) {}
     virtual uint64_t get_fsio_origin() const { return 0; }
+    /** FSIO:  a copy onto this object is an NFS rename's;  null for none */
+    virtual void set_fsio_rename(FSIORenameCopy* r) {}
+    virtual FSIORenameCopy* get_fsio_rename() const { return nullptr; }
 
     /* dang - This is temporary, until the API is completed */
     /** Get the key for this object */
@@ -2158,6 +2195,19 @@ public:
    *  drop their cached listings and negative entries */
   virtual void entries_changed(const DoutPrefixProvider* dpp,
 			       const std::string& dir) {}
+  /** inflight/fsio-rename.md P-1:  a whole rename of `src` to `dst` in
+   *  `dst_bucket`, for a backend that can make one transactionally;
+   *  -ENOTSUP, the caller takes the steps, through renamer() */
+  virtual int rename(const DoutPrefixProvider* dpp, const rgw_obj_key& src,
+		     Bucket* dst_bucket, const rgw_obj_key& dst) {
+    return -ENOTSUP;
+  }
+  /** P-3:  a handle of the rename's own on `key` (Z4), joined to nothing;
+   *  null where the steps are not offered */
+  virtual std::unique_ptr<Object::FSIOObject> renamer(
+    const DoutPrefixProvider* dpp, const rgw_obj_key& key) {
+    return nullptr;
+  }
 };
 
 /**

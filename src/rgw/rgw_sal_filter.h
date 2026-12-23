@@ -985,6 +985,8 @@ public:
   virtual void set_cache_request() override {};
   virtual void set_fsio_origin(uint64_t mount) override { next->set_fsio_origin(mount); }
   virtual uint64_t get_fsio_origin() const override { return next->get_fsio_origin(); }
+  virtual void set_fsio_rename(FSIORenameCopy* r) override { next->set_fsio_rename(r); }
+  virtual FSIORenameCopy* get_fsio_rename() const override { return next->get_fsio_rename(); }
 
   virtual void print(std::ostream& out) const override { return next->print(out); }
 

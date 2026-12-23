@@ -30,6 +30,7 @@
 #include "rgw_bucket_index_neo.h"
 #include "rgw_cksum.h"
 #include "rgw_sal.h"
+#include "rgw_unix_fields.h"
 #include "rgw_zone.h"
 #include "rgw_cache.h"
 #include "rgw_acl.h"
@@ -3666,6 +3667,10 @@ constexpr std::string_view FSIO_ATTR_CLAIM = "user.rgw.fsio.claim";
 
 } // anonymous namespace
 
+namespace {
+bool fsio_tracking_only(const RGWObjState& s);	// below
+}
+
 int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_size,
                                            map<string, bufferlist>& attrs,
                                            bool assume_noent, void *_index_op,
@@ -3734,13 +3739,30 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   }
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
   bool set_attr_id_tag = guard && (target->obj.key.instance.empty() || meta.guard_instance) && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
+  /* inflight/fsio-rename.md P-3.4 (DECISIONS 2026-12-23):  a rename's copy
+   * lands only on the destination its renamer read before its hold:  the
+   * guard compares that ID tag, not the one read now.  Read absent:  a
+   * tracking-only head, which reads as absent, still has no ID tag;  no
+   * head at all, the exclusive create below.  Present then and gone now
+   * fails here, before the create could make it */
+  if (meta.fsio_rename) {
+    const auto& want = meta.fsio_rename->dst_id_tag;
+    if (target->state->exists || fsio_tracking_only(*target->state)) {
+      op.cmpxattr(RGW_ATTR_ID_TAG, LIBRADOS_CMPXATTR_OP_EQ, want);
+    } else if (want.length()) {
+      ldpp_dout_fmt(rctx.dpp, 10, "the rename copy's destination {} is gone",
+		    obj.get_oid());
+      return -ECANCELED;
+    }
+    set_attr_id_tag = false;
+  }
   /* FSIO_RADOS_DESIGN.md §3.9 (E6):  in an FSIO bucket every attribute
    * change moves the ID tag, and done_cancel below takes a failed guard
    * for a lost race and answers 200, discarding the write;  a client's
    * content write to an unversioned or null head guards on the tail tag it
    * read instead, which only another content write moves (an absent one
    * compares as empty, as the OSD compares it) */
-  if (set_attr_id_tag && meta.content_guard &&
+  if (set_attr_id_tag && meta.content_guard && !meta.fsio_rename &&
       (target->obj.key.instance.empty() || target->obj.key.instance == "null") &&
       store->fsio_enabled(rctx.dpp, target->get_bucket_info(), rctx.y)) {
     op.cmpxattr(RGW_ATTR_TAIL_TAG, LIBRADOS_CMPXATTR_OP_EQ,
@@ -4048,6 +4070,16 @@ done_cancel:
     meta.canceled = true;
   }
 
+  /* a rename's copy (DECISIONS 2026-12-23):  its guard failed, the
+   * destination not the one its renamer read:  a failure, never a lost
+   * race, or the rename would unlink a source the destination does not
+   * hold */
+  if (meta.fsio_rename) {
+    ldpp_dout_fmt(rctx.dpp, 10, "the rename copy's head write of {} "
+		  "returned {}", target->get_obj().get_oid(), r);
+    return r;
+  }
+
   /* we lost in a race. There are a few options:
    * - existing object was rewritten (ECANCELED)
    * - nonexistent object was created (EEXIST)
@@ -4100,7 +4132,9 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   RGWRados::Bucket::UpdateIndex index_op(&bop, target->get_obj());
   index_op.set_zones_trace(meta.zones_trace);
   
-  bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL);
+  /* a rename's copy reads the destination's state:  its guard needs it */
+  bool assume_noent = (meta.if_match == NULL && meta.if_nomatch == NULL &&
+		       !meta.fsio_rename);
   int r;
   if (assume_noent) {
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
@@ -4464,7 +4498,44 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
       }
     }
     break;
+  case RGWRados::ATTRSMOD_RENAME:
+    /* inflight/fsio-rename.md P-4:  MERGE, the source's ACL kept, as a
+     * POSIX rename keeps the file's permissions (DECISIONS 2026-12-22) */
+    attrs.erase(RGW_ATTR_ACL);
+    for (const auto& [k, v] : src_attrs) {
+      attrs.try_emplace(k, v);
+    }
+    break;
   }
+}
+
+/* inflight/fsio-rename.md P-4.4-4.6:  a rename keeps the file's shown
+ * mtime and atime, which a new head would otherwise take from its own
+ * time, and advances its ctime, never backwards across gateways' clocks
+ * (C5).  `head_mtime` is the source head's, its shown time where no field
+ * says otherwise (cls_rgw_fsio_head_attrs.cc) */
+static void rename_times(map<string, bufferlist>& attrs,
+			 ceph::real_time head_mtime)
+{
+  namespace uf = rgw::unix_fields;
+  const std::string wtime{uf::ATTR_WTIME}, mtime_set{uf::ATTR_MTIME_SET},
+    atime{uf::ATTR_ATIME}, ctime{uf::ATTR_CTIME};
+  const auto head = uf::utime::from_real_time(head_mtime);
+  if (!attrs.count(wtime) && !attrs.count(mtime_set)) {
+    attrs[wtime] = uf::encode_time(head);
+  }
+  if (!attrs.count(atime)) {
+    attrs[atime] = uf::encode_time(head);
+  }
+  auto was = head_mtime;
+  if (auto i = attrs.find(ctime); i != attrs.end()) {
+    if (auto t = uf::decode_time(i->second); t) {
+      was = t->to_real_time();
+    }
+  }
+  const auto now = ceph::real_clock::now();
+  attrs[ctime] = uf::encode_time(uf::utime::from_real_time(
+    std::max(now, was + std::chrono::nanoseconds(1))));
 }
 
 void RGWRados::head_write_race(const DoutPrefixProvider* dpp,
@@ -5648,7 +5719,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                const DoutPrefixProvider *dpp,
                optional_yield y,
                jspan_context& trace,
-               uint64_t fsio_origin)
+               uint64_t fsio_origin,
+               rgw::sal::FSIORenameCopy* fsio_rename)
 {
   int ret;
   uint64_t obj_size;
@@ -5722,7 +5794,9 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     return ret;
   }
 
-  src_attrs[RGW_ATTR_ACL] = attrs[RGW_ATTR_ACL];
+  if (attrs_mod != ATTRSMOD_RENAME) {
+    src_attrs[RGW_ATTR_ACL] = attrs[RGW_ATTR_ACL];
+  }
   erase_copy_source_attrs(src_attrs, dest_bucket_info.versioning_enabled());
 
   map<string, bufferlist>::iterator rt = attrs.find(RGW_ATTR_OBJECT_RETENTION);
@@ -5749,6 +5823,12 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                       &astate, &amanifest, follow_olh, y);
   if (ret < 0) {
     return ret;
+  }
+  if (fsio_rename) {
+    fsio_rename->src_id_tag = astate->obj_tag;	// the unlink's guard (P-7)
+  }
+  if (attrs_mod == ATTRSMOD_RENAME) {
+    rename_times(attrs, astate->mtime);
   }
 
   vector<rgw_raw_obj> ref_objs;
@@ -5853,7 +5933,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
     return copy_obj_data(dest_obj_ctx, owner, dest_bucket_info, dest_placement, read_op, obj_size - 1, dest_obj,
                          mtime, real_time(), attrs, olh_epoch, delete_at, petag, dp_factory, dpp, y,
                          astate->accounted_size, true, nullptr, false,
-                         dest_obj != src_obj /* §3.9, E6:  not onto itself */);
+                         dest_obj != src_obj /* §3.9, E6:  not onto itself */,
+                         fsio_rename);
   }
 
   /* This has been in for 2 years, so we can safely assume amanifest is not NULL */
@@ -5968,6 +6049,7 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   write_op.meta.modify_tail = !copy_itself;
   write_op.meta.keep_tail = copy_itself;
   write_op.meta.content_guard = !copy_itself;	// §3.9, E6
+  write_op.meta.fsio_rename = fsio_rename;
 
   ret = write_op.write_meta(obj_size, astate->accounted_size, attrs, rctx, trace);
   if (ret < 0) {
@@ -6039,7 +6121,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                bool log_op,
                bool *pcanceled,
                bool guard_instance,
-               bool content_guard)
+               bool content_guard,
+               rgw::sal::FSIORenameCopy* fsio_rename)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -6052,6 +6135,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                                obj_ctx, dest_obj, olh_epoch, tag, dpp, y, no_trace);
   aoproc.set_guard_instance(guard_instance);
   aoproc.set_content_guard(content_guard);
+  aoproc.set_fsio_rename(fsio_rename);
 
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;
@@ -7918,6 +8002,7 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
 				     cls_rgw_fsio::replace_mode::UNLINK :
 				     cls_rgw_fsio::replace_mode::DELETE);
     call.expected_id_tag = delete_id_tag ? *delete_id_tag : std::string{};
+    call.renamer = fsio_renamer;
     break;
   case head_op::REMOVE_NULL:
     call.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::REMOVE_NULL);
@@ -8187,7 +8272,7 @@ fsio_retry:
   if (r < 0) {
     return r;
   }
-  if (params.fsio_unlink && state->exists) {
+  if (params.fsio_unlink && state->exists && !params.fsio_rename) {
     if (fsio_conflicts == 0) {
       fsio_found_tail = state->tail_tag.to_str();
     } else if (state->tail_tag.to_str() != fsio_found_tail) {
@@ -8200,7 +8285,7 @@ fsio_retry:
     }
   }
 
-  if (!state->exists && params.fsio_unlink && !force &&
+  if (!state->exists && params.fsio_unlink && !params.fsio_rename && !force &&
       obj.key.instance.empty() && !target->get_bucket_info().versioned() &&
       store->fsio_enabled(dpp, target->get_bucket_info(), y)) {
     /* §3.6 (2026-12-04):  an NFS unlink of a name FSIO holds with no S3
@@ -8312,7 +8397,9 @@ fsio_retry:
   }
 
   {
-    const auto tag = state->obj_tag.to_str();
+    /* a rename's unlink:  the source the copy read (P-7, Q4) */
+    const auto tag = params.fsio_rename ?
+      params.fsio_rename->src_id_tag.to_str() : state->obj_tag.to_str();
     target->fsio_replaced.reset();
     /* a version's removal (DELETE ?versionId=, noncurrent expiration,
      * apply_olh_log()) reaches here for its instance, or, in a bucket
@@ -8321,6 +8408,11 @@ fsio_retry:
     const auto kind = !obj.key.instance.empty() ? head_op::REMOVE_VERSION :
       bucket_info.versioned() ? head_op::REMOVE_NULL : head_op::DELETE;
     target->fsio_unlink = params.fsio_unlink;
+    target->fsio_renamer.reset();
+    if (params.fsio_rename) {
+      target->fsio_renamer = cls_rgw_fsio_handle{params.fsio_rename->incarnation,
+					       params.fsio_rename->handle};
+    }
     target->replace_head(dpp, op, y, kind, &tag);
   }
 
@@ -8351,7 +8443,9 @@ fsio_retry:
   r = rgw_rados_operate(dpp, ioctx, ref.obj.oid, std::move(op), y,
                         target->fsio_replaced ? librados::OPERATION_RETURNVEC : 0,
                         nullptr, &epoch);
-  if (r == -ERR_FSIO_CONFLICT && ++fsio_conflicts < 10) {
+  /* a rename's unlink is not retried:  its guards failed, the hold or the
+   * source the copy read gone, and both names stay (P-7) */
+  if (r == -ERR_FSIO_CONFLICT && !params.fsio_rename && ++fsio_conflicts < 10) {
     ldpp_dout_fmt(dpp, 10, "FSIO: DELETE of {}:{} raced a head write;  "
 		  "re-reading", obj.bucket.name, obj.get_oid());
     index_op.cancel(dpp, params.remove_objs, y, log_op);

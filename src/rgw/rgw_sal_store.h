@@ -303,6 +303,7 @@ class StoreObject : public Object {
     Bucket* bucket = nullptr;
     jspan_context trace_ctx{false, false};
     uint64_t fsio_origin = 0;
+    FSIORenameCopy* fsio_rename = nullptr;
 
   public:
     StoreObject() = default;
@@ -408,6 +409,8 @@ class StoreObject : public Object {
     void set_trace (jspan_context&& _trace_ctx) override { trace_ctx = std::move(_trace_ctx); }
     void set_fsio_origin(uint64_t mount) override { fsio_origin = mount; }
     uint64_t get_fsio_origin() const override { return fsio_origin; }
+    void set_fsio_rename(FSIORenameCopy* r) override { fsio_rename = r; }
+    FSIORenameCopy* get_fsio_rename() const override { return fsio_rename; }
 
     virtual int get_torrent_info(const DoutPrefixProvider* dpp,
                                  optional_yield y, bufferlist& bl) override {

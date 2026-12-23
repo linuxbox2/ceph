@@ -174,6 +174,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   bufferlist first_chunk; // written with the head in complete()
   bool guard_instance = false;
   bool content_guard = false;
+  rgw::sal::FSIORenameCopy* fsio_rename = nullptr;
 
   int process_first_chunk(bufferlist&& data, rgw::sal::DataProcessor **processor) override;
  public:
@@ -197,6 +198,7 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
   /* FSIO design 3.9 (E6):  a client's new content, guarded on the tail tag
    * in an FSIO bucket;  unset for the rewriters */
   void set_content_guard(bool g) { content_guard = g; }
+  void set_fsio_rename(rgw::sal::FSIORenameCopy* r) { fsio_rename = r; }
 
   // prepare a trivial manifest
   int prepare(optional_yield y) override;

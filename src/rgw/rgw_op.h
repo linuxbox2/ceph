@@ -1621,6 +1621,7 @@ protected:
   bool bypass_perm;
   bool bypass_governance_mode;
   bool fsio_unlink{false}; /* librgw's unlink:  an NFS client's own removal */
+  const rgw::sal::FSIORenameUnlink* fsio_rename{nullptr}; /* librgw:  a rename's */
   uint64_t fsio_origin{0}; /* librgw:  the mount it serves (FSIO) */
 
 public:
@@ -1652,6 +1653,7 @@ public:
 class RGWCopyObj : public RGWOp {
 protected:
   uint64_t fsio_origin{0}; /* librgw:  the mount it serves (FSIO) */
+  rgw::sal::FSIORenameCopy* fsio_rename{nullptr}; /* librgw:  an NFS rename's */
   RGWAccessControlPolicy dest_policy;
   const char *if_mod;
   const char *if_unmod;

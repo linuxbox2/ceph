@@ -6252,6 +6252,7 @@ void RGWDeleteObj::execute(optional_yield y)
       del_op->params.size_match = size_match;
       del_op->params.if_match = if_match;
       del_op->params.fsio_unlink = fsio_unlink;
+      del_op->params.fsio_rename = fsio_rename;
 
       if (s->info.env->get_optional("HTTP_X_RGW_CACHE_REQUEST"))
         s->object->set_cache_request();
@@ -6848,6 +6849,7 @@ void RGWCopyObj::execute(optional_yield y)
                               dest_compression, crypt_http_responses);
 
   s->object->set_fsio_origin(fsio_origin);
+  s->object->set_fsio_rename(fsio_rename);
   op_ret = s->src_object->copy_object(s->owner,
 	   s->user->get_id(),
 	   &s->info,

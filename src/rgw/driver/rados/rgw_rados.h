@@ -857,6 +857,8 @@ public:
     const fsio_publish_spec *fsio_publish = nullptr;
     /* a DELETE is an NFS client's own unlink, which hides the name (§3.6) */
     bool fsio_unlink = false;
+    /* a rename's unlink requires the hold still to name this renamer (P-7) */
+    std::optional<cls_rgw_fsio_handle> fsio_renamer;
     /* how a head write replaces the head (FSIO_RADOS_DESIGN.md §3.6,
      * §2.5, §2.5a) */
     enum class head_op { SUPERSEDE, DELETE, REMOVE_VERSION, REMOVE_NULL };
@@ -1007,6 +1009,10 @@ public:
          * the ID tag every attribute change moves.  The rewriters leave it
          * unset and keep the ID tag */
         bool content_guard = false;
+        /* inflight/fsio-rename.md P-3.4:  an NFS rename's copy:  the head
+         * write requires the destination its renamer read, and a failed
+         * guard is a failure, not a lost race */
+        rgw::sal::FSIORenameCopy* fsio_rename = nullptr;
 
         MetaParams() : mtime(NULL), rmattrs(NULL), data(NULL), manifest(NULL), ptag(NULL),
                  remove_objs(NULL), category(RGWObjCategory::Main), flags(0),
@@ -1054,6 +1060,7 @@ public:
 	uint64_t parts_accounted_size;
 	obj_version *check_objv;
         bool fsio_unlink{false}; // an NFS client's own unlink (FSIO §3.6)
+        const rgw::sal::FSIORenameUnlink* fsio_rename{nullptr}; // a rename's (P-7)
 
         DeleteParams() : versioning_status(0), null_verid(false), olh_epoch(0), bilog_flags(0), remove_objs(NULL), high_precision_time(false), zones_trace(nullptr), abortmp(false), parts_accounted_size(0), check_objv(nullptr) {}
       } params;
@@ -1314,7 +1321,8 @@ public:
   enum AttrsMod {
     ATTRSMOD_NONE    = 0,
     ATTRSMOD_REPLACE = 1,
-    ATTRSMOD_MERGE   = 2
+    ATTRSMOD_MERGE   = 2,
+    ATTRSMOD_RENAME  = 3
   };
 
   D3nDataCache* d3n_data_cache{nullptr};
@@ -1438,7 +1446,8 @@ public:
                const DoutPrefixProvider *dpp,
                optional_yield y,
                jspan_context& trace,
-               uint64_t fsio_origin = 0);
+               uint64_t fsio_origin = 0,
+               rgw::sal::FSIORenameCopy* fsio_rename = nullptr);
 
   int copy_obj_data(RGWObjectCtx& obj_ctx,
                const ACLOwner& owner,
@@ -1459,7 +1468,8 @@ public:
                bool log_op = true,
                bool *pcanceled = nullptr,
                bool guard_instance = false,
-               bool content_guard = false);
+               bool content_guard = false,
+               rgw::sal::FSIORenameCopy* fsio_rename = nullptr);
 
   int transition_obj(RGWObjectCtx& obj_ctx,
                      RGWBucketInfo& bucket_info,

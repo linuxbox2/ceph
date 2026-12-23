@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <chrono>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -467,6 +468,133 @@ TEST(FsioPut, ChangeValueIsFromTheHeadsMtime) {
   ASSERT_EQ(0, rgw_getattr2(fs, bucket_fh, &st, &cd, RGW_GETATTR_FLAG_NONE));
   EXPECT_EQ(0u, cd);
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §3.5's table, C5:  a rename keeps the file it moves -- its NFS mtime
+ * (one NFS has changed, by a chmod), its mode, its NFS xattrs and
+ * its S3 ACL -- and advances its ctime, as POSIX and Linux do.  Today's
+ * copy-and-unlink takes a new head:  E-1 to E-3 of the 2026-12-22
+ * rename check (inflight/fsio-rename.md) */
+TEST(FsioPut, RenameKeepsTheFilesAttributes) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the unix fields are FSIO's";
+  }
+  const auto from = fmt::format("rename-from-{}", getpid());
+  const auto to = fmt::format("rename-to-{}", getpid());
+  put(from, 'r');
+  const auto src_head = head_of(from);
+  ASSERT_FALSE(src_head.empty());
+  /* an ACL other than the mount user's default:  the mount user's, with a
+   * grant to another user besides, so the renamed file stays readable */
+  RGWAccessControlPolicy policy;
+  policy.create_default(rgw_user{"", uid}, uid);
+  ACLGrant grantee;
+  grantee.set_canon(rgw_user{"", "rename-acl-grantee"}, "rename-acl-grantee",
+		    RGW_PERM_READ);
+  policy.get_acl().add_grant(grantee);
+  buffer::list acl;
+  policy.encode(acl);
+  ASSERT_EQ(0, data.setxattr(src_head, "user.rgw.acl", acl));
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, from.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  /* two NFS xattrs (S3 user metadata) */
+  const std::string k1{"rename-a"}, v1{"alpha"}, k2{"rename-b"}, v2{"beta"};
+  rgw_xattr xs[2] = {
+    {{const_cast<char*>(k1.c_str()), uint32_t(k1.size())},
+     {const_cast<char*>(v1.c_str()), uint32_t(v1.size())}},
+    {{const_cast<char*>(k2.c_str()), uint32_t(k2.size())},
+     {const_cast<char*>(v2.c_str()), uint32_t(v2.size())}}};
+  rgw_xattrlist xl{xs, 2};
+  ASSERT_EQ(0, rgw_setxattrs(fs, fh, &xl, RGW_SETXATTR_FLAG_NONE));
+  /* a chmod writes the file's ctime field */
+  st.st_mode = 0640;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE,
+			   RGW_SETATTR_FLAG_NONE));
+  struct stat before{};
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &before, RGW_GETATTR_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  ASSERT_EQ(0, rgw_rename(fs, bucket_fh, from.c_str(), bucket_fh, to.c_str(),
+			  0 /* flags */));
+  struct rgw_file_handle* gone = nullptr;
+  EXPECT_EQ(-ENOENT, rgw_lookup(fs, bucket_fh, from.c_str(), &gone, nullptr,
+				0, RGW_LOOKUP_FLAG_FILE));
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, to.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  struct stat after{};
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &after, RGW_GETATTR_FLAG_NONE));
+  /* the xattrs, by name;  a value's terminating NUL, if any, dropped */
+  rgw_xattr want[2] = {
+    {{const_cast<char*>(k1.c_str()), uint32_t(k1.size())}, {nullptr, 0}},
+    {{const_cast<char*>(k2.c_str()), uint32_t(k2.size())}, {nullptr, 0}}};
+  rgw_xattrlist wl{want, 2};
+  std::map<std::string, std::string> got_x;
+  ASSERT_EQ(0, rgw_getxattrs(fs, fh, &wl,
+    [](rgw_xattrlist* attrs, void* arg, uint32_t) -> int {
+      auto& m = *static_cast<std::map<std::string, std::string>*>(arg);
+      for (uint32_t i = 0; i < attrs->xattr_cnt; ++i) {
+	const auto& x = attrs->xattrs[i];
+	std::string v{x.val.val, x.val.len};
+	if (!v.empty() && v.back() == '\0') {
+	  v.pop_back();
+	}
+	m[std::string{x.key.val, x.key.len}] = v;
+      }
+      return 0;
+    }, &got_x, RGW_GETXATTR_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  EXPECT_EQ(v1, got_x[k1]) << "an xattr lost";
+  EXPECT_EQ(v2, got_x[k2]) << "an xattr lost";
+  auto ns = [](const struct timespec& t) {
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  };
+  EXPECT_EQ(before.st_mode, after.st_mode);
+  EXPECT_EQ(ns(before.st_mtim), ns(after.st_mtim)) << "E-1:  the mtime moved";
+  EXPECT_GT(ns(after.st_ctim), ns(before.st_ctim)) << "E-2:  the ctime kept";
+  const auto dst_head = head_of(to);
+  ASSERT_FALSE(dst_head.empty());
+  buffer::list got;
+  ASSERT_LT(0, data.getxattr(dst_head, "user.rgw.acl", got));
+  EXPECT_TRUE(acl.contents_equal(got)) << "E-3:  the ACL replaced";
+}
+
+/* E-1 alone:  a file NFS never changed shows its head's own time as its
+ * mtime, which a rename keeps;  no chmod, which would take the file out
+ * of that state */
+TEST(FsioPut, RenameKeepsAnUntouchedFilesMtime) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the unix fields are FSIO's";
+  }
+  const auto from = fmt::format("rename-s3-from-{}", getpid());
+  const auto to = fmt::format("rename-s3-to-{}", getpid());
+  put(from, 's');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat before{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, from.c_str(), &fh, &before, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &before, RGW_GETATTR_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  ASSERT_EQ(0, rgw_rename(fs, bucket_fh, from.c_str(), bucket_fh, to.c_str(),
+			  0 /* flags */));
+  struct stat after{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, to.c_str(), &fh, &after, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &after, RGW_GETATTR_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  auto ns = [](const struct timespec& t) {
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  };
+  EXPECT_EQ(ns(before.st_mtim), ns(after.st_mtim)) << "E-1:  the mtime moved";
+  EXPECT_GT(ns(after.st_ctim), ns(before.st_ctim)) << "the ctime kept";
 }
 
 /* §4.6, A.5:  while the gateway writes, each write moves the change value
@@ -1018,6 +1146,180 @@ TEST(FsioPut, UnlinkFindingItsAttributesChangedRemovesIt) {
   EXPECT_NE(id, id2) << "the change kept the ID tag:  no conflict met";
   EXPECT_EQ(tail, tail2) << "the change moved the tail tag";
   EXPECT_FALSE(s3_exists(name)) << "the unlink left the object it found";
+}
+
+namespace {
+
+/* a rename held at `pattern`'s injection point while `meanwhile` runs */
+template <typename F>
+int rename_held(const char* pattern, const std::string& from,
+		const std::string& to, F&& meanwhile)
+{
+  auto& conf = g_ceph_context->_conf;
+  EXPECT_LT(0, conf->rgw_inject_delay_sec) << "INIT sets the delay";
+  EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern", pattern));
+  conf.apply_changes(nullptr);
+  int rc = 1;
+  std::thread t([&] {
+    rc = rgw_rename(fs, bucket_fh, from.c_str(), bucket_fh, to.c_str(), 0);
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  meanwhile();
+  t.join();
+  EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern", ""));
+  conf.apply_changes(nullptr);
+  return rc;
+}
+
+/* the rename hold on `head`, as its header records it */
+std::optional<cls_rgw_fsio_handle> hold_of(const std::string& head)
+{
+  buffer::list bl;
+  if (data.getxattr(head, "user.rgw.fsio.hdr", bl) < 0) {
+    return std::nullopt;
+  }
+  cls_rgw_fsio_hdr hdr;
+  auto it = bl.cbegin();
+  decode(hdr, it);
+  return hdr.rename_hold;
+}
+
+/* an FSIO reader's join of `head`, its result */
+int join_rc(const std::string& head, const std::string& marker)
+{
+  cls_rgw_fsio_join_op op;
+  op.caller = GW;
+  op.seq = 1;
+  op.nonce = 1;
+  op.counter_seed = 10;
+  op.marker = marker;
+  buffer::list in, out;
+  encode(op, in);
+  int rval = 0;
+  ObjectWriteOperation w;
+  w.exec(cls::rgw::method::fsio_join, in, &out, &rval);
+  return data.operate(head, &w, OPERATION_RETURNVEC);
+}
+
+/* the expirer's pass over `head` for `incarnation`, found dead:  what
+ * releases a dead renamer's hold (P-3.7) */
+void expire_incarnation(const std::string& head, uint64_t incarnation)
+{
+  cls_rgw_fsio_expire_op op;
+  op.caller = cls_rgw_fsio_handle{GW.incarnation, 0};
+  op.expired.add(incarnation);
+  buffer::list in, out;
+  encode(op, in);
+  int rval = 0;
+  ObjectWriteOperation w;
+  w.exec(cls::rgw::method::fsio_expire, in, &out, &rval);
+  ASSERT_EQ(0, data.operate(head, &w, OPERATION_RETURNVEC));
+}
+
+char first_byte(const std::string& name)
+{
+  buffer::list b;
+  EXPECT_LE(1, data.read(head_of(name), b, 1, 0));
+  return b.length() ? b[0] : '\0';
+}
+
+} // anonymous namespace
+
+/* Q5 (inflight/fsio-rename.md P-3.4, DECISIONS 2026-12-23):  the copy
+ * lands only on the destination its renamer read before its hold.  An S3
+ * PUT to the destination while the rename is held after its hold:  the
+ * copy fails, reported as a failure and not a lost race, and the rename
+ * returns EAGAIN, the source in place, the destination the PUT's */
+TEST(FsioPut, RenameFindingItsDestinationWrittenFails) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("rename-q5-from-{}", getpid());
+  const auto to = fmt::format("rename-q5-to-{}", getpid());
+  put(from, 'a');
+  put(to, 't');
+  EXPECT_EQ(-EAGAIN, rename_held("delay_rename_copy", from, to,
+				 [&] { put(to, 'n'); }));
+  ASSERT_TRUE(s3_exists(from)) << "the source removed";
+  EXPECT_EQ('a', first_byte(from));
+  EXPECT_EQ('n', first_byte(to)) << "the copy landed over the PUT";
+  EXPECT_FALSE(hold_of(head_of(from))) << "the hold left";
+}
+
+/* Q4 (P-7):  the unlink requires the source the copy read.  An S3 PUT to
+ * the source between the copy and the unlink:  the unlink fails, both
+ * names stay, the source the PUT's and the destination the copy's */
+TEST(FsioPut, RenameFindingItsSourceReplacedKeepsBoth) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("rename-q4-from-{}", getpid());
+  const auto to = fmt::format("rename-q4-to-{}", getpid());
+  put(from, 'a');
+  EXPECT_EQ(-EAGAIN, rename_held("delay_rename_unlink", from, to,
+				 [&] { put(from, 'b'); }));
+  ASSERT_TRUE(s3_exists(from)) << "the unlink removed the PUT's object";
+  EXPECT_EQ('b', first_byte(from));
+  ASSERT_TRUE(s3_exists(to));
+  EXPECT_EQ('a', first_byte(to));
+  EXPECT_FALSE(hold_of(head_of(from))) << "the hold left";
+}
+
+/* P-7:  the unlink requires the hold, still its renamer's.  Released
+ * between the copy and the unlink, as the expirer releases a renamer it
+ * finds dead:  the unlink fails and both names stay */
+TEST(FsioPut, RenameWhoseHoldWasReleasedKeepsBoth) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("rename-p7-from-{}", getpid());
+  const auto to = fmt::format("rename-p7-to-{}", getpid());
+  put(from, 'a');
+  const auto head = head_of(from);
+  ASSERT_FALSE(head.empty());
+  EXPECT_EQ(-EAGAIN, rename_held("delay_rename_unlink", from, to, [&] {
+    const auto h = hold_of(head);
+    ASSERT_TRUE(h) << "no hold during the rename";
+    expire_incarnation(head, h->incarnation);
+    EXPECT_FALSE(hold_of(head)) << "the expirer left the hold";
+  }));
+  EXPECT_TRUE(s3_exists(from)) << "the unlink removed the source";
+  EXPECT_TRUE(s3_exists(to));
+}
+
+/* design 6.3 step 2, P-5:  while the rename holds the file an FSIO open
+ * gets BUSY, and an S3 attribute change is not refused;  the rename then
+ * completes */
+TEST(FsioPut, RenameHoldRefusesJoinsNotS3Changes) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("rename-hold-from-{}", getpid());
+  const auto to = fmt::format("rename-hold-to-{}", getpid());
+  put(from, 'a');
+  const auto head = head_of(from);
+  ASSERT_FALSE(head.empty());
+  const auto marker = marker_of(head, from);
+  EXPECT_EQ(0, rename_held("delay_rename_copy", from, to, [&] {
+    EXPECT_TRUE(hold_of(head)) << "no hold during the rename";
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, join_rc(head, marker));
+    s3_meta(from);
+  }));
+  EXPECT_FALSE(s3_exists(from));
+  ASSERT_TRUE(s3_exists(to));
+  EXPECT_EQ('a', first_byte(to));
 }
 
 namespace {

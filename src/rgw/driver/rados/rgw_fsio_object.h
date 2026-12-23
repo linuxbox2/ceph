@@ -73,6 +73,8 @@ public:
 	       uint32_t flags) override;
   void entries_changed(const DoutPrefixProvider* dpp,
 		       const std::string& dir) override;
+  std::unique_ptr<Object::FSIOObject> renamer(
+    const DoutPrefixProvider* dpp, const rgw_obj_key& key) override;
 };
 
 class RadosStore;
@@ -335,6 +337,10 @@ public:
    * (§6.3):  -EAGAIN, the delegations recalled, while a live gateway's
    * client holds one */
   int reclaim_hold(const DoutPrefixProvider* dpp, bool removal);
+  /* inflight/fsio-rename.md P-3.1-3.3, P-3.6 */
+  int rename_hold(const DoutPrefixProvider* dpp) override;
+  int rename_release(const DoutPrefixProvider* dpp) override;
+  void rename_unlink(FSIORenameUnlink* u) const override;
   /* §4.2 item 5:  whether a publish of `size` bytes would exceed the
    * bucket's or its owner's quota */
   bool quota_exceeded(const DoutPrefixProvider* dpp, uint64_t size);
@@ -1018,6 +1024,8 @@ private:
    * hint is not removed, for its reclaim window's end */
   bool access_held = false;
   bool inst_hinted = false;
+  bool rename_hinted = false;	// the rename's hint on the head (P-3.1)
+  bool rename_held = false;	// the rename hold, this handle's (P-3.3)
   bool counted = false;
   bool reading = false;
   bool writing = false;
