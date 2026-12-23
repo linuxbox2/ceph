@@ -1934,6 +1934,26 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
  * tracking-only head settle() removes with its last state;  otherwise it
  * is removed.  A head already stripped answers ENOENT, as an upstream
  * remove of a removed head does, so the caller clears the index entry */
+/* inflight/fsio-rename.md V-3:  not origin-checked, as the head write it
+ * rides is RGW's librados op */
+int rgw_fsio_rename_check(cls_method_context_t hctx, ceph::buffer::list* in,
+			  ceph::buffer::list* out)
+{
+  cls_rgw_fsio_rename_check_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  cls_rgw_fsio_head h;
+  loaded l;
+  if (int r = load_head(hctx, h, l); r < 0) {
+    return r;
+  }
+  if (int r = require(h.exists); r < 0) {
+    return r;
+  }
+  return fsio::rename_check(h, op.renamer);
+}
+
 int rgw_fsio_olh_clear(cls_method_context_t hctx, ceph::buffer::list* in,
 		       ceph::buffer::list* out)
 {
@@ -2124,7 +2144,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[40];
+  static cls_method_handle_t h[41];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -2167,4 +2187,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_trunc_begin, rgw_fsio_trunc_begin, &h[37]);
   cls.register_cxx_method(fsio_trunc_done, rgw_fsio_trunc_done, &h[38]);
   cls.register_cxx_method(fsio_cut, rgw_fsio_cut, &h[39]);
+  cls.register_cxx_method(fsio_rename_check, rgw_fsio_rename_check, &h[40]);
 }

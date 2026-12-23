@@ -1746,6 +1746,22 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
 }
 
 /* design §2.2:  fsio_olh_clear */
+void cls_rgw_fsio_rename_check_op::dump(ceph::Formatter *f) const
+{
+  encode_json("renamer", renamer, f);
+}
+
+std::list<cls_rgw_fsio_rename_check_op>
+cls_rgw_fsio_rename_check_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_rename_check_op> o;
+  cls_rgw_fsio_rename_check_op i;
+  i.renamer = cls_rgw_fsio_handle{4, 2};
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
 void cls_rgw_fsio_olh_clear_op::dump(ceph::Formatter *f) const
 {
   f->dump_string("olh_tag", olh_tag);

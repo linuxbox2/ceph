@@ -2195,6 +2195,11 @@ int rename_hold(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer)
   if (h.tracking_only()) {
     return -ENOENT;
   }
+  /* V-1:  an OLH naming a delete marker:  the name has no current version
+   * to rename */
+  if (h.olh && h.olh_removed && !FSIO_SKIP_CHECK(V_RENAME_HOLD_NEEDS_A_VERSION)) {
+    return -ENOENT;
+  }
   if (!h.hdr) {
     h.hdr.emplace();
   }
@@ -2203,6 +2208,16 @@ int rename_hold(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer)
 }
 
 } // anonymous namespace
+
+int rename_check(const cls_rgw_fsio_head& h,
+		 const cls_rgw_fsio_handle& renamer)
+{
+  if (!(h.hdr && h.hdr->rename_hold == renamer) &&
+      !FSIO_SKIP_CHECK(V_RENAME_CHECK_REQUIRES_HOLD)) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
+  return 0;
+}
 
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx)

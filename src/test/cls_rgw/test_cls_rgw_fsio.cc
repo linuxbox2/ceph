@@ -7030,7 +7030,46 @@ void expire_releases_rename_hold()
   EXPECT_FALSE(h.hdr && h.hdr->rename_hold) << "a dead renamer's hold kept";
 }
 
+/* V-1:  an OLH naming a delete marker has no current version to rename;
+ * one naming a version is held */
+void versioned_hold_needs_a_version()
+{
+  auto h = head("C0");
+  h.olh = true;
+  h.olh_removed = true;
+  EXPECT_EQ(-ENOENT, rename_hold(h, GW1));
+  EXPECT_FALSE(h.hdr && h.hdr->rename_hold) << "a delete marker held";
+  h.olh_removed = false;
+  h.olh_instance = "i1";
+  EXPECT_EQ(0, rename_hold(h, GW1));
+}
+
+/* V-3:  a versioned rename's delete marker requires the OLH head's hold to
+ * name its renamer:  none, or another's, CONFLICT */
+void rename_check_requires_hold()
+{
+  auto h = head("C0");
+  h.olh = true;
+  h.olh_instance = "i1";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::rename_check(h, GW1))
+    << "no hold";
+  ASSERT_EQ(0, rename_hold(h, GW2));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::rename_check(h, GW1))
+    << "another renamer's hold";
+  EXPECT_EQ(0, fsio::rename_check(h, GW2));
+}
+
 } // anonymous namespace
+
+TEST(cls_rgw_fsio_rename, versioned_hold_needs_a_version)
+{
+  versioned_hold_needs_a_version();
+}
+
+TEST(cls_rgw_fsio_rename, rename_check_requires_hold)
+{
+  rename_check_requires_hold();
+}
 
 TEST(cls_rgw_fsio_rename, hold_refuses_writers)
 {
@@ -7063,6 +7102,10 @@ TEST(cls_rgw_fsio_rename, checks_are_detected)
      rename_unlink_requires_hold},
     {cls_rgw_fsio_check::EXPIRE_RELEASES_RENAME_HOLD,
      expire_releases_rename_hold},
+    {cls_rgw_fsio_check::V_RENAME_HOLD_NEEDS_A_VERSION,
+     versioned_hold_needs_a_version},
+    {cls_rgw_fsio_check::V_RENAME_CHECK_REQUIRES_HOLD,
+     rename_check_requires_hold},
   };
   for (const auto& [check, body] : table) {
     fsio::skipped_check = check;

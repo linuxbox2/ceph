@@ -1765,6 +1765,28 @@ struct cls_rgw_fsio_olh_clear_op {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_olh_clear_op)
 
+/* fsio_rename_check (inflight/fsio-rename.md V-3):  appended to a
+ * versioned rename's delete-marker init-modification on the OLH head:
+ * CLS_RGW_ERR_FSIO_CONFLICT unless the rename hold names `renamer`;
+ * changes nothing */
+struct cls_rgw_fsio_rename_check_op {
+  cls_rgw_fsio_handle renamer;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(renamer, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(renamer, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_rename_check_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_rename_check_op)
+
 struct cls_rgw_fsio_olh_clear_ret {
   bool stripped = false;           // kept as a tracking-only head
 
@@ -1830,6 +1852,8 @@ constexpr auto fsio_inc_rearm = ClsMethod<RdWrTag, ClassId>("fsio_inc_rearm");
 constexpr auto fsio_stat = ClsMethod<RdTag, ClassId>("fsio_stat");
 constexpr auto fsio_lockf = ClsMethod<RdWrTag, ClassId>("fsio_lockf");
 constexpr auto fsio_olh_clear = ClsMethod<RdWrTag, ClassId>("fsio_olh_clear");
+constexpr auto fsio_rename_check =
+  ClsMethod<RdTag, ClassId>("fsio_rename_check");
 constexpr auto fsio_record = ClsMethod<RdWrTag, ClassId>("fsio_record");
 constexpr auto fsio_trunc_begin =
   ClsMethod<RdWrTag, ClassId>("fsio_trunc_begin");

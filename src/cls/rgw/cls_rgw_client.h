@@ -170,6 +170,12 @@ void cls_rgw_fsio_remove_version(librados::ObjectWriteOperation& o,
 struct cls_rgw_fsio_olh_clear_op;
 void cls_rgw_fsio_olh_clear(librados::ObjectWriteOperation& o,
 			    const cls_rgw_fsio_olh_clear_op& call);
+/* inflight/fsio-rename.md V-3:  a versioned rename's delete-marker
+ * init-modification requires the OLH head's rename hold to name the
+ * renamer */
+struct cls_rgw_fsio_rename_check_op;
+void cls_rgw_fsio_rename_check(librados::ObjectWriteOperation& o,
+			       const cls_rgw_fsio_rename_check_op& call);
 void cls_rgw_obj_store_pg_ver(librados::ObjectWriteOperation& o, const std::string& attr);
 void cls_rgw_obj_check_attrs_prefix(librados::ObjectOperation& o, const std::string& prefix, bool fail_if_exist);
 void cls_rgw_obj_check_mtime(librados::ObjectOperation& o, const ceph::real_time& mtime, bool high_precision_time, RGWCheckMTimeType type);

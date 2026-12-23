@@ -200,6 +200,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   JOIN_REFUSED_BY_HOLD,                   // fsio_join:  BUSY while a rename holds the head (§6.3 step 2)
   RENAME_UNLINK_REQUIRES_HOLD,            // a rename's UNLINK:  the hold still names its renamer (P-7)
   EXPIRE_RELEASES_RENAME_HOLD,            // fsio_expire:  a declared-dead renamer's hold goes (P-3.7)
+  V_RENAME_CHECK_REQUIRES_HOLD,           // fsio_rename_check:  the OLH head's hold names the renamer (V-3)
+  V_RENAME_HOLD_NEEDS_A_VERSION,          // rename-hold:  ENOENT while the OLH names a delete marker (V-1)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -702,6 +704,11 @@ struct replace_out {
 };
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx);
+/* inflight/fsio-rename.md V-3:  a versioned rename's unlink, its delete
+ * marker's init-modification on the OLH head:  the hold still names the
+ * renamer */
+int rename_check(const cls_rgw_fsio_head& h,
+		 const cls_rgw_fsio_handle& renamer);
 
 int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs);

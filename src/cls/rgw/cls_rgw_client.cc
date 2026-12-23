@@ -210,6 +210,14 @@ void cls_rgw_fsio_remove_version(librados::ObjectWriteOperation& o,
   o.exec(method::fsio_remove_version, in, out, prval);
 }
 
+void cls_rgw_fsio_rename_check(librados::ObjectWriteOperation& o,
+			       const cls_rgw_fsio_rename_check_op& call)
+{
+  buffer::list in;
+  encode(call, in);
+  o.exec(method::fsio_rename_check, in);
+}
+
 void cls_rgw_fsio_olh_clear(librados::ObjectWriteOperation& o,
 			    const cls_rgw_fsio_olh_clear_op& call)
 {
