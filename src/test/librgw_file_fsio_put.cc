@@ -925,6 +925,50 @@ int unlink_held(const std::string& name, F&& meanwhile)
 
 } // anonymous namespace
 
+/* R-6.1 (inflight/fsio-client-order.md, DECISIONS 2026-12-23):  an NFS
+ * mkdir puts the directory's object only if it is absent.  Held between
+ * its lookup and its put, it meets an S3 PUT of the object:  it returns
+ * EEXIST, and the object is the PUT's, no Unix attributes of the mkdir's
+ * on it */
+TEST(FsioPut, MkdirFindingTheNameMadeLeavesIt) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const auto name = fmt::format("mkdir-made-{}", getpid());
+  const auto dir = name + "/";
+  /* RGW's first write makes the data pool and waits for it:  not the
+   * racing PUT, which would then land after the mkdir's */
+  put(fmt::format("mkdir-made-first-{}", getpid()), 'f');
+  auto& conf = g_ceph_context->_conf;
+  ASSERT_LT(0, conf->rgw_inject_delay_sec) << "INIT sets the delay";
+  ASSERT_EQ(0, conf.set_val("rgw_inject_delay_pattern", "delay_mkdir_put"));
+  conf.apply_changes(nullptr);
+  int rc = 1;
+  std::thread t([&] {
+    struct stat st{};
+    st.st_mode = 0755;
+    struct rgw_file_handle* fh = nullptr;
+    rc = rgw_mkdir(fs, bucket_fh, name.c_str(), &st, RGW_SETATTR_MODE, &fh,
+		   RGW_MKDIR_FLAG_NONE);
+    if (fh) {
+      rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  put(dir, 'd');
+  t.join();
+  EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern", ""));
+  conf.apply_changes(nullptr);
+  EXPECT_EQ(-EEXIST, rc);
+  const auto head = head_of(dir);
+  ASSERT_FALSE(head.empty());
+  buffer::list first;
+  ASSERT_LE(0, data.read(head, first, 1, 0));
+  EXPECT_EQ('d', first[0]) << "the mkdir's put replaced the PUT's object";
+  EXPECT_TRUE(xattr_of(head, RGW_ATTR_UNIX1).empty())
+    << "the mkdir's attributes are on the PUT's object";
+}
+
 /* R-3 (inflight/fsio-client-order.md, DECISIONS 2026-12-23):  an NFS
  * unlink acts on the object it found.  An S3 PUT lands while it is held:
  * its delete finds another ID tag, re-reads, finds another tail tag, and

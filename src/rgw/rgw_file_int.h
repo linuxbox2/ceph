@@ -2890,6 +2890,7 @@ public:
   const std::string& obj_name;
   buffer::list& bl; /* XXX */
   size_t bytes_written;
+  bool create_only = false;	/* If-None-Match: *, an NFS mkdir's */
 
   RGWPutObjRequest(CephContext* _cct, std::unique_ptr<rgw::sal::User> _user,
 		  const std::string& _bname, const std::string& _oname,
@@ -2938,6 +2939,9 @@ public:
     req_state* state = get_state();
     /* we don't have (any) headers, so just create default ACLs */
     policy.create_default(state->owner.id, state->owner.display_name);
+    if (create_only) {
+      if_nomatch = "*";
+    }
     return 0;
   }
 

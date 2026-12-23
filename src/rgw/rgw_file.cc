@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <thread>
 
 #include "rgw_lib.h"
 #include "rgw_resolve.h"
@@ -884,6 +885,15 @@ namespace rgw {
       return MkObjResult{nullptr, -EEXIST};
     }
 
+    /* for testing: hold the mkdir after its lookup and before its put, no
+     * handle locked */
+    if (get_context()->_conf->rgw_inject_delay_sec > 0 &&
+	std::string_view(get_context()->_conf->rgw_inject_delay_pattern) ==
+	"delay_mkdir_put") {
+      std::this_thread::sleep_for(
+	ceph::make_timespan(get_context()->_conf->rgw_inject_delay_sec));
+    }
+
     MkObjResult mkr{nullptr, -EINVAL};
     LookupFHResult fhr;
     RGWFileHandle* rgw_fh = nullptr;
@@ -950,6 +960,10 @@ namespace rgw {
       }
 
       RGWPutObjRequest req(get_context(), user->clone(), parent->bucket_name(), dir_name, bl);
+      /* the directory's object only if absent:  a cut-off gateway's put,
+       * landing after the client's retried mkdir, would reset what was
+       * set on it since (DECISIONS 2026-12-23) */
+      req.create_only = true;
 
       /* save attrs */
       req.emplace_attr(RGW_ATTR_UNIX_KEY1, std::move(ux_key));
@@ -957,6 +971,9 @@ namespace rgw {
 
       rc = g_rgwlib->get_fe()->execute_req(&req);
       rc2 = req.get_ret();
+      if (rc2 == -ERR_PRECONDITION_FAILED) {
+	rc2 = -EEXIST;
+      }
     }
 
     if (! ((rc == 0) &&
