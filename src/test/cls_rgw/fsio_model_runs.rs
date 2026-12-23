@@ -737,6 +737,14 @@ const QUICK_LONG: &[&str] = &[
     /* R6's grace, writers (2026-12-18) */
     "quick-locks-11-writers-denies", "quick-locks-11-writers-delegs",
     "quick-locks-11-writers-denies-passes", "quick-locks-11-writers-denies-zombie",
+    /* the rename's cut-off renamer (2026-12-22):  past 32,000,000 states */
+    "quick-multigw-11-rename-zombie",
+    /* the rename retried, the destination written (2026-12-23):  past
+     * 20,000,000 states */
+    "quick-multigw-10-rename-retry",
+    /* an NFS remove, its remover cut off (2026-12-23):  past 2,000,000
+     * states */
+    "quick-multigw-11-remove-zombie",
 ];
 
 /* quick, daily:  QUICK_LONG walked, capped */
@@ -1345,6 +1353,12 @@ fn skip_table() -> Vec<Check> {
          * 2026-12-22):  kept as vectors */
         ("MULTIGW_JOIN_WAITS_FOR_HOLD", none, none, true),
         ("MULTIGW_RENAME_UNLINK_GUARDED", none, none, true),
+        ("MULTIGW_RENAME_UNLINK_ID_TAG", none, none, true),
+        ("MULTIGW_RENAME_READS_KEY", none, none, true),
+        ("MULTIGW_RENAME_COPY_DST_ID_TAG", none, none, true),
+        /* an NFS remove's tail tag (inflight/fsio-client-order.md R-3,
+         * 2026-12-23):  kept as vectors */
+        ("MULTIGW_REMOVE_TAIL_TAG", none, none, true),
     ]
 }
 
@@ -1449,6 +1463,7 @@ fn shut_run(name: &str, roles: &str, env: Env) -> Run {
 fn shut_quick() -> Vec<Run> {
     const NONE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0")];
     const CRASH: Env = &[("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "0")];
+    const ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "1")];
     let configs: &[(&str, &str, &[Env])] = &[
         ("quick-multigw-10-m1", "10", &[NONE, &[("FSIO_MODEL_MULTIGW_MOVES", "1")]]),
         ("quick-multigw-10-m2", "10", &[NONE, &[("FSIO_MODEL_MULTIGW_MOVES", "2")]]),
@@ -1479,11 +1494,30 @@ fn shut_quick() -> Vec<Run> {
                                                        ("FSIO_MODEL_MULTIGW_TIMED", "2"),
                                                        ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
         /* a rename (inflight/fsio-rename.md):  its hold against a writer at
-         * another gateway, and a renamer that crashes */
+         * another gateway and an overwrite of its source, and a renamer
+         * that crashes */
         ("quick-multigw-11-rename", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_RENAME", "1"),
+                                                 ("FSIO_MODEL_MULTIGW_RENAME_PUTS", "1"),
                                                  ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
         ("quick-multigw-11-rename-crash", "11", &[CRASH, &[("FSIO_MODEL_MULTIGW_RENAME", "1"),
                                                        ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        /* a renamer cut off:  its late hold, copy and unlink */
+        ("quick-multigw-11-rename-zombie", "11", &[ZOMBIE, &[("FSIO_MODEL_MULTIGW_RENAME", "1"),
+                                                         ("FSIO_MODEL_MULTIGW_RENAME_PUTS", "1"),
+                                                         ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        /* a renamer cut off, its client's rename retried at another
+         * gateway and the destination then written:  the late copy's
+         * write of the destination (2026-12-23, Q5) */
+        ("quick-multigw-10-rename-retry", "10", &[ZOMBIE, &[("FSIO_MODEL_MULTIGW_RENAME", "2"),
+                                                        ("FSIO_MODEL_MULTIGW_RENAME_DST", "1")]]),
+        /* an NFS remove (inflight/fsio-client-order.md R-3):  beside a
+         * publish and an S3 change in place, and a remover cut off */
+        ("quick-multigw-11-remove", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_REMOVE", "1"),
+                                                 ("FSIO_MODEL_MULTIGW_S3_ATTRS", "1"),
+                                                 ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        ("quick-multigw-11-remove-zombie", "11", &[ZOMBIE, &[("FSIO_MODEL_MULTIGW_REMOVE", "1"),
+                                                         ("FSIO_MODEL_MULTIGW_S3_ATTRS", "1"),
+                                                         ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
     ];
     configs
         .iter()
@@ -1515,7 +1549,8 @@ fn shut_sample(seed: u64) -> Vec<Run> {
         ("sample-multigw-1-change", "1", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
                                         ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
                                         ("FSIO_MODEL_MULTIGW_RESTARTS", "2")]),
-        ("sample-multigw-11-rename", "11", &[("FSIO_MODEL_MULTIGW_RENAME", "1")]),
+        ("sample-multigw-11-rename", "11", &[("FSIO_MODEL_MULTIGW_RENAME", "1"),
+                                              ("FSIO_MODEL_MULTIGW_RENAME_PUTS", "1")]),
     ];
     configs
         .iter()

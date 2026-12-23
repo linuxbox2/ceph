@@ -1,0 +1,12 @@
+# The same sequence as skip-multigw-rename-unlink-id-tag.txt, nothing
+# skipped:  the unlink finds the ID tag changed, is refused, and both
+# names stay (inflight/fsio-rename.md Q4).
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_RENAME=1 FSIO_MODEL_MULTIGW_RENAME_PUTS=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=600
+c2 renames the file
+gw2 takes up c2's rename
+gw2 hint-add by id2
+gw2 key-read of id2 by id2
+gw2 hold by id2
+gw2 copy by id2
+the held source is overwritten
+gw2 unlink by id2

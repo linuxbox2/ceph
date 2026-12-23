@@ -1,0 +1,10 @@
+# An NFS remove beside an attribute change (inflight/fsio-client-order.md
+# R-3):  c2's remove reads the head's ID and tail tags;  S3 then changes the
+# object in place, a new ID tag and the same tail tag.  The delete finds
+# another ID tag and the same tail tag, the object it found, and removes it.
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_REMOVE=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MULTIGW_S3_ATTRS=1
+c2 removes the file
+gw2 takes up c2's remove
+gw2 stat-tags by id2
+S3 changes the object in place
+gw2 remove c2 by id2

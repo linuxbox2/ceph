@@ -1,8 +1,9 @@
 # env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_ROLES=110 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MULTIGW_RESTARTS=1 FSIO_MODEL_MULTIGW_MOVES=4 FSIO_MODEL_MULTIGW_WRITES=2
 # gw2, declared dead meanwhile, clears gw1's open, the last, which leaves the
-# shadow being published, and does not go on with it.  Its own listing is gone
-# already.  gw1's replacement, sweeping the same listing, finds the publish
-# and finishes it.
+# shadow being published, and does not go on with it.  Its own listing stays,
+# its clear in flight when gw3 cleared it (design 3.8 step 6:  a dead
+# identity's call may yet land).  gw1's replacement, sweeping gw1's listing,
+# finds the publish and finishes it.
 c2 opens
 gw2 takes up c2's open
 c1 opens
@@ -55,7 +56,6 @@ gw3 name-data of id2 by id3
 gw3 fence-done of id2 by id3
 gw2 fence-done of id1 by id2
 gw3 clear of id2 by id3
-gw3 hint-drop of id2 by id3
 gw3 key-remove of id2 by id3
 gw1 name-clone of id1 by id4
 gw2 is back in contact

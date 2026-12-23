@@ -1,7 +1,8 @@
 # MULTIGW_JOIN_WAITS_FOR_HOLD (inflight/fsio-rename.md;  design 6.3 step
 # 2):  c1 renames the file at gw1, which holds it and copies w1.  With no
-# hold in the way, c2 opens it at gw2, writes w2 and publishes it;  the
-# rename's unlink then removes w2, published after its copy.
+# hold in the way, c2 opens it at gw2;  the rename's unlink then removes
+# the name c2 has open.  (Were c2 to publish first, the ID tag the copy
+# read would refuse the unlink:  this is the hold's case alone.)
 # skip: MULTIGW_JOIN_WAITS_FOR_HOLD
 # env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_RENAME=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=600
 c1 opens
@@ -33,30 +34,10 @@ gw1 publish w1 by id1
 gw1 hint-drop of id1 by id1
 gw1 takes up c1's rename
 gw1 hint-add by id1
+gw1 key-read of id1 by id1
 gw1 hold by id1
 gw1 copy by id1
 gw2 takes up c2's open
 gw2 hint-add by id2
 gw2 join c2 by id2
-c2 locks
-gw2 takes up c2's lock
-gw2 lock c2 by id2
-c2 writes
-gw2 takes up c2's write
-gw2 construct by id2
-gw2 clone by id2
-gw2 ready by id2
-gw2 write c2 w2 by id2
-c2 commits
-gw2 takes up c2's commit
-gw2 record w2 by id2
-c2 unlocks and closes
-gw2 takes up c2's unlock
-gw2 unlock c2 by id2
-c2 is done
-gw2 closes the file
-gw2 meet by id2
-gw2 leave by id2
-gw2 scan by id2
-gw2 publish w2 by id2
 gw1 unlink w1 by id1

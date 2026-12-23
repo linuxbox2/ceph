@@ -1,0 +1,16 @@
+# MULTIGW_RENAME_UNLINK_ID_TAG (inflight/fsio-rename.md Q4, DECISIONS
+# 2026-12-22, from the cold review):  c2's rename at gw2 holds the file
+# and copies it;  the source is overwritten -- an S3 PUT, or a crossing
+# rename's copy, neither waiting for the hold.  The unlink, its hold still
+# its own, removes what overwrote the source:  unless it requires the ID
+# tag its copy read, when it is refused and both names stay.
+# skip: MULTIGW_RENAME_UNLINK_ID_TAG
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_RENAME=1 FSIO_MODEL_MULTIGW_RENAME_PUTS=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MAX_DEPTH=600
+c2 renames the file
+gw2 takes up c2's rename
+gw2 hint-add by id2
+gw2 key-read of id2 by id2
+gw2 hold by id2
+gw2 copy by id2
+the held source is overwritten
+gw2 unlink by id2

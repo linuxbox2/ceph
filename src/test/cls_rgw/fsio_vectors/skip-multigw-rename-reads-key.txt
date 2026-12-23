@@ -1,0 +1,96 @@
+# MULTIGW_RENAME_READS_KEY (inflight/fsio-rename.md, found 2026-12-22 by
+# the model's zombie runs):  gw1 is cut off and goes on running;  gw2
+# declares id1 dead, fences and clears it, and drops its listing, having
+# found its open.  gw1, not knowing, takes up c1's rename:  its listing
+# lands before gw2's drop, and its hold after gw2's clear.  gw1 back in
+# contact starts again, and nothing clears the hold:  every open waits.
+# Unless the renamer reads its own key before the hold, as each pass
+# does, and, declared dead, takes none.
+# skip: MULTIGW_RENAME_READS_KEY
+# replay: search
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_RENAME=1 FSIO_MODEL_MULTIGW_RENAME_PUTS=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+c1 opens
+c2 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+c1 commits
+gw1 takes up c1's commit
+gw1 record w1 by id1
+c1 unlocks and closes
+gw1 takes up c1's unlock
+gw1 unlock c1 by id1
+gw1 closes the file
+gw1 meet by id1
+gw1 is cut off
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 key-read of id1 by id2
+gw2 fence-begin of id1 by id2
+gw1 leave by id1
+gw1 takes a new handle
+gw1 key-read of id1 by id1
+gw1 meet by id1
+gw1 name-clone of id1 by id1
+gw1 name-data of id1 by id1
+gw1 fence-done of id1 by id1
+gw1 meet by id1
+gw2 name-clone of id1 by id2
+gw2 name-data of id1 by id2
+gw2 fence-done of id1 by id2
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id2
+c2 writes
+gw1 readmit by id1
+gw1 key-read of id1 by id1
+gw1 meet by id1
+gw2 takes up c2's write
+gw2 write c2 w2 by id2
+c2 commits
+gw2 takes up c2's commit
+gw2 record w2 by id2
+c2 unlocks and closes
+gw2 takes up c2's unlock
+gw2 unlock c2 by id2
+c2 is done
+gw2 closes the file
+gw2 meet by id2
+gw2 key-read of id1 by id2
+gw2 leave by id2
+gw2 hint-drop of id2 by id2
+gw2 declares id1 dead
+gw2 key-read of id1 by id2
+gw2 key-declare of id1 by id2
+gw2 hint-read of id1 by id2
+gw2 hint-add by id2
+gw2 fence-begin of id1 by id2
+gw1 readmit w2 by id1
+gw1 closes the file
+c1 renames the file
+gw1 meet by id1
+gw1 leave by id1
+gw1 scan by id1
+gw1 publish w2 by id1
+gw1 hint-drop of id1 by id1
+gw2 name-clone of id1 by id2
+gw2 name-data of id1 by id2
+gw2 fence-done of id1 by id2
+gw2 clear of id1 by id2
+gw1 takes up c1's rename
+gw1 hint-add by id1
+gw1 key-read of id1 by id1
+gw1 hold by id1
+gw2 hint-drop of id1 by id2
+gw2 key-remove of id1 by id2
+gw1 is back in contact

@@ -1,0 +1,72 @@
+# The same sequence as skip-multigw-rename-copy-dst-id-tag.txt, nothing
+# skipped:  id2's late copy finds the destination's ID tag changed, is
+# refused, and c1's write stays (inflight/fsio-rename.md Q5).
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=10 FSIO_MODEL_MULTIGW_RENAME=2 FSIO_MODEL_MULTIGW_RENAME_DST=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+c1 opens
+c1 moves to gw2
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+gw1 ends c1's lease
+gw1 unlock c1 by id1
+gw1 closes the file
+gw1 meet by id1
+gw1 leave by id1
+gw1 hint-drop of id1 by id1
+gw2 takes up c1's open
+gw2 hint-add by id2
+gw2 join c1 by id2
+c1 locks
+gw2 takes up c1's lock
+gw2 lock c1 by id2
+c1 writes
+gw2 takes up c1's write
+gw2 construct by id2
+gw2 clone by id2
+gw2 ready by id2
+gw2 write c1 w1 by id2
+c1 commits
+gw2 takes up c1's commit
+gw2 record w1 by id2
+c1 unlocks and closes
+gw2 takes up c1's unlock
+gw2 unlock c1 by id2
+gw2 closes the file
+c1 renames the file
+gw2 meet by id2
+gw2 leave by id2
+gw2 scan by id2
+gw2 publish w1 by id2
+gw2 hint-drop of id2 by id2
+gw2 takes up c1's rename
+gw2 hint-add by id2
+gw2 key-read of id2 by id2
+gw2 dst-read by id2
+gw2 hold by id2
+gw2 copy by id2
+gw2 is cut off
+gw1 declares id2 dead
+gw1 key-read of id2 by id1
+gw1 key-declare of id2 by id1
+gw1 hint-read of id2 by id1
+gw1 hint-add by id1
+gw1 fence-begin of id2 by id1
+gw1 clear of id2 by id1
+gw1 key-remove of id2 by id1
+gw1 hint-drop of id1 by id1
+gw2 is back in contact
+c1 renames the file
+gw2 takes up c1's rename
+gw2 hint-add by id3
+gw2 key-read of id3 by id3
+gw2 dst-read by id3
+gw2 hold by id3
+gw2 copy by id3
+gw2 copy-dst c1 w2 by id3
+gw2 unlink w1 by id3
+gw2 release-hold by id3
+gw2 hint-drop of id3 by id3
+c1 writes the destination
+c1 is done
+gw2 copy-dst c1 w1 by id2

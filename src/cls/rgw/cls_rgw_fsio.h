@@ -192,6 +192,10 @@ enum class cls_rgw_fsio_check : uint8_t {
   READY_HEAD_UNMOVED,                  // fsio_ready:  the head's time is still the one the clone took
   MULTIGW_JOIN_WAITS_FOR_HOLD,            // the model:  no open joins a file a rename holds (§6.3 step 2)
   MULTIGW_RENAME_UNLINK_GUARDED,          // the model:  a rename's unlink requires its hold, still its own
+  MULTIGW_RENAME_UNLINK_ID_TAG,           // the model:  a rename's unlink requires the ID tag its copy read
+  MULTIGW_RENAME_READS_KEY,               // the model:  a renamer declared dead takes no hold
+  MULTIGW_RENAME_COPY_DST_ID_TAG,         // the model:  a rename's copy requires the destination's ID tag it read
+  MULTIGW_REMOVE_TAIL_TAG,                // the model:  an NFS remove that finds its object replaced leaves it
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

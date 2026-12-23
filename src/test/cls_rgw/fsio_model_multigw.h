@@ -95,8 +95,32 @@
  * published, unlinks it and lets the hold go.  The file goes on under its
  * new name, so nothing else here changes.  While held, no open joins;  a
  * dead renamer's hold is cleared with its identity, as anything of a dead
- * one's is.  Checked:  the unlink removes no content but what the copy
- * took, nor a name another identity has open;  no hold is left at the end.
+ * one's is.  The unlink requires the hold, and the head's ID tag as the
+ * copy read it.  FSIO_MODEL_MULTIGW_RENAME_PUTS (0):  overwrites of a held
+ * source, an S3 PUT or a crossing rename's copy, which wait for nothing;
+ * only the ID tag is modelled.  Checked:  the unlink removes no content but
+ * what the copy took, nor a name another identity has open;  no hold is
+ * left at the end.  FSIO_MODEL_MULTIGW_RENAME_DST (0):  the destination, an
+ * object of its own whose ID tag alone is modelled.  The renamer reads it
+ * before the hold, and its copy's write of it requires it unchanged
+ * (DECISIONS 2026-12-23);  a client told its rename is done then writes
+ * the destination, once.  A rename's unlink leaves the source gone:  a
+ * later rename's hold or copy finds nothing (ENOENT), until an overwrite
+ * makes the name again.  Checked:  a rename's copy lands only on the
+ * destination its renamer read, a one-shot op acting on the object it
+ * found (inflight/fsio-client-order.md R-1).  Not modelled:  readers
+ * (every open here writes), versioned buckets.
+ *
+ * FSIO_MODEL_MULTIGW_REMOVE (0) removes, each an NFS remove by a client
+ * with nothing open (inflight/fsio-client-order.md R-3):  its gateway reads
+ * the head's ID and tail tags, then sends the delete with both.  The head's
+ * tail tag is modelled beside its ID tag:  a publish or an overwrite moves
+ * both, an attribute change the ID tag alone.  The delete finding another
+ * ID tag compares tail tags:  another, the object replaced, it succeeds and
+ * leaves the name;  the same, only attributes changed, it removes.  Checked:
+ * no remove deletes an object other than the one it found.  Not modelled:
+ * the name hidden from new opens after the remove (D6 amended), which a
+ * publish ends.
  *
  * FSIO_MODEL_ROLES gives the gateways, a digit each, its clients.
  * FSIO_MODEL_MULTIGW_WRITES (1) a client's writes, FSIO_MODEL_MULTIGW_MOVES (1)
@@ -120,6 +144,9 @@ struct Cfg {
   int s3_attrs = 0;
   int timed = 0;
   int rename = 0;
+  int rename_puts = 0;
+  int rename_dst = 0;
+  int remove = 0;
 } conf;
 
 enum OpKind : u8 {
@@ -133,7 +160,9 @@ enum OpKind : u8 {
   NOTE,						// a gateway's inbox
   SHARE, UNSHARE, UNDENY,			// the head:  a client's open
   FSIO_SETATTRS, STATH, STATC,			// the head;  the shadow head
-  HOLD, COPY, UNLINK_SRC, RELEASE_HOLD		// the head:  a rename's
+  HOLD, COPY, UNLINK_SRC, RELEASE_HOLD,		// the head:  a rename's
+  STAT_TAGS, REMOVE_HEAD,			// the head:  a remove's
+  DST_READ, COPY_DST				// the destination
 };
 
 const char* op_name(u8 k)
@@ -146,14 +175,15 @@ const char* op_name(u8 k)
     "name-data", "write",
     "clone", "scan", "note", "share", "unshare", "undeny",
     "fsio_setattrs", "stat-head", "stat-clone", "hold", "copy", "unlink",
-    "release-hold"};
+    "release-hold", "stat-tags", "remove", "dst-read", "copy-dst"};
   return n[k];
 }
 
 u8 object_of(u8 k)
 {
   return k <= HINT_READ ? 0 : k <= KEY_REMOVE ? 1 : k <= CLEAR ? 2 :
-    k <= INIT_RECORD ? 3 : k <= SCAN ? 4 : k == NOTE ? 5 : k == STATC ? 3 : 2;
+    k <= INIT_RECORD ? 3 : k <= SCAN ? 4 : k == NOTE ? 5 : k == STATC ? 3 :
+    k >= DST_READ ? 6 : 2;
 }
 
 struct Op {
@@ -169,7 +199,7 @@ enum Reply : u8 { OK, REFUSED, BUSY, GONE, AGAIN, DENIED };
 /* what a request or a task does, as steps between its ops */
 enum TaskKind : u8 { ACQUIRE, WRITE_REQ, COMMIT, RELEASE, EXPIRE, CLOSE,
 		     TAKE_HANDLE, DECLARE, LET_GO, RETURN, GETATTR, SETATTR,
-		     RECORD_TIMED, RENAME };
+		     RECORD_TIMED, RENAME, REMOVE };
 
 /* what an ACQUIRE does:  NFSv3's both, NFSv4's one or the other */
 enum Part : u8 { BOTH, OPEN, LOCK_ONLY };
@@ -200,6 +230,10 @@ struct Task {
   u8 lc = 0, lcell = 0;		// GETATTR:  the clone's time and data, as read
   u8 tries = 0;			// GETATTR, a first write's ready:  retried
   u8 copied = 0;		// a first write:  the head's time the clone took
+  u8 ctag = 0;			// RENAME:  the ID tag its copy read
+  u8 dtag = 0;			// RENAME:  the destination's, read before the hold
+  u8 rn = 0;			// RENAME:  which rename asked for, from 1
+  u8 rtag = 0, rtail = 0;	// REMOVE:  the ID and tail tags it read
   /* its last op's reply */
   u8 r = OK, r_arg = 0, r_h = 0, r_shut = 0;
   mask r_others = 0, r_moved = 0, r_past = 0;
@@ -314,6 +348,16 @@ struct State {
   u8 hold = 0, hold_h = 0;	// a rename's hold:  the renamer's identity and
 				// handle (design 6.3)
   u8 renames = 0;		// renames asked for
+  u8 idtag = 0;			// the head's ID tag:  a publish or an overwrite
+				// changes it
+  u8 puts = 0;			// overwrites of a held source
+  u8 dtag = 0;			// the destination's ID tag:  0, absent
+  u8 dwrites = 0;		// clients' writes to the destination
+  mask renamed = 0;		// clients told a rename of theirs is done
+  bool src_gone = false;	// a rename's unlink or a remove removed the name
+  u8 ttag = 0;			// the head's tail tag:  a publish or an
+				// overwrite changes it, an attribute change not
+  u8 removes = 0;		// removes asked for
   /* ghost:  each value given, and of what;  a writer's own ("+2") by the
    * identity that gave it, since another writer's data not committed is not
    * owed to anybody elsewhere */
@@ -345,7 +389,8 @@ void State::key(ceph::buffer::list& bl) const
       p(t.r_row); p(t.r_row_c); p(t.r_given); p(t.r_dident); p(t.found); p(t.joined);
       p(t.failover); p(t.ends); p(t.nodeleg);
       p(t.lt); p(t.lv); p(t.ld); p(t.lshadow); p(t.aliased);
-      p(t.lc); p(t.lcell); p(t.tries); p(t.copied);
+      p(t.lc); p(t.lcell); p(t.tries); p(t.copied); p(t.ctag);
+      p(t.dtag); p(t.rn); p(t.rtag); p(t.rtail);
       p(t.replaces); p(t.keep);
     }
   }
@@ -379,7 +424,8 @@ void State::key(ceph::buffer::list& bl) const
   p(broken);
   p(crashes); p(cuts); p(moves); p(restarts); p(left_behind); p(recall);
   p(ht); p(ct); p(attrv); p(setattrs); p(s3attrs); p(timed);
-  p(hold); p(hold_h); p(renames);
+  p(hold); p(hold_h); p(renames); p(idtag); p(puts);
+  p(dtag); p(dwrites); p(renamed); p(src_gone); p(ttag); p(removes);
   p(values.size());
   for (const auto& [v, w] : values) { p(v); p(w); }
   encode(s, bl);
@@ -389,6 +435,12 @@ std::string State::show() const
 {
   std::string s = fmt::format("times h{} c{} attrs v{}  ", ht, ct, attrv) +
     (hold ? fmt::format("held by id{}:h{}  ", hold, hold_h) : std::string()) +
+    fmt::format("id tag {}  ", idtag) +
+    (conf.remove ? fmt::format("tail tag {}{}  ", ttag,
+			       src_gone ? "  removed" : "") : "") +
+    (conf.rename_dst ? fmt::format("destination's id tag {}{}  ", dtag,
+				   src_gone ? "  source gone" : "") :
+     std::string()) +
     fmt::format("shadow {} cell w{} rec w{} pub w{}  lock {}/{}"
 			      "\n  opens:", shadow, cell, rec, pub, row,
 			      row_c == 0xff ? std::string("-") :
@@ -829,6 +881,9 @@ Viol land(State& s, const Op& o, Task* t)
     }
     ++s.ht;
     ++s.attrv;
+    if (conf.remove) {
+      ++s.idtag;			// setattrs:  a new ID tag
+    }
     break;
   case STATH:
     a.r_h = s.ht;
@@ -925,6 +980,11 @@ Viol land(State& s, const Op& o, Task* t)
     a.r_given = s.rec_by == o.ident && s.rec_by_h == o.h && !s.rec_others;
     s.opens.erase(s.builder);
     s.pub = o.w;
+    ++s.idtag;
+    if (conf.remove) {
+      ++s.ttag;
+    }
+    s.src_gone = false;			// the name has its data (DECISIONS 2026-12-04)
     s.pub_shadow = s.shadow;
     s.pub_names = s.data_names;
     no_shadow(s);
@@ -1140,6 +1200,10 @@ Viol land(State& s, const Op& o, Task* t)
     a.r_arg = o.shadow == s.shadow ? s.cell : 0;
     break;
   case HOLD:				// design 6.3 step 1:  writers only
+    if (s.src_gone) {
+      a.r = GONE;			// unlinked by another's rename
+      break;
+    }
     if (s.hold || !s.opens.empty() || s.shadow) {
       a.r = BUSY;
       break;
@@ -1148,12 +1212,22 @@ Viol land(State& s, const Op& o, Task* t)
     s.hold_h = o.h;
     break;
   case COPY:
+    if (s.src_gone) {
+      a.r = GONE;
+      break;
+    }
     a.r_arg = s.pub;
+    a.r_h = s.idtag;
     break;
   case UNLINK_SRC:
     if ((s.hold != o.ident || s.hold_h != o.h) &&
 	!FSIO_SKIP_CHECK(MULTIGW_RENAME_UNLINK_GUARDED)) {
       a.r = REFUSED;			// its hold gone:  both names stay
+      break;
+    }
+    /* what the copy took, still there (DECISIONS 2026-12-22) */
+    if (s.idtag != o.arg && !FSIO_SKIP_CHECK(MULTIGW_RENAME_UNLINK_ID_TAG)) {
+      a.r = REFUSED;			// replaced since:  both names stay
       break;
     }
     if (!s.opens.empty()) {
@@ -1164,11 +1238,59 @@ Viol land(State& s, const Op& o, Task* t)
       return fmt::format("a rename's unlink removes w{}, published after its "
 			 "copy of w{}", s.pub, o.w);
     }
+    if (s.idtag != o.arg) {
+      return fmt::format("a rename's unlink removes what overwrote its source "
+			 "after its copy");
+    }
+    if (conf.rename_dst) {
+      s.src_gone = true;
+    }
     break;
   case RELEASE_HOLD:
     if (s.hold == o.ident && s.hold_h == o.h) {
       s.hold = s.hold_h = 0;
     }
+    break;
+  case STAT_TAGS:
+    if (s.src_gone) {
+      a.r = GONE;
+      break;
+    }
+    a.r_h = s.idtag;
+    a.r_arg = s.ttag;
+    break;
+  case REMOVE_HEAD:
+    if (s.src_gone) {
+      a.r = GONE;			// ENOENT
+      break;
+    }
+    /* ERR_FSIO_CONFLICT:  the object replaced since, the remove ordered
+     * before the replacement, and the name left (DECISIONS 2026-12-23);
+     * without it, W19's retry re-reads and removes what is there */
+    if (s.idtag != o.arg && s.ttag != o.w &&
+	!FSIO_SKIP_CHECK(MULTIGW_REMOVE_TAIL_TAG)) {
+      break;
+    }
+    if (s.ttag != o.w) {
+      return fmt::format("c{}'s remove deletes an object other than the one "
+			 "it found", o.c + 1);
+    }
+    s.src_gone = true;
+    break;
+  case DST_READ:
+    a.r_h = s.dtag;
+    break;
+  case COPY_DST:
+    /* unchanged since the renamer read it (DECISIONS 2026-12-23) */
+    if (s.dtag != o.arg && !FSIO_SKIP_CHECK(MULTIGW_RENAME_COPY_DST_ID_TAG)) {
+      a.r = REFUSED;			// the rename fails, the source in place
+      break;
+    }
+    if (s.dtag != o.arg) {
+      return fmt::format("a rename's copy lands over a destination other "
+			 "than the one its renamer read");
+    }
+    ++s.dtag;
     break;
   }
   return std::nullopt;
@@ -1336,6 +1458,13 @@ Viol answer(State& s, u8 pi, const Task& t, u8 a)
     break;
   }
   case SETATTR:
+    break;
+  case RENAME:
+    if (conf.rename_dst) {
+      s.renamed |= bit(t.c);
+    }
+    break;
+  case REMOVE:
     break;
   case RELEASE:
     if (s.shadow && s.rec < c.unc) {
@@ -2116,6 +2245,27 @@ Viol advance(State& s, u8 pi, u8 id)
       return refused();
     }
     return done(DID);
+  case REMOVE:
+    /* R-3:  the head's tags as found, then the delete with both */
+    switch (t.pc) {
+    case 0:
+      t.pc = 1;
+      send(s, pi, t, Op{.kind = STAT_TAGS});
+      return std::nullopt;
+    case 1:
+      if (t.r == GONE) {
+	return done(ASK_AGAIN);		// ENOENT
+      }
+      t.rtag = t.r_h;
+      t.rtail = t.r_arg;
+      t.pc = 2;
+      send(s, pi, t, Op{.kind = REMOVE_HEAD, .c = t.c, .w = t.rtail,
+			.arg = t.rtag});
+      return std::nullopt;
+    case 2:
+      return done(t.r == OK ? DID : ASK_AGAIN);
+    }
+    break;
   case RENAME: {
     /* design 6.3:  a handle of its own (Z4), drawn again if nothing has it */
     auto over = [&](u8 a) -> Viol {
@@ -2142,12 +2292,33 @@ Viol advance(State& s, u8 pi, u8 id)
       send(s, pi, t, Op{.kind = HINT_ADD});
       return std::nullopt;
     case 1:
+      /* its own key first, as each pass reads it:  declared dead, it
+       * takes no hold, which nothing would then clear */
+      t.pc = 8;
+      send(s, pi, t, Op{.kind = KEY_READ, .tgt = g.ident});
+      return std::nullopt;
+    case 8:
+      if (t.r == GONE && !FSIO_SKIP_CHECK(MULTIGW_RENAME_READS_KEY)) {
+	t.found = false;
+	t.pc = 6;
+	return advance(s, pi, id);
+      }
+      if (conf.rename_dst) {
+	t.pc = 10;
+	send(s, pi, t, Op{.kind = DST_READ});
+	return std::nullopt;
+      }
+      t.pc = 2;
+      send(s, pi, t, Op{.kind = HOLD});
+      return std::nullopt;
+    case 10:
+      t.dtag = t.r_h;
       t.pc = 2;
       send(s, pi, t, Op{.kind = HOLD});
       return std::nullopt;
     case 2:
-      if (t.r == BUSY) {
-	t.found = false;		// EPERM, after rgw_fsio_join_wait
+      if (t.r == BUSY || t.r == GONE) {
+	t.found = false;		// EPERM, after rgw_fsio_join_wait;  ENOENT
 	t.pc = 6;
 	return advance(s, pi, id);
       }
@@ -2155,9 +2326,30 @@ Viol advance(State& s, u8 pi, u8 id)
       send(s, pi, t, Op{.kind = COPY});
       return std::nullopt;
     case 3:
+      if (t.r == GONE) {
+	t.found = false;		// ENOENT
+	t.pc = 5;
+	send(s, pi, t, Op{.kind = RELEASE_HOLD});
+	return std::nullopt;
+      }
       t.copied = t.r_arg;
+      t.ctag = t.r_h;
+      if (conf.rename_dst) {
+	t.pc = 9;
+	send(s, pi, t, Op{.kind = COPY_DST, .c = t.c, .w = t.rn,
+				    .arg = t.dtag});
+	return std::nullopt;
+      }
+      [[fallthrough]];
+    case 9:
+      if (t.pc == 9 && t.r == REFUSED) {
+	t.found = false;
+	t.pc = 5;
+	send(s, pi, t, Op{.kind = RELEASE_HOLD});
+	return std::nullopt;
+      }
       t.pc = 4;
-      send(s, pi, t, Op{.kind = UNLINK_SRC, .w = t.copied});
+      send(s, pi, t, Op{.kind = UNLINK_SRC, .w = t.copied, .arg = t.ctag});
       return std::nullopt;
     case 4:
       t.found = t.r == OK;
@@ -2351,8 +2543,14 @@ Viol advance(State& s, u8 pi, u8 id)
       t.returns = t.tgt;
       t.pc = 6;
       /* nothing there:  its open may be on its way, so the listing stays
-       * for a later sweep */
-      if (t.found || FSIO_SKIP_CHECK(MULTIGW_KEEPS_LISTING)) {
+       * for a later sweep;  so too while a call of its, a rename's hold,
+       * may yet land:  the expirer waits rgw_fsio_op_timeout (design 3.8
+       * step 6), which no op of the target in flight stands for here */
+      if ((t.found && std::none_of(s.net.begin(), s.net.end(),
+				   [&](const Op& o) {
+				     return o.ident == t.tgt;
+				   })) ||
+	  FSIO_SKIP_CHECK(MULTIGW_KEEPS_LISTING)) {
 	send(s, pi, t, Op{.kind = HINT_DROP, .tgt = t.tgt});
 	return std::nullopt;
       }
@@ -2526,12 +2724,21 @@ void actions(const State& s0, const Add& add)
 	}, false);
       }
     }
+    /* an NFS remove, by a client with nothing open (R-3) */
+    if (s0.removes < conf.remove && c.st == IDLE && !c.holds &&
+	!has_open(c) && s0.procs[c.gw].up) {
+      add(name + " removes the file", [ci](State& s) -> Viol {
+	++s.removes;
+	ask(s, ci, Task{.kind = REMOVE});
+	return std::nullopt;
+      }, false);
+    }
     /* design 6.3:  a rename, by a client with nothing open */
     if (s0.renames < conf.rename && c.st == IDLE && !c.holds &&
 	!has_open(c) && s0.procs[c.gw].up) {
       add(name + " renames the file", [ci](State& s) -> Viol {
 	++s.renames;
-	ask(s, ci, Task{.kind = RENAME});
+	ask(s, ci, Task{.kind = RENAME, .rn = s.renames});
 	return std::nullopt;
       }, false);
     }
@@ -2666,7 +2873,8 @@ void actions(const State& s0, const Add& add)
       }
       static const char* what[] = {"lock", "write", "commit", "unlock",
 				   "", "", "", "", "", "return", "GETATTR",
-				   "SETATTR", "timed record", "rename"};
+				   "SETATTR", "timed record", "rename",
+				   "remove"};
       add(fmt::format("{} takes up c{}'s {}", name, t.c + 1,
 		      t.part == OPEN ? "open" : what[t.kind]),
 	  [pi, id = t.id](State& s) -> Viol {
@@ -2883,11 +3091,42 @@ void actions(const State& s0, const Add& add)
   /* an S3 change in place (a copy onto itself with REPLACE, an ACL, tags):
    * the head's time and attributes move, and S3 waits for nothing
    * (invariant 14) */
+  /* while a rename holds the file, its source overwritten:  an S3 PUT, or
+   * a crossing rename's copy, neither of which waits for the hold
+   * (invariant 14;  DECISIONS 2026-12-22, Q3).  What it writes is another
+   * object's, outside the model:  only the ID tag moves */
+  if (s0.hold && s0.puts < conf.rename_puts) {
+    add("the held source is overwritten", [](State& s) -> Viol {
+      ++s.puts;
+      ++s.idtag;
+      if (conf.remove) {
+	++s.ttag;
+      }
+      s.src_gone = false;		// the name made again
+      return std::nullopt;
+    }, false);
+  }
+  /* a client told its rename is done writes the destination, which it
+   * may:  the copy has made it (Q3) */
+  for (u8 ci = 0; ci < s0.clients.size(); ++ci) {
+    if (s0.dwrites < conf.rename_dst && (s0.renamed & bit(ci)) &&
+	s0.clients[ci].st == IDLE) {
+      add(fmt::format("c{} writes the destination", ci + 1),
+	  [ci](State& s) -> Viol {
+	++s.dwrites;
+	++s.dtag;
+	return std::nullopt;
+      }, false);
+    }
+  }
   if (s0.s3attrs < conf.s3_attrs) {
     add("S3 changes the object in place", [](State& s) -> Viol {
       ++s.s3attrs;
       ++s.ht;
       ++s.attrv;
+      if (conf.remove) {
+	++s.idtag;			// s3_setattrs:  a new ID tag
+      }
       return std::nullopt;
     }, false);
   }
