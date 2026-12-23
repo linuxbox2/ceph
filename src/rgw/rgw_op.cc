@@ -6743,6 +6743,10 @@ void RGWCopyObj::execute(optional_yield y)
 
   if ( ! version_id.empty()) {
     s->object->set_instance(version_id);
+  } else if (fsio_rename && s->bucket->versioning_enabled()) {
+    /* an NFS rename's copy makes a new version at the destination,
+     * as a PUT does (inflight/fsio-rename.md Q2) */
+    s->object->gen_rand_obj_instance_name();
   }
 
   s->src_object->set_atomic(true);

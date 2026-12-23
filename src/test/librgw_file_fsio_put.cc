@@ -1153,15 +1153,17 @@ namespace {
 /* a rename held at `pattern`'s injection point while `meanwhile` runs */
 template <typename F>
 int rename_held(const char* pattern, const std::string& from,
-		const std::string& to, F&& meanwhile)
+		const std::string& to, F&& meanwhile,
+		struct rgw_file_handle* bucket = nullptr)
 {
+  auto* b = bucket ? bucket : bucket_fh;
   auto& conf = g_ceph_context->_conf;
   EXPECT_LT(0, conf->rgw_inject_delay_sec) << "INIT sets the delay";
   EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern", pattern));
   conf.apply_changes(nullptr);
   int rc = 1;
   std::thread t([&] {
-    rc = rgw_rename(fs, bucket_fh, from.c_str(), bucket_fh, to.c_str(), 0);
+    rc = rgw_rename(fs, b, from.c_str(), b, to.c_str(), 0);
   });
   std::this_thread::sleep_for(std::chrono::seconds(1));
   meanwhile();
@@ -2213,6 +2215,153 @@ TEST(FsioPut, PurgeFsioKeepsAReusedTail) {
 }
 
 /* whatever INIT did, undone, though it failed partway */
+namespace {
+
+/* `name`'s current version in the versioned bucket */
+struct current_t {
+  bool found = false;
+  std::string id;
+  bool delete_marker = false;
+};
+current_t latest_of(const std::string& name)
+{
+  current_t c;
+  struct arg_t {
+    current_t* c;
+    std::string name;
+  } arg{&c, name};
+  bool truncated = false;
+  EXPECT_EQ(0, rgw_list_versions(
+    fs, versioned_fh, name.c_str(), nullptr, nullptr, nullptr, 1000,
+    [](const char* n, const char* vid, bool latest, bool dm, uint64_t,
+       void* a) {
+      auto* p = static_cast<arg_t*>(a);
+      if (p->name == n && latest) {
+	*p->c = current_t{true, vid, dm};
+      }
+      return true;
+    }, nullptr, &arg, &truncated, 0));
+  return c;
+}
+
+/* the first byte of `name`'s current version */
+char current_byte(const std::string& name)
+{
+  const auto c = latest_of(name);
+  EXPECT_TRUE(c.found && !c.delete_marker) << name << " has no current version";
+  buffer::list b;
+  EXPECT_LE(1, data.read(instance_head_of(name, c.id), b, 1, 0));
+  return b.length() ? b[0] : '\0';
+}
+
+} // anonymous namespace
+
+/* 3b:  a versioned rename makes a version at the destination with the
+ * source's content and a delete marker at the source (Q2), keeping the
+ * shown mtime (E-1) */
+TEST(FsioPut, VersionedRenameMovesTheCurrentVersion) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("vrename-from-{}", getpid());
+  const auto to = fmt::format("vrename-to-{}", getpid());
+  put(from, 'a', versioned_fh);
+  struct rgw_file_handle* fh = nullptr;
+  struct stat before{};
+  ASSERT_EQ(0, rgw_lookup(fs, versioned_fh, from.c_str(), &fh, &before, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &before, RGW_GETATTR_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  ASSERT_EQ(0, rgw_rename(fs, versioned_fh, from.c_str(), versioned_fh,
+			  to.c_str(), 0));
+  const auto src = latest_of(from);
+  EXPECT_TRUE(src.found && src.delete_marker) << "no delete marker at the source";
+  EXPECT_EQ('a', current_byte(to));
+  struct stat after{};
+  ASSERT_EQ(0, rgw_lookup(fs, versioned_fh, to.c_str(), &fh, &after, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &after, RGW_GETATTR_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  auto ns = [](const struct timespec& t) {
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  };
+  EXPECT_EQ(ns(before.st_mtim), ns(after.st_mtim)) << "E-1:  the mtime moved";
+}
+
+/* V-4:  the copy links its version only over the destination's current
+ * version as read before the hold.  A version PUT to the destination
+ * meanwhile:  EAGAIN, the source current, the destination the PUT's, and
+ * no version of the copy's left behind */
+TEST(FsioPut, VersionedRenameFindingItsDestinationWrittenFails) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("vrename-q5-from-{}", getpid());
+  const auto to = fmt::format("vrename-q5-to-{}", getpid());
+  put(from, 'a', versioned_fh);
+  put(to, 't', versioned_fh);
+  EXPECT_EQ(-EAGAIN, rename_held("delay_rename_copy", from, to,
+				 [&] { put(to, 'n', versioned_fh); },
+				 versioned_fh));
+  EXPECT_EQ('a', current_byte(from));
+  EXPECT_EQ('n', current_byte(to)) << "the copy linked over the PUT";
+  EXPECT_EQ(2u, versions_of(to).size()) << "the copy's version left behind";
+  EXPECT_FALSE(hold_of(head_of(from))) << "the hold left";
+}
+
+/* V-3:  the delete marker requires the version the copy read still
+ * current.  A version PUT to the source between the copy and the unlink:
+ * EAGAIN, both names current, the source the PUT's */
+TEST(FsioPut, VersionedRenameFindingItsSourceReplacedKeepsBoth) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("vrename-q4-from-{}", getpid());
+  const auto to = fmt::format("vrename-q4-to-{}", getpid());
+  put(from, 'a', versioned_fh);
+  EXPECT_EQ(-EAGAIN, rename_held("delay_rename_unlink", from, to,
+				 [&] { put(from, 'b', versioned_fh); },
+				 versioned_fh));
+  EXPECT_EQ('b', current_byte(from)) << "a delete marker over the PUT";
+  EXPECT_EQ('a', current_byte(to));
+  EXPECT_FALSE(hold_of(head_of(from))) << "the hold left";
+}
+
+/* V-3:  the delete marker requires the OLH head's hold, still its
+ * renamer's.  Released between the copy and the unlink, as the expirer
+ * releases a renamer it finds dead:  EAGAIN, the source still current */
+TEST(FsioPut, VersionedRenameWhoseHoldWasReleasedKeepsBoth) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the rename's steps are FSIO's";
+  }
+  const auto from = fmt::format("vrename-p7-from-{}", getpid());
+  const auto to = fmt::format("vrename-p7-to-{}", getpid());
+  put(from, 'a', versioned_fh);
+  const auto head = head_of(from);
+  ASSERT_FALSE(head.empty());
+  EXPECT_EQ(-EAGAIN, rename_held("delay_rename_unlink", from, to, [&] {
+    const auto h = hold_of(head);
+    ASSERT_TRUE(h) << "no hold during the rename";
+    expire_incarnation(head, h->incarnation);
+    EXPECT_FALSE(hold_of(head)) << "the expirer left the hold";
+  }, versioned_fh));
+  EXPECT_EQ('a', current_byte(from)) << "the unlink made a delete marker";
+  EXPECT_EQ('a', current_byte(to));
+}
+
 TEST(FsioPut, SHUTDOWN) {
   for (auto* fh : {null_fh, versioned_fh, bucket_fh}) {
     if (fh) {

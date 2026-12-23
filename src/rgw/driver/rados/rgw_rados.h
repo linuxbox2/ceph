@@ -1618,8 +1618,10 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 
   void bucket_index_guard_olh_op(const DoutPrefixProvider *dpp, RGWObjState& olh_state, librados::ObjectOperation& op);
   void olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, const std::string& op_tag, optional_yield y);
-  int olh_init_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::string *op_tag, optional_yield y);
-  int olh_init_modification_impl(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::string *op_tag, optional_yield y);
+  int olh_init_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::string *op_tag, optional_yield y,
+			    const cls_rgw_fsio_handle* fsio_renamer = nullptr);
+  int olh_init_modification_impl(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::string *op_tag, optional_yield y,
+				 const cls_rgw_fsio_handle* fsio_renamer = nullptr);
   int bucket_index_link_olh(const DoutPrefixProvider *dpp,
                             RGWBucketInfo& bucket_info, RGWObjState& olh_state,
                             const rgw_obj& obj_instance, bool delete_marker,
@@ -1681,7 +1683,10 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 	      bool skip_olh_obj_update = false, // can skip the OLH object update if, for example, repairing index
 	      /* the version the OLH entry must still name as current, else
 	       * CLS_RGW_ERR_FSIO_RETARGET, returned as is (FSIO, §4.2) */
-	      const rgw_bucket_olh_current* expect_current = nullptr);
+	      const rgw_bucket_olh_current* expect_current = nullptr,
+	      /* a versioned rename's unlink:  the OLH head's hold must name
+	       * it (inflight/fsio-rename.md V-3) */
+	      const cls_rgw_fsio_handle* fsio_renamer = nullptr);
   int repair_olh(const DoutPrefixProvider *dpp, RGWObjState* state, const RGWBucketInfo& bucket_info,
                  const rgw_obj& obj, optional_yield y);
   int unlink_obj_instance(const DoutPrefixProvider *dpp,

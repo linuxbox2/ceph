@@ -75,6 +75,8 @@ public:
 		       const std::string& dir) override;
   std::unique_ptr<Object::FSIOObject> renamer(
     const DoutPrefixProvider* dpp, const rgw_obj_key& key) override;
+  int rename_destination(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+			 FSIORenameCopy* copy) override;
 };
 
 class RadosStore;

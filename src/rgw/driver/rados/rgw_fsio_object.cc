@@ -4946,11 +4946,6 @@ cls_rgw_fsio_replace_op hold_op(cls_rgw_fsio::replace_mode mode,
 
 int RadosFSIOObject::rename_hold(const DoutPrefixProvider* dpp)
 {
-  /* a versioned rename's unlink is guarded on the OLH head (Q6), not
-   * built yet:  the caller keeps today's copy and delete */
-  if (info.versioned()) {
-    return -ENOTSUP;
-  }
   /* P-3.1:  listed first, so a dead renamer's hold is found */
   if (int r = open_hint(dpp, true, false); r < 0) {
     return r;
@@ -9054,6 +9049,32 @@ int RadosFSIODriver::reclaim_hold(const DoutPrefixProvider* dpp,
   RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
 		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
   return o.reclaim_hold(dpp, removal);
+}
+
+/* inflight/fsio-rename.md 3b, V-4:  a versioned destination's current
+ * version, as the bucket index's OLH entry names it */
+int RadosFSIODriver::rename_destination(const DoutPrefixProvider* dpp,
+					const rgw_obj_key& key,
+					FSIORenameCopy* copy)
+{
+  const auto& info = bucket->get_info();
+  if (!info.versioned()) {
+    return -ENOTSUP;
+  }
+  rgw_bucket_olh_entry olh;
+  int r = store->getRados()->bi_get_olh(dpp, info, rgw_obj(info.bucket, key),
+					&olh, null_yield);
+  if (r == -ENOENT) {
+    copy->dst_current = false;		// never written
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  copy->dst_current = olh.exists;
+  copy->dst_instance = olh.key.instance;
+  copy->dst_delete_marker = olh.delete_marker;
+  return 0;
 }
 
 /* inflight/fsio-rename.md P-3:  the rename's handle, drawn for it (Z4) */

@@ -3745,7 +3745,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
    * tracking-only head, which reads as absent, still has no ID tag;  no
    * head at all, the exclusive create below.  Present then and gone now
    * fails here, before the create could make it */
-  if (meta.fsio_rename) {
+  if (meta.fsio_rename && !target->get_bucket_info().versioned()) {
     const auto& want = meta.fsio_rename->dst_id_tag;
     if (target->state->exists || fsio_tracking_only(*target->state)) {
       op.cmpxattr(RGW_ATTR_ID_TAG, LIBRADOS_CMPXATTR_OP_EQ, want);
@@ -4027,8 +4027,34 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
 
   if (versioned_op && meta.olh_epoch) {
     bool add_log = log_op && store->svc.zone->need_to_log_data();
-    r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
+    /* 3b, V-4:  a rename's copy links its version only over the current
+     * version its renamer read before the hold */
+    std::optional<rgw_bucket_olh_current> expect;
+    if (meta.fsio_rename) {
+      auto& e = expect.emplace();
+      e.exists = meta.fsio_rename->dst_current;
+      e.key = cls_rgw_obj_key(obj.key.name, meta.fsio_rename->dst_instance);
+      e.delete_marker = meta.fsio_rename->dst_delete_marker;
+    }
+    r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log,
+		       false, expect ? &*expect : nullptr);
     if (r < 0) {
+      if (meta.fsio_rename) {
+	/* the version written and not linked:  a failed rename leaves
+	 * nothing at the destination (best effort) */
+	ldpp_dout_fmt(rctx.dpp, 10, "the rename copy's link of {} returned {}:  "
+		      "removing its version", obj.get_oid(), r);
+	RGWRados::Object del_target(store, target->get_bucket_info(),
+				    target->get_ctx(), obj);
+	RGWRados::Object::Delete del_op(&del_target);
+	del_op.params.versioning_status = target->get_bucket_info().versioning_status();
+	del_op.params.bucket_owner = target->get_bucket_info().owner;
+	if (int d = del_op.delete_obj(rctx.y, rctx.dpp, false, false, false);
+	    d < 0) {
+	  ldpp_dout_fmt(rctx.dpp, 0, "ERROR: removing the rename copy's unlinked "
+			"version {}:  {}", obj.get_oid(), d);
+	}
+      }
       return r;
     }
   }
@@ -5826,6 +5852,7 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
   }
   if (fsio_rename) {
     fsio_rename->src_id_tag = astate->obj_tag;	// the unlink's guard (P-7)
+    fsio_rename->src_instance = astate->obj.key.instance;	// versioned (V-3)
   }
   if (attrs_mod == ATTRSMOD_RENAME) {
     rename_times(attrs, astate->mtime);
@@ -8176,9 +8203,23 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
         return r;
       }
 
+      /* 3b, V-3:  a rename's delete marker:  the hold still its renamer's
+       * (on the OLH head), the version the copy read still current (on
+       * the index) */
+      std::optional<rgw_bucket_olh_current> expect;
+      std::optional<cls_rgw_fsio_handle> renamer;
+      if (params.fsio_rename) {
+	auto& e = expect.emplace();
+	e.exists = true;
+	e.key = cls_rgw_obj_key(obj.key.name, params.fsio_rename->src_instance);
+	renamer = cls_rgw_fsio_handle{params.fsio_rename->incarnation,
+				      params.fsio_rename->handle};
+      }
       r = store->set_olh(dpp, target->get_ctx(), target->get_bucket_info(), marker, true,
                              &meta, params.olh_epoch, params.unmod_since, params.high_precision_time,
-                             y, params.zones_trace, add_log, skip_olh_obj_update);
+                             y, params.zones_trace, add_log, skip_olh_obj_update,
+                             expect ? &*expect : nullptr,
+                             renamer ? &*renamer : nullptr);
       if (r < 0) {
         return r;
       }
@@ -10585,11 +10626,20 @@ void RGWRados::olh_cancel_modification(const DoutPrefixProvider *dpp, const RGWB
   }
 }
 
-int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, string *op_tag, optional_yield y)
+int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, string *op_tag, optional_yield y,
+					 const cls_rgw_fsio_handle* fsio_renamer)
 {
   ObjectWriteOperation op;
 
   ceph_assert(olh_obj.key.instance.empty());
+
+  /* inflight/fsio-rename.md V-3:  a versioned rename's delete marker
+   * requires the OLH head's hold still to name its renamer */
+  if (fsio_renamer) {
+    cls_rgw_fsio_rename_check_op check;
+    check.renamer = *fsio_renamer;
+    cls_rgw_fsio_rename_check(op, check);
+  }
 
   bool has_tag = (state.exists && has_olh_tag(state.attrset));
 
@@ -10690,11 +10740,13 @@ int RGWRados::olh_init_modification_impl(const DoutPrefixProvider *dpp, const RG
   return 0;
 }
 
-int RGWRados::olh_init_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& obj, string *op_tag, optional_yield y)
+int RGWRados::olh_init_modification(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& obj, string *op_tag, optional_yield y,
+				    const cls_rgw_fsio_handle* fsio_renamer)
 {
   int ret;
 
-  ret = olh_init_modification_impl(dpp, bucket_info, state, obj, op_tag, y);
+  ret = olh_init_modification_impl(dpp, bucket_info, state, obj, op_tag, y,
+				   fsio_renamer);
   if (ret == -EEXIST) {
     ret = -ECANCELED;
   }
@@ -11715,7 +11767,8 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
                       uint64_t olh_epoch, real_time unmod_since, bool high_precision_time,
                       optional_yield y, rgw_zone_set *zones_trace, bool log_data_change,
 		      bool skip_olh_obj_update,
-		      const rgw_bucket_olh_current* expect_current)
+		      const rgw_bucket_olh_current* expect_current,
+		      const cls_rgw_fsio_handle* fsio_renamer)
 {
   string op_tag;
 
@@ -11739,7 +11792,8 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
       return ret;
     }
 
-    ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, &op_tag, y);
+    ret = olh_init_modification(dpp, bucket_info, *state, olh_obj, &op_tag, y,
+				fsio_renamer);
     if (ret < 0) {
       ldpp_dout(dpp, 20) << "olh_init_modification() target_obj=" << target_obj << " delete_marker=" << (int)delete_marker << " returned " << ret << dendl;
       if (ret == -ECANCELED) {

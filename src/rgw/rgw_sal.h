@@ -177,7 +177,13 @@ enum AttrsMod {
  *  and the source's, as the copy read it, which the unlink requires */
 struct FSIORenameCopy {
   ceph::buffer::list dst_id_tag;
+  /* versioned (3b, V-4):  the destination's current version as read, which
+   * the copy's link requires:  none, a version, or a delete marker */
+  bool dst_current = false;
+  std::string dst_instance;
+  bool dst_delete_marker = false;
   ceph::buffer::list src_id_tag;	// set by the copy
+  std::string src_instance;		// set by the copy:  the version it read
 };
 
 /** inflight/fsio-rename.md P-7:  an NFS rename's unlink of its source:  the
@@ -188,6 +194,7 @@ struct FSIORenameUnlink {
   uint64_t incarnation = 0;
   uint64_t handle = 0;
   ceph::buffer::list src_id_tag;
+  std::string src_instance;	// versioned (V-3):  the version the copy read
 };
 
 static constexpr uint32_t FLAG_LOG_OP = 0x0001;
@@ -2200,6 +2207,13 @@ public:
    *  -ENOTSUP, the caller takes the steps, through renamer() */
   virtual int rename(const DoutPrefixProvider* dpp, const rgw_obj_key& src,
 		     Bucket* dst_bucket, const rgw_obj_key& dst) {
+    return -ENOTSUP;
+  }
+  /** 3b, V-4:  a versioned destination's current version, before the
+   *  hold, into `copy`;  -ENOTSUP where the steps are not offered */
+  virtual int rename_destination(const DoutPrefixProvider* dpp,
+				 const rgw_obj_key& key,
+				 FSIORenameCopy* copy) {
     return -ENOTSUP;
   }
   /** P-3:  a handle of the rename's own on `key` (Z4), joined to nothing;

@@ -951,7 +951,18 @@ namespace rgw {
     /* P-3.4:  the destination's ID tag before the hold;  absent (or a
      * tracking-only head, absent to S3), none */
     rgw::sal::FSIORenameCopy copy;
-    {
+    if (db->versioned()) {
+      /* 3b, V-4:  its current version, which the copy's link requires */
+      if (int r = fsio_driver(db.get())->rename_destination(&dp, dst_key, &copy);
+	  r < 0) {
+	if (r == -ENOTSUP) {
+	  return r;
+	}
+	rgw_fh->mtx.unlock();
+	unref(rgw_fh);
+	return r;
+      }
+    } else {
       auto dobj = db->get_object(dst_key);
       if (int r = dobj->load_obj_state(&dp, null_yield); r < 0 && r != -ENOENT) {
 	rgw_fh->mtx.unlock();
@@ -993,7 +1004,8 @@ namespace rgw {
       ldpp_dout_fmt(&dp, 1, "{} copy failed src={} {} dst={} {} rc {}",
 		    __func__, src_fh->full_object_name(), src_name,
 		    dst_fh->full_object_name(), dst_name, rc);
-      if (rc == -ECANCELED || rc == -EEXIST) {
+      if (rc == -ECANCELED || rc == -EEXIST ||
+	  rc == -CLS_RGW_ERR_FSIO_RETARGET) {
 	rc = -EAGAIN;
       }
       (void) renamer->rename_release(&dp);
@@ -1007,13 +1019,14 @@ namespace rgw {
     rgw::sal::FSIORenameUnlink un;
     renamer->rename_unlink(&un);
     un.src_id_tag = copy.src_id_tag;
+    un.src_instance = copy.src_instance;
     rc = this->unlink(rgw_fh /* LOCKED */, src_name.c_str(),
 		      RGWFileHandle::FLAG_UNLINK_THIS, nullptr, &un);
     /* !LOCKED, -ref */
     if (rc == -ENOENT) {
       rc = 0;			/* P-3.5:  the source deleted after the copy */
-    } else if (rc == -ERR_FSIO_CONFLICT) {
-      rc = -EAGAIN;		/* P-7:  the hold or the copy's source gone */
+    } else if (rc == -ERR_FSIO_CONFLICT || rc == -CLS_RGW_ERR_FSIO_RETARGET) {
+      rc = -EAGAIN;		/* P-7, V-3:  the hold or the copy's source gone */
     }
     if (rc == 0) {
       src_fh->set_times(t);
