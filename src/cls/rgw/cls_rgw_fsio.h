@@ -196,6 +196,10 @@ enum class cls_rgw_fsio_check : uint8_t {
   MULTIGW_RENAME_READS_KEY,               // the model:  a renamer declared dead takes no hold
   MULTIGW_RENAME_COPY_DST_ID_TAG,         // the model:  a rename's copy requires the destination's ID tag it read
   MULTIGW_REMOVE_TAIL_TAG,                // the model:  an NFS remove that finds its object replaced leaves it
+  RENAME_HOLD_REFUSES_WRITERS,            // rename-hold:  BUSY while a writer, a shadow or a finalize is there (§6.3 step 1)
+  JOIN_REFUSED_BY_HOLD,                   // fsio_join:  BUSY while a rename holds the head (§6.3 step 2)
+  RENAME_UNLINK_REQUIRES_HOLD,            // a rename's UNLINK:  the hold still names its renamer (P-7)
+  EXPIRE_RELEASES_RENAME_HOLD,            // fsio_expire:  a declared-dead renamer's hold goes (P-3.7)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -665,12 +669,16 @@ int rejoin(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
 
 enum class replace_mode { SUPERSEDE, DELETE, PUBLISH,
   REMOVE_NULL,                     // version removal of the null version (§2.5a)
-  UNLINK };                        // an NFS client's own DELETE (§3.6, D6 amended)
+  UNLINK,                          // an NFS client's own DELETE (§3.6, D6 amended)
+  RENAME_HOLD,                     // §6.3 step 1:  the renamer's hold, `caller`
+  RELEASE_HOLD };                  // §6.3:  the hold goes, if `caller`'s
 struct replace_in {
   replace_mode mode = replace_mode::SUPERSEDE;
   cls_rgw_fsio_id r;
   std::string expected_id_tag;      // DELETE
-  cls_rgw_fsio_handle caller;       // PUBLISH:  the publisher
+  /* UNLINK:  a rename's, which requires the hold still to name it (P-7) */
+  std::optional<cls_rgw_fsio_handle> renamer;
+  cls_rgw_fsio_handle caller;       // PUBLISH:  the publisher;  the holds:  the renamer
   cls_rgw_fsio_id shadow;           // PUBLISH
   bool versioned = false;           // PUBLISH:  the standalone call on the OLH
   bool complete = false;            // versioned PUBLISH:  for a dead publisher

@@ -638,6 +638,11 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
     out.already_applied = true;
     return 0;
   }
+  /* §6.3 step 2:  no open starts while a rename holds the head, between
+   * its check and its unlink */
+  if (h.hdr && h.hdr->rename_hold && !FSIO_SKIP_CHECK(JOIN_REFUSED_BY_HOLD)) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
   /* FSIO_LOCKING_DESIGN.md §6:  another gateway's client holding a
    * delegation this open conflicts with -- a write delegation against any
    * open, a read one against a writer -- refuses it, nothing changed;  the
@@ -2164,9 +2169,60 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
   return 0;
 }
 
+namespace {
+
+/* §6.3 step 1:  a rename's hold on the renamed object, naming the renamer:
+ * no writer, no shadow, nothing finalizing;  readers and retired chunk
+ * sets do not count (Z27).  A head with no S3 object has nothing to
+ * rename.  The header it makes for the hold has no nonce:  no chunk set
+ * is drawn while the hold refuses joins, and the release removes it */
+int rename_hold(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer)
+{
+  if (h.hdr) {
+    if (h.hdr->rename_hold) {
+      return *h.hdr->rename_hold == renamer ? 0 :	// a resend's
+	-CLS_RGW_ERR_FSIO_BUSY;
+    }
+    const bool writing = !h.hdr->fenced_finalizes.empty() ||
+      std::any_of(h.hdr->chunk_sets.begin(), h.hdr->chunk_sets.end(),
+		  [&](const cls_rgw_fsio_chunk_set& e) {
+		    return e.is_shadow() || h.bound(e.id).writers;
+		  });
+    if (writing && !FSIO_SKIP_CHECK(RENAME_HOLD_REFUSES_WRITERS)) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
+  }
+  if (h.tracking_only()) {
+    return -ENOENT;
+  }
+  if (!h.hdr) {
+    h.hdr.emplace();
+  }
+  h.hdr->rename_hold = renamer;
+  return 0;
+}
+
+} // anonymous namespace
+
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx)
 {
+  if (in.mode == replace_mode::RENAME_HOLD) {
+    return rename_hold(h, in.caller);
+  }
+  /* §6.3:  only the renamer's own release removes its hold;  a resend's,
+   * or one after the expirer's, finds none and succeeds */
+  if (in.mode == replace_mode::RELEASE_HOLD) {
+    if (h.hdr && h.hdr->rename_hold == in.caller) {
+      h.hdr->rename_hold.reset();
+    }
+    std::vector<cls_rgw_fsio_id> drained;
+    settle(h, drained, fx, in.caller);
+    if (!drained.empty()) {
+      out.drained = drained.front();
+    }
+    return 0;
+  }
   /* an NFS unlink is an S3 DELETE that also hides the name (below) */
   const bool removal = in.mode == replace_mode::DELETE ||
     in.mode == replace_mode::UNLINK;
@@ -2179,6 +2235,14 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		      !(h.hdr && (h.hdr->created ||
 				  live_session(h, *h.hdr))))))) {
     return -ENOENT;
+  }
+  /* inflight/fsio-rename.md P-7 (DECISIONS 2026-12-22):  a rename's
+   * unlink requires its hold, still its own:  released, a writer may have
+   * the name open */
+  if (in.mode == replace_mode::UNLINK && in.renamer &&
+      !(h.hdr && h.hdr->rename_hold == in.renamer) &&
+      !FSIO_SKIP_CHECK(RENAME_UNLINK_REQUIRES_HOLD)) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
@@ -2694,10 +2758,6 @@ bool stale(const std::optional<std::string>& tag,
 int setattrs_check(const cls_rgw_fsio_head& h,
 		   const std::optional<std::string>& stale_tag)
 {
-  /* step 1:  a rename holds the name (§6.3) */
-  if (h.hdr && h.hdr->rename_hold) {
-    return -CLS_RGW_ERR_FSIO_BUSY;
-  }
   /* step 4:  no head */
   if (!h.exists) {
     return -ENOENT;
@@ -2856,6 +2916,12 @@ int apply_change(attr_state& v, const setattrs_in& in)
 
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 {
+  /* step 1:  a rename holds the name (§6.3);  NFS's change only, an S3
+   * one waiting for no NFS state (invariant 14, inflight/fsio-rename.md
+   * P-5) */
+  if (h.hdr && h.hdr->rename_hold) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
   if (int r = setattrs_check(h, in.stale_tag); r < 0) {
     return r;
   }
@@ -3116,6 +3182,13 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     }
   }
   lazy_expire(h, expired, caller.incarnation);
+  /* §6.3, inflight/fsio-rename.md P-3.7:  a declared-dead renamer's hold,
+   * which no release of its comes for */
+  if (h.hdr && h.hdr->rename_hold &&
+      presumed_dead(expired, *h.hdr->rename_hold) &&
+      !FSIO_SKIP_CHECK(EXPIRE_RELEASES_RENAME_HOLD)) {
+    h.hdr->rename_hold.reset();
+  }
   /* §3.8:  take over the dead incarnations' publishes in flight (W6) */
   if (h.hdr && !FSIO_SKIP_CHECK(W6_EXPIRE_TAKES_OVER_PUBLISH)) {
     for (auto& e : h.hdr->chunk_sets) {

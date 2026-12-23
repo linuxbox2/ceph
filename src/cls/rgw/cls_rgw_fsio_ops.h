@@ -1280,7 +1280,7 @@ struct cls_rgw_fsio_replace_op {
   uint8_t mode = 0;              // cls_rgw_fsio::replace_mode
   cls_rgw_fsio_id r;             // the leaf clone's id, drawn by the caller
   std::string expected_id_tag;   // delete:  the ID tag the caller read (Z7)
-  cls_rgw_fsio_handle caller;    // publish:  the publisher
+  cls_rgw_fsio_handle caller;    // publish:  the publisher;  the holds:  the renamer
   cls_rgw_fsio_id shadow;        // publish
   bool versioned = false;        // publish:  the standalone call on the OLH
   bool complete = false;         // versioned publish:  for a dead publisher
@@ -1300,6 +1300,8 @@ struct cls_rgw_fsio_replace_op {
   /* unversioned publish:  the session's last data write, its record's
    * time (the recovery core 2.1);  none, nothing written */
   std::optional<ceph::real_time> last_write;
+  /* unlink:  a rename's, whose hold it requires (P-7) */
+  std::optional<cls_rgw_fsio_handle> renamer;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1319,6 +1321,7 @@ struct cls_rgw_fsio_replace_op {
     encode(owner, bl);
     encode(now, bl);
     encode(last_write, bl);
+    encode(renamer, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1339,6 +1342,7 @@ struct cls_rgw_fsio_replace_op {
     decode(owner, bl);
     decode(now, bl);
     decode(last_write, bl);
+    decode(renamer, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

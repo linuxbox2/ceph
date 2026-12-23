@@ -444,6 +444,7 @@ fsio::replace_in to_core(const cls_rgw_fsio_replace_op& op)
   in.mode = static_cast<fsio::replace_mode>(op.mode);
   in.r = op.r;
   in.expected_id_tag = op.expected_id_tag;
+  in.renamer = op.renamer;
   in.caller = op.caller;
   in.shadow = op.shadow;
   in.versioned = op.versioned;
@@ -1480,6 +1481,26 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_replace_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
+  }
+  /* §6.3:  the rename's hold and its release change FSIO's records only,
+   * no head write with them;  the renamer's own call, origin-checked */
+  if (op.mode == static_cast<uint8_t>(fsio::replace_mode::RENAME_HOLD) ||
+      op.mode == static_cast<uint8_t>(fsio::replace_mode::RELEASE_HOLD)) {
+    if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
+      return r;
+    }
+    cls_rgw_fsio_replace_ret ret;
+    int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto&) {
+      fsio::replace_out rout;
+      int r = fsio::replace_head(h, to_core(op), rout, fx);
+      ret.drained = rout.drained;
+      return r;
+    });
+    if (r < 0) {
+      return r;
+    }
+    encode(ret, *out);
+    return 0;
   }
   /* §3, §4.3:  not origin-checked, the one call that is not:  a publish
    * rides RGW's librados head write, so its origin is the gateway's

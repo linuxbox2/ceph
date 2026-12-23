@@ -1305,6 +1305,9 @@ void cls_rgw_fsio_replace_op::dump(ceph::Formatter *f) const
   encode_json("owner", owner, f);
   encode_json("now", now, f);
   encode_json("last_write", last_write, f);
+  if (renamer) {
+    encode_json("renamer", *renamer, f);
+  }
 }
 
 std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instances()
@@ -1326,6 +1329,7 @@ std::list<cls_rgw_fsio_replace_op> cls_rgw_fsio_replace_op::generate_test_instan
   i.expected_tags.emplace().append("v13");
   i.owner = "alice";
   i.last_write = ceph::real_time(std::chrono::seconds(9));
+  i.renamer = cls_rgw_fsio_handle{4, 2};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

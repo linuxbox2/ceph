@@ -4694,12 +4694,7 @@ TEST(cls_rgw_fsio, setattrs_instance_xattr_flags)
 TEST(cls_rgw_fsio_s3_setattrs, refuses_before_any_change)
 {
   const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
-  auto h = head("C0");
-  h.hdr.emplace();
-  h.hdr->rename_hold = GW1;
   fsio::s3_setattrs_out out;
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::s3_setattrs(h, x, tagging_in(x), out));
-  EXPECT_EQ("t0", h.id_tag);
   cls_rgw_fsio_head none;
   EXPECT_EQ(-ENOENT, fsio::s3_setattrs(none, {}, tagging_in({}), out));
   auto v = head("C0");
@@ -6878,6 +6873,196 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_SEQ, lockf_resend_after_others_wrote},
     {cls_rgw_fsio_check::LOCKF_RANGE_RECHECK, lockf_range_recheck},
     {cls_rgw_fsio_check::LOCKF_CAP, lockf_cap},
+  };
+  for (const auto& [check, body] : table) {
+    fsio::skipped_check = check;
+    ::testing::TestPartResultArray results;
+    {
+      ::testing::ScopedFakeTestPartResultReporter intercept(
+	::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ALL_THREADS,
+	&results);
+      body();
+    }
+    fsio::skipped_check = cls_rgw_fsio_check::NONE;
+    EXPECT_GT(results.size(), 0) << "check " << int(check)
+				 << " not detected";
+  }
+}
+
+/* inflight/fsio-rename.md P-5:  a rename's hold refuses NFS's attribute
+ * change, never S3's, which waits for no NFS state (invariant 14);  the
+ * hold stays */
+TEST(cls_rgw_fsio_s3_setattrs, passes_a_rename_hold)
+{
+  const xattrs_t x{{"user.rgw.acl", bl_of("acl")}};
+  auto h = head("C0");
+  h.hdr.emplace();
+  h.hdr->rename_hold = GW1;
+  fsio::s3_setattrs_out out;
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, tagging_in(x), out));
+  ASSERT_TRUE(h.hdr);
+  EXPECT_EQ(GW1, h.hdr->rename_hold);
+}
+
+namespace {
+
+int hold_call(cls_rgw_fsio_head& h, fsio::replace_mode mode,
+	      const cls_rgw_fsio_handle& renamer,
+	      cls_rgw_fsio_effects* fx_out = nullptr)
+{
+  fsio::replace_in in;
+  in.mode = mode;
+  in.caller = renamer;
+  fsio::replace_out out;
+  cls_rgw_fsio_effects fx;
+  int r = fsio::replace_head(h, in, out, fx);
+  if (fx_out) {
+    *fx_out = fx;
+  }
+  return r;
+}
+
+int rename_hold(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer)
+{
+  return hold_call(h, fsio::replace_mode::RENAME_HOLD, renamer);
+}
+
+int rename_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer,
+		   cls_rgw_fsio_effects* fx = nullptr)
+{
+  return hold_call(h, fsio::replace_mode::RELEASE_HOLD, renamer, fx);
+}
+
+/* a rename's unlink of its source, the ID tag its copy read */
+int rename_unlink(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer,
+		  const std::string& id_tag = "t0")
+{
+  fsio::replace_in in;
+  in.mode = fsio::replace_mode::UNLINK;
+  in.r = cls_rgw_fsio_id{900, 9};
+  in.expected_id_tag = id_tag;
+  in.renamer = renamer;
+  fsio::replace_out out;
+  cls_rgw_fsio_effects fx;
+  const int rc = fsio::replace_head(h, in, out, fx);
+  if (rc == 0) {
+    h.id_tag.clear();			// the method's recreated head has none
+  }
+  return rc;
+}
+
+/* §6.3 step 1 (Z27):  a reader does not block the hold;  a writer does,
+ * and the head is left without one.  A second renamer's hold is BUSY, the
+ * same renamer's a resend's */
+void rename_hold_refuses_writers()
+{
+  auto h = head("C0");
+  join_reader(h, GW2);
+  EXPECT_EQ(0, rename_hold(h, GW1)) << "a reader blocked the hold";
+  EXPECT_EQ(0, rename_hold(h, GW1)) << "the renamer's resend";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, rename_hold(h, GW3));
+  EXPECT_EQ(0, rename_release(h, GW1));
+  auto w = head("C0");
+  construct(w, GW2);
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, rename_hold(w, GW1));
+  EXPECT_FALSE(w.hdr && w.hdr->rename_hold) << "a writer's head held";
+}
+
+/* §6.3 step 2:  no open joins a held head;  after the release one does,
+ * and the head is left as it was */
+void join_refused_by_hold()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, rename_hold(h, GW1));
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY,
+	    fsio::join(h, {GW2, next_seq(), false, 1, 10, {}}, out, fx));
+  EXPECT_FALSE(h.find(GW2)) << "an open joined a held head";
+  EXPECT_EQ(0, rename_release(h, GW1));
+  EXPECT_FALSE(h.hdr) << "the release left a header";
+  EXPECT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10, {}}, out, fx));
+}
+
+/* P-7:  a rename's unlink requires its hold, still its own:  released,
+ * or another renamer's, it fails and the source stays;  its own, it
+ * removes the source, the hold staying until the release, which then
+ * removes the head */
+void rename_unlink_requires_hold()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, rename_hold(h, GW1));
+  ASSERT_EQ(0, rename_release(h, GW1));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, rename_unlink(h, GW1))
+    << "the unlink of a released hold";
+  EXPECT_EQ("t0", h.id_tag) << "the source removed";
+  ASSERT_EQ(0, rename_hold(h, GW2));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, rename_unlink(h, GW1))
+    << "the unlink under another renamer's hold";
+  EXPECT_EQ("t0", h.id_tag) << "the source removed";
+  ASSERT_EQ(0, rename_release(h, GW2));
+  ASSERT_EQ(0, rename_hold(h, GW1));
+  EXPECT_EQ(0, rename_unlink(h, GW1));
+  EXPECT_TRUE(h.tracking_only());
+  ASSERT_TRUE(h.hdr);
+  EXPECT_EQ(GW1, h.hdr->rename_hold);
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(0, rename_release(h, GW1, &fx));
+  EXPECT_TRUE(fx.remove_head);
+}
+
+/* P-3.7:  the expirer releases a declared-dead renamer's hold, and only
+ * a dead one's */
+void expire_releases_rename_hold()
+{
+  auto h = head("C0");
+  ASSERT_EQ(0, rename_hold(h, GW1));
+  fsio::expire_out out;
+  cls_rgw_fsio_effects fx;
+  fsio::expired_t alive;
+  alive.add(I2);
+  EXPECT_EQ(0, fsio::expire(h, EXPIRER, alive, std::nullopt, out, fx, false));
+  ASSERT_TRUE(h.hdr);
+  EXPECT_EQ(GW1, h.hdr->rename_hold) << "a live renamer's hold released";
+  fsio::expired_t dead;
+  dead.add(I1);
+  EXPECT_EQ(0, fsio::expire(h, EXPIRER, dead, std::nullopt, out, fx, false));
+  EXPECT_FALSE(h.hdr && h.hdr->rename_hold) << "a dead renamer's hold kept";
+}
+
+} // anonymous namespace
+
+TEST(cls_rgw_fsio_rename, hold_refuses_writers)
+{
+  rename_hold_refuses_writers();
+}
+
+TEST(cls_rgw_fsio_rename, join_refused_by_hold)
+{
+  join_refused_by_hold();
+}
+
+TEST(cls_rgw_fsio_rename, unlink_requires_hold)
+{
+  rename_unlink_requires_hold();
+}
+
+TEST(cls_rgw_fsio_rename, expire_releases_hold)
+{
+  expire_releases_rename_hold();
+}
+
+/* each check above, skipped, and its test fails */
+TEST(cls_rgw_fsio_rename, checks_are_detected)
+{
+  const std::vector<std::pair<cls_rgw_fsio_check, void (*)()>> table = {
+    {cls_rgw_fsio_check::RENAME_HOLD_REFUSES_WRITERS,
+     rename_hold_refuses_writers},
+    {cls_rgw_fsio_check::JOIN_REFUSED_BY_HOLD, join_refused_by_hold},
+    {cls_rgw_fsio_check::RENAME_UNLINK_REQUIRES_HOLD,
+     rename_unlink_requires_hold},
+    {cls_rgw_fsio_check::EXPIRE_RELEASES_RENAME_HOLD,
+     expire_releases_rename_hold},
   };
   for (const auto& [check, body] : table) {
     fsio::skipped_check = check;
