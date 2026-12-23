@@ -8177,12 +8177,27 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
   /* §3.6, W19:  a DELETE whose ID tag no longer matches the head re-reads
    * it and tries again, as many times as RGW waits on a reshard */
   int fsio_conflicts = 0;
+  /* an NFS unlink acts on the object it found, named by its tail tag, which
+   * a write replaces and an attribute change keeps (DECISIONS 2026-12-23) */
+  std::string fsio_found_tail;
 fsio_retry:
   RGWObjState *state;
   RGWObjManifest *manifest = nullptr;
   r = target->get_state(dpp, &state, &manifest, false, y);
   if (r < 0) {
     return r;
+  }
+  if (params.fsio_unlink && state->exists) {
+    if (fsio_conflicts == 0) {
+      fsio_found_tail = state->tail_tag.to_str();
+    } else if (state->tail_tag.to_str() != fsio_found_tail) {
+      /* replaced since it was found:  the unlink is ordered before the
+       * write that replaced it, and the name keeps that write's object */
+      ldpp_dout_fmt(dpp, 10, "FSIO: NFS unlink of {}:{} found it replaced;  "
+		    "done", obj.bucket.name, obj.get_oid());
+      target->invalidate_state();
+      return 0;
+    }
   }
 
   if (!state->exists && params.fsio_unlink && !force &&
@@ -8315,6 +8330,23 @@ fsio_retry:
 
   auto& ioctx = ref.ioctx;
   ioctx.set_pool_full_try(); // allow deletion at pool quota limit
+  // for testing: hold the delete after reading the head and before writing
+  // it, to reproduce a race with a concurrent overwrite
+  CephContext* cct = store->ctx();
+  if (cct->_conf->rgw_inject_delay_sec > 0 &&
+      std::string_view(cct->_conf->rgw_inject_delay_pattern) == "delay_delete_obj_operate") {
+    ldpp_dout_fmt(dpp, 0, "{}: injecting delay of {}s for {}", __func__,
+		  cct->_conf->rgw_inject_delay_sec, obj.get_oid());
+    const auto delay = ceph::make_timespan(cct->_conf->rgw_inject_delay_sec);
+    if (y) {
+      auto yield = y.get_yield_context();
+      boost::asio::steady_timer timer{yield.get_executor(), delay};
+      boost::system::error_code ec;
+      timer.async_wait(yield[ec]);
+    } else {
+      std::this_thread::sleep_for(delay);
+    }
+  }
   version_t epoch = 0;
   r = rgw_rados_operate(dpp, ioctx, ref.obj.oid, std::move(op), y,
                         target->fsio_replaced ? librados::OPERATION_RETURNVEC : 0,

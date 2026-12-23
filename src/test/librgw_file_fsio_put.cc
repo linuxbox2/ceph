@@ -26,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fmt/format.h>
@@ -316,7 +317,13 @@ void join_reader(const std::string& head, const std::string& marker)
 } // anonymous namespace
 
 TEST(FsioPut, INIT) {
-  ASSERT_EQ(0, librgw_create(&lrgw, saved_args.argc, saved_args.argv));
+  /* the delete's injection point, chosen per test by its pattern (runtime),
+   * its delay set here, which is not */
+  std::vector<char*> args(saved_args.argv, saved_args.argv + saved_args.argc);
+  std::string delay{"--rgw_inject_delay_sec=3"};
+  args.push_back(delay.data());
+  ASSERT_EQ(0, librgw_create(&lrgw, static_cast<int>(args.size()),
+			     args.data()));
   ASSERT_EQ(0, rgw_mount2(lrgw, uid.c_str(), access_key.c_str(),
 			  secret_key.c_str(), "/", &fs, RGW_MOUNT_FLAG_NONE));
   struct stat st{};
@@ -866,6 +873,107 @@ TEST(FsioPut, DeleteWithNoReader) {
   for (const auto& t : tails) {
     EXPECT_TRUE(!exists(t) || gc.count(t)) << t << " not collected";
   }
+}
+
+namespace {
+
+/* the head's xattr `k`, or empty */
+std::string xattr_of(const std::string& head, const char* k)
+{
+  buffer::list bl;
+  return data.getxattr(head, k, bl) < 0 ? std::string{} : bl.to_str();
+}
+
+/* an S3 change in place:  user metadata, as a copy onto itself with
+ * REPLACE writes it */
+void s3_meta(const std::string& name)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_put test: ");
+  auto* driver = rgw::g_rgwlib->get_driver();
+  std::unique_ptr<rgw::sal::Bucket> b;
+  rgw_bucket key;
+  key.name = bucket_name;
+  ASSERT_EQ(0, driver->load_bucket(&dp, key, &b, null_yield));
+  auto obj = b->get_object(rgw_obj_key(name));
+  buffer::list bl;
+  bl.append("changed");
+  ASSERT_EQ(0, obj->modify_obj_attrs(RGW_ATTR_META_PREFIX "r3", bl,
+				     null_yield, &dp));
+}
+
+/* an NFS unlink held between its read of the head and its delete, while
+ * `meanwhile` changes the object */
+template <typename F>
+int unlink_held(const std::string& name, F&& meanwhile)
+{
+  auto& conf = g_ceph_context->_conf;
+  EXPECT_LT(0, conf->rgw_inject_delay_sec) << "INIT sets the delay";
+  EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern",
+			    "delay_delete_obj_operate"));
+  conf.apply_changes(nullptr);
+  int rc = 1;
+  std::thread t([&] {
+    rc = rgw_unlink(fs, bucket_fh, name.c_str(), RGW_UNLINK_FLAG_NONE);
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  meanwhile();
+  t.join();
+  EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern", ""));
+  conf.apply_changes(nullptr);
+  return rc;
+}
+
+} // anonymous namespace
+
+/* R-3 (inflight/fsio-client-order.md, DECISIONS 2026-12-23):  an NFS
+ * unlink acts on the object it found.  An S3 PUT lands while it is held:
+ * its delete finds another ID tag, re-reads, finds another tail tag, and
+ * returns 0, the name keeping the PUT's object */
+TEST(FsioPut, UnlinkFindingItReplacedLeavesIt) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the tail tag's comparison is FSIO's";
+  }
+  const auto name = fmt::format("unlink-replaced-{}", getpid());
+  put(name, 'a');
+  const auto head = head_of(name);
+  ASSERT_FALSE(head.empty());
+  const auto tail = xattr_of(head, RGW_ATTR_TAIL_TAG);
+  EXPECT_EQ(0, unlink_held(name, [&] { put(name, 'b'); }));
+  EXPECT_NE(tail, xattr_of(head, RGW_ATTR_TAIL_TAG)) << "the PUT kept the "
+						      "tail tag";
+  ASSERT_TRUE(s3_exists(name)) << "the unlink removed the PUT's object";
+  buffer::list first;
+  ASSERT_LE(0, data.read(head, first, 1, 0));
+  EXPECT_EQ('b', first[0]);
+}
+
+/* …and an S3 change in place while it is held, a new ID tag and the same
+ * tail tag:  the object it found, which it removes */
+TEST(FsioPut, UnlinkFindingItsAttributesChangedRemovesIt) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the tail tag's comparison is FSIO's";
+  }
+  const auto name = fmt::format("unlink-attrs-changed-{}", getpid());
+  put(name, 'a');
+  const auto head = head_of(name);
+  ASSERT_FALSE(head.empty());
+  const auto id = xattr_of(head, RGW_ATTR_ID_TAG);
+  const auto tail = xattr_of(head, RGW_ATTR_TAIL_TAG);
+  std::string id2, tail2;
+  EXPECT_EQ(0, unlink_held(name, [&] {
+    s3_meta(name);
+    id2 = xattr_of(head, RGW_ATTR_ID_TAG);
+    tail2 = xattr_of(head, RGW_ATTR_TAIL_TAG);
+  }));
+  EXPECT_NE(id, id2) << "the change kept the ID tag:  no conflict met";
+  EXPECT_EQ(tail, tail2) << "the change moved the tail tag";
+  EXPECT_FALSE(s3_exists(name)) << "the unlink left the object it found";
 }
 
 namespace {
