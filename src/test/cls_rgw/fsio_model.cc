@@ -5994,7 +5994,15 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      in.absent = g.pending.empty() && w.head.olh;
 	    }
 	    const bool excl = g.pending_create == 2;
-	    const bool under_way = w.head.hdr && w.head.hdr->created;
+	    /* a creation, or a session with data written (G9):  the
+	     * name's last version deleted takes its OLH, the head that of a
+	     * name with no versions */
+	    bool live = false;
+	    if (w.head.hdr && w.head.hdr->cur_shadow && !w.head.olh) {
+	      const auto* e = w.head.hdr->find(*w.head.hdr->cur_shadow);
+	      live = e && e->shadow && e->shadow->data_written;
+	    }
+	    const bool under_way = w.head.hdr && (w.head.hdr->created || live);
 	    fsio::join_out out;
 	    cls_rgw_fsio_effects fx;
 	    auto save = w.head;
@@ -6009,6 +6017,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    if (excl && !g.pending.empty()) {
 	      return fmt::format("gw{}'s exclusive create succeeded over "
 				 "version {}", inc, g.pending);
+	    }
+	    if (excl && live) {
+	      return fmt::format("gw{}'s exclusive create succeeded over a "
+				 "session with data written (G9)", inc);
 	    }
 	    w.took_nonce();
 	    if (g.pending.empty() && !g.pending_writer) {
