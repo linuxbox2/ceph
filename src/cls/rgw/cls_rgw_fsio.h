@@ -190,6 +190,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   MULTIGW_MOVED_CLIENT_ENDS,              // the model:  a gateway fenced takes up nothing of the moved client's under its new handle
   MULTIGW_GETATTR_HEAD_HOLDS,             // the model:  a GETATTR's two times are a pair, the head holding still across the clone's read
   READY_HEAD_UNMOVED,                  // fsio_ready:  the head's time is still the one the clone took
+  MULTIGW_JOIN_WAITS_FOR_HOLD,            // the model:  no open joins a file a rename holds (§6.3 step 2)
+  MULTIGW_RENAME_UNLINK_GUARDED,          // the model:  a rename's unlink requires its hold, still its own
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

@@ -1341,6 +1341,10 @@ fn skip_table() -> Vec<Check> {
          * N-6, N-7):  the recovery model's, kept as vectors */
         ("MULTIGW_GETATTR_HEAD_HOLDS", none, none, true),
         ("READY_HEAD_UNMOVED", none, none, true),
+        /* the rename's hold and its guarded unlink (inflight/fsio-rename.md,
+         * 2026-12-22):  kept as vectors */
+        ("MULTIGW_JOIN_WAITS_FOR_HOLD", none, none, true),
+        ("MULTIGW_RENAME_UNLINK_GUARDED", none, none, true),
     ]
 }
 
@@ -1474,6 +1478,12 @@ fn shut_quick() -> Vec<Run> {
                                                        ("FSIO_MODEL_MULTIGW_WRITES", "2"),
                                                        ("FSIO_MODEL_MULTIGW_TIMED", "2"),
                                                        ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        /* a rename (inflight/fsio-rename.md):  its hold against a writer at
+         * another gateway, and a renamer that crashes */
+        ("quick-multigw-11-rename", "11", &[NONE, &[("FSIO_MODEL_MULTIGW_RENAME", "1"),
+                                                 ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
+        ("quick-multigw-11-rename-crash", "11", &[CRASH, &[("FSIO_MODEL_MULTIGW_RENAME", "1"),
+                                                       ("FSIO_MODEL_MULTIGW_MOVES", "0")]]),
     ];
     configs
         .iter()
@@ -1505,6 +1515,7 @@ fn shut_sample(seed: u64) -> Vec<Run> {
         ("sample-multigw-1-change", "1", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
                                         ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
                                         ("FSIO_MODEL_MULTIGW_RESTARTS", "2")]),
+        ("sample-multigw-11-rename", "11", &[("FSIO_MODEL_MULTIGW_RENAME", "1")]),
     ];
     configs
         .iter()

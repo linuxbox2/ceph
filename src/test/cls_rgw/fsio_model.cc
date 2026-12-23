@@ -16678,6 +16678,8 @@ TEST(FSIOModel, Explore)
       {"MULTIGW_MOVED_CLIENT_ENDS", cls_rgw_fsio_check::MULTIGW_MOVED_CLIENT_ENDS},
       {"MULTIGW_GETATTR_HEAD_HOLDS", cls_rgw_fsio_check::MULTIGW_GETATTR_HEAD_HOLDS},
       {"READY_HEAD_UNMOVED", cls_rgw_fsio_check::READY_HEAD_UNMOVED},
+      {"MULTIGW_JOIN_WAITS_FOR_HOLD", cls_rgw_fsio_check::MULTIGW_JOIN_WAITS_FOR_HOLD},
+      {"MULTIGW_RENAME_UNLINK_GUARDED", cls_rgw_fsio_check::MULTIGW_RENAME_UNLINK_GUARDED},
       {"W6_EXPIRE_TAKES_OVER_PUBLISH", cls_rgw_fsio_check::W6_EXPIRE_TAKES_OVER_PUBLISH},
       {"A29_CLEAR_RECHECKS_CONSTRUCTOR", cls_rgw_fsio_check::A29_CLEAR_RECHECKS_CONSTRUCTOR},
       {"A13_REWRITE_DEFERS", cls_rgw_fsio_check::A13_REWRITE_DEFERS},
@@ -16915,6 +16917,7 @@ TEST(FSIOModel, Explore)
   multigw::conf.attrs = env_int("FSIO_MODEL_MULTIGW_ATTRS", 0);
   multigw::conf.s3_attrs = env_int("FSIO_MODEL_MULTIGW_S3_ATTRS", 0);
   multigw::conf.timed = env_int("FSIO_MODEL_MULTIGW_TIMED", 0);
+  multigw::conf.rename = env_int("FSIO_MODEL_MULTIGW_RENAME", 0);
   multigw::conf.crashes = cfg.crashes;
   multigw::conf.cuts = cfg.zombies;
   cfg.lock_ops = env_int("FSIO_MODEL_LOCK_OPS", 2);

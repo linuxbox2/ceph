@@ -1,0 +1,42 @@
+# skip-multigw-rename-unlink-guarded's sequence with the check:  the cut-off
+# renamer's unlink, its hold cleared since, is refused;  both names stay
+# (design 6.3, accepted interim).
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_RENAME=1 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MAX_DEPTH=600
+c2 renames the file
+gw2 takes up c2's rename
+gw2 hint-add by id2
+gw2 hold by id2
+gw2 copy by id2
+gw2 is cut off
+gw1 declares id2 dead
+gw1 key-read of id2 by id1
+gw1 key-declare of id2 by id1
+gw1 hint-read of id2 by id1
+gw1 hint-add by id1
+gw1 fence-begin of id2 by id1
+gw1 clear of id2 by id1
+gw1 key-remove of id2 by id1
+gw1 hint-drop of id1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+c1 unlocks and closes
+gw1 takes up c1's unlock
+gw1 record w1 by id1
+gw1 unlock c1 by id1
+gw1 closes the file
+gw1 meet by id1
+gw1 leave by id1
+gw1 scan by id1
+gw1 publish w1 by id1
+gw2 unlink by id2

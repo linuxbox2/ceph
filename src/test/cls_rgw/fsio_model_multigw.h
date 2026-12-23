@@ -89,6 +89,15 @@
  * FSIO_MODEL_MULTIGW_TIMED (0) a writer's gateway recording on its own
  * cadence while another client has the file open (W4 row 1).
  *
+ * FSIO_MODEL_MULTIGW_RENAME (0) renames, each a client's that has nothing
+ * open (inflight/fsio-rename.md, design 6.3):  its gateway lists the file,
+ * holds it -- refused while any open or shadow is there -- copies what is
+ * published, unlinks it and lets the hold go.  The file goes on under its
+ * new name, so nothing else here changes.  While held, no open joins;  a
+ * dead renamer's hold is cleared with its identity, as anything of a dead
+ * one's is.  Checked:  the unlink removes no content but what the copy
+ * took, nor a name another identity has open;  no hold is left at the end.
+ *
  * FSIO_MODEL_ROLES gives the gateways, a digit each, its clients.
  * FSIO_MODEL_MULTIGW_WRITES (1) a client's writes, FSIO_MODEL_MULTIGW_MOVES (1)
  * the moves in all, FSIO_MODEL_MULTIGW_RESTARTS (0) the dead gateways replaced
@@ -110,6 +119,7 @@ struct Cfg {
   int attrs = 0;
   int s3_attrs = 0;
   int timed = 0;
+  int rename = 0;
 } conf;
 
 enum OpKind : u8 {
@@ -122,7 +132,8 @@ enum OpKind : u8 {
   NAME_DATA, WRITE, CLONE, SCAN,		// the data
   NOTE,						// a gateway's inbox
   SHARE, UNSHARE, UNDENY,			// the head:  a client's open
-  FSIO_SETATTRS, STATH, STATC			// the head;  the shadow head
+  FSIO_SETATTRS, STATH, STATC,			// the head;  the shadow head
+  HOLD, COPY, UNLINK_SRC, RELEASE_HOLD		// the head:  a rename's
 };
 
 const char* op_name(u8 k)
@@ -134,7 +145,8 @@ const char* op_name(u8 k)
     "ready", "publish", "clear", "name-clone", "record", "init-record",
     "name-data", "write",
     "clone", "scan", "note", "share", "unshare", "undeny",
-    "fsio_setattrs", "stat-head", "stat-clone"};
+    "fsio_setattrs", "stat-head", "stat-clone", "hold", "copy", "unlink",
+    "release-hold"};
   return n[k];
 }
 
@@ -157,7 +169,7 @@ enum Reply : u8 { OK, REFUSED, BUSY, GONE, AGAIN, DENIED };
 /* what a request or a task does, as steps between its ops */
 enum TaskKind : u8 { ACQUIRE, WRITE_REQ, COMMIT, RELEASE, EXPIRE, CLOSE,
 		     TAKE_HANDLE, DECLARE, LET_GO, RETURN, GETATTR, SETATTR,
-		     RECORD_TIMED };
+		     RECORD_TIMED, RENAME };
 
 /* what an ACQUIRE does:  NFSv3's both, NFSv4's one or the other */
 enum Part : u8 { BOTH, OPEN, LOCK_ONLY };
@@ -299,6 +311,9 @@ struct State {
   u8 attrv = 0, setattrs = 0;	// the attributes' version;  changes made
   u8 s3attrs = 0;		// S3 changes made in place
   u8 timed = 0;			// timed record updates taken
+  u8 hold = 0, hold_h = 0;	// a rename's hold:  the renamer's identity and
+				// handle (design 6.3)
+  u8 renames = 0;		// renames asked for
   /* ghost:  each value given, and of what;  a writer's own ("+2") by the
    * identity that gave it, since another writer's data not committed is not
    * owed to anybody elsewhere */
@@ -364,6 +379,7 @@ void State::key(ceph::buffer::list& bl) const
   p(broken);
   p(crashes); p(cuts); p(moves); p(restarts); p(left_behind); p(recall);
   p(ht); p(ct); p(attrv); p(setattrs); p(s3attrs); p(timed);
+  p(hold); p(hold_h); p(renames);
   p(values.size());
   for (const auto& [v, w] : values) { p(v); p(w); }
   encode(s, bl);
@@ -372,6 +388,7 @@ void State::key(ceph::buffer::list& bl) const
 std::string State::show() const
 {
   std::string s = fmt::format("times h{} c{} attrs v{}  ", ht, ct, attrv) +
+    (hold ? fmt::format("held by id{}:h{}  ", hold, hold_h) : std::string()) +
     fmt::format("shadow {} cell w{} rec w{} pub w{}  lock {}/{}"
 			      "\n  opens:", shadow, cell, rec, pub, row,
 			      row_c == 0xff ? std::string("-") :
@@ -644,11 +661,21 @@ Viol land(State& s, const Op& o, Task* t)
       a.r = DENIED;
       break;
     }
+    /* design 6.3 step 2:  a rename holds it */
+    if (s.hold && !FSIO_SKIP_CHECK(MULTIGW_JOIN_WAITS_FOR_HOLD)) {
+      a.r = BUSY;
+      a.r_arg = s.hold;
+      a.r_h = 0;
+      a.r_pub = false;
+      a.r_shut = 1;			// a hold, not a shadow
+      break;
+    }
     if (s.phase == BUILDING || s.phase == PUBLISHING) {
       a.r = BUSY;
       a.r_arg = s.builder;
       a.r_h = s.shadow;
       a.r_pub = s.phase == PUBLISHING;
+      a.r_shut = 0;
       break;
     }
     s.opens[o.ident] = Open{o.h};
@@ -989,6 +1016,9 @@ Viol land(State& s, const Op& o, Task* t)
       return fmt::format("id{}'s opens and locks cleared, not declared dead",
 			 o.tgt);
     }
+    if (s.hold == o.tgt) {
+      s.hold = s.hold_h = 0;		// a dead renamer's (Z35)
+    }
     /* only what is fenced:  an open that landed since is not */
     if (const auto i = s.opens.find(o.tgt); i != s.opens.end() &&
 	i->second.fence != 2 && !FSIO_SKIP_CHECK(MULTIGW_CLEARS_FENCED_ONLY)) {
@@ -1108,6 +1138,37 @@ Viol land(State& s, const Op& o, Task* t)
     break;
   case SCAN:
     a.r_arg = o.shadow == s.shadow ? s.cell : 0;
+    break;
+  case HOLD:				// design 6.3 step 1:  writers only
+    if (s.hold || !s.opens.empty() || s.shadow) {
+      a.r = BUSY;
+      break;
+    }
+    s.hold = o.ident;
+    s.hold_h = o.h;
+    break;
+  case COPY:
+    a.r_arg = s.pub;
+    break;
+  case UNLINK_SRC:
+    if ((s.hold != o.ident || s.hold_h != o.h) &&
+	!FSIO_SKIP_CHECK(MULTIGW_RENAME_UNLINK_GUARDED)) {
+      a.r = REFUSED;			// its hold gone:  both names stay
+      break;
+    }
+    if (!s.opens.empty()) {
+      return fmt::format("a rename unlinks the name id{} has open",
+			 s.opens.begin()->first);
+    }
+    if (s.pub != o.w) {
+      return fmt::format("a rename's unlink removes w{}, published after its "
+			 "copy of w{}", s.pub, o.w);
+    }
+    break;
+  case RELEASE_HOLD:
+    if (s.hold == o.ident && s.hold_h == o.h) {
+      s.hold = s.hold_h = 0;
+    }
     break;
   }
   return std::nullopt;
@@ -1545,6 +1606,18 @@ Viol advance(State& s, u8 pi, u8 id)
 	}
 	return done(t.reclaim ? NO_LOCK : ASK_AGAIN);
       }
+      if (t.r == BUSY && t.r_shut && !listed(s, t.r_arg)) {
+	/* a rename's hold, its renamer gone:  the join gives up after
+	 * rgw_fsio_join_wait (EAGAIN), and whoever declares the renamer dead
+	 * clears its hold (design 6.3, Z35) */
+	g.next_h = t.h;			// not used
+	if (!g.h && !g.kept && !g.given) {
+	  t.pc = 18;
+	  send(s, pi, t, Op{.kind = HINT_DROP, .tgt = g.ident});
+	  return std::nullopt;
+	}
+	return done(ASK_AGAIN);
+      }
       if (t.r == BUSY) {
 	g.next_h = t.h;			// not used
 	t.back = t.r_h;
@@ -1664,6 +1737,8 @@ Viol advance(State& s, u8 pi, u8 id)
       return advance(s, pi, id);
     case 16:
       return done(t.reclaim ? NO_LOCK : ASK_AGAIN);
+    case 18:
+      return done(ASK_AGAIN);
     case 13:
       t.pc = 14;
       send(s, pi, t, Op{.kind = PUBLISH, .w = t.r_arg, .shadow = t.back});
@@ -2041,6 +2116,69 @@ Viol advance(State& s, u8 pi, u8 id)
       return refused();
     }
     return done(DID);
+  case RENAME: {
+    /* design 6.3:  a handle of its own (Z4), drawn again if nothing has it */
+    auto over = [&](u8 a) -> Viol {
+      if (g.next_h == t.h + 1 && s.hold_h != t.h &&
+	  std::none_of(s.net.begin(), s.net.end(), [&](const Op& o) {
+	    return o.ident == g.ident && o.h == t.h;
+	  })) {
+	g.next_h = t.h;
+      }
+      return done(a);
+    };
+    switch (t.pc) {
+    case 0:
+      /* librgw refuses to rename a file it has open (rgw_file.cc:726) */
+      if (g.refused || g.h) {
+	return done(ASK_AGAIN);
+      }
+      t.h = g.next_h++;
+      t.pc = 1;
+      /* listed by the rename itself before the hold, for whoever clears
+       * a dead renamer's:  a listing found with nothing at the file stays
+       * for a later sweep (design 6.3 step 4, Z35) */
+      t.joined = !g.kept && !g.given;
+      send(s, pi, t, Op{.kind = HINT_ADD});
+      return std::nullopt;
+    case 1:
+      t.pc = 2;
+      send(s, pi, t, Op{.kind = HOLD});
+      return std::nullopt;
+    case 2:
+      if (t.r == BUSY) {
+	t.found = false;		// EPERM, after rgw_fsio_join_wait
+	t.pc = 6;
+	return advance(s, pi, id);
+      }
+      t.pc = 3;
+      send(s, pi, t, Op{.kind = COPY});
+      return std::nullopt;
+    case 3:
+      t.copied = t.r_arg;
+      t.pc = 4;
+      send(s, pi, t, Op{.kind = UNLINK_SRC, .w = t.copied});
+      return std::nullopt;
+    case 4:
+      t.found = t.r == OK;
+      t.pc = 5;
+      send(s, pi, t, Op{.kind = RELEASE_HOLD});
+      return std::nullopt;
+    case 5:
+      t.pc = 6;
+      [[fallthrough]];
+    case 6:
+      if (t.joined && !g.h && !g.kept && !g.given) {
+	t.pc = 7;
+	send(s, pi, t, Op{.kind = HINT_DROP, .tgt = g.ident});
+	return std::nullopt;
+      }
+      [[fallthrough]];
+    case 7:
+      return over(t.found ? DID : ASK_AGAIN);
+    }
+    break;
+  }
   case TAKE_HANDLE:
     switch (t.pc) {
     case 0:
@@ -2388,6 +2526,15 @@ void actions(const State& s0, const Add& add)
 	}, false);
       }
     }
+    /* design 6.3:  a rename, by a client with nothing open */
+    if (s0.renames < conf.rename && c.st == IDLE && !c.holds &&
+	!has_open(c) && s0.procs[c.gw].up) {
+      add(name + " renames the file", [ci](State& s) -> Viol {
+	++s.renames;
+	ask(s, ci, Task{.kind = RENAME});
+	return std::nullopt;
+      }, false);
+    }
     /* recalled, or its return to be sent again after recovering */
     if (c.st == IDLE && ci == 0 && conf.deleg && (s0.recall || c.returning) &&
 	has_open(c) && !c.returned) {
@@ -2519,7 +2666,7 @@ void actions(const State& s0, const Add& add)
       }
       static const char* what[] = {"lock", "write", "commit", "unlock",
 				   "", "", "", "", "", "return", "GETATTR",
-				   "SETATTR", "timed record"};
+				   "SETATTR", "timed record", "rename"};
       add(fmt::format("{} takes up c{}'s {}", name, t.c + 1,
 		      t.part == OPEN ? "open" : what[t.kind]),
 	  [pi, id = t.id](State& s) -> Viol {
@@ -2690,7 +2837,7 @@ void actions(const State& s0, const Add& add)
       /* with nothing at the file it changes nothing:  not taken.  Its own
        * it does not sweep:  it finds its key gone, and starts again */
       if (busy || s0.keys.contains(i) || i == g.ident ||
-	  (!s0.opens.contains(i) &&
+	  (!s0.opens.contains(i) && s0.hold != i &&
 	   !(s0.phase == PUBLISHING && s0.builder == i)) ||
 	  std::any_of(s0.procs.begin(), s0.procs.end(), [i](const Proc& x) {
 	    return x.up && std::any_of(
@@ -2830,6 +2977,9 @@ Viol check_end(const State& s)
   }
   if (s.shadow) {
     return std::string("a shadow left unpublished at the end");
+  }
+  if (s.hold) {
+    return fmt::format("a rename hold left at the end:  id{}'s", s.hold);
   }
   /* a dead identity's that leads to nothing is waste, dropped in time */
   for (auto i : s.hints) {
