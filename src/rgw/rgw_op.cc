@@ -5972,19 +5972,23 @@ void RGWPutMetadataObject::execute(optional_yield y)
   /* FSIO design 3.9, A.8 (DECISIONS 2026-12-06):  in an FSIO bucket the
    * S3 Files POSIX metadata is not Swift POST's to remove;  the write is
    * guarded on what the op read:  the ACL, the tags a policy may test, the
-   * expiry its is_expired() gate read and the retention and legal hold */
+   * expiry its is_expired() gate read and the retention and legal hold.
+   * A.2 (DECISIONS 2026-11-29, V3):  the user metadata is replaced in the
+   * write, so a name another writer added since the read goes too */
+  uint32_t flags = rgw::sal::FLAG_LOG_OP;
   if (s->bucket->have_fsio()) {
     namespace uf = rgw::unix_fields;
     for (auto k : {uf::FILE_OWNER, uf::FILE_GROUP, uf::FILE_PERMISSIONS}) {
       rmattrs.erase(std::string(k));
     }
+    flags |= rgw::sal::FLAG_PREFIX_REPLACE;
   }
   const auto guard = rgw::sal::AttrGuard::of(
     s->object->get_attrs(),
     {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
      RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD});
   op_ret = s->object->set_obj_attrs(this, &attrs, &rmattrs, s->yield,
-				    rgw::sal::FLAG_LOG_OP, &guard);
+				    flags, &guard);
 }
 
 int RGWRestoreObj::init_processing(optional_yield y)

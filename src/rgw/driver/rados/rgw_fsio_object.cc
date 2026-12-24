@@ -10095,14 +10095,16 @@ int write_y(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
  * does, the entry built from the state and the change.  ECANCELED when a
  * guarded value or the guarded mtime changed, during a rename hold, or
  * still racing an mtime after rgw_fsio_join_wait;  ENOENT on a
- * tracking-only head with nothing written */
+ * tracking-only head with nothing written.  With prefix_replace (Swift
+ * POST, A.2) the CLS removes the user metadata the request does not
+ * name, as the head has it then */
 int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
 			       RGWObjectCtx* octx, RGWBucketInfo& bucket_info,
 			       const rgw_obj& src_obj,
 			       std::map<std::string, bufferlist>& attrs,
 			       std::map<std::string, bufferlist>* rmattrs,
 			       const rgw::sal::AttrGuard* guard,
-			       optional_yield y, bool log_op)
+			       optional_yield y, bool log_op, bool prefix_replace)
 {
   rgw_obj obj(bucket_info.bucket, rgw_obj_key(src_obj.key.name));
   RGWObjectCtx local(driver);
@@ -10161,23 +10163,31 @@ int RGWRados::fsio_s3_setattrs(const DoutPrefixProvider* dpp,
    * only what it changed:  a value as the op's read found it is not sent,
    * so FSIO's records and the unix fields, written back unchanged, are not
    * a routed writer's */
+  /* under the prefix-replace every user-metadata name the request has is
+   * sent, changed or not, and the CLS removes the rest:  none is in
+   * `remove` */
+  auto replaced = [&](const std::string& name) {
+    return prefix_replace && name.starts_with(RGW_ATTR_META_PREFIX);
+  };
   for (const auto& [name, bl] : attrs) {
     if (!bl.length()) {
       continue;
     }
     if (auto i = state->attrset.find(name);
-	i != state->attrset.end() && i->second.contents_equal(bl)) {
+	!replaced(name) && i != state->attrset.end() &&
+	i->second.contents_equal(bl)) {
       continue;
     }
     in.set[name] = bl;
   }
   if (rmattrs) {
     for (const auto& [name, bl] : *rmattrs) {
-      if (!in.set.contains(name)) {
+      if (!in.set.contains(name) && !replaced(name)) {
 	in.remove.insert(name);
       }
     }
   }
+  in.prefix_replace = prefix_replace;
   in.log_op = log_op;
   /* step 3:  a logged change moves the mtime by 1 ns, as set_attrs()
    * does;  an unlogged one moves none */

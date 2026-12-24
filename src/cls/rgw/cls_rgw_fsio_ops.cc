@@ -148,9 +148,11 @@ int load_head(cls_method_context_t hctx, cls_rgw_fsio_head& h, loaded& l)
  * name, only what the method uses:  every reader of FSIO's other records
  * (an opens record kept for its last sequence numbers, a replaced-content
  * record) goes through the header -- setattrs_check(), stat() -- and the
- * method stores none of them.  Every xattr is read otherwise, and for
- * Swift's prefix-replace, which removes every other user-metadata name:
- * their number grows with the object's user metadata */
+ * method stores none of them.  The lock check's names are read too
+ * (A.8):  the retention, the legal hold and each name set.  Every xattr
+ * is read otherwise, and for Swift's prefix-replace, which removes every
+ * other user-metadata name:  their number grows with the object's user
+ * metadata */
 int load_s3_head(cls_method_context_t hctx,
 		 const cls_rgw_fsio_s3_setattrs_op& op,
 		 cls_rgw_fsio_head& h, loaded& l)
@@ -172,8 +174,13 @@ int load_s3_head(cls_method_context_t hctx,
 				  std::string(LINEAGE_TAG),
 				  std::string(OLH_INFO),
 				  std::string(DISPLACED_BY),	// stage 3
-				  "user.rgw.replication-trace"};
+				  "user.rgw.replication-trace",
+				  "user.rgw.object-retention",	// RGW_ATTR_OBJECT_RETENTION
+				  "user.rgw.object-legal-hold"};	// RGW_ATTR_OBJECT_LEGAL_HOLD
       for (const auto& [n, v] : op.expected) {
+	names.insert(n);
+      }
+      for (const auto& [n, v] : op.set) {
 	names.insert(n);
       }
       names.insert(op.remove.begin(), op.remove.end());
@@ -864,6 +871,8 @@ int rgw_fsio_s3_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.prefix_replace = op.prefix_replace;
   sin.id_tag = op.id_tag;
   sin.stale_tag = op.stale_tag;
+  sin.locked = l.all.count("user.rgw.object-retention") ||	// RGW_ATTR_OBJECT_RETENTION
+    l.all.count("user.rgw.object-legal-hold");		// RGW_ATTR_OBJECT_LEGAL_HOLD
   const bool tagged = h.displaced_by.has_value();
   fsio::s3_setattrs_out sout;
   if ((r = fsio::s3_setattrs(h, l.all, sin, sout)) < 0) {

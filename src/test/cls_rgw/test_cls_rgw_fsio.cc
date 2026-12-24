@@ -4908,6 +4908,71 @@ TEST(cls_rgw_fsio_s3_setattrs, prefix_replace_exempts_the_posix_keys)
     << "Swift POST sets no NFS identity";
 }
 
+/* A.8:  on a version with a retention or a legal hold, in force or not,
+ * a routed write of user metadata -- Swift POST's -- returns EACCES:  a
+ * new value, a new name, or a removal.  The same value is no change, and
+ * other attributes stay changeable */
+TEST(cls_rgw_fsio_s3_setattrs, a_locked_versions_user_metadata_stays)
+{
+  const xattrs_t x{{"user.rgw.x-amz-meta-color", bl_of("blue")},
+		   {"user.rgw.object-legal-hold", bl_of("ON")}};
+  auto locked = [] {
+    fsio::s3_setattrs_in in;
+    in.id_tag = "t9";
+    in.locked = true;
+    return in;
+  };
+  fsio::s3_setattrs_out out;
+
+  auto in = locked();
+  in.set["user.rgw.x-amz-meta-color"] = bl_of("red");
+  auto h = head("C0");
+  EXPECT_EQ(-EACCES, fsio::s3_setattrs(h, x, in, out)) << "a new value";
+  EXPECT_EQ("t0", h.id_tag) << "nothing applied";
+
+  in = locked();
+  in.set["user.rgw.x-amz-meta-color"] = bl_of("blue");
+  in.set["user.rgw.x-amz-meta-size"] = bl_of("L");
+  h = head("C0");
+  EXPECT_EQ(-EACCES, fsio::s3_setattrs(h, x, in, out)) << "a new name";
+
+  in = locked();
+  in.remove.insert("user.rgw.x-amz-meta-color");
+  h = head("C0");
+  EXPECT_EQ(-EACCES, fsio::s3_setattrs(h, x, in, out)) << "a removal";
+
+  in = locked();
+  in.set["user.rgw.x-amz-meta-color"] = bl_of("blue");
+  in.remove.insert("user.rgw.x-amz-meta-absent");
+  h = head("C0");
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, in, out))
+    << "the same value, and removing a name it lacks, change nothing";
+
+  in = locked();
+  in.set["user.rgw.x-amz-tagging"] = bl_of("tags");
+  in.set["user.rgw.acl"] = bl_of("acl");
+  h = head("C0");
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, in, out)) << "tags and the ACL";
+
+  in = locked();
+  in.prefix_replace = true;
+  in.set["user.rgw.x-amz-meta-color"] = bl_of("blue");
+  h = head("C0");
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, in, out))
+    << "a prefix-replace with the metadata it has";
+  in = locked();
+  in.prefix_replace = true;
+  h = head("C0");
+  EXPECT_EQ(-EACCES, fsio::s3_setattrs(h, x, in, out))
+    << "a prefix-replace that would remove a name";
+
+  in = locked();
+  in.locked = false;
+  in.set["user.rgw.x-amz-meta-color"] = bl_of("red");
+  h = head("C0");
+  EXPECT_EQ(0, fsio::s3_setattrs(h, x, in, out)) << "unlocked";
+}
+
 /* §4.1:  fsio_construct sets the session's parent lineage tag from what
  * its shadow is built from:  a deferred shadow keeps the joined content's,
  * so its publish takes the attributes the supersede kept;  a tail-keeping

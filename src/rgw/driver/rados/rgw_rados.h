@@ -681,7 +681,7 @@ public:
                        std::map<std::string, bufferlist>& attrs,
                        std::map<std::string, bufferlist>* rmattrs,
                        const rgw::sal::AttrGuard* guard,
-                       optional_yield y, bool log_op);
+                       optional_yield y, bool log_op, bool prefix_replace);
   /* §6.5, --purge-fsio:  collects what FSIO kept out of GC under each
    * FSIO open hint naming the bucket, strips FSIO's records from the
    * head, then drops the hints;  live content is left to the purge */
@@ -1552,7 +1552,8 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                         std::map<std::string, bufferlist>* rmattrs,
                         optional_yield y,
                         bool log_op,
-                        const rgw::sal::AttrGuard* guard = nullptr);
+                        const rgw::sal::AttrGuard* guard = nullptr,
+                        bool prefix_replace = false);
 
   int get_obj_state(const DoutPrefixProvider *dpp, RGWObjectCtx *rctx,
                     RGWBucketInfo& bucket_info, const rgw_obj& obj,

@@ -802,6 +802,9 @@ struct s3_setattrs_in {
    * the S3 Files POSIX metadata exempt (A.8) */
   bool prefix_replace = false;
   std::string id_tag;               // the index prepare's
+  /* A.8:  as setattrs_in's:  a retention or a legal hold, in force or
+   * not.  Read by the method, not sent */
+  bool locked = false;
   std::optional<std::string> stale_tag;   // stage 3:  as setattrs_in's
 };
 struct s3_setattrs_out {

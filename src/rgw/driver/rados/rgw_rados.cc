@@ -9314,7 +9314,8 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
                         map<string, bufferlist>* rmattrs,
                         optional_yield y,
                         bool log_op,
-                        const rgw::sal::AttrGuard* guard)
+                        const rgw::sal::AttrGuard* guard,
+                        bool prefix_replace)
 {
   /* FSIO_RADOS_DESIGN.md §3.9 (DECISIONS 2026-12-05):  a file head in an
    * FSIO bucket;  versioned (stage 3, the work plan's item 7), the
@@ -9325,7 +9326,7 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
        src_obj.key.instance == "null") &&
       !src_obj.key.name.ends_with('/') && fsio_enabled(dpp, bucket_info, y)) {
     return fsio_s3_setattrs(dpp, octx, bucket_info, src_obj, attrs, rmattrs,
-                            guard, y, log_op);
+                            guard, y, log_op, prefix_replace);
   }
 
   rgw_obj obj = src_obj;

@@ -2852,6 +2852,23 @@ int s3_setattrs(cls_rgw_fsio_head& h,
       }
     }
   }
+  /* A.8:  a locked version's user metadata stays, as for an NFS change;
+   * a value equal to the stored one is no change.  Of the routed
+   * writers only Swift POST writes user metadata */
+  if (in.locked) {
+    for (const auto& [n, v] : out.set) {
+      const auto i = xattrs.find(n);
+      if (n.starts_with(uf::META_PREFIX) &&
+	  (i == xattrs.end() || !i->second.contents_equal(v))) {
+	return -EACCES;
+      }
+    }
+    for (const auto& n : out.remove) {
+      if (n.starts_with(uf::META_PREFIX)) {
+	return -EACCES;
+      }
+    }
+  }
   /* step 6:  a new ID tag, the index prepare's */
   h.id_tag = in.id_tag;
   return 0;

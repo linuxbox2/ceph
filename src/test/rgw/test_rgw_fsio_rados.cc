@@ -6550,7 +6550,8 @@ protected:
   }
   /* an object with a value for every guarded name */
   /* without `locks`, no retention or legal hold, under which an NFS
-   * change to user metadata returns EPERM (A.8) */
+   * change to user metadata returns EPERM, or a Swift POST's EACCES
+   * (A.8) */
   void make(const std::string& key, bool locks = true) {
     ASSERT_EQ(0, put(key, "content"));
     for (const char* n : {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
@@ -6580,9 +6581,10 @@ TEST_F(FSIORadosGuardSets, EachInputRacedCancels)
 {
   int k = 0;
   for (const auto& w : writers()) {
+    const bool swift = std::string_view(w.name) == "Swift POST";
     for (const char* input : w.guarded) {
       const auto key = fmt::format("race-{}", k++);
-      make(key);
+      make(key, !swift);
       auto obj = bucket->get_object(rgw_obj_key(key));
       const auto g = read(obj.get(), w);
       const auto id0 = head_attr(key, RGW_ATTR_ID_TAG);
@@ -6594,10 +6596,15 @@ TEST_F(FSIORadosGuardSets, EachInputRacedCancels)
       EXPECT_EQ(id1, head_attr(key, RGW_ATTR_ID_TAG))
 	<< w.name << ":  a canceled write moved the ID tag";
       EXPECT_NE(id0, id1);
-      /* the op again:  a fresh read, and the write lands */
+      /* the op again:  a fresh read, and the write lands;  a Swift POST's
+       * user metadata not once the race has locked the version (A.8) */
+      const bool locked = swift &&
+	(std::string_view(input) == RGW_ATTR_OBJECT_RETENTION ||
+	 std::string_view(input) == RGW_ATTR_OBJECT_LEGAL_HOLD);
       auto again = bucket->get_object(rgw_obj_key(key));
       const auto g2 = read(again.get(), w);
-      EXPECT_EQ(0, w.write(again.get(), env->dpp.get(), g2)) << w.name;
+      EXPECT_EQ(locked ? -EACCES : 0, w.write(again.get(), env->dpp.get(), g2))
+	<< w.name << ", " << input;
     }
   }
 }
@@ -6627,7 +6634,7 @@ TEST_F(FSIORadosGuardSets, ReplicationStatusGuardsTheMtime)
 {
   const auto w = writers()[6];
   ASSERT_EQ(std::string("GET replication status"), w.name);
-  make("repl");
+  make("repl", false);
   auto obj = bucket->get_object(rgw_obj_key("repl"));
   auto g = read(obj.get(), w);
   g.mtime = rados_mtime(head_of("repl"));
@@ -7082,6 +7089,57 @@ TEST_F(FSIORadosRewriters, ChownGuardsTheAclItRead)
   EXPECT_EQ(rgw_owner(rgw_user{"", "new-owner"}), acl.get_owner().id);
   EXPECT_EQ(2u, acl.get_acl().get_grant_map().size())
     << "the chown wrote back the ACL it read over the raced one";
+}
+
+/* A.2 (DECISIONS 2026-11-29, V3):  Swift POST's prefix-replace is the
+ * CLS's, in the write:  a user-metadata name another writer adds after
+ * the op's read (fsio-s3-race) goes with the rest;  the request's names
+ * stay, changed or not, and the S3 Files POSIX metadata is exempt */
+TEST_F(FSIORadosS3Attrs, SwiftPostReplacesTheUserMetadataInTheWrite)
+{
+  const std::string owner = "user.rgw.x-amz-meta-file-owner";
+  rgw::sal::Attrs attrs;
+  attrs["user.rgw.x-amz-meta-kept"].append("same");
+  attrs["user.rgw.x-amz-meta-old"].append("1");
+  attrs[owner].append("1000");
+  ASSERT_EQ(0, put("post", "abc", nullptr, attrs));
+  ASSERT_EQ(0, env->driver->driver_hint(
+    env->dpp.get(), "fsio-s3-race",
+    {{"bucket", bucket->get_name()}, {"name", "post"},
+     {"attr", "user.rgw.x-amz-meta-raced"}, {"value", "x"}}, nullptr));
+  /* as RGWPutMetadataObject::execute() in an FSIO bucket */
+  auto obj = bucket->get_object(rgw_obj_key("post"));
+  ASSERT_EQ(0, obj->get_obj_attrs(null_yield, env->dpp.get()));
+  rgw::sal::Attrs set, rm;
+  for (const auto& [n, v] : obj->get_attrs()) {
+    if (n.starts_with(RGW_ATTR_META_PREFIX) && n != owner) {
+      rm[n] = v;
+    }
+  }
+  set["user.rgw.x-amz-meta-kept"].append("same");
+  set["user.rgw.x-amz-meta-new"].append("2");
+  const auto guard = rgw::sal::AttrGuard::of(
+    obj->get_attrs(),
+    {RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
+     RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD});
+  ASSERT_EQ(0, obj->set_obj_attrs(env->dpp.get(), &set, &rm, null_yield,
+				  rgw::sal::FLAG_LOG_OP |
+				  rgw::sal::FLAG_PREFIX_REPLACE, &guard));
+  std::map<std::string, std::string> out;
+  ASSERT_EQ(0, env->driver->driver_hint(
+    env->dpp.get(), "fsio-s3-race",
+    {{"bucket", bucket->get_name()}, {"name", "post"}}, &out));
+  EXPECT_EQ("0", out["armed"]) << "the race did not fire";
+  EXPECT_FALSE(head_attr("post", "user.rgw.x-amz-meta-raced"))
+    << "a name added after the read survived the replace";
+  EXPECT_FALSE(head_attr("post", "user.rgw.x-amz-meta-old"));
+  auto kept = head_attr("post", "user.rgw.x-amz-meta-kept");
+  ASSERT_TRUE(kept) << "an unchanged name the request has was removed";
+  EXPECT_EQ("same", kept->to_str());
+  auto added = head_attr("post", "user.rgw.x-amz-meta-new");
+  ASSERT_TRUE(added);
+  EXPECT_EQ("2", added->to_str());
+  EXPECT_TRUE(head_attr("post", owner)) << "the POSIX metadata removed";
 }
 
 /* §3.9:  a directory keeps set_attrs() and its ID-tag guard;  the guard
@@ -8730,6 +8788,42 @@ TEST_F(FSIORadosVersionedAttrs, ALockedVersionKeepsItsIdentity)
     if (was) {
       EXPECT_EQ(0, chmod(key, *was)) << "the mode it has";
     }
+  }
+}
+
+/* A.8:  a version under retention or legal hold keeps its user metadata
+ * against a Swift POST, routed:  a new value returns EACCES and changes
+ * nothing;  the same value passes */
+TEST_F(FSIORadosVersionedAttrs, ALockedVersionKeepsItsUserMetadata)
+{
+  const std::string color = "user.rgw.x-amz-meta-color";
+  for (const char* attr : {RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD}) {
+    SCOPED_TRACE(attr);
+    const std::string key = std::string("locked-meta-") + attr;
+    rgw::sal::Attrs attrs;
+    attrs[attr].append("as stored");
+    attrs[color].append("blue");
+    std::string inst;
+    ASSERT_EQ(0, put(key, "abc", &inst, attrs));
+    /* as RGWPutMetadataObject::execute():  its guard set, then the
+     * request's user metadata */
+    auto swift_post = [&](const char* value) {
+      auto obj = bucket->get_object(rgw_obj_key(key));
+      EXPECT_EQ(0, obj->get_obj_attrs(null_yield, env->dpp.get()));
+      const auto g = rgw::sal::AttrGuard::of(
+	obj->get_attrs(),
+	{RGW_ATTR_ACL, RGW_ATTR_TAGS, RGW_ATTR_DELETE_AT,
+	 RGW_ATTR_OBJECT_RETENTION, RGW_ATTR_OBJECT_LEGAL_HOLD});
+      rgw::sal::Attrs set, rm;
+      set[color].append(value);
+      return obj->set_obj_attrs(env->dpp.get(), &set, &rm, null_yield,
+				rgw::sal::FLAG_LOG_OP, &g);
+    };
+    EXPECT_EQ(-EACCES, swift_post("red"));
+    const auto got = xattr_of(instance_of(key, inst), color);
+    ASSERT_TRUE(got);
+    EXPECT_EQ("blue", got->to_str()) << "the refused change applied";
+    EXPECT_EQ(0, swift_post("blue")) << "the value it has";
   }
 }
 
