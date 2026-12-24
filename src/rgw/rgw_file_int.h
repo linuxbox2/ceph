@@ -949,6 +949,10 @@ namespace rgw {
      * rules allow, else publishes */
     int finalize_global_for_unlink(uint64_t remover_tag, bool* last_open,
                                    bool* drop_ref);
+    /* mtx must be held.  The writer-tag rules:  the established global
+     * record is the file's last writer, one client wrote its session, and
+     * client_tag is that client's or zero */
+    bool global_sole_writer_is(uint64_t client_tag);
 
     /* change the access mode of an existing open (NFSv4 reopen) */
     int reopen2(file::Open* open_hdl, uint32_t posix_flags);
@@ -2114,9 +2118,11 @@ namespace rgw {
     int readlink(RGWFileHandle* rgw_fh, uint64_t offset, size_t length,
 	     size_t* bytes_read, void* buffer, uint32_t flags);
 
+    /* ctx:  the renamer's writer tag, for the global record's publish
+     * (rgw_rename2());  NULL is "unknown" */
     int rename(RGWFileHandle* old_fh, RGWFileHandle* new_fh,
 	       const char *old_name, const char *new_name,
-	       uint32_t flags);
+	       uint32_t flags, const struct rgw_call_ctx* ctx = nullptr);
     int fsio_rename(RGWFileHandle* rgw_fh, RGWFileHandle* src_fh,
 		    RGWFileHandle* dst_fh, const std::string& src_name,
 		    const std::string& dst_name, real_time t);

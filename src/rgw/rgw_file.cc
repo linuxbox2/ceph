@@ -697,13 +697,16 @@ namespace rgw {
 
   int RGWLibFS::rename(RGWFileHandle* src_fh, RGWFileHandle* dst_fh,
 		       const char *_src_name, const char *_dst_name,
-		       uint32_t flags)
+		       uint32_t flags, const struct rgw_call_ctx* ctx)
 
   {
     /* XXX initial implementation: try-copy, and delete if copy
      * succeeds */
     int rc = -EINVAL;
     real_time t;
+    bool fin_published{false};
+    bool fin_last_open{false};
+    bool fin_drop_ref{false};
 
     std::string src_name{_src_name};
     std::string dst_name{_dst_name};
@@ -737,18 +740,31 @@ namespace rgw {
     /* forbid renaming files open for writing (design 6.3);  a reader does
      * not block it (Z27, P-2.3) where FSIO serves the bucket, whose hold
      * leaves readers their content */
-    if (rgw_fh->is_open() &&
-	(rgw_fh->has_write_open() || [&] {
-	  const DoutPrefix dp(cct, dout_subsys, "rgw rename: ");
-	  std::unique_ptr<rgw::sal::Bucket> b;
-	  return g_rgwlib->get_driver()->load_bucket(
-	    &dp, rgw_bucket(user->get_tenant(), src_fh->bucket_name()),
-	    &b, null_yield) < 0 || ! fsio_driver(b.get());
-	}())) {
-      ldpp_dout_fmt(this, 12, "{} rejecting attempt to rename open file path={}",
-		    __func__, rgw_fh->full_object_name());
-      rc = -EPERM;
-      goto unlock;
+    if (rgw_fh->is_open()) {
+      const bool fsio = [&] {
+	const DoutPrefix dp(cct, dout_subsys, "rgw rename: ");
+	std::unique_ptr<rgw::sal::Bucket> b;
+	return g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(user->get_tenant(), src_fh->bucket_name()),
+	  &b, null_yield) == 0 && fsio_driver(b.get());
+      }();
+      /* design 6.3 (T15(k)):  a v3 session the renamer alone wrote is
+       * published now, as its idle finalize would, and then renamed */
+      if (fsio && rgw_fh->global_sole_writer_is(ctx ? ctx->client_tag : 0)) {
+	fin_published = true;
+	if (int r = rgw_fh->finalize_global(RGW_CLOSE_FLAG_NONE, 0, false,
+					    &fin_last_open, &fin_drop_ref);
+	    r < 0) {
+	  rc = r;
+	  goto unlock;
+	}
+      }
+      if (rgw_fh->has_write_open() || ! fsio) {
+	ldpp_dout_fmt(this, 12, "{} rejecting attempt to rename open file path={}",
+		      __func__, rgw_fh->full_object_name());
+	rc = -EPERM;
+	goto unlock;
+      }
     }
 
     t = real_clock::now();
@@ -839,7 +855,8 @@ namespace rgw {
      * and delete below */
     if (int fr = fsio_rename(rgw_fh, src_fh, dst_fh, src_name, dst_name, t);
 	fr != -ENOTSUP) {
-      return fr;		/* !LOCKED, -ref:  the steps' unlink, or theirs */
+      rc = fr;			/* !LOCKED, -ref:  the steps' unlink, or theirs */
+      goto out;
     }
 
     for (int ix : {0, 1}) {
@@ -894,6 +911,17 @@ namespace rgw {
     unref(rgw_fh); /* -ref */
 
   out:
+    /* the publish's record references, which keep rgw_fh alive;  a renamed
+     * source's name is gone, so only a failed rename sends its update */
+    if (fin_published && (rc != 0)) {
+      rgw_fh->publish_update();		// A.6
+    }
+    if (fin_last_open) {
+      closed(rgw_fh);
+    }
+    if (fin_drop_ref) {
+      unref(rgw_fh);
+    }
     return rc;
   } /* RGWLibFS::rename */
 
@@ -3857,6 +3885,21 @@ namespace rgw {
   } /* RGWFileHandle::finalize_global */
 
   /* mtx must be held */
+  bool RGWFileHandle::global_sole_writer_is(uint64_t client_tag)
+  {
+    file* f = get_if<file>(&variant_type);
+    if (! f || ! f->global_open || ! f->global_open->established) {
+      return false;
+    }
+    file::Open* g = f->global_open;
+    /* unknown tags (0) are taken as the same writer */
+    const bool last_writer = g->is_write_open() && (f->write_opens == 1);
+    return last_writer && ! g->mixed &&
+      ((client_tag == 0) || (g->sole_writer == 0) ||
+       (g->sole_writer == client_tag));
+  } /* RGWFileHandle::global_sole_writer_is */
+
+  /* mtx must be held */
   int RGWFileHandle::finalize_global_for_unlink(uint64_t remover_tag,
                                                 bool* last_open,
                                                 bool* drop_ref)
@@ -3867,14 +3910,9 @@ namespace rgw {
     if (! f || ! f->global_open || ! f->global_open->established) {
       return 0;
     }
-    file::Open* g = f->global_open;
     /* the writer-tag rules:  the client removing the file may discard a
-     * session only it wrote to;  anyone else's data is published first.
-     * Unknown tags (0) are taken as the same writer */
-    const bool last_writer = g->is_write_open() && (f->write_opens == 1);
-    const bool discard = last_writer && ! g->mixed &&
-      ((remover_tag == 0) || (g->sole_writer == 0) ||
-       (g->sole_writer == remover_tag));
+     * session only it wrote to;  anyone else's data is published first */
+    const bool discard = global_sole_writer_is(remover_tag);
     return finalize_global(RGW_CLOSE_FLAG_NONE, 0, discard, last_open,
                            drop_ref);
   } /* RGWFileHandle::finalize_global_for_unlink */
@@ -5692,6 +5730,14 @@ int rgw_rename(struct rgw_fs *rgw_fs,
 	       struct rgw_file_handle *dst, const char* dst_name,
 	       uint32_t flags)
 {
+  return rgw_rename2(rgw_fs, src, src_name, dst, dst_name, nullptr, flags);
+}
+
+int rgw_rename2(struct rgw_fs *rgw_fs,
+		struct rgw_file_handle *src, const char* src_name,
+		struct rgw_file_handle *dst, const char* dst_name,
+		const struct rgw_call_ctx* ctx, uint32_t flags)
+{
   if (flags & ~RGW_RENAME_FLAG_MASK) {
     return -EINVAL;
   }
@@ -5712,7 +5758,7 @@ int rgw_rename(struct rgw_fs *rgw_fs,
   if (int r = dst_fh->fsio_reclaim_hold(dst_name); r < 0) {
     return r;
   }
-  int rc = fs->rename(src_fh, dst_fh, src_name, dst_name, flags);
+  int rc = fs->rename(src_fh, dst_fh, src_name, dst_name, flags, ctx);
   if (rc == 0) {
     fs->fsio_entries_changed(src_fh, src_name);
     fs->fsio_entries_changed(dst_fh, dst_name);

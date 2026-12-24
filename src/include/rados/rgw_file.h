@@ -345,13 +345,15 @@ int rgw_unlink(struct rgw_fs *rgw_fs,
   client_tag
       An opaque identity of the client a call is made for, stable for that
       client -- for instance a hash of its address and the caller's uid.
-      librgw only compares tags for equality.  It decides one thing today:
-      an unlink of a file whose global open (RGW_OPEN_FLAG_V3, below) holds
-      a write session as its last writer discards that session if no two
-      different tags wrote to it and the remover's tag is zero or is the
-      one writer's;  otherwise the session is published before the unlink.
-      A caller which never sets a tag is treated as one writer throughout,
-      so its unlinks discard.
+      librgw only compares tags for equality.  It decides two things
+      today, for a file whose global open (RGW_OPEN_FLAG_V3, below) holds
+      a write session as its last writer.  An unlink discards that session
+      if no two different tags wrote to it and the remover's tag is zero or
+      is the one writer's;  otherwise the session is published before the
+      unlink.  A rename publishes that session first under the same test;
+      otherwise it fails with -EPERM, as for any file open for writing.  A
+      caller which never sets a tag is treated as one writer throughout, so
+      its unlinks discard and its renames publish.
 */
 struct rgw_call_ctx
 {
@@ -365,6 +367,12 @@ struct rgw_call_ctx
 /* rgw_unlink, with the remover's rgw_call_ctx (NULL:  unknown) */
 int rgw_unlink2(struct rgw_fs *rgw_fs,
 		struct rgw_file_handle *parent_fh, const char* path,
+		const struct rgw_call_ctx* ctx, uint32_t flags);
+
+/* rgw_rename, with the renamer's rgw_call_ctx (NULL:  unknown) */
+int rgw_rename2(struct rgw_fs *rgw_fs,
+		struct rgw_file_handle *olddir, const char* old_name,
+		struct rgw_file_handle *newdir, const char* new_name,
 		const struct rgw_call_ctx* ctx, uint32_t flags);
 
 /*

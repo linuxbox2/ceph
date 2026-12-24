@@ -1662,6 +1662,22 @@ wait "$writer"
 expect_a "the overwrite published:  V reads on A" SECRETal as "$V" cat "$FA3V4"
 expect_a "the overwrite published:  V reads through v3 on A" SECRETal \
 	as "$V" cat "$FA3V3"
+# a v3 client renames a file it has just written, rsync's temporary file
+# (FSIO design §6.3, T15(k)):  the close's COMMIT leaves the global open's
+# session unpublished, so the rename publishes it first rather than
+# returning EPERM
+RN="rn-$$"
+checks=$((checks + 1))
+if out="$(sh -c "printf renamed > '$A3/$BKT/$RN.tmp' && mv '$A3/$BKT/$RN.tmp' '$A3/$BKT/$RN'" 2>&1)"; then
+	echo "ok    the v3 rename of a file just written"
+	passed=$((passed + 1))
+else
+	echo "FAIL  the v3 rename of a file just written:  '$out'"
+fi
+expect "the v3 rename:  B reads the new name" renamed cat "$B/$BKT/$RN"
+expect "the v3 rename:  the old name is gone on B" gone \
+	sh -c "test -e '$B/$BKT/$RN.tmp' && echo present || echo gone"
+rm -f "$A/$BKT/$RN" "$A/$BKT/$RN.tmp"
 umount "$A3" 2>/dev/null
 umount "$A4" 2>/dev/null
 rm -rf "$SYNC"

@@ -4855,6 +4855,114 @@ TEST(OPEN2, GLOBAL_UNLINK_ENDS_THE_SESSION)
   set_finalize_secs("300");
 }
 
+/* A rename of a file whose global open holds a write session (design 6.3,
+ * T15(k)):  the writer-tag rules of an unlink decide.  The session is
+ * published and the file renamed when the renamer was its one writer, an
+ * unknown (0) tag counting as the same writer;  otherwise the rename
+ * fails with -EPERM, as for any file open for writing, and the session
+ * stays. */
+static void global_rename_case(const char* key, uint64_t tag_a,
+			       uint64_t tag_b, const struct rgw_call_ctx* renamer,
+			       int want_rc)
+{
+  const std::string dst = std::string(key) + "-dst";
+  reset_object(key);
+  reset_object(dst);
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, key, &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
+		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
+  const struct rgw_call_ctx a{tag_a, 1}, b{tag_b, 1};
+  ASSERT_EQ(v3_write(fd, "AAAA", 0, &a), 0);
+  ASSERT_EQ(v3_write(fd, "BBBB", 4, &b), 0);
+
+  EXPECT_EQ(rgw_rename2(fs, bucket_fh, key, bucket_fh, dst.c_str(), renamer,
+			RGW_RENAME_FLAG_NONE), want_rc);
+
+  std::string got;
+  if (want_rc == 0) {
+    EXPECT_EQ(rgw::get_rgwfh(fh)->get_global_open(), nullptr);
+    EXPECT_EQ(s3_read(dst, &got), 0);
+    EXPECT_EQ(got, "AAAABBBB");
+    EXPECT_EQ(s3_read(key, &got), -ENOENT);
+  } else {
+    EXPECT_NE(rgw::get_rgwfh(fh)->get_global_open(), nullptr);
+    EXPECT_TRUE(shadow_exists(key));
+    EXPECT_EQ(s3_read(dst, &got), -ENOENT);
+    EXPECT_EQ(rgw_unlink(fs, bucket_fh, key, RGW_UNLINK_FLAG_NONE), 0);
+  }
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+TEST(OPEN2, GLOBAL_RENAME_SOLE_WRITER_PUBLISHES)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  const struct rgw_call_ctx r{7, 1};
+  global_rename_case("gren1", 7, 7, &r, 0);
+}
+
+TEST(OPEN2, GLOBAL_RENAME_UNTAGGED_PUBLISHES)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  /* rgw_rename:  a NULL context, assume-same */
+  global_rename_case("gren2", 7, 7, nullptr, 0);
+}
+
+TEST(OPEN2, GLOBAL_RENAME_OTHER_RENAMER_FAILS)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  const struct rgw_call_ctx r{9, 1};
+  global_rename_case("gren3", 7, 7, &r, -EPERM);
+}
+
+TEST(OPEN2, GLOBAL_RENAME_MIXED_WRITERS_FAIL)
+{
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  /* two writers:  not the renamer's alone to publish, even its own */
+  const struct rgw_call_ctx r{7, 1};
+  global_rename_case("gren4", 7, 9, &r, -EPERM);
+}
+
+TEST(OPEN2, RENAME_OF_A_V4_WRITER_FAILS)
+{
+  /* only the global open is published for a rename:  a stateful open
+   * keeps the file */
+  if (! fsio_inspectable()) {
+    GTEST_SKIP() << "no fsio-inspect driver hint";
+  }
+  reset_object("gren5");
+  reset_object("gren5-dst");
+
+  struct rgw_file_handle* fh{nullptr};
+  ASSERT_EQ(rgw_lookup(fs, bucket_fh, "gren5", &fh, nullptr, 0,
+		       RGW_LOOKUP_FLAG_CREATE), 0);
+  rgw_open_fd fd{nullptr};
+  ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_CREATE), 0);
+  ASSERT_EQ(v3_write(fd, "AAAA", 0), 0);
+  EXPECT_EQ(rgw_rename(fs, bucket_fh, "gren5", bucket_fh, "gren5-dst",
+		       RGW_RENAME_FLAG_NONE), -EPERM);
+  ASSERT_EQ(rgw_close2(fd, RGW_CLOSE_FLAG_NONE), 0);
+  ASSERT_EQ(rgw_release2(fd, RGW_RELEASE_FLAG_NONE), 0);
+  std::string got;
+  EXPECT_EQ(s3_read("gren5", &got), 0);
+  EXPECT_EQ(got, "AAAA");
+  EXPECT_EQ(s3_read("gren5-dst", &got), -ENOENT);
+
+  (void) rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 TEST(OPEN2, GLOBAL_UPGRADE_LEAVES_THE_HELD_SLOT)
 {
   if (have_fs_layout()) {
