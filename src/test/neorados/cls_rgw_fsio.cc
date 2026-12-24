@@ -658,6 +658,58 @@ CORO_TEST_F(NeoRadosClsRgwFsio, CutKeepsItsNumber, FsioTest) {
   co_return;
 }
 
+/* recovery core step 2:  an incarnation's id is the sequence's next
+ * number, kept in the object's omap header and started at the first add's
+ * seed;  a number whose key is there already is passed over, and 0 is
+ * never one */
+CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationAddTakesTheSequence, FsioTest) {
+  auto add = [&](uint64_t seed, uint64_t client)
+    -> boost::asio::awaitable<uint64_t> {
+    cls_rgw_fsio_inc_add_op op;
+    op.rec.node = "node1";
+    op.rec.client = client;
+    op.seed = seed;
+    cls_rgw_fsio_inc_add_ret ret;
+    co_await execute(oid, WriteOp{}.exec(f::inc_add(op, &ret)));
+    co_return ret.incarnation;
+  };
+  auto key = [&](uint64_t inc) -> boost::asio::awaitable<
+      std::optional<cls_rgw_fsio_incarnation>> {
+    const auto name = cls_rgw_fsio_incarnation_key(inc);
+    boost::container::flat_map<std::string, ceph::buffer::list> vals;
+    co_await execute(oid, ReadOp{}.get_omap_vals_by_keys({name}, &vals));
+    if (!vals.contains(name)) {
+      co_return std::nullopt;
+    }
+    cls_rgw_fsio_incarnation k;
+    auto it = vals[name].cbegin();
+    decode(k, it);
+    co_return k;
+  };
+  const uint64_t first = co_await add(0x500, 41);
+  EXPECT_EQ(0x500u, first) << "the seed starts the sequence";
+  const auto k = co_await key(first);
+  EXPECT_TRUE(k && k->client == 41 && k->node == "node1");
+  EXPECT_EQ(0x501u, co_await add(0x9000, 42)) << "the seed only starts it";
+  /* a key from before the sequence, at its next number */
+  boost::container::flat_map<std::string, ceph::buffer::list> kv;
+  encode(cls_rgw_fsio_incarnation{{}, "old"}, kv[cls_rgw_fsio_incarnation_key(0x502)]);
+  co_await execute(oid, WriteOp{}.set_omap(kv));
+  EXPECT_EQ(0x503u, co_await add(0, 43)) << "a key there already passed over";
+  const auto old = co_await key(0x502);
+  EXPECT_TRUE(old && old->node == "old") << "and left as it was";
+  co_return;
+}
+
+CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationAddNeverZero, FsioTest) {
+  cls_rgw_fsio_inc_add_op op;
+  op.seed = 0;
+  cls_rgw_fsio_inc_add_ret ret;
+  co_await execute(oid, WriteOp{}.exec(f::inc_add(op, &ret)));
+  EXPECT_EQ(1u, ret.incarnation);
+  co_return;
+}
+
 CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
   const uint64_t dead = 0x1234, peer = 0x99;
   const std::string name = "0000000000001234_00000000";

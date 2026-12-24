@@ -8,6 +8,7 @@
 #include <boost/container/flat_map.hpp>
 
 #include "rgw_fsio_lock.h"
+#include "rgw_fsio_incarnations.h"
 
 #include <boost/system/errc.hpp>
 
@@ -443,7 +444,7 @@ int LockCoordinator::update(
      * any other file is believed absent, which costs a refusal and a read
      * at most */
     prune = !f.writing && f.known && f.waits.empty() &&
-      !holds_own(f.rec, rados.instance_id());
+      !holds_own(f.rec, incarnation);
   }
   const int r = me.r;
   const auto& tell = me.tell;
@@ -499,7 +500,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
 			     std::unique_lock<std::mutex>& l,
 			     std::vector<Call*>& batch)
 {
-  const uint64_t inc = rados.instance_id();
+  const uint64_t inc = incarnation;
   /* failed releases kept:  write() carries them, one call at a time */
   if (!f.known || !f.unreleased.empty()) {
     return false;
@@ -640,7 +641,7 @@ int LockCoordinator::write(
   bool releases, cls_rgw_fsio_lockf_ret* ret, lock_set<uint64_t>* tell,
   cls_rgw_fsio_lockf_delta* applied)
 {
-  const uint64_t inc = rados.instance_id();
+  const uint64_t inc = incarnation;
   bool fresh = false;		// read in this call
   auto reread = [&] {
     fresh = true;
@@ -985,7 +986,7 @@ bool LockCoordinator::holds_rows() const
   for (const auto& f : all) {
     std::lock_guard fl{f->mtx};
     if (!f->known || !f->unreleased.empty() ||
-	holds_own(f->rec, rados.instance_id())) {
+	holds_own(f->rec, incarnation)) {
       return true;
     }
   }
@@ -1003,7 +1004,7 @@ void LockCoordinator::forget_copies()
   }
   for (const auto& f : all) {
     std::lock_guard fl{f->mtx};
-    if (holds_own(f->rec, rados.instance_id())) {
+    if (holds_own(f->rec, incarnation)) {
       f->known = false;
     }
   }
@@ -1109,6 +1110,7 @@ int live_incarnations(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		      const neorados::IOContext& control_ioc, int n,
 		      boost::container::flat_set<uint64_t>* out)
 {
+  boost::container::flat_set<uint64_t> clients;
   for (int i = 0; i < n; ++i) {
     std::vector<neorados::ObjWatcher> watchers;
     neorados::ReadOp op;
@@ -1125,7 +1127,18 @@ int live_incarnations(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
       return ceph::from_error_code(ec);
     }
     for (const auto& w : watchers) {
-      out->insert(static_cast<uint64_t>(w.watcher_id));
+      clients.insert(static_cast<uint64_t>(w.watcher_id));
+    }
+  }
+  /* recovery core step 2:  a watch names a RADOS client;  the key says
+   * whose incarnation it is */
+  std::map<uint64_t, incarnation_record> incs;
+  if (int r = incarnations_read(dpp, rados, control_ioc, &incs); r < 0) {
+    return r;
+  }
+  for (const auto& [inc, rec] : incs) {
+    if (clients.contains(rec.client)) {
+      out->insert(inc);
     }
   }
   return 0;

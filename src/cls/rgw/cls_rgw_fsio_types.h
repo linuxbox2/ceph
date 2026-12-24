@@ -47,6 +47,9 @@
 /* FSIO_LOCKING_DESIGN.md §6, §7.5:  an open another gateway's share deny
  * refuses */
 #define CLS_RGW_ERR_FSIO_SHARE_DENIED 2316
+/* recovery core 1.3:  the caller's handle is fenced on this head (its
+ * incarnation's `fenced`):  the gateway's state here is stale */
+#define CLS_RGW_ERR_FSIO_FENCED 2317
 
 /* §4.4:  the content a name shows:  the tail tag of published content,
  * the shadow id of a live session that is the view, or none for a removed
@@ -558,12 +561,17 @@ struct cls_rgw_fsio_opens {
    * so nothing is granted against an open its clients may reclaim */
   uint32_t held_readers = 0;
   uint32_t held_writers = 0;
+  /* recovery core 1.3 (step 3a, DECISIONS 2026-12-24):  the highest of its
+   * handles fenced here by a reclaim from it while presumed dead;  every
+   * call naming one at or below it is refused.  0, none.  Kept until its
+   * reclaim window's end clears it with the held access */
+  uint64_t fenced = 0;
 
   bool holds_access() const {
     return held_readers || held_writers;
   }
   bool idle() const {
-    return handles.empty() && seqs.empty() && !holds_access();
+    return handles.empty() && seqs.empty() && !holds_access() && !fenced;
   }
 
   void encode(ceph::buffer::list& bl) const {
@@ -573,6 +581,7 @@ struct cls_rgw_fsio_opens {
     encode(lockf_seq, bl);
     encode(held_readers, bl);
     encode(held_writers, bl);
+    encode(fenced, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -582,6 +591,7 @@ struct cls_rgw_fsio_opens {
     decode(lockf_seq, bl);
     decode(held_readers, bl);
     decode(held_writers, bl);
+    decode(fenced, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -801,6 +811,8 @@ struct cls_rgw_fsio_incarnation {
   std::optional<cls_rgw_fsio_window> window;
   uint64_t window_ver = 0;        // counts the window's changes, its
                                   // removals too
+  uint64_t client = 0;            // its RADOS client:  the id its watches
+                                  // and calls carry (recovery core step 2)
 
   bool operator==(const cls_rgw_fsio_incarnation&) const = default;
 
@@ -812,6 +824,7 @@ struct cls_rgw_fsio_incarnation {
     encode(declared_by, bl);
     encode(window, bl);
     encode(window_ver, bl);
+    encode(client, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -822,6 +835,7 @@ struct cls_rgw_fsio_incarnation {
     decode(declared_by, bl);
     decode(window, bl);
     decode(window_ver, bl);
+    decode(client, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

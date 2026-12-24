@@ -30,6 +30,7 @@
 #include "rgw_file_int.h"
 #include "driver/rados/rgw_sal_rados.h"
 #include "driver/rados/rgw_fsio_inbox.h"
+#include "driver/rados/rgw_fsio_incarnations.h"
 #include "driver/rados/rgw_fsio_lock.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "neorados/cls/rgw_fsio.h"
@@ -278,6 +279,13 @@ TEST(FsioLock, INIT) {
   const auto id = cluster.pool_lookup(control_pool.c_str());
   ASSERT_GE(id, 0) << "no control pool " << control_pool;
   control.set_pool(id);
+  /* the other gateway's key, naming its client (recovery core step 2:
+   * liveness goes by the key's client), its client id its incarnation */
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  rgw::fsio::incarnation_record rec{ceph::real_clock::now(), ""};
+  rec.client = sender->instance_id();
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(&dp, *sender, control,
+					  sender->instance_id(), rec));
   ready = true;
 }
 
@@ -1931,6 +1939,11 @@ TEST(FsioLock, UnregisteredReachesNoCallback) {
 TEST(FsioLock, SHUTDOWN) {
   if (bucket_fh) {
     (void)rgw_fh_rele(fs, bucket_fh, RGW_FH_RELE_FLAG_NONE);
+  }
+  if (sender) {
+    const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+    (void)rgw::fsio::incarnation_remove(&dp, *sender, control,
+					sender->instance_id());
   }
   sender.reset();
   cluster.shutdown();

@@ -2009,10 +2009,17 @@ public:
   int add_bucket_to_reshard(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, uint32_t new_num_shards, optional_yield y);
 
   uint64_t instance_id();
-  /* FSIO design §2.2, §4.3:  this gateway's incarnation, the global id of
-   * its neorados client:  the origin of its fsio_* calls (Z28), and the
-   * name its watches on the liveness objects carry */
+  /* FSIO design §2.2, §4.3;  recovery core step 2 (DECISIONS 2026-12-23):
+   * this gateway's incarnation, the number of the class's sequence its key
+   * took (fsio_incarnation_create());  its neorados client, which sends
+   * its fsio_* calls and whose name its watches on the liveness objects
+   * carry, is recorded in that key */
   uint64_t fsio_incarnation();
+  /* its key added to fsio.incarnations, its incarnation taken with it:
+   * before the present protocol, the notifier, the inbox and anything else
+   * uses fsio_incarnation() */
+  int fsio_incarnation_create(const DoutPrefixProvider* dpp);
+  std::atomic<uint64_t> fsio_inc{0};
   /* its watches on the zone's FSIO liveness objects, when the zonegroup
    * has the fsio feature */
   std::shared_ptr<rgw::fsio::Watch> fsio_watch;
@@ -2044,12 +2051,14 @@ public:
    * open hint stays (§4.3 rule 3, H2).  `last_handle`, the last of its
    * handles hinted before the listing that did not show it:  a gateway
    * rearms under the same incarnation, and what it opens after is past it;
-   * EVERY, for its own pass, which it serves nothing until the end of */
+   * EVERY, for its own pass, which it serves nothing until the end of.
+   * `declared`, the incarnation declared dead:  its ready shadows
+   * published (FSIO invariant 18) */
   int fsio_expire_hint(const DoutPrefixProvider* dpp,
 		       const std::string& shard, const cls_rgw_fsio_hint& hint,
 		       const cls_rgw_fsio_handle& caller, uint64_t last_handle,
 		       bool live = false, bool graced = true,
-		       bool window_over = false);
+		       bool window_over = false, bool declared = false);
   /* a hint removed from its shard;  `oid` the target that keys it */
   int fsio_drop_hint(const DoutPrefixProvider* dpp, const std::string& shard,
 		     const cls_rgw_fsio_hint& hint, const std::string& oid);

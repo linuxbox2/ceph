@@ -1455,6 +1455,50 @@ struct cls_rgw_fsio_inc_ret {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_inc_ret)
 
+/* fsio_inc_add (recovery core step 2;  DECISIONS 2026-12-23):  a new
+ * incarnation's key.  Its id is the next number of the sequence kept in
+ * fsio.incarnations' omap header, started at `seed` when there is none,
+ * an arbitrary point, so a remade object does not reissue old ids;  none
+ * is used twice, and 0 never */
+struct cls_rgw_fsio_inc_add_op {
+  cls_rgw_fsio_incarnation rec;
+  uint64_t seed = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(rec, bl);
+    encode(seed, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(rec, bl);
+    decode(seed, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_inc_add_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_inc_add_op)
+
+struct cls_rgw_fsio_inc_add_ret {
+  uint64_t incarnation = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(incarnation, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(incarnation, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_inc_add_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_inc_add_ret)
+
 /* fsio_state_index_add, fsio_state_index_remove:  the hint and its target's
  * oid;  the class builds the omap key from both,
  * {incarnation:016x}_{handle:016x}_{kind}_{target oid}[_{r}] (§2.7) */
@@ -1842,6 +1886,7 @@ constexpr auto fsio_state_index_remove =
   ClsMethod<RdWrTag, ClassId>("fsio_state_index_remove");
 constexpr auto fsio_state_index_list =
   ClsMethod<RdTag, ClassId>("fsio_state_index_list");
+constexpr auto fsio_inc_add = ClsMethod<RdWrTag, ClassId>("fsio_inc_add");
 constexpr auto fsio_inc_open = ClsMethod<RdWrTag, ClassId>("fsio_inc_open");
 constexpr auto fsio_inc_succeed =
   ClsMethod<RdWrTag, ClassId>("fsio_inc_succeed");

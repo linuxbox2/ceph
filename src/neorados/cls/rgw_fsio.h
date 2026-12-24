@@ -317,6 +317,15 @@ namespace m = ::cls::rgw::method;
   }};
 }
 
+/* a new incarnation's key, its id the sequence's next (recovery core
+ * step 2) */
+[[nodiscard]] inline auto inc_add(const cls_rgw_fsio_inc_add_op& in,
+                                  cls_rgw_fsio_inc_add_ret* ret = nullptr,
+                                  boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_inc_add, in, ret, ec);
+}
+
 /* a key of fsio.incarnations, and the reclaim window in it (R6, §4.2) */
 [[nodiscard]] inline auto inc_open(const cls_rgw_fsio_inc_op& in,
                                    cls_rgw_fsio_inc_ret* ret = nullptr,

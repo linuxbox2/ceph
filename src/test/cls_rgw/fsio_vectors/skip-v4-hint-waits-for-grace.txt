@@ -8,6 +8,8 @@
 # trace;  the writer's construct step added, ids renamed, a resend of
 # its construct for one of its join, an expire step the lazy join
 # leaves nothing to do dropped.)
+# (2026-12-24, invariant 18:  `expirer declares 1 dead` added before the
+# finalize of gw1's ready shadow.)
 s3 put
 gw1 read-olh-write
 gw2 read-olh-read
@@ -30,6 +32,7 @@ expirer hint I3 for 1
 gw2 partition
 gw1 placeholder I3
 expirer grace 1
+expirer declares 1 dead
 expirer decide-finalize S2.12
 expirer publish-hint for S2.12
 expirer placeholder I4

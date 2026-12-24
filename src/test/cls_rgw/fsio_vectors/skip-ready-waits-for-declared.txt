@@ -1,0 +1,12 @@
+# READY_WAITS_FOR_DECLARED:  FSIO invariant 18, 2026-12-24.  gw1 crashes
+# with a ready shadow it alone writes.  Without the check the FSIO
+# expirer finalizes it at the gateway's presumption, publishing a missing
+# gateway's file before it is declared dead.  With it, the finalize waits
+# until gw1 is past its op timeout and declared dead (its window's end).
+# skip: READY_WAITS_FOR_DECLARED
+# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0
+gw1 open-write
+gw1 construct C0
+gw1 ready S1.12
+gw1 crash
+expirer decide-finalize S1.12

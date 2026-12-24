@@ -21,8 +21,8 @@ using namespace librados;
 
 namespace {
 
-/* two gateways, each its own RADOS client:  an incarnation is the op's
- * origin (§3, Z28);  set once the clients connect */
+/* two gateways, each its own RADOS client, its id the incarnation its
+ * calls carry;  set once the clients connect */
 cls_rgw_fsio_handle GW1, GW2;
 const std::string MARKER = "zone.4125.1";
 const std::string HDR = "user.rgw.fsio.hdr";
@@ -1025,25 +1025,6 @@ TEST_F(FsioHead, ReleasedThenDiscarded)
   EXPECT_TRUE(e->drained);
 }
 
-/* §3, Z28 (A14):  a call naming an incarnation that is not its op's
- * origin returns EPERM and changes nothing */
-TEST_F(FsioHead, ForeignIncarnationReturnsEperm)
-{
-  std::string key;
-  const auto head = make_head(key);
-  cls_rgw_fsio_join_op op;
-  op.caller = GW2;                     // sent from GW1's client
-  op.seq = 1;
-  op.nonce = 1;
-  op.counter_seed = 10;
-  op.marker = MARKER;
-  cls_rgw_fsio_join_ret ret;
-  EXPECT_EQ(-EPERM, call(head, cls::rgw::method::fsio_join, op, &ret));
-  EXPECT_EQ(-ENODATA, getxattr(head, HDR));
-  EXPECT_EQ(0, call(head, cls::rgw::method::fsio_join, op, &ret, &ioctx2));
-  EXPECT_LE(0, getxattr(head, HDR));
-}
-
 /* A23, §3.5, Y16, Z14:  a writer's join carries its identity, a later
  * write open's fsio_writer_identity updates it, and the freeze records
  * the publisher's in the publishing record */
@@ -1159,7 +1140,7 @@ TEST_F(FsioHead, OcntAddOnAGoneVersionReturnsHeld)
   ASSERT_EQ(0, call(ih, cls::rgw::method::fsio_ocnt_add, add, &ret));
   EXPECT_TRUE(ret.gone);
   EXPECT_TRUE(ret.held);
-  add.holder = GW2;                    // from GW2's own client (Z28)
+  add.holder = GW2;                    // from GW2's own client
   ASSERT_EQ(0, call(ih, cls::rgw::method::fsio_ocnt_add, add, &ret,
 		    &ioctx2));
   EXPECT_TRUE(ret.gone);
@@ -1796,8 +1777,6 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
 				 rgw::fsio::lock_deleg::READ});
   op.seq = 1;				// a sequenced call, numbered upward
   cls_rgw_fsio_lockf_ret ret;
-  EXPECT_EQ(-EPERM, call(head, cls::rgw::method::fsio_lockf, op, &ret,
-			 &ioctx2)) << "origin-checked";
   ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, op, &ret));
   EXPECT_TRUE(ret.present);
   EXPECT_EQ((cls_rgw_fsio_lockf_version{GW1.incarnation, 1}), ret.version);

@@ -76,8 +76,8 @@ Rados cluster, cluster2;
 IoCtx data, data2;                   // data2:  GW2's
 
 constexpr size_t SIZE = 8 << 20;     // past the 4 MiB head:  a tail
-/* the test's gateways, each its own RADOS client, an incarnation being
- * the op's origin (§3, Z28):  set at INIT */
+/* the test's gateways, each its own RADOS client, its id the incarnation
+ * its calls carry:  set at INIT */
 cls_rgw_fsio_handle GW;
 cls_rgw_fsio_handle GW2;             // a second gateway
 

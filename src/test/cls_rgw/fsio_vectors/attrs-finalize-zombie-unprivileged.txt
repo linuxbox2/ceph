@@ -6,6 +6,12 @@
 # them, `from` and `to` are one session (§3.7):  attr_view() combines
 # them, a clear naming `from` applies to `to`.  Kept as a regression,
 # expected clean.
+# disabled: unreachable since invariant 18 (2026-12-24):  the fenced
+# finalize waits until the zombie is past its op timeout and declared
+# dead, and the model stops a zombie past its op timeout (the lease,
+# DECISIONS 2026-12-08), so its write here is never available.  It
+# returns if the model drops that stop for the recovery core's fencing
+# (invariant 16a);  enabled or retired with that decision.
 # env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
 gw1 open-write
 gw1 chmod 4755

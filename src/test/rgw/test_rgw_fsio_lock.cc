@@ -22,6 +22,7 @@
 #include "include/neorados/RADOS.hpp"
 #include "include/rados/librados.hpp"
 #include "rgw/driver/rados/rgw_fsio_inbox.h"
+#include "rgw/driver/rados/rgw_fsio_incarnations.h"
 #include "rgw/driver/rados/rgw_fsio_lock.h"
 #include "rgw/driver/rados/rgw_fsio_watch.h"
 #include "test/librados/test_cxx.h"
@@ -1233,14 +1234,27 @@ TEST_F(FsioLock, BenchOneGatewayManyClients)
 }
 
 /* §4.3:  presence's verdict:  an incarnation watching a liveness object */
+/* recovery core step 2:  an incarnation is live while the client its key
+ * names watches;  a watching client with no key is no incarnation, and a
+ * key whose client does not watch is not live */
 TEST_F(FsioLock, LiveIncarnationsAreTheWatchers)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  constexpr uint64_t A = 0x5100, B = 0x5101;
+  rgw::fsio::incarnation_record ra{ceph::real_clock::now(), ""};
+  ra.client = na->instance_id();
+  auto rb = ra;
+  rb.client = nb->instance_id();
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(&dpp, *na, ioc, A, ra));
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(&dpp, *na, ioc, B, rb));
   auto w = std::make_shared<rgw::fsio::Watch>(*na);
   ASSERT_EQ(0, w->start(&dpp, rgw_pool(pool), 2));
   boost::container::flat_set<uint64_t> live;
   ASSERT_EQ(0, rgw::fsio::live_incarnations(&dpp, *nb, ioc, 2, &live));
-  EXPECT_TRUE(live.count(na->instance_id()));
-  EXPECT_FALSE(live.count(nb->instance_id()));
+  EXPECT_TRUE(live.count(A)) << "its client watches";
+  EXPECT_FALSE(live.count(B)) << "its client does not";
+  EXPECT_FALSE(live.count(na->instance_id())) << "a client is no incarnation";
   w->stop();
+  (void)rgw::fsio::incarnation_remove(&dpp, *na, ioc, A);
+  (void)rgw::fsio::incarnation_remove(&dpp, *na, ioc, B);
 }

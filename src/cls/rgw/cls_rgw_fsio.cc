@@ -476,8 +476,22 @@ void hold_writers(cls_rgw_fsio_opens& o, uint64_t inc, uint64_t caller,
  * writer opens on a chunk set that is not a shadow:  never constructed,
  * so nothing written (§4.1);  a writer open on a shadow goes only by a
  * fenced finalize (§3.7, Y3) */
+/* recovery core 1.3 (step 3a):  a handle at or below its incarnation's
+ * fence on this head */
+bool fenced(const cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c)
+{
+  const auto i = h.opens.find(c.incarnation);
+  return i != h.opens.end() && i->second.fenced &&
+    c.handle <= i->second.fenced && !FSIO_SKIP_CHECK(FENCED_HANDLE_REFUSED);
+}
+
+/* `fence` (step 3a, DECISIONS 2026-12-24):  a writer's open reclaim from
+ * them, past their op timeout (their reclaim windows open):  their writer
+ * opens on a shadow go too, held as the rest, and those handles are
+ * fenced here;  the shadow stays, unpublished, for the reclaiming writer
+ * to join */
 void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
-		 uint64_t caller)
+		 uint64_t caller, bool fence = false)
 {
   if (h.hdr) {
     erase_where(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
@@ -512,7 +526,7 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
 	}
 	c.readers = 0;
 	const auto* e = h.hdr ? h.hdr->find(cs) : nullptr;
-	if (!e || !e->is_shadow()) {
+	if (!e || !e->is_shadow() || (fence && inc != caller)) {
 	  hold_writers(i->second, inc, caller, c.writers);
 	  c.writers = 0;
 	}
@@ -527,6 +541,9 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
 	ho.moved_from.reset();
       }
       ho.kept_reader.reset();		// its reader count, zeroed above
+    }
+    if (fence && inc != caller) {
+      i->second.fenced = std::max(i->second.fenced, last);
     }
   }
 }
@@ -634,6 +651,9 @@ int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
 int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	 cls_rgw_fsio_effects& fx)
 {
+  if (fenced(h, in.caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (already_applied(h, in.caller, in.seq)) {
     out.already_applied = true;
     return 0;
@@ -698,6 +718,9 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
 int construct(cls_rgw_fsio_head& h, const construct_in& in, construct_out& out,
 	      cls_rgw_fsio_effects& fx)
 {
+  if (fenced(h, in.caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (already_applied(h, in.caller, in.seq)) {
     out.already_applied = true;
     return 0;
@@ -756,6 +779,9 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  const publish_intent* intent, bool handoff, bool discard,
 	  bool kept)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   auto report_held = [&] {
     const auto i = h.opens.find(caller.incarnation);
     out.held = i != h.opens.end() && i->second.holds_access();
@@ -783,6 +809,9 @@ int rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   uint64_t seq, const cls_rgw_fsio_id& from, const cls_rgw_fsio_id& to,
 	   uint32_t readers, rebind_out* out)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   rebind_out o;
   if (already_applied(h, caller, seq)) {
     o.already_applied = true;
@@ -800,6 +829,9 @@ int rebind(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 int rejoin(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
 	   cls_rgw_fsio_effects& fx)
 {
+  if (fenced(h, in.caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (already_applied(h, in.caller, in.seq)) {
     out.already_applied = true;
     return 0;
@@ -1122,7 +1154,9 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * it its header settle() would take it for an empty tracking-only
    * head */
   if (!creating) {
-    lazy_expire(h, in.expired, in.caller.incarnation);
+    lazy_expire(h, in.expired, in.caller.incarnation,
+		in.writer && !in.reclaim_client.empty() &&
+		!FSIO_SKIP_CHECK(RECLAIM_FENCES));
     std::vector<cls_rgw_fsio_id> drained;
     settle(h, drained, fx, in.caller);
   }
@@ -1514,6 +1548,9 @@ int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	  const std::vector<cls_rgw_fsio_run>& runs, size_t max_runs,
 	  std::optional<cls_rgw_fsio_id>* drained)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (!h.hdr) {
     return -EINVAL;
   }
@@ -1563,6 +1600,9 @@ int ready(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 int writer_identity(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs, const std::string& identity)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   auto* o = h.find(caller);
   if (!h.hdr || !o) {
     return -EINVAL;
@@ -1579,6 +1619,9 @@ int extend(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   const cls_rgw_fsio_id& cs, const cls_rgw_fsio_run& run,
 	   size_t max_runs)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (!h.hdr) {
     return -EINVAL;
   }
@@ -1625,6 +1668,9 @@ int truncate(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	     uint64_t seq, const cls_rgw_fsio_id& cs, uint64_t size,
 	     truncate_out& out)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   out = truncate_out{};
   auto is_view = [&] {
     const auto t = view_token(h);
@@ -1698,6 +1744,9 @@ int overwrite(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	      const cls_rgw_fsio_id& cs, uint64_t offset, bool* overwriting,
 	      uint64_t* parent_size)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   auto* e = writer_shadow(h, caller, cs);
   if (!e) {
     return -EINVAL;
@@ -2532,6 +2581,9 @@ int check_publisher(cls_rgw_fsio_chunk_set* e,
 int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (!h.hdr) {
     return -EINVAL;
   }
@@ -2552,6 +2604,9 @@ int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 int retarget(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	     const cls_rgw_fsio_id& cs, const std::string& displaced)
 {
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   if (!h.hdr) {
     return -EINVAL;
   }
@@ -3200,6 +3255,7 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       if (auto i = h.opens.find(inc); i != h.opens.end()) {
 	i->second.held_readers = 0;
 	i->second.held_writers = 0;
+	i->second.fenced = 0;
       }
     }
     settle(h, out.drained, fx, caller);

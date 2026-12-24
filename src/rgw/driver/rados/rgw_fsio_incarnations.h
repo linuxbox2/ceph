@@ -29,7 +29,15 @@ inline const std::string incarnations_oid = "fsio.incarnations";
  * ends it, and its reclaim window, the class's (fsio_inc_*) */
 using incarnation_record = cls_rgw_fsio_incarnation;
 
-/* adds `incarnation`'s key, the object made if absent */
+/* a new incarnation (recovery core step 2;  DECISIONS 2026-12-23):  its
+ * key added with `rec`, its id the class's next, returned in
+ * `incarnation`;  the sequence started at a random point if there is none */
+int incarnation_create(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		       const neorados::IOContext& control,
+		       const incarnation_record& rec, uint64_t* incarnation);
+
+/* adds `incarnation`'s key as given, the object made if absent:  a key
+ * not from the sequence, a test's */
 int incarnation_add(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		    const neorados::IOContext& control, uint64_t incarnation,
 		    const incarnation_record& rec);

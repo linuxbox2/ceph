@@ -148,10 +148,17 @@ public:
 					 uint64_t incarnation,
 					 const cls_rgw_fsio_lockf_delta& delta)>;
 
+  /* this gateway's `incarnation` (recovery core step 2:  not its RADOS
+   * client's id) */
+  LockCoordinator(neorados::RADOS& rados, uint64_t incarnation, Live live,
+		  Lease lease = {}, Wake send_wake = {})
+    : rados(rados), incarnation(incarnation), live(std::move(live)),
+      lease(std::move(lease)), send_wake(std::move(send_wake)) {}
+  /* a test's:  its RADOS client as its incarnation */
   LockCoordinator(neorados::RADOS& rados, Live live, Lease lease = {},
 		  Wake send_wake = {})
-    : rados(rados), live(std::move(live)), lease(std::move(lease)),
-      send_wake(std::move(send_wake)) {}
+    : LockCoordinator(rados, rados.instance_id(), std::move(live),
+		      std::move(lease), std::move(send_wake)) {}
 
   /* update() with the one delta, whatever the record (a test's) */
   int apply(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
@@ -295,6 +302,7 @@ private:
 			  const boost::container::flat_set<uint64_t>& expired);
 
   neorados::RADOS& rados;
+  const uint64_t incarnation;
   Live live;
   Lease lease;
   Wake send_wake;
@@ -344,7 +352,8 @@ private:
 };
 
 /* presence's verdict, from the liveness objects (FSIO_RADOS_DESIGN.md
- * §4.3):  the incarnations watching any of fsio.live.0 .. n-1 */
+ * §4.3):  the incarnations whose RADOS client, as their keys in
+ * fsio.incarnations record it, watches any of fsio.live.0 .. n-1 */
 int live_incarnations(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		      const neorados::IOContext& control_ioc, int n,
 		      boost::container::flat_set<uint64_t>* out);

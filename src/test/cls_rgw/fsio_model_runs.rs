@@ -93,10 +93,7 @@ edition = "2021"
 //!            call also sent to a RADOS cluster as its CLS method and
 //!            compared (FSIO_MODEL_CLUSTER, fsio_model_cluster.h);  needs
 //!            CEPH_CONF and a running vstart, whose keyring is root's:
-//!            the tier asks for sudo once and runs the model under it;
-//!            and the OSDs' origin check off, since the model sends
-//!            every incarnation's calls from one client:
-//!            `ceph config set osd rgw_fsio_check_origin false`
+//!            the tier asks for sudo once and runs the model under it
 //!   live     the live open2 checker (ceph_test_rgw_fsio_live, --live-bin):
 //!            random walks over librgw's file API and S3 through the SAL,
 //!            two working mounts and an observer in one process, checked
@@ -464,6 +461,10 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-writers-denies-passes", "11", "1",
          &[RESTART, DENIES, WRITERS, EXPIRERS2, PASSES]),
         ("quick-locks-11-writers-denies-zombie", "11", "1", &[ZOMBIE, DENIES, WRITERS]),
+        /* step 3a (DECISIONS 2026-12-24):  a writer's open reclaim, which
+         * fences the dead gateway's handles, into a session that stands */
+        ("quick-locks-11-reclaim-writer", "11", "1",
+         &[RESTART, WRITERS, EXPIRERS2, FAILOVER, RECORDS]),
         /* R3 with open records:  a restart's open reclaims need them */
         ("quick-locks-11-restart-records", "11", "1", &[RESTART, RECORDS]),
         /* R6:  an incarnation that starts and dies between two passes is
@@ -737,6 +738,7 @@ const QUICK_LONG: &[&str] = &[
     /* R6's grace, writers (2026-12-18) */
     "quick-locks-11-writers-denies", "quick-locks-11-writers-delegs",
     "quick-locks-11-writers-denies-passes", "quick-locks-11-writers-denies-zombie",
+    "quick-locks-11-reclaim-writer",
     /* the rename's cut-off renamer (2026-12-22):  past 32,000,000 states */
     "quick-multigw-11-rename-zombie",
     /* the rename retried, the destination written (2026-12-23):  past
@@ -838,10 +840,12 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
  * runs in;  "# replay: walk" replays it as one walk, which a livelock
  * needs (a search stops where the loop revisits a state);  "# replay:
  * search" searches on from a skipped check's prefix rather than
- * replaying it alone, which a state with no end state reachable needs */
+ * replaying it alone, which a state with no end state reachable needs;
+ * "# disabled: <why>" leaves it out of every tier, listed at a run's end */
 struct Vector {
     path: PathBuf,
     skip: Option<String>,
+    disabled: Option<String>,
     env: Vec<(String, String)>,
     walk: bool,
     search: bool,
@@ -854,6 +858,10 @@ fn read_vectors(src: &Path) -> Vec<Vector> {
 }
 
 fn read_vectors_in(dir: &Path) -> Vec<Vector> {
+    read_all_vectors_in(dir).into_iter().filter(|v| v.disabled.is_none()).collect()
+}
+
+fn read_all_vectors_in(dir: &Path) -> Vec<Vector> {
     let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -863,8 +871,8 @@ fn read_vectors_in(dir: &Path) -> Vec<Vector> {
         .filter(|p| p.extension().map_or(false, |e| e == "txt"))
         .map(|p| {
             let text = std::fs::read_to_string(&p).unwrap_or_default();
-            let mut v = Vector { path: p, skip: None, env: Vec::new(), walk: false,
-                                 search: false, expect: false };
+            let mut v = Vector { path: p, skip: None, disabled: None, env: Vec::new(),
+                                 walk: false, search: false, expect: false };
             for l in text.lines() {
                 if l.trim() == "# replay: walk" {
                     v.walk = true;
@@ -872,6 +880,8 @@ fn read_vectors_in(dir: &Path) -> Vec<Vector> {
                     v.search = true;
                 } else if let Some(c) = l.strip_prefix("# skip: ") {
                     v.skip = Some(c.trim().to_string());
+                } else if let Some(c) = l.strip_prefix("# disabled: ") {
+                    v.disabled = Some(c.trim().to_string());
                 } else if l.starts_with("# expect-violation: ") {
                     v.expect = true;
                 } else if let Some(e) = l.strip_prefix("# env: ") {
@@ -997,6 +1007,17 @@ const R4_LATE_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES
 const REARM_SKIP: Env = &[("FSIO_MODEL_REARM", "1"), ("FSIO_MODEL_ROLES", "w"),
                           ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
                           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
+
+/* a writer's open reclaimed at another gateway, its window open (step 3a),
+ * capped */
+const RECLAIM_WRITER: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
+                                     ("FSIO_MODEL_RESENDS", "0"),
+                                     ("FSIO_MODEL_LOCK_WRITERS", "1"),
+                                     ("FSIO_MODEL_EXPIRERS", "2"),
+                                     ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                                     ("FSIO_MODEL_LOCK_FAILOVER", "1"),
+                                     ("FSIO_MODEL_OPEN_RECORDS", "1"),
+                                     ("FSIO_MODEL_SECONDS", "120")];
 
 fn skip_table() -> Vec<Check> {
     let unv: Env = &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1")];
@@ -1359,6 +1380,22 @@ fn skip_table() -> Vec<Check> {
         /* an NFS remove's tail tag (inflight/fsio-client-order.md R-3,
          * 2026-12-23):  kept as vectors */
         ("MULTIGW_REMOVE_TAIL_TAG", none, none, true),
+        /* FSIO invariant 18, a missing gateway's ready shadow (2026-12-24):
+         * kept as a vector */
+        ("READY_WAITS_FOR_DECLARED", unv,
+         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0")], true),
+        /* step 3a (DECISIONS 2026-12-24):  a writer's open reclaim fences
+         * the dead gateway's handles on the head (kept as a vector:  its
+         * writer count, unfenced, is never removed, and its takeover
+         * never ends) */
+        ("RECLAIM_FENCES", locks, RECLAIM_WRITER, true),
+        /* and a call naming a fenced handle fails.  Skipped, nothing
+         * shows:  the model stops a zombie past its op timeout, so no
+         * fenced handle calls;  the class's unit test
+         * (reclaim_fences_the_dead_writer) is the evidence.  Caught once
+         * the core's fencing (16a) lets that zombie call;  capped till
+         * then */
+        ("FENCED_HANDLE_REFUSED", locks, RECLAIM_WRITER, false),
     ]
 }
 
@@ -2058,6 +2095,15 @@ fn main() {
     }
     say(&summary_log, &format!("{} of {n} as expected, {:.1}s", n - failed.len(),
              start.elapsed().as_secs_f64()));
+    let disabled: Vec<String> = read_all_vectors_in(&here.join("fsio_vectors"))
+        .iter()
+        .filter(|v| v.disabled.is_some())
+        .map(|v| v.path.file_stem().unwrap().to_string_lossy().to_string())
+        .collect();
+    if !disabled.is_empty() {
+        say(&summary_log, &format!("{} vectors disabled:  {}", disabled.len(),
+                                   disabled.join(", ")));
+    }
     if !failed.is_empty() {
         say(&summary_log, &format!("not as expected:  {}", failed.join(", ")));
         std::process::exit(1);

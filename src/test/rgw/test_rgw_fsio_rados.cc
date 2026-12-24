@@ -130,10 +130,21 @@ public:
 					true /* use_gc:  no thread, the tests
 						run GC passes */);
     ASSERT_NE(nullptr, driver);
+    /* its incarnation, as a gateway's presence start takes it, after its
+     * watches */
+    ASSERT_EQ(0, static_cast<rgw::sal::RadosStore*>(driver)->getRados()
+	      ->fsio_incarnation_create(dpp.get()));
   }
 
   void TearDown() override {
     if (driver) {
+      auto* store = static_cast<rgw::sal::RadosStore*>(driver);
+      auto* rados = store->getRados();
+      if (rados->fsio_control_ioc) {
+	(void)rgw::fsio::incarnation_remove(dpp.get(), store->get_neorados(),
+					    *rados->fsio_control_ioc,
+					    rados->fsio_incarnation());
+      }
       driver->shutdown();
       DriverManager::close_storage(driver);
       driver = nullptr;
@@ -142,6 +153,14 @@ public:
 };
 
 DriverEnv* env;
+
+/* the harness store's incarnation (recovery core step 2:  not its RADOS
+ * client's id), which its handles and its lock coordinator carry */
+uint64_t env_incarnation()
+{
+  return static_cast<rgw::sal::RadosStore*>(env->driver)->getRados()
+    ->fsio_incarnation();
+}
 
 /* each test its own bucket, removed with its objects after */
 class FSIORados : public ::testing::Test {
@@ -662,18 +681,28 @@ TEST_F(FSIORados, BringUp)
   ASSERT_EQ(data, back);
 }
 
-/* FSIO design §2.2, §4.3, Z28:  the incarnation is the global id of the
- * store's neorados client, the origin its fsio_* calls carry and the
- * watcher its liveness objects name.  Needs the OSDs' origin check on
- * (rgw_fsio_check_origin), which the driver's cluster-tier step turns
- * off after this step */
-TEST_F(FSIORados, IncarnationIsTheOriginAndAWatcher)
+/* recovery core step 2:  the incarnation is a number of the class's
+ * sequence in fsio.incarnations, not the RADOS client;  its key names the
+ * client, whose watches on the liveness objects make it live, and its
+ * fsio_* calls carry the incarnation, whatever client sends them */
+TEST_F(FSIORados, IncarnationIsItsKeysAndItsClientWatches)
 {
   auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
   auto* rados = store->getRados();
   auto& neo = store->get_neorados();
   const uint64_t inc = rados->fsio_incarnation();
-  ASSERT_EQ(neo.instance_id(), inc);
+  ASSERT_NE(0u, inc);
+  ASSERT_TRUE(rados->fsio_control_ioc);
+  std::map<uint64_t, rgw::fsio::incarnation_record> keys;
+  ASSERT_EQ(0, rgw::fsio::incarnations_read(env->dpp.get(), neo,
+					    *rados->fsio_control_ioc, &keys));
+  ASSERT_TRUE(keys.contains(inc));
+  EXPECT_EQ(neo.instance_id(), keys[inc].client);
+  boost::container::flat_set<uint64_t> live;
+  ASSERT_EQ(0, rgw::fsio::live_incarnations(
+	      env->dpp.get(), neo, *rados->fsio_control_ioc,
+	      g_conf()->rgw_num_control_oids, &live));
+  EXPECT_TRUE(live.contains(inc)) << "its client watches";
 
   /* each liveness object is watched by this incarnation */
   ASSERT_TRUE(rados->fsio_watch);
@@ -688,15 +717,16 @@ TEST_F(FSIORados, IncarnationIsTheOriginAndAWatcher)
 		std::move(op),
 		nullptr, ceph::async::use_blocked);
     ASSERT_TRUE(std::any_of(watchers.begin(), watchers.end(),
-			    [inc](const auto& w) {
-			      return w.watcher_id == static_cast<int64_t>(inc);
+			    [client = neo.instance_id()](const auto& w) {
+			      return w.watcher_id ==
+				static_cast<int64_t>(client);
 			    }))
-      << rgw::fsio::Watch::oid(i) << " has no watcher client." << inc;
+      << rgw::fsio::Watch::oid(i) << " has no watcher client."
+      << neo.instance_id();
   }
   ASSERT_TRUE(rados->fsio_watch->since_confirmed());
 
-  /* an fsio_* call carrying the incarnation passes the origin check;  one
-   * carrying any other id returns EPERM */
+  /* an fsio_* call carries the incarnation, not its client's id */
   ASSERT_EQ(0, put("obj", "data"));
   auto obj = bucket->get_object(rgw_obj_key("obj"));
   rgw_raw_obj head;
@@ -717,7 +747,6 @@ TEST_F(FSIORados, IncarnationIsTheOriginAndAWatcher)
 		ceph::async::use_blocked[ec]);
     return ceph::from_error_code(ec);
   };
-  ASSERT_EQ(-EPERM, join(inc + 1, nullptr));
   cls_rgw_fsio_join_ret ret;
   ASSERT_EQ(0, join(inc, &ret));
   cls_rgw_fsio_leave_op in;
@@ -1378,6 +1407,23 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   auto other = neorados::RADOS::make_with_librados(cluster);
   const uint64_t dead = other.instance_id();
   ASSERT_NE(dead, rados->fsio_incarnation());
+  /* its key, as every incarnation adds before it serves (R6):  its reclaim
+   * window opens after its grace */
+  ASSERT_TRUE(rados->fsio_control_ioc);
+  const auto control = *rados->fsio_control_ioc;
+  rgw::fsio::incarnation_record rec{ceph::real_clock::now(), ""};
+  rec.client = other.instance_id();
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(env->dpp.get(), store->get_neorados(),
+					  control, dead, rec));
+  struct RemoveKey {
+    const DoutPrefixProvider* dpp;
+    neorados::RADOS& neo;
+    const neorados::IOContext& control;
+    uint64_t inc;
+    ~RemoveKey() {
+      (void)rgw::fsio::incarnation_remove(dpp, neo, control, inc);
+    }
+  } remove_key{env->dpp.get(), store->get_neorados(), control, dead};
   ASSERT_EQ(0, put("r", pattern(9 * MiB, 1)));
   ASSERT_EQ(0, put("w", pattern(9 * MiB, 2)));
   const auto shards = static_cast<uint32_t>(
@@ -1590,28 +1636,55 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   }
   EXPECT_TRUE(expired(dhead, dh.handle)) << "its open kept";
   EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead));
-  /* its grace elapsed:  the construction collected, the hints dropped but
-   * the one its lock rows keep, which leads a window's end to them */
+  /* past its op timeout, its reclaim window open:  the construction
+   * collected;  each expired handle's last sequence number dropped, its
+   * counts held on the head until the window ends (DECISIONS 2026-12-17,
+   * (g-a)), their hints kept to lead the window's end to them */
   std::this_thread::sleep_for(std::chrono::seconds(3));
   ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
-  EXPECT_FALSE(records_of(rhead, dead).opens)
-    << "its last sequence number kept after grace";
-  EXPECT_EQ(0u, incarnation_hints(rhead, "r", dead));
+  auto held = [&](const rgw_raw_obj& head, uint64_t handle) {
+    const auto rec = records_of(head, dead).opens;
+    return rec && !rec->seqs.contains(handle) && rec->holds_access();
+  };
+  EXPECT_TRUE(held(rhead, rh.handle))
+    << "the reader's access not held, or its last sequence number kept";
+  EXPECT_EQ(1u, incarnation_hints(rhead, "r", dead));
   EXPECT_FALSE(constructing()) << "the abandoned construction kept";
-  EXPECT_FALSE(records_of(whead, dead).opens) << "its writer's open kept";
-  EXPECT_EQ(0u, incarnation_hints(whead, "w", dead));
+  EXPECT_TRUE(records_of(whead, dead).opens)
+    << "the writer's access not held until its window's end";
+  EXPECT_EQ(1u, incarnation_hints(whead, "w", dead));
   rados->fsio_presence->local_barrier();
   EXPECT_TRUE(recorder.invalidated(whk))
     << "the abandoned session's end not invalidated";
-  const auto after = lockf();
-  ASSERT_TRUE(after) << "the held lock went with the takeover";
-  EXPECT_FALSE(after->table.delegs.empty())
-    << "the delegation dropped before its window's end";
-  EXPECT_EQ(1u, after->table.owners().size()) << "the lock not held";
-  EXPECT_FALSE(records_of(dhead, dead).opens)
-    << "its last sequence number kept after grace";
-  EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead))
-    << "the hint dropped while its lock rows remain";
+  {
+    const auto at = lockf();
+    ASSERT_TRUE(at) << "the held lock went before its window's end";
+    EXPECT_FALSE(at->table.delegs.empty())
+      << "the delegation dropped before its window's end";
+    EXPECT_EQ(1u, at->table.owners().size()) << "the lock not held";
+  }
+  EXPECT_TRUE(held(dhead, dh.handle))
+    << "the open's access not held, or its last sequence number kept";
+  EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead));
+  /* declared dead, its window over:  its key gone.  A pass ends its held
+   * access and drops its lock rows;  the next drops the hint the lock rows
+   * kept */
+  ASSERT_EQ(0, rgw::fsio::incarnation_remove(env->dpp.get(),
+					     store->get_neorados(), control,
+					     dead));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
+  EXPECT_FALSE(records_of(rhead, dead).opens) << "the reader's access held";
+  EXPECT_EQ(0u, incarnation_hints(rhead, "r", dead));
+  EXPECT_FALSE(records_of(whead, dead).opens) << "the writer's access held";
+  EXPECT_EQ(0u, incarnation_hints(whead, "w", dead));
+  EXPECT_FALSE(records_of(dhead, dead).opens) << "the open's access held";
+  {
+    const auto at = lockf();
+    EXPECT_TRUE(!at || (at->table.delegs.empty() && at->table.owners().empty()))
+      << "its lock rows outlived its window";
+  }
+  EXPECT_EQ(0u, incarnation_hints(dhead, "d", dead));
   /* the content is the object's, untouched */
   std::string back;
   ASSERT_EQ(0, get("r", &back));
@@ -1639,6 +1712,13 @@ struct OtherGateway {
   ~OtherGateway() {
     rados.reset();
     cluster.shutdown();
+  }
+  /* its key's record:  its client, whose watches make it live, is its
+   * incarnation here */
+  rgw::fsio::incarnation_record record() const {
+    rgw::fsio::incarnation_record r{ceph::real_clock::now(), ""};
+    r.client = inc;
+    return r;
   }
   int run(neorados::WriteOp op, const std::string& oid,
 	  const neorados::IOContext& ioc) {
@@ -1746,7 +1826,7 @@ TEST_F(FSIORados, LateExpiryKeepsWhatARearmedGatewayMade)
 	/* a case of its own:  its ASSERT ends it, not those after it */
 	[&] {
 	  auto co = std::make_shared<rgw::fsio::LockCoordinator>(
-	    neo(), [](uint64_t) { return true; },
+	    neo(), env_incarnation(), [](uint64_t) { return true; },
 	    [](const DoutPrefixProvider*) { return 0; });
 	  rados->fsio_lock_coordinator = coordinated ? co : nullptr;
 	  const auto key = fmt::format("late{}", n++);
@@ -1895,7 +1975,7 @@ TEST_F(FSIORados, AMandatoryLockWaitsForTheFence)
   for (const bool unlisted : {false, true}) {
     SCOPED_TRACE(unlisted ? "opens read" : "opens listed");
     auto co = std::make_shared<rgw::fsio::LockCoordinator>(
-      neo(), [&gw](uint64_t inc) { return inc != gw.inc; });
+      neo(), env_incarnation(), [&gw](uint64_t inc) { return inc != gw.inc; });
     rados->fsio_lock_coordinator = co;
     const std::string key = unlisted ? "fence-read" : "fence-listed";
     ASSERT_EQ(0, put(key, pattern(9 * MiB, 1)));
@@ -1974,6 +2054,7 @@ TEST_F(FSIORados, AMandatoryLockWaitsForTheFence)
 				  {rados->fsio_incarnation(), 0});
       o.set_expiring(gw.inc);
       o.set_window_over();		// none here to hold its access for
+      o.set_declared();			// its key gone with its window
       o.on_finalizing([&] {
 	between = true;
 	const int r = lock();
@@ -2025,10 +2106,10 @@ TEST_F(FSIORados, ReclaimingOpenKeepsWhatARearmedGatewayMade)
   } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc};
   rados->fsio_control_ioc = control;
   ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
-					  {ceph::real_clock::now(), ""}));
+					  gw.record()));
   ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), control, gw.inc, {}, self));
   rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
-    neo(), [&](uint64_t inc) { return inc != gw.inc; },
+    neo(), env_incarnation(), [&](uint64_t inc) { return inc != gw.inc; },
     [](const DoutPrefixProvider*) { return 0; });
   Object::FSIOObject::LockClient client;
   client.owner_type = static_cast<uint32_t>(t::NFS4_OPEN);
@@ -2086,14 +2167,96 @@ TEST_F(FSIORados, ReclaimingOpenKeepsWhatARearmedGatewayMade)
   EXPECT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
 }
 
+/* step 3a (DECISIONS 2026-12-24):  a writer's open reclaim from this
+ * gateway, made elsewhere while this one is presumed dead, fences its
+ * handles on the head and holds its writer's access.  Its next call on the
+ * head fails, and the driver answers ESTALE */
+TEST_F(FSIORados, AWritersReclaimFencesTheDeadGateway)
+{
+  const auto* dpp = env->dpp.get();
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const uint64_t self = rados->fsio_incarnation();
+  ASSERT_EQ(0, put("f", pattern(9 * MiB, 1)));
+  const auto head = head_of("f");
+  const auto ioc = ioc_of(head.pool);
+  auto w = open("f", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  const auto id = rados_fsio(w)->writing_to();
+  {
+    const auto rec = records_of(head, self);
+    ASSERT_TRUE(rec.hdr && rec.opens && !rec.opens->handles.empty());
+    const auto* e = entry_of(*rec.hdr, id);
+    ASSERT_TRUE(e && e->state == cls_rgw_fsio_cs_state::READY);
+  }
+  const uint64_t last = records_of(head, self).opens->handles.rbegin()->first;
+  /* another gateway's reclaim of a writer's open, naming this one up to
+   * its last handle here, as its reclaim does */
+  OtherGateway gw{*bucket};
+  cls_rgw_fsio_join_op in;
+  in.caller = {gw.inc, 1};
+  in.seq = 1;
+  in.writer = true;
+  in.nonce = 1;
+  in.counter_seed = 10;
+  in.marker = gw.marker;
+  in.expired.add(self, last);
+  in.reclaim_client = "c";
+  cls_rgw_fsio_join_ret jret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::join(in, &jret));
+  ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+  EXPECT_EQ(id, jret.bound) << "the reclaiming writer joins the shadow";
+  {
+    const auto rec = records_of(head, self);
+    ASSERT_TRUE(rec.opens);
+    EXPECT_EQ(last, rec.opens->fenced);
+    EXPECT_EQ(1u, rec.opens->held_writers) << "its writer's access not held";
+    const auto* e = rec.hdr ? entry_of(*rec.hdr, id) : nullptr;
+    EXPECT_TRUE(e && e->state == cls_rgw_fsio_cs_state::READY)
+      << "the shadow not kept for the reclaiming writer";
+  }
+  EXPECT_EQ(-ESTALE, w->close(dpp, 0)) << "a fenced handle's call landed";
+}
+
+/* step 3a, W1 (DECISIONS 2026-12-24):  a gateway checks its own lease
+ * before each chunk write.  A write that needs no call on the head (its
+ * shadow built, its run reserved, already overwriting) fails while the
+ * lease has lapsed, and its data never lands */
+TEST_F(FSIORados, ALapsedLeaseSendsNoChunkWrite)
+{
+  struct Restore {
+    ~Restore() { g_conf().set_val_or_die("rgw_fsio_lease", "20"); }
+  } restore;
+  const auto* dpp = env->dpp.get();
+  const auto a = pattern(9 * MiB, 1);
+  ASSERT_EQ(0, put("obj", a));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  /* lapsed:  no watch confirmed within 0 s */
+  g_conf().set_val_or_die("rgw_fsio_lease", "0");
+  uint64_t n = 1;
+  EXPECT_EQ(-EAGAIN, write(w, 4 * MiB + 1, {"Q"}, &n))
+    << "the same chunk, reserved by the write before";
+  EXPECT_EQ(0u, n);
+  g_conf().set_val_or_die("rgw_fsio_lease", "20");
+  ASSERT_EQ(0, w->close(dpp, 0));
+  auto want = a;
+  want[4 * MiB] = 'Z';
+  std::string back;
+  ASSERT_EQ(0, get("obj", &back));
+  EXPECT_TRUE(want == back) << "a chunk write sent while the lease had lapsed";
+}
+
 /* R6's grace, G (DECISIONS 2026-12-17, (g-a)):  a dead gateway's client
  * had the file open.  Once its open is expired, no other client is granted
  * a share deny or a delegation against it, so its client can reclaim it;
  * that client's own deny, reclaimed, is granted.  A pass leaves the access
  * held while the gateway's reclaim window is to come or open, and ends it,
  * its hint with it, where its window has already ended.  `writer`:  it had
- * written, its shadow not published:  the pass's fenced finalize takes its
- * open */
+ * written, its shadow not published, and was declared dead (a successor's
+ * start):  the pass's fenced finalize takes its open (FSIO invariant 18) */
 void FSIORados::dead_gateways_open(bool writer)
 {
   using rgw::sal::Object;
@@ -2119,10 +2282,10 @@ void FSIORados::dead_gateways_open(bool writer)
   g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
   rados->fsio_control_ioc = control;
   rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
-    neo(), [&](uint64_t inc) { return inc != gw.inc; },
+    neo(), env_incarnation(), [&](uint64_t inc) { return inc != gw.inc; },
     [](const DoutPrefixProvider*) { return 0; });
   ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
-					  {ceph::real_clock::now(), ""}));
+					  gw.record()));
   ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), control, gw.inc, {}, self));
   Object::FSIOObject::LockClient client;
   client.owner_type = static_cast<uint32_t>(t::NFS4_OPEN);
@@ -2165,6 +2328,7 @@ void FSIORados::dead_gateways_open(bool writer)
     ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
   };
   if (writer) {
+    ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), control, gw.inc, self));
     past_grace();			// its shadow finalized
   } else {
     cls_rgw_fsio_expire_op in;
@@ -2218,6 +2382,93 @@ TEST_F(FSIORados, ADeadGatewaysOpenHoldsOffADeny)
 TEST_F(FSIORados, ADeadGatewaysWriteHoldsOffADeny)
 {
   dead_gateways_open(true);
+}
+
+/* FSIO invariant 18:  a dead gateway's ready shadow, every writer its, is
+ * not published while it is only presumed dead, past its op timeout or
+ * not;  the pass after it is declared dead (declared_by in its key, its
+ * key kept) publishes it, and drops its hint */
+TEST_F(FSIORados, ADeadGatewaysReadyShadowWaitsUntilDeclared)
+{
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  OtherGateway gw{*bucket};
+  auto control = rgw::init_iocontext(
+    dpp, neo(), env->site.get_zone_params().control_pool, rgw::create,
+    ceph::async::use_blocked);
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::optional<neorados::IOContext> control;
+    ~Restore() {
+      r->fsio_lock_coordinator = std::move(co);
+      r->fsio_control_ioc = std::move(control);
+      g_conf().set_val_or_die("rgw_fsio_op_timeout", "30");
+    }
+  } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc};
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  rados->fsio_control_ioc = control;
+  rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(), [&](uint64_t inc) { return inc != gw.inc; },
+    [](const DoutPrefixProvider*) { return 0; });
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
+					  gw.record()));
+  const uint64_t handle = 5;
+
+  ASSERT_EQ(0, put("ready", "data"));
+  const auto head = head_of("ready");
+  const auto ioc = ioc_of(head.pool);
+  gw.hint(rgw_obj_key("ready"), head.oid, handle);
+  cls_rgw_fsio_join_ret jret;
+  ASSERT_EQ(0, gw.join(head, ioc, handle, true, &jret));
+  cls_rgw_fsio_construct_op cin;
+  cin.caller = {gw.inc, handle};
+  cin.seq = 2;
+  cin.cs = jret.bound;
+  cin.marker = gw.marker;
+  cls_rgw_fsio_construct_ret cret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::construct(cin, &cret));
+  ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+  cls_rgw_fsio_runs_op rin;
+  rin.caller = cin.caller;
+  rin.cs = cret.bound;
+  rin.runs = {{0, 0}};
+  neorados::WriteOp rop;
+  rop.exec(neorados::cls::rgw_fsio::ready(rin));
+  ASSERT_EQ(0, gw.run(std::move(rop), head.oid, ioc));
+
+  auto ready = [&] {
+    const auto r = records_of(head, gw.inc);
+    return r.hdr && std::any_of(
+      r.hdr->chunk_sets.begin(), r.hdr->chunk_sets.end(),
+      [&](const auto& e) {
+	return e.id == cret.bound && e.state == cls_rgw_fsio_cs_state::READY;
+      });
+  };
+  auto writing = [&] {
+    const auto o = records_of(head, gw.inc).opens;
+    return o && o->handles.contains(handle);
+  };
+  ASSERT_TRUE(ready());
+  /* the first pass presumes it dead, one past its op timeout follows */
+  auto past_op_timeout = [&] {
+    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  };
+  past_op_timeout();
+  EXPECT_TRUE(ready()) << "published while only presumed dead";
+  EXPECT_TRUE(writing()) << "its writer open taken";
+  EXPECT_EQ(1u, incarnation_hints(head, "ready", gw.inc));
+  ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), control, gw.inc,
+					 rados->fsio_incarnation()));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  EXPECT_FALSE(ready()) << "not published once declared dead";
+  EXPECT_FALSE(writing());
+  ASSERT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  EXPECT_EQ(0u, incarnation_hints(head, "ready", gw.inc));
 }
 
 /* FSIO_LOCKING_DESIGN.md §9 (R2):  a node's record:  each joining
@@ -2360,7 +2611,7 @@ protected:
     rados->fsio_control_ioc = control;
     rados->fsio_lock_coordinator =
       std::make_shared<rgw::fsio::LockCoordinator>(
-	neo(), [this](uint64_t inc) { return inc != gw->inc || watch; },
+	neo(), env_incarnation(), [this](uint64_t inc) { return inc != gw->inc || watch; },
 	[this](const DoutPrefixProvider*) {
 	  if (at_write) {
 	    std::exchange(at_write, nullptr)();
@@ -2369,7 +2620,7 @@ protected:
 	});
     g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
     ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), *control, gw->inc,
-					    {ceph::real_clock::now(), ""}));
+					    gw->record()));
   }
   void TearDown() override {
     lapse();
@@ -2628,16 +2879,19 @@ TEST_F(FSIORadosEnds, AWindowOpenedLateIsNotLeft)
 class FSIORadosRearm : public FSIORadosEnds {
 protected:
   uint64_t self = 0;
+  uint32_t rearms = 0;			// its key's count at the start
 
   void SetUp() override {
     FSIORadosEnds::SetUp();
-    self = rados->fsio_incarnation();
-    ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), *control, self,
-					    {ceph::real_clock::now(), ""}));
+    self = rados->fsio_incarnation();	// its key the harness's own
+    rearms = own().rearms;
   }
+  /* as a gateway started again:  a new incarnation for the tests after,
+   * this one rearmed, or declared dead */
   void TearDown() override {
-    (void)rgw::fsio::incarnation_remove(dpp, neo(), *control, self);
     FSIORadosEnds::TearDown();
+    (void)rgw::fsio::incarnation_remove(dpp, neo(), *control, self);
+    EXPECT_EQ(0, rados->fsio_incarnation_create(dpp));
   }
   rgw::fsio::incarnation_record own() {
     rgw::fsio::incarnation_record rec;
@@ -2664,7 +2918,7 @@ TEST_F(FSIORadosRearm, CountsItsRearmAndServes)
   ASSERT_TRUE(within(std::chrono::seconds(20),
 		     [&] { return !rados->fsio_rearming.load(); }));
   const auto k = own();
-  EXPECT_EQ(1u, k.rearms);
+  EXPECT_EQ(rearms + 1, k.rearms);
   EXPECT_FALSE(k.window) << "a peer's window over a live gateway";
   ASSERT_EQ(0, put("obj", "data"));
   auto fh = open("obj", false);
@@ -2685,7 +2939,7 @@ TEST_F(FSIORadosRearm, LapsesAgainWhileItRearms)
   ASSERT_TRUE(within(std::chrono::seconds(20),
 		     [&] { return !rados->fsio_rearming.load(); }));
   EXPECT_TRUE(rados->fsio_watch->since_confirmed());
-  EXPECT_LE(1u, own().rearms);
+  EXPECT_LE(rearms + 1, own().rearms);
 }
 
 /* ended while it was presumed dead:  it stops, unlisted, serving nothing,
@@ -2698,7 +2952,7 @@ TEST_F(FSIORadosRearm, StopsWhenEnded)
   ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), *control, self, 999));
   rados->fsio_watch->inject_drop();
   ASSERT_TRUE(within(std::chrono::seconds(20),
-		     [&] { return own().rearms == 1; }));
+		     [&] { return own().rearms == rearms + 1; }));
   ASSERT_TRUE(within(std::chrono::seconds(20), [&] {
     bc::flat_set<uint64_t> live;
     EXPECT_EQ(0, rgw::fsio::live_incarnations(
@@ -2772,7 +3026,7 @@ TEST_F(FSIORados, AFailedDowngradeIsAskedAgain)
       bool lapsed = false;
       rgw::fsio::LockCoordinator* cp = nullptr;
       auto co = std::make_shared<rgw::fsio::LockCoordinator>(
-	neo(), [](uint64_t) { return true; },
+	neo(), env_incarnation(), [](uint64_t) { return true; },
 	[&](const DoutPrefixProvider*) {
 	  if (down == 0) {
 	    cp->inject_write_error = -EIO;
@@ -2873,7 +3127,7 @@ TEST_F(FSIORados, AReleaseOutlivesAnExpiredLease)
     const auto ioc = ioc_of(head.pool);
     bool lapsed = false;
     auto co = std::make_shared<rgw::fsio::LockCoordinator>(
-      neo(), [](uint64_t) { return true; },
+      neo(), env_incarnation(), [](uint64_t) { return true; },
       [&lapsed](const DoutPrefixProvider*) { return lapsed ? -EAGAIN : 0; });
     rados->fsio_lock_coordinator = co;
     auto recorded = [&] {
@@ -2956,7 +3210,7 @@ TEST_F(FSIORados, ALostReleaseEndsWithTheLastOpen)
     const auto head = head_of(key);
     const auto ioc = ioc_of(head.pool);
     auto co = std::make_shared<rgw::fsio::LockCoordinator>(
-      neo(), [](uint64_t) { return true; });
+      neo(), env_incarnation(), [](uint64_t) { return true; });
     rados->fsio_lock_coordinator = co;
     auto recorded = [&] {
       std::optional<cls_rgw_fsio_lockf> l;
@@ -3101,7 +3355,7 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
       bool ends = false;		// at the next write, once
       bool down = false;		// each write fails, unsent
       auto co = std::make_shared<rgw::fsio::LockCoordinator>(
-	neo(), [&](uint64_t inc) { return inc != dead; },
+	neo(), env_incarnation(), [&](uint64_t inc) { return inc != dead; },
 	[&](const DoutPrefixProvider*) {
 	  if (std::exchange(ends, false)) {
 	    cls_rgw_fsio_lockf_delta d;

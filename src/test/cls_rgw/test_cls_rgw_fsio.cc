@@ -6417,6 +6417,61 @@ TEST(cls_rgw_fsio, lockf_held_writers)
   lockf_held_writers();
 }
 
+/* recovery core 1.3, step 3a (DECISIONS 2026-12-24):  a writer's open
+ * reclaim from a presumed-dead gateway (its window open) fences that
+ * gateway's handles on the head it names:  their writer opens on the
+ * shadow go, held, the shadow stays unpublished and the reclaiming writer
+ * joins it;  every call naming one of them is refused from then on, one
+ * past them is not, and its window's end clears the fence */
+TEST(cls_rgw_fsio, reclaim_fences_the_dead_writer)
+{
+  auto h = head("C0");
+  const auto s = construct(h, GW1);
+  const auto* e = h.hdr->find(s);
+  ASSERT_TRUE(e && e->state == cls_rgw_fsio_cs_state::READY);
+  /* a reader's reclaim fences nothing */
+  {
+    auto r = h;
+    fsio::join_in in{GW2, next_seq(), false, 1, 10, {}};
+    in.expired.last[I1] = GW1.handle;
+    in.reclaim_client = "c";
+    fsio::join_out out;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, fsio::join(r, in, out, fx));
+    EXPECT_EQ(0u, r.opens.at(I1).fenced);
+    EXPECT_NE(nullptr, r.find(GW1)) << "its writer open kept";
+  }
+  fsio::join_in in{GW2, next_seq(), true, 1, 10, {}};
+  in.expired.last[I1] = GW1.handle;
+  in.reclaim_client = "c";
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::join(h, in, out, fx));
+  EXPECT_EQ(s, out.bound) << "the reclaiming writer joins the shadow";
+  e = h.hdr->find(s);
+  EXPECT_TRUE(e && e->state == cls_rgw_fsio_cs_state::READY)
+    << "left unpublished";
+  EXPECT_EQ(GW1.handle, h.opens.at(I1).fenced);
+  EXPECT_EQ(1u, h.opens.at(I1).held_writers) << "its access held";
+  /* the fenced handle's calls */
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED, fsio::ready(h, GW1, s, {{0, 1}}));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    fsio::extend(h, GW1, s, {0, 2}, 10));
+  fsio::leave_out lout;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    fsio::leave(h, GW1, next_seq(), s, true, {}, lout, fx));
+  fsio::join_out jout;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    fsio::join(h, {GW1, next_seq(), false, 1, 10, {}}, jout, fx));
+  /* a handle of its after the fence, as after a rearm */
+  EXPECT_EQ(0, fsio::join(h, {{I1, GW1.handle + 1}, next_seq(), false, 1, 10,
+			      {}}, jout, fx));
+  /* its window's end */
+  fsio::expire_out eout;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx, true));
+  EXPECT_EQ(0u, h.opens.at(I1).fenced);
+}
+
 /* §9 (R6, C2, DECISIONS 2026-12-12):  a reclaim rebinds one range of a
  * dead owner:  an UNLOCK of it beside the reclaimer's LOCK, the dead
  * incarnation named;  once the dead owner is gone (its window ended), the

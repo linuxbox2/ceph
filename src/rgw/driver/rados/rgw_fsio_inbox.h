@@ -29,7 +29,13 @@ namespace rgw::fsio {
 
 class Inbox : public std::enable_shared_from_this<Inbox> {
 public:
-  explicit Inbox(neorados::RADOS& rados) : rados(rados) {}
+  /* `incarnation`'s inbox (recovery core step 2:  not its RADOS client's
+   * id) */
+  Inbox(neorados::RADOS& rados, uint64_t incarnation)
+    : rados(rados), incarnation(incarnation) {}
+  /* a test's:  its RADOS client as its incarnation */
+  explicit Inbox(neorados::RADOS& rados)
+    : Inbox(rados, rados.instance_id()) {}
 
   /* creates this incarnation's inbox (an exclusive create) and watches
    * it, delivering to `sink` */
@@ -53,6 +59,7 @@ private:
   void retry();
 
   neorados::RADOS& rados;
+  const uint64_t incarnation;
   neorados::IOContext ioc;
   std::mutex mtx;
   InboxSink* sink = nullptr;

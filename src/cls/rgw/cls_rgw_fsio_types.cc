@@ -304,6 +304,7 @@ void cls_rgw_fsio_opens::dump(ceph::Formatter *f) const
   encode_json("lockf_seq", lockf_seq, f);
   encode_json("held_readers", held_readers, f);
   encode_json("held_writers", held_writers, f);
+  encode_json("fenced", fenced, f);
 }
 
 std::list<cls_rgw_fsio_opens> cls_rgw_fsio_opens::generate_test_instances()
@@ -315,6 +316,7 @@ std::list<cls_rgw_fsio_opens> cls_rgw_fsio_opens::generate_test_instances()
   i.lockf_seq = 4;
   i.held_readers = 5;
   i.held_writers = 6;
+  i.fenced = 7;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1168,6 +1170,7 @@ void cls_rgw_fsio_incarnation::dump(ceph::Formatter *f) const
   encode_json("declared_by", declared_by, f);
   encode_json("window", window, f);
   encode_json("window_ver", window_ver, f);
+  encode_json("client", client, f);
 }
 
 std::list<cls_rgw_fsio_incarnation> cls_rgw_fsio_incarnation::generate_test_instances()
@@ -1180,7 +1183,39 @@ std::list<cls_rgw_fsio_incarnation> cls_rgw_fsio_incarnation::generate_test_inst
   i.declared_by = {4125, 1};
   i.window = {cls_rgw_fsio_window_state::ENDED, 4125, 1};
   i.window_ver = 3;
+  i.client = 4242;
   o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_inc_add_op::dump(ceph::Formatter *f) const
+{
+  encode_json("rec", rec, f);
+  encode_json("seed", seed, f);
+}
+
+std::list<cls_rgw_fsio_inc_add_op> cls_rgw_fsio_inc_add_op::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_inc_add_op> o;
+  cls_rgw_fsio_inc_add_op i;
+  i.rec.node = "node1";
+  i.rec.client = 4242;
+  i.seed = 0x9e3779b97f4a7c15ULL;
+  o.push_back(std::move(i));
+  o.emplace_back();
+  return o;
+}
+
+void cls_rgw_fsio_inc_add_ret::dump(ceph::Formatter *f) const
+{
+  encode_json("incarnation", incarnation, f);
+}
+
+std::list<cls_rgw_fsio_inc_add_ret> cls_rgw_fsio_inc_add_ret::generate_test_instances()
+{
+  std::list<cls_rgw_fsio_inc_add_ret> o;
+  o.push_back({0x9e3779b97f4a7c15ULL});
   o.emplace_back();
   return o;
 }

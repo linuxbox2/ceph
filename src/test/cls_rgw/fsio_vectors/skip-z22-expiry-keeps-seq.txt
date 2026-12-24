@@ -13,10 +13,15 @@
 # it at its join, so `gw2 follow S1.12` is dropped:  the open-read binds S1.12.)
 # (2026-12-01, the join/construct split:  adapted from the committed
 # trace;  gw1 construct C0 added before step 2;  S1.10 renamed S1.12 from step 3;  S1.13 renamed S1.14 from step 9;  step 13 resends fsio_construct, not fsio_join.)
+# (2026-12-24, invariant 18:  a ready shadow waits for its writers to be
+# declared dead:  `expirer grace 1` and `expirer declares 1 dead` added
+# before the finalize.)
 gw1 open-write
 gw1 construct C0
 gw1 ready S1.12
 gw1 partition
 gw2 open-read
+expirer grace 1
+expirer declares 1 dead
 expirer decide-finalize S1.12
 expirer fenced-finalize S1.12

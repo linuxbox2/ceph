@@ -176,7 +176,13 @@ int RadosFSIOObject::exec(const std::string& oid,
   sys::error_code ec;
   store->get_neorados().execute(neorados::Object{oid}, ioc, std::move(op),
 				ceph::async::use_blocked[ec]);
-  return ceph::from_error_code(ec);
+  const int r = ceph::from_error_code(ec);
+  if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+    /* recovery core 1.3:  a reclaim elsewhere fenced this handle here */
+    stale = true;
+    return -ESTALE;
+  }
+  return r;
 }
 
 int RadosFSIOObject::exec_head(const std::string& oid,
@@ -2001,6 +2007,13 @@ void RadosFSIOObject::send_chunk(uint64_t index, const rgw_raw_obj& raw,
 				 const neorados::IOContext& ioc,
 				 std::vector<Pending> writes)
 {
+  /* the gateway's own lease, before each data write too (step 3a,
+   * DECISIONS 2026-12-24):  cut off, it sends none once the lease is out,
+   * which narrows what can land after a reclaim elsewhere takes over */
+  if (int r = leased(); r < 0) {
+    chunk_done(index, raw, ioc, std::move(writes), r);
+    return;
+  }
   rgw_cls_obj_check_attrs_prefix fence;
   fence.check_prefix = "user.rgw.fsio.fence";
   fence.fail_if_exist = true;
@@ -4688,10 +4701,14 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
     }
     /* step 5:  a ready shadow, or one its incarnation was publishing (taken
      * over by the expire above):  the fenced finalize, which rechecks that
-     * every writer is this incarnation's;  a finalize under way, resumed */
+     * every writer is this incarnation's;  a finalize under way, resumed.
+     * Another incarnation's ready shadow waits until that incarnation is
+     * declared dead (FSIO invariant 18);  a publish under way is finished
+     * at once */
+    const bool publish_ready = target == h.incarnation || target_declared;
     std::vector<cls_rgw_fsio_id> candidates;
     for (const auto& c : hdr.chunk_sets) {
-      if (c.state == cls_rgw_fsio_cs_state::READY ||
+      if ((c.state == cls_rgw_fsio_cs_state::READY && publish_ready) ||
 	  (c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
 	   passes(c.publishing->publisher))) {
 	candidates.push_back(c.id);

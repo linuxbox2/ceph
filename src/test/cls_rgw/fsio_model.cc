@@ -2009,7 +2009,8 @@ struct Expirer {
   std::string inst, token;       // a versioned finalize's `to`
   std::string aborted;           // the claim it aborted (V1)
   oa::Time now = 0;              // a versioned finalize's attributes' time
-  /* FSIO_MODEL_REARM:  whom the listing behind its decision omitted */
+  /* FSIO_MODEL_REARM:  whom the listing behind its decision omitted;  a
+   * ready shadow's finalize, those of them declared dead (invariant 18) */
   boost::container::flat_set<uint64_t> omitted;
 
   static uint64_t base(size_t e) { return EXPIRER + 50 * e; }
@@ -7371,6 +7372,62 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
 }
 
 /* §3.7 step 1:  records the finalize, or takes a recorded one over */
+/* FSIO invariant 18:  `inc` declared dead, never to serve again:  its key
+ * gone (its window over), its window taken over by a successor, declared_by
+ * in its key, or a successor restarted on its node */
+bool declared(const World& w, uint64_t inc)
+{
+  if (w.windows_over.contains(inc)) {
+    return true;
+  }
+  if (const auto rw = w.rwins.find(inc);
+      rw != w.rwins.end() && rw->second.state == RW_SUCCEEDED) {
+    return true;
+  }
+  if (const auto k = w.r4keys.find(inc);
+      k != w.r4keys.end() && k->second.eb_writer) {
+    return true;
+  }
+  return std::any_of(w.gws.begin(), w.gws.end(), [inc](const Gw& g) {
+    return g.lk && (g.lk->pred == inc ||
+		    std::find(g.lk->preds.begin(), g.lk->preds.end(), inc) !=
+		    g.lk->preds.end());
+  });
+}
+
+/* FSIO invariant 18:  every incarnation writing `cs` has been declared
+ * dead */
+bool writers_declared(const World& w, const fid_t& cs)
+{
+  for (const auto& [inc, o] : w.head.opens) {
+    const auto ocs = inc_chunk_sets(o);
+    if (const auto c = ocs.find(cs); c != ocs.end() && c->second.writers &&
+	!declared(w, inc)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* a fenced finalize decided on a ready shadow:  its writers declared dead,
+ * and the call names those, as the pass names its one target (a writer
+ * that joins after, presumed dead by then, is not the call's) */
+std::optional<std::string> decide_ready(World& w, size_t xi,
+					const fid_t& from)
+{
+  if (!writers_declared(w, from)) {
+    return fmt::format("{} finalized before its writers were declared dead",
+		       sname(from));
+  }
+  w.xs[xi].omitted.clear();
+  for (auto inc : w.dead()) {
+    if (declared(w, inc)) {
+      w.xs[xi].omitted.insert(inc);
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> start_finalize(World& w, size_t xi,
 					  const fid_t& from,
 					  const fsio::expired_t& dead)
@@ -7470,7 +7527,7 @@ void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
   if (w0.xs[xi].ex == EX_FF_DECIDED) {
     acts.push_back({fmt::format("expirer fenced-finalize {}", sname(w0.xs[xi].from)),
 	[xi](World& w) -> std::optional<std::string> {
-	  if (cfg.rearm) {
+	  if (cfg.rearm || !w.xs[xi].omitted.empty()) {
 	    auto omitted = std::exchange(w.xs[xi].omitted, {});
 	    return start_finalize(w, xi, w.xs[xi].from, omitted);
 	  }
@@ -7603,6 +7660,37 @@ void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
     acts.push_back({fmt::format("expirer grace {}", inc),
 	[inc, xi](World& w) -> std::optional<std::string> {
 	  w.graced.insert(inc);
+	  return std::nullopt;
+	}});
+  }
+  /* FSIO invariant 18:  one past its grace is declared dead in time (its
+   * window's end, or a successor's start), not one that rearmed;  only
+   * where a ready shadow of its waits for that */
+  for (auto inc : dead) {
+    if (xi != 0 || !w0.graced.count(inc) || declared(w0, inc) ||
+	!w0.head.hdr ||
+	std::any_of(w0.gws.begin(), w0.gws.end(), [inc](const Gw& g) {
+	  return g.rearmed_from == inc;
+	})) {
+      continue;
+    }
+    const auto o = w0.head.opens.find(inc);
+    if (o == w0.head.opens.end()) {
+      continue;
+    }
+    const auto ocs = inc_chunk_sets(o->second);
+    const bool waits = std::any_of(
+      w0.head.hdr->chunk_sets.begin(), w0.head.hdr->chunk_sets.end(),
+      [&ocs](const auto& e) {
+	const auto c = ocs.find(e.id);
+	return e.state == state::READY && c != ocs.end() && c->second.writers;
+      });
+    if (!waits) {
+      continue;
+    }
+    acts.push_back({fmt::format("expirer declares {} dead", inc),
+	[inc](World& w) -> std::optional<std::string> {
+	  w.windows_over.insert(inc);
 	  return std::nullopt;
 	}});
   }
@@ -7755,17 +7843,24 @@ void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
 	    return std::nullopt;
 	  }});
     }
-    /* fenced finalize (§3.7) */
-    bool ff = (e.state == state::READY && b.writers && !live_writer) ||
+    /* fenced finalize (§3.7);  a ready shadow once its writers are
+     * declared dead (invariant 18) */
+    bool ff = (e.state == state::READY && b.writers && !live_writer &&
+	       (writers_declared(w0, e.id) ||
+		FSIO_SKIP_CHECK(READY_WAITS_FOR_DECLARED))) ||
       (e.state == state::PUBLISHING && e.publishing &&
        (dead.count(e.publishing->publisher.incarnation) ||
 	e.publishing->publisher.incarnation == w0.xs[xi].inc));
     if (ff && !w0.head.hdr->fenced_finalizes.size() && !cfg.versioned) {
       auto from = e.id;
+      const bool ready = e.state == state::READY;
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	  [from, xi](World& w) -> std::optional<std::string> {
+	  [from, ready, xi](World& w) -> std::optional<std::string> {
 	    w.xs[xi].ex = EX_FF_DECIDED;
 	    w.xs[xi].from = from;
+	    if (ready) {
+	      return decide_ready(w, xi, from);
+	    }
 	    if (cfg.rearm) {
 	      w.xs[xi].omitted = w.dead();
 	    }
@@ -8579,11 +8674,14 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
     auto from = e.id;
     /* a suspended bucket's shadow publishes over the null version:  the
      * unversioned fenced finalize (§2.5a) */
-    auto decide_unversioned = [&acts, from, xi]() {
+    auto decide_unversioned = [&acts, from, xi](bool ready) {
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
-	  [from, xi](World& w) -> std::optional<std::string> {
+	  [from, ready, xi](World& w) -> std::optional<std::string> {
 	    w.xs[xi].ex = EX_FF_DECIDED;
 	    w.xs[xi].from = from;
+	    if (ready) {
+	      return decide_ready(w, xi, from);
+	    }
 	    if (cfg.rearm) {
 	      w.xs[xi].omitted = w.dead();
 	    }
@@ -8591,12 +8689,20 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	  }});
     };
     if (e.state == state::READY && b.writers && !live_writer) {
+      if (!writers_declared(w0, e.id) &&
+	  !FSIO_SKIP_CHECK(READY_WAITS_FOR_DECLARED)) {
+	continue;			// invariant 18
+      }
       if (w0.suspended) {
-	decide_unversioned();
+	decide_unversioned(true);
 	continue;
       }
       acts.push_back({fmt::format("expirer decide-finalize {}", sname(from)),
 	  [from, xi](World& w) -> std::optional<std::string> {
+	    if (!writers_declared(w, from)) {
+	      return fmt::format("{} finalized before its writers were "
+				 "declared dead", sname(from));
+	    }
 	    w.xs[xi].ex = VF_DECIDED;
 	    w.xs[xi].from = from;
 	    w.xs[xi].aborted.clear();            // no claim:  ready
@@ -8610,7 +8716,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
       continue;
     }
     if (e.publishing->instance.empty()) {
-      decide_unversioned();                // an unversioned publish's
+      decide_unversioned(false);           // an unversioned publish's
       continue;
     }
     const auto inst = e.publishing->instance;
@@ -9953,13 +10059,29 @@ int lk_publish(World& w, const cls_rgw_fsio_handle& by, const fid_t& cs)
 
 /* a client's open, its first write with it if for writing:  the shadow
  * constructed and readied */
-int lk_open(World& w, Gw& g, bool writes, fsio::join_out& out)
+/* `from`:  an open reclaim from that dead incarnation, its window open:
+ * the join names only it, up to its last handle here, and the client, as
+ * the driver's reclaim does (step 3a:  a writer's reclaim fences it) */
+int lk_open(World& w, Gw& g, bool writes, fsio::join_out& out,
+	    uint64_t from = 0)
 {
   fsio::join_in in{hd(g), 0, writes, w.nonce_for_join(), 10,
 		   lk_dead_for(w, g)};
+  if (from) {
+    in.expired = {};
+    const auto o = w.head.opens.find(from);
+    in.expired.last[from] = o == w.head.opens.end() ||
+      o->second.handles.empty() ? 0 : o->second.handles.rbegin()->first;
+    in.reclaim_client = "reclaim";
+  }
   cls_rgw_fsio_effects fx;
   if (int r = counted_join(w.head, g, in, out, fx); r < 0 || !writes) {
     return r;
+  }
+  /* joined a session's ready shadow (a reclaim's):  nothing to build */
+  if (const auto* e = w.head.hdr ? w.head.hdr->find(out.bound) : nullptr;
+      e && e->state == state::READY) {
+    return 0;
   }
   fsio::construct_in cin{hd(g), g.seq + 1, out.bound, lk_dead_for(w, g)};
   fsio::construct_out co;
@@ -9971,12 +10093,33 @@ int lk_open(World& w, Gw& g, bool writes, fsio::join_out& out)
   return m_ready(w.head, hd(g), co.bound, {{0, 0}});
 }
 
+/* FSIO_MODEL_LOCK_WRITERS:  a ready shadow `dead` writes */
+bool lk_session_waits(const World& w, uint64_t dead)
+{
+  const auto o = w.head.opens.find(dead);
+  if (!cfg.lock_writers || !w.head.hdr || o == w.head.opens.end()) {
+    return false;
+  }
+  const auto ocs = inc_chunk_sets(o->second);
+  return std::any_of(
+    w.head.hdr->chunk_sets.begin(), w.head.hdr->chunk_sets.end(),
+    [&ocs](const auto& e) {
+      const auto c = ocs.find(e.id);
+      return e.state == state::READY && c != ocs.end() && c->second.writers;
+    });
+}
+
 /* a takeover's finalize (§3.7):  a dead gateway's session, its writer's
- * open taken, published by the finalizer */
+ * open taken, published by the finalizer;  another's only once it is
+ * declared dead (FSIO invariant 18), its own at once */
 std::optional<std::string> lk_finalize(World& w, uint64_t dead,
 				       const cls_rgw_fsio_handle& by)
 {
   if (!cfg.lock_writers || !w.head.hdr) {
+    return std::nullopt;
+  }
+  if (by.incarnation != dead && !declared(w, dead) &&
+      !FSIO_SKIP_CHECK(READY_WAITS_FOR_DECLARED)) {
     return std::nullopt;
   }
   std::vector<fid_t> from;
@@ -9995,9 +10138,28 @@ std::optional<std::string> lk_finalize(World& w, uint64_t dead,
   }
   fsio::expired_t expired;
   expired.add(dead);
+  /* a live writer bound to it (a reclaim joined it, step 3a):  the class
+   * refuses, and the driver leaves the session to that writer's close */
+  auto live_writer = [&](const fid_t& cs) {
+    for (const auto& [inc, o] : w.head.opens) {
+      if (inc == dead) {
+	continue;
+      }
+      for (const auto& [h, ho] : o.handles) {
+	if (const auto c = ho.chunk_sets.find(cs);
+	    c != ho.chunk_sets.end() && c->second.writers) {
+	  return true;
+	}
+      }
+    }
+    return false;
+  };
   for (const auto& f : from) {
     fid_t to;
     if (int r = m_fenced_finalize(w.head, by, f, expired, to); r < 0) {
+      if (r == -CLS_RGW_ERR_FSIO_CONFLICT && live_writer(f)) {
+	continue;
+      }
       return fmt::format("the finalize of gw{}'s session returned {}", dead, r);
     }
     if (int r = lk_publish(w, by, to); r < 0) {
@@ -11291,6 +11453,25 @@ bool lk_holds_opens(const cls_rgw_fsio_head& h, uint64_t inc)
   for (const auto& [k, ho] : o->second.handles) {
     for (const auto& [id, c] : ho.chunk_sets) {
       if (c.readers || c.writers) {
+	return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* an open of `inc`'s other than a writer's on a ready shadow */
+bool lk_holds_other_opens(const cls_rgw_fsio_head& h, uint64_t inc)
+{
+  auto o = h.opens.find(inc);
+  if (o == h.opens.end()) {
+    return false;
+  }
+  for (const auto& [k, ho] : o->second.handles) {
+    for (const auto& [id, c] : ho.chunk_sets) {
+      const auto* e = h.hdr ? h.hdr->find(id) : nullptr;
+      if (c.readers ||
+	  (c.writers && (!e || e->state != cls_rgw_fsio_cs_state::READY))) {
 	return true;
       }
     }
@@ -12641,7 +12822,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   /* with no reclaim windows modelled, the window's end of a dead gateway
    * that left opens and no lock rows:  one with rows ends below */
   for (const auto& [dead, o] : w0.head.opens) {
-    if (gi != 0 || cfg.reclaim_windows || !o.holds_access() ||
+    if (gi != 0 || cfg.reclaim_windows ||
+	(!o.holds_access() && !lk_session_waits(w0, dead)) ||
 	w0.windows_over.contains(dead) ||
 	std::any_of(w0.gws.begin(), w0.gws.end(), [dead](const Gw& g) {
 	  return g.alive && (g.inc == dead || g.lk->pred == dead);
@@ -12659,6 +12841,17 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  lk_drop_crecs(w, dead);
 	  return std::optional<std::string>{};
 	}});
+  }
+  /* FSIO invariant 18:  a dead incarnation's session its takeover left,
+   * finalized once it is declared dead */
+  for (const auto dead : w0.dead()) {
+    if (gi != 0 || w0.watches.contains(dead) || !declared(w0, dead) ||
+	!lk_session_waits(w0, dead)) {
+      continue;
+    }
+    acts.push_back({fmt::format("a pass finalizes gw{}'s session, declared "
+				"dead", dead),
+	[dead](World& w) { return lk_finalize(w, dead, {RECOVERER, 1}); }});
   }
   /* a dead incarnation has its window even with no lock record (DECISIONS
    * 2026-12-13).
@@ -12991,8 +13184,14 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    std::any_of(w0.gws.begin(), w0.gws.end(), [dead](const Gw& o) {
 	      return o.inc == dead && o.alive;
 	    });
-	  if ((l.waiting.contains(dead) ||
-	       lk_holds_opens(w0.head, dead)) && !live &&
+	  /* FSIO invariant 18:  a writer's session on a ready shadow alone
+	   * is not its until the gateway is declared dead, when the pass's
+	   * finalize below takes it;  a takeover would leave it and come
+	   * again */
+	  const bool opens = lk_holds_opens(w0.head, dead) &&
+	    (lk_holds_other_opens(w0.head, dead) || declared(w0, dead) ||
+	     FSIO_SKIP_CHECK(READY_WAITS_FOR_DECLARED));
+	  if ((l.waiting.contains(dead) || opens) && !live &&
 	      !(cfg.r6_rearm && ends_by_key() && w0.watches.contains(dead))) {
 	    acts.push_back({fmt::format("{} decides gw{} taken over", who, dead),
 		[r, dead](World& w) {
@@ -14738,11 +14937,15 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    (rw->second.state == RW_OPEN ||
 	     (rw->second.state == RW_SUCCEEDED && rw->second.runner == g0.inc));
 	}
-	if (auth && !(c0.writes && lk_in_session(w0))) {
+	/* step 3a:  a writer's, while the dead gateway's session stands,
+	 * fences it there and joins that session */
+	if (auth) {
 	  add(who + " reclaims its open",
 	      [ci](World& w, Gw& g) -> std::optional<std::string> {
 	    fsio::join_out out;
-	    const int r = lk_open(w, g, g.lk->clients[ci].writes, out);
+	    const auto& c0 = g.lk->clients[ci];
+	    const int r = lk_open(w, g, c0.writes, out,
+				  lk_in_session(w) ? c0.reopen_inc : 0);
 	    /* R6's grace, G (DECISIONS 2026-12-17):  from the presumption to
 	     * the window's end nothing is granted against what a dead
 	     * gateway's clients may reclaim.  While this client's open stood,
@@ -16887,6 +17090,10 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::LOCKF_WAITING_FOLLOWS_OPENS},
       {"EXPIRE_NAMES_HANDLES",
        cls_rgw_fsio_check::EXPIRE_NAMES_HANDLES},
+      {"READY_WAITS_FOR_DECLARED",
+       cls_rgw_fsio_check::READY_WAITS_FOR_DECLARED},
+      {"FENCED_HANDLE_REFUSED", cls_rgw_fsio_check::FENCED_HANDLE_REFUSED},
+      {"RECLAIM_FENCES", cls_rgw_fsio_check::RECLAIM_FENCES},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;

@@ -14200,6 +14200,9 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
   if (!svc.notify || !svc.notify->fsio_enabled()) {
     return 0;
   }
+  if (int r = fsio_incarnation_create(dpp); r < 0) {
+    return r;
+  }
   fsio_transport = std::make_unique<FSIONotifyTransport>(svc.notify);
   fsio_presence = std::make_unique<rgw::fsio::Presence>(
     cct, *fsio_transport, fsio_incarnation(), counted);
@@ -14211,15 +14214,6 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
   svc.notify->register_fsio_cb(fsio_presence.get());
   ldpp_dout_fmt(dpp, 5, "FSIO:  the present protocol started, {}",
 		counted ? "an NFS gateway" : "S3 only");
-  try {
-    fsio_control_ioc = rgw::init_iocontext(
-      dpp, driver->get_neorados(), svc.zone->get_zone_params().control_pool,
-      rgw::create, ceph::async::use_blocked);
-  } catch (const boost::system::system_error& e) {
-    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no ioctx for the control pool:  {}",
-		  e.what());
-    return ceph::from_error_code(e.code());
-  }
   /* FSIO_LOCKING_DESIGN.md §4:  an NFS gateway's inbox, and the
    * coordinator, presence's verdict its liveness:  the watchers of the
    * liveness objects */
@@ -14234,7 +14228,7 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
     }
     const int n = cct->_conf->rgw_num_control_oids;
     fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
-      driver->get_neorados(),
+      driver->get_neorados(), fsio_incarnation(),
       [this, cioc, n](uint64_t incarnation) {
 	bc::flat_set<uint64_t> live;
 	NoDoutPrefix ndp(cct, dout_subsys);
@@ -14255,7 +14249,8 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
     fsio_arm_recheck();
     fsio_lock_forward = std::make_unique<FSIOLockForward>(
       fsio_lock_sink, fsio_lock_coordinator);
-    fsio_inbox = std::make_shared<rgw::fsio::Inbox>(driver->get_neorados());
+    fsio_inbox = std::make_shared<rgw::fsio::Inbox>(driver->get_neorados(),
+						    fsio_incarnation());
     if (int r = fsio_inbox->start(dpp, cp, fsio_lock_forward.get()); r < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  cannot start the inbox:  {}",
 		    cpp_strerror(-r));
@@ -14266,14 +14261,6 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
   /* FSIO_LOCKING_DESIGN.md §9 (R2):  this node's record joined, its
    * predecessors found */
   if (fsio_control_ioc) {
-    fsio_node = cct->_conf.get_val<std::string>("rgw_fsio_node_id");
-    /* R6 (DECISIONS 2026-12-13):  in fsio.incarnations before it serves,
-     * so the expirer finds it dead even if no pass ever lists it */
-    if (int r = rgw::fsio::incarnation_add(
-	  dpp, driver->get_neorados(), *fsio_control_ioc, fsio_incarnation(),
-	  {ceph::real_clock::now(), fsio_node}); r < 0) {
-      return r;
-    }
     if (!fsio_node.empty()) {
       if (int r = rgw::fsio::node_join(dpp, driver->get_neorados(),
 				       *fsio_control_ioc, fsio_node,
@@ -15124,6 +15111,12 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
    * listing, has had its window's end, and will have no other:  access an
    * expiry holds for it since is the pass's to end */
   auto window_over = [&](uint64_t inc) { return !keys.contains(inc); };
+  /* declared dead:  no key, or declared_by in it (a successor's start, a
+   * window's end);  it never serves again */
+  auto declared = [&](uint64_t inc) {
+    const auto k = keys.find(inc);
+    return k == keys.end() || k->second.declared_by.has_value();
+  };
   /* one shard's hints of a listing (`lop`), then a listing taken after
    * them (X29), each acted on by its rule */
   auto pass_shard = [&](const std::string& shard,
@@ -15206,7 +15199,8 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 	}
 	if (int r = fsio_expire_hint(dpp, shard, hint, {self, 0}, last_handle,
 				     live, graced,
-				     graced && window_over(hint.incarnation));
+				     graced && window_over(hint.incarnation),
+				     !live && declared(hint.incarnation));
 	    r < 0) {
 	  ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  incarnation {}'s hint in {}:  "
 			"{};  the next pass's", hint.incarnation, shard,
@@ -15413,7 +15407,7 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
 			       const cls_rgw_fsio_hint& hint,
 			       const cls_rgw_fsio_handle& caller,
 			       uint64_t last_handle, bool live, bool graced,
-			       bool window_over)
+			       bool window_over, bool declared)
 {
   /* (B′):  a dead incarnation's open, kept for its client's reclaim until
    * its reclaim window ends, whose end drops it (fsio_drop_dead_rows) */
@@ -15449,6 +15443,9 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
     o.set_expiring(hint.incarnation, live, graced, last_handle);
     if (window_over) {
       o.set_window_over();
+    }
+    if (declared) {
+      o.set_declared();
     }
     bool cleared = true;
     const int e =
@@ -15503,7 +15500,36 @@ int RGWRados::fsio_drop_hint(const DoutPrefixProvider* dpp,
 
 uint64_t RGWRados::fsio_incarnation()
 {
-  return driver->get_neorados().instance_id();
+  return fsio_inc.load();
+}
+
+int RGWRados::fsio_incarnation_create(const DoutPrefixProvider* dpp)
+{
+  if (!fsio_control_ioc) {
+    try {
+      fsio_control_ioc = rgw::init_iocontext(
+	dpp, driver->get_neorados(), svc.zone->get_zone_params().control_pool,
+	rgw::create, ceph::async::use_blocked);
+    } catch (const boost::system::system_error& e) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  no ioctx for the control pool:  {}",
+		    e.what());
+      return ceph::from_error_code(e.code());
+    }
+  }
+  fsio_node = cct->_conf.get_val<std::string>("rgw_fsio_node_id");
+  /* R6 (DECISIONS 2026-12-13):  in fsio.incarnations before it serves,
+   * so the expirer finds it dead even if no pass ever lists it */
+  rgw::fsio::incarnation_record rec{ceph::real_clock::now(), fsio_node};
+  rec.client = driver->get_neorados().instance_id();
+  uint64_t inc = 0;
+  if (int r = rgw::fsio::incarnation_create(
+	dpp, driver->get_neorados(), *fsio_control_ioc, rec, &inc); r < 0) {
+    return r;
+  }
+  fsio_inc = inc;
+  ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {}, RADOS client {}", inc,
+		rec.client);
+  return 0;
 }
 
 uint64_t RGWRados::instance_id()

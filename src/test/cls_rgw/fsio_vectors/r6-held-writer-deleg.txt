@@ -3,6 +3,8 @@
 # replay: walk
 # R6's grace, G4:  as r6-held-writer-deny, with another gateway's write
 # delegation granted once the dead writer's session was finalized.
+# (2026-12-24, invariant 18:  the session is finalized once gw1 is
+# declared dead, at its restart:  the pass's step added after it.)
 gw1 client1 open for writing
 gw1 client1 open record lands
 gw1 client1 lock W[0,2)
@@ -15,5 +17,6 @@ recoverer1: gw1 taken over
 gw12 client1 open
 gw12 client1 write delegation
 gw1 restarts
+a pass finalizes gw1's session, declared dead
 gw12 client1 write delegation:  fsio_lockf
 gw11 client1 reclaims its open

@@ -30,7 +30,7 @@ int Inbox::start(const DoutPrefixProvider* dpp, const rgw_pool& control_pool,
 		  control_pool.to_str(), e.what());
     return ceph::from_error_code(e.code());
   }
-  const auto name = oid(rados.instance_id());
+  const auto name = oid(incarnation);
   sys::error_code ec;
   neorados::WriteOp op;
   op.create(true);
@@ -58,7 +58,7 @@ int Inbox::start(const DoutPrefixProvider* dpp, const rgw_pool& control_pool,
   std::lock_guard l{mtx};
   cookie = c;
   ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {} watches its inbox {}",
-		rados.instance_id(), name);
+		incarnation, name);
   return 0;
 }
 
@@ -85,7 +85,7 @@ void Inbox::stop()
   neorados::WriteOp op;
   op.remove();
   ec.clear();
-  rados.execute(neorados::Object{oid(rados.instance_id())}, ioc,
+  rados.execute(neorados::Object{oid(incarnation)}, ioc,
 		std::move(op), ceph::async::use_blocked[ec]);
 }
 
@@ -93,7 +93,7 @@ void Inbox::Callback::operator()(sys::error_code ec, uint64_t notify_id,
 				 uint64_t cookie, uint64_t notifier_id,
 				 ceph::buffer::list&& bl)
 {
-  const auto name = oid(in->rados.instance_id());
+  const auto name = oid(in->incarnation);
   if (!ec) {
     auto reply = [in = in, name, notify_id, cookie](int result) {
       rgw_fsio_lock_reply r;
@@ -141,7 +141,7 @@ void Inbox::watch()
       return;
     }
   }
-  rados.watch(neorados::Object{oid(rados.instance_id())}, ioc, std::nullopt,
+  rados.watch(neorados::Object{oid(incarnation)}, ioc, std::nullopt,
 	      Callback{shared_from_this()},
 	      [in = shared_from_this()](sys::error_code ec, uint64_t c) {
 		std::lock_guard l{in->mtx};
@@ -192,10 +192,8 @@ int send(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
     ldpp_dout_fmt(dpp, 1, "FSIO:  a message to {}:  {}", name, ec.message());
     return ceph::from_error_code(ec);
   }
+  /* the inbox is named by its incarnation, which alone watches it */
   for (const auto& [who, payload] : replies) {
-    if (who.first != incarnation) {
-      continue;			// only the incarnation's own watch counts
-    }
     rgw_fsio_lock_reply r;
     try {
       auto it = payload.cbegin();

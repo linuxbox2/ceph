@@ -1,0 +1,25 @@
+# RECLAIM_FENCES:  step 3a, 2026-12-24.  gw2 crashes writing a ready
+# shadow, and restarts (declared dead);  its client reclaims its open at
+# gw12, joining that shadow.  Without the check the reclaim leaves gw2's
+# writer count on the shadow:  a takeover's finalize is refused while
+# gw12's writer is bound, and nothing else removes it, so gw2's takeover
+# never ends (a cycle).  With it, the reclaim fences gw2's handles and
+# holds that count until the window's end, and no takeover is needed.
+# skip: RECLAIM_FENCES
+# replay: search
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1
+gw1 crash
+gw1 restarts
+gw11's grace ends
+gw11 client1 open for writing
+gw11 client1 open record lands
+gw11 client1 close
+gw11 client1 open record lands
+gw2 client1 open for writing
+gw2 client1 open record lands
+gw2 crash
+gw2 restarts
+recoverer1 decides gw2 taken over
+recoverer2 decides gw2 taken over
+gw12 client1 reclaims its open
+recoverer1: gw2 taken over

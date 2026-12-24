@@ -740,8 +740,6 @@ fn rados_phase(o: &Opts, pool: Pool, steps: &[&'static str], root: &Path, summar
                         }
                     };
                     vec![
-                        sh("cluster-tier", "the origin check off, for the tier's many incarnations",
-                           "bin/ceph -c ceph.conf config set osd rgw_fsio_check_origin false".into()),
                         Cmd { step: "cluster-tier", what: "the model's cluster tier".into(), tag: pool.tag(),
                               argv: vec!["env".into(), format!("CEPH_CONF={conf}")]
                                   .into_iter()

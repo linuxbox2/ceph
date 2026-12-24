@@ -12,6 +12,7 @@
 #include "common/dout.h"
 #include "common/dout_fmt.h"
 #include "common/error_code.h"
+#include "include/random.h"
 #include "neorados/cls/rgw_fsio.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -19,6 +20,29 @@
 namespace sys = boost::system;
 
 namespace rgw::fsio {
+
+int incarnation_create(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
+		       const neorados::IOContext& control,
+		       const incarnation_record& rec, uint64_t* incarnation)
+{
+  cls_rgw_fsio_inc_add_op in{rec, ceph::util::generate_random_number<uint64_t>()};
+  cls_rgw_fsio_inc_add_ret ret;
+  sys::error_code ec, cec;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::inc_add(in, &ret, &cec));
+  rados.execute(neorados::Object{incarnations_oid}, control, std::move(op),
+		ceph::async::use_blocked[ec]);
+  if (!ec) {
+    ec = cec;
+  }
+  if (ec) {
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  a new incarnation in {}:  {}",
+		  incarnations_oid, ec.message());
+    return ceph::from_error_code(ec);
+  }
+  *incarnation = ret.incarnation;
+  return 0;
+}
 
 int incarnation_add(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		    const neorados::IOContext& control, uint64_t incarnation,

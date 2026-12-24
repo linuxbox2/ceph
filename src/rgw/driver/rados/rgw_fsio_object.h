@@ -328,6 +328,12 @@ public:
   void set_window_over() {
     target_window_over = true;
   }
+  /* `target` has been declared dead (its key gone, or declared_by in it):
+   * it never serves again, so its ready shadows are the pass's to publish
+   * (FSIO invariant 18) */
+  void set_declared() {
+    target_declared = true;
+  }
   /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
    * (RadosFSIODriver::reclaim_open) */
   int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,
@@ -828,6 +834,7 @@ private:
 		std::optional<cls_rgw_fsio_lockf>* rec, bool* rearmed);
   bool expiring = false;	// set_expiring()
   bool target_window_over = false;	// set_window_over()
+  bool target_declared = false;		// set_declared()
   uint64_t target = 0;		// the incarnation the pass expires
   /* the last of its handles the pass knew when it found it dead:  one past
    * it was opened since, by the target rearmed, and is not the pass's */

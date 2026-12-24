@@ -202,6 +202,9 @@ enum class cls_rgw_fsio_check : uint8_t {
   EXPIRE_RELEASES_RENAME_HOLD,            // fsio_expire:  a declared-dead renamer's hold goes (P-3.7)
   V_RENAME_CHECK_REQUIRES_HOLD,           // fsio_rename_check:  the OLH head's hold names the renamer (V-3)
   V_RENAME_HOLD_NEEDS_A_VERSION,          // rename-hold:  ENOENT while the OLH names a delete marker (V-1)
+  READY_WAITS_FOR_DECLARED,               // the model:  a missing gateway's ready shadow is published only once it is declared dead (invariant 18)
+  FENCED_HANDLE_REFUSED,                  // the head:  a call naming a handle at or below its incarnation's fence (recovery core 1.3, step 3a)
+  RECLAIM_FENCES,                         // fsio_join:  a writer's open reclaim fences the dead handles it names (step 3a)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

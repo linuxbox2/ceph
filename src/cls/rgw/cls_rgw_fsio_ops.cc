@@ -416,29 +416,6 @@ uint64_t osd_epoch()
     ceph::real_clock::now().time_since_epoch()).count();
 }
 
-/* §3, Z28:  the caller's incarnation is the op's origin, the RADOS
- * client whose watches decide its liveness;  the incarnations a call
- * names as others' (expired, a hint's, a dropped seq) are not checked */
-int check_origin(cls_method_context_t hctx, uint64_t incarnation)
-{
-  if (!cls_get_config(hctx).get_val<bool>("rgw_fsio_check_origin")) {
-    return 0;
-  }
-  entity_inst_t origin;
-  if (int r = cls_get_request_origin(hctx, &origin); r < 0) {
-    return r;
-  }
-  if (!origin.name.is_client() ||
-      origin.name.num() != static_cast<int64_t>(incarnation)) {
-    CLS_LOG(1, "fsio:  caller incarnation %llu is not the op's origin "
-	    "(type %d, num %lld)", static_cast<unsigned long long>(incarnation),
-	    static_cast<int>(origin.name.type()),
-	    static_cast<long long>(origin.name.num()));
-    return -EPERM;
-  }
-  return 0;
-}
-
 /* the ops' fields as the core's inputs */
 fsio::publish_intent to_core(const cls_rgw_fsio_intent& i)
 {
@@ -590,9 +567,6 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   cls_rgw_fsio_join_ret ret;
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto& l) {
     fsio::join_in jin{op.caller, op.seq, op.writer, op.nonce, op.counter_seed,
@@ -628,9 +602,6 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_construct_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_construct_ret ret;
@@ -936,9 +907,6 @@ int rgw_fsio_ready(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   cls_rgw_fsio_ready_ret ret;
   int r = on_head(hctx, {}, [&](cls_rgw_fsio_head& h, cls_rgw_fsio_effects&,
 				const loaded& l) {
@@ -973,9 +941,6 @@ int rgw_fsio_truncate(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   cls_rgw_fsio_truncate_ret ret;
   int r = on_head(hctx, {}, [&](auto& h, auto&) {
     fsio::truncate_out tout;
@@ -998,9 +963,6 @@ int rgw_fsio_writer_identity(cls_method_context_t hctx,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   return on_head(hctx, {}, [&](auto& h, auto&) {
     return fsio::writer_identity(h, op.caller, op.cs, op.identity);
   });
@@ -1012,9 +974,6 @@ int rgw_fsio_overwrite(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_overwrite_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_overwrite_ret ret;
@@ -1036,9 +995,6 @@ int rgw_fsio_extend(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   if (op.runs.size() != 1) {
     return -EINVAL;
   }
@@ -1052,9 +1008,6 @@ int rgw_fsio_leave(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_leave_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_leave_ret ret;
@@ -1093,9 +1046,6 @@ int rgw_fsio_rebind(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   cls_rgw_fsio_rebind_ret ret;
   int r = on_head(hctx, {}, [&](auto& h, auto&) {
     fsio::rebind_out rout;
@@ -1117,9 +1067,6 @@ int rgw_fsio_rejoin(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_rejoin_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_rejoin_ret ret;
@@ -1150,9 +1097,6 @@ int rgw_fsio_publish_release(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   return on_head(hctx, {}, [&](auto& h, auto&) {
     return fsio::publish_release(h, op.caller, op.cs);
   });
@@ -1165,9 +1109,6 @@ int rgw_fsio_retarget(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-    return r;
-  }
   return on_head(hctx, {}, [&](auto& h, auto&) {
     return fsio::retarget(h, op.caller, op.cs, op.displaced);
   });
@@ -1178,9 +1119,6 @@ int rgw_fsio_fenced_finalize(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_finalize_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.finalizer.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_finalize_ret ret;
@@ -1205,9 +1143,6 @@ int rgw_fsio_expire(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_expire_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_expire_ret ret;
@@ -1241,9 +1176,6 @@ int rgw_fsio_forget(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_cs_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_forget_ret ret;
@@ -1285,9 +1217,6 @@ int rgw_fsio_ocnt_add(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = decode_op(in, op, __func__); r < 0) {
     return r;
   }
-  if (int r = check_origin(hctx, op.holder.incarnation); r < 0) {
-    return r;
-  }
   cls_rgw_fsio_ocnt_add_ret ret;
   bool found = false;
   int r = on_instance(hctx, {}, [&](auto& ih, auto&) {
@@ -1317,9 +1246,6 @@ int rgw_fsio_ocnt_remove(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_ocnt_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.holder.incarnation); r < 0) {
     return r;
   }
   fsio::ocnt_drain d;
@@ -1492,12 +1418,9 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
     return r;
   }
   /* §6.3:  the rename's hold and its release change FSIO's records only,
-   * no head write with them;  the renamer's own call, origin-checked */
+   * no head write with them */
   if (op.mode == static_cast<uint8_t>(fsio::replace_mode::RENAME_HOLD) ||
       op.mode == static_cast<uint8_t>(fsio::replace_mode::RELEASE_HOLD)) {
-    if (int r = check_origin(hctx, op.caller.incarnation); r < 0) {
-      return r;
-    }
     cls_rgw_fsio_replace_ret ret;
     int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto&) {
       fsio::replace_out rout;
@@ -1794,6 +1717,66 @@ int on_incarnation(cls_method_context_t hctx, ceph::buffer::list* in,
   return 0;
 }
 
+/* fsio_inc_add (recovery core step 2;  DECISIONS 2026-12-23):  a new
+ * incarnation's key, its id the sequence's next number;  a number whose
+ * key is there already, from before the sequence, is passed over */
+int rgw_fsio_inc_add(cls_method_context_t hctx, ceph::buffer::list* in,
+		     ceph::buffer::list* out)
+{
+  cls_rgw_fsio_inc_add_op op;
+  if (int r = decode_op(in, op, __func__); r < 0) {
+    return r;
+  }
+  if (int r = cls_cxx_create(hctx, false); r < 0) {
+    return r;
+  }
+  uint64_t next = op.seed;
+  ceph::buffer::list hdr;
+  if (int r = cls_cxx_map_read_header(hctx, &hdr); r < 0) {
+    return r;
+  }
+  if (hdr.length()) {
+    try {
+      auto it = hdr.cbegin();
+      decode(next, it);
+    } catch (const ceph::buffer::error&) {
+      CLS_ERR("ERROR: %s: failed to decode the sequence", __func__);
+      return -EIO;
+    }
+  }
+  std::string name;
+  for (int tries = 0; ; ++tries) {
+    if (next == 0) {
+      ++next;
+    }
+    name = cls_rgw_fsio_incarnation_key(next);
+    ceph::buffer::list v;
+    const int r = cls_cxx_map_get_val(hctx, name, &v);
+    if (r == -ENOENT) {
+      break;
+    }
+    if (r < 0) {
+      return r;
+    }
+    if (tries == 64) {
+      return -EEXIST;
+    }
+    ++next;
+  }
+  ceph::buffer::list v;
+  encode(op.rec, v);
+  if (int r = cls_cxx_map_set_val(hctx, name, &v); r < 0) {
+    return r;
+  }
+  ceph::buffer::list nh;
+  encode(next + 1, nh);
+  if (int r = cls_cxx_map_write_header(hctx, &nh); r < 0) {
+    return r;
+  }
+  encode(cls_rgw_fsio_inc_add_ret{next}, *out);
+  return 0;
+}
+
 int rgw_fsio_inc_open(cls_method_context_t hctx, ceph::buffer::list* in,
 		      ceph::buffer::list* out)
 {
@@ -1891,9 +1874,6 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
 {
   cls_rgw_fsio_lockf_op op;
   if (int r = decode_op(in, op, __func__); r < 0) {
-    return r;
-  }
-  if (int r = check_origin(hctx, op.incarnation); r < 0) {
     return r;
   }
   cls_rgw_fsio_lockf_ret ret;
@@ -2153,7 +2133,7 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
 {
   using namespace cls::rgw::method;
   ClassRegistrar<cls::rgw::ClassId> cls(h_class);
-  static cls_method_handle_t h[41];
+  static cls_method_handle_t h[42];
   cls.register_cxx_method(fsio_join, rgw_fsio_join, &h[0]);
   cls.register_cxx_method(fsio_ready, rgw_fsio_ready, &h[1]);
   cls.register_cxx_method(fsio_extend, rgw_fsio_extend, &h[2]);
@@ -2197,4 +2177,5 @@ void cls_rgw_fsio_register(cls_handle_t h_class)
   cls.register_cxx_method(fsio_trunc_done, rgw_fsio_trunc_done, &h[38]);
   cls.register_cxx_method(fsio_cut, rgw_fsio_cut, &h[39]);
   cls.register_cxx_method(fsio_rename_check, rgw_fsio_rename_check, &h[40]);
+  cls.register_cxx_method(fsio_inc_add, rgw_fsio_inc_add, &h[41]);
 }
