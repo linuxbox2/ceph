@@ -1146,15 +1146,15 @@ std::list<cls_rgw_fsio_window> cls_rgw_fsio_window::generate_test_instances()
   return o;
 }
 
-void cls_rgw_fsio_ended_by::dump(ceph::Formatter *f) const
+void cls_rgw_fsio_declared_by::dump(ceph::Formatter *f) const
 {
   encode_json("writer", writer, f);
   encode_json("max_gen", max_gen, f);
 }
 
-std::list<cls_rgw_fsio_ended_by> cls_rgw_fsio_ended_by::generate_test_instances()
+std::list<cls_rgw_fsio_declared_by> cls_rgw_fsio_declared_by::generate_test_instances()
 {
-  std::list<cls_rgw_fsio_ended_by> o;
+  std::list<cls_rgw_fsio_declared_by> o;
   o.push_back({4125, EVERY});
   o.emplace_back();
   return o;
@@ -1165,7 +1165,7 @@ void cls_rgw_fsio_incarnation::dump(ceph::Formatter *f) const
   encode_json("started", started, f);
   encode_json("node", node, f);
   encode_json("rearms", rearms, f);
-  encode_json("ended_by", ended_by, f);
+  encode_json("declared_by", declared_by, f);
   encode_json("window", window, f);
   encode_json("window_ver", window_ver, f);
 }
@@ -1177,7 +1177,7 @@ std::list<cls_rgw_fsio_incarnation> cls_rgw_fsio_incarnation::generate_test_inst
   i.started = ceph::real_time(std::chrono::seconds(7));
   i.node = "node1";
   i.rearms = 2;
-  i.ended_by = {4125, 1};
+  i.declared_by = {4125, 1};
   i.window = {cls_rgw_fsio_window_state::ENDED, 4125, 1};
   i.window_ver = 3;
   o.push_back(std::move(i));
@@ -1207,14 +1207,14 @@ void cls_rgw_fsio_inc_ret::dump(ceph::Formatter *f) const
 {
   encode_json("rearms", rearms, f);
   encode_json("window_ver", window_ver, f);
-  encode_json("ended_by", ended_by, f);
+  encode_json("declared_by", declared_by, f);
   encode_json("key_removed", key_removed, f);
 }
 
 std::list<cls_rgw_fsio_inc_ret> cls_rgw_fsio_inc_ret::generate_test_instances()
 {
   std::list<cls_rgw_fsio_inc_ret> o;
-  o.push_back({2, 3, cls_rgw_fsio_ended_by{4125, 1}, true});
+  o.push_back({2, 3, cls_rgw_fsio_declared_by{4125, 1}, true});
   o.emplace_back();
   return o;
 }

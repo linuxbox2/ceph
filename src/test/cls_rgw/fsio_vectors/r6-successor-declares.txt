@@ -1,8 +1,8 @@
-# skip: R6_SUCCESSOR_ENDS
+# skip: R6_SUCCESSOR_DECLARES
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1 FSIO_MODEL_CRASHES=1
 # replay: walk
 # R6's termination, T4:  gw11 starts beside gw1, presumed dead, whose
-# clients follow it.  In force its start records ended_by in gw1's key, so
+# clients follow it.  In force its start records declared_by in gw1's key, so
 # gw1's rearm finds it and stops;  skipped, gw1 serves again and answers a
 # request its client has left behind.
 gw2 client1 open

@@ -13,7 +13,7 @@ gw1 presumed dead, still running
 recoverer1 passes
 recoverer1 opens gw1's reclaim window
 recoverer1 decides gw1's window ends
-recoverer1: gw1 writes ended_by
+recoverer1: gw1 writes declared_by
 gw1 rearms:  increment
 recoverer1 passes
 gw2 client1 close

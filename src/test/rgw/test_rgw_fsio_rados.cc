@@ -1287,7 +1287,7 @@ static size_t incarnation_hints(const rgw_raw_obj& head,
 }
 
 /* §4.3, the lease (DECISIONS 2026-12-08):  every liveness watch dropped:
- * the incarnation has ended, anyone may presume it dead.  Handles from
+ * its lease has lapsed, anyone may presume it dead.  Handles from
  * before return ESTALE, a new open EAGAIN while it rearms;  after
  * rgw_fsio_op_timeout it runs the expirer's pass over its own state, then
  * watches again and serves.  The pass expires its reader's open and
@@ -2294,11 +2294,11 @@ TEST_F(FSIORados, ReclaimWindowLifecycle)
 					      &by_runner, 11))
     << "an end after the takeover";
   rec = read();
-  ASSERT_TRUE(rec.window && rec.ended_by);
+  ASSERT_TRUE(rec.window && rec.declared_by);
   EXPECT_EQ(state::SUCCEEDED, rec.window->state);
   EXPECT_EQ(21u, rec.window->runner);
-  EXPECT_EQ(21u, rec.ended_by->writer);
-  /* the successor died in its grace:  adopted, then ended by its adopter */
+  EXPECT_EQ(21u, rec.declared_by->writer);
+  /* the successor died in its grace:  adopted, then ended by its adopter, which declares it dead */
   ASSERT_EQ(0, rgw::fsio::window_adopt(dpp, neo, control, dead, rec, 12));
   rec = read();
   EXPECT_EQ(state::OPEN, rec.window->state);
@@ -2438,11 +2438,11 @@ protected:
     EXPECT_EQ(0, watch->start(dpp, env->site.get_zone_params().control_pool,
 			      g_conf()->rgw_num_control_oids));
     EXPECT_TRUE(listed());
-    std::optional<cls_rgw_fsio_ended_by> ended;
+    std::optional<cls_rgw_fsio_declared_by> declared;
     const int r = rgw::fsio::incarnation_rearm(dpp, *gw->rados, *control,
-					       gw->inc, &ended);
+					       gw->inc, &declared);
     EXPECT_TRUE(r == 0 || r == -ENOENT) << r;
-    if (r < 0 || ended) {
+    if (r < 0 || declared) {
       lapse();
       return false;
     }
@@ -2479,7 +2479,7 @@ protected:
     ASSERT_NE(i, rados->fsio_running.end()) << "no window run here";
     i->second -= std::chrono::hours(1);
   }
-  /* its key, none once ended */
+  /* its key, none once declared dead */
   std::optional<rgw::fsio::incarnation_record> key() {
     rgw::fsio::incarnation_record rec;
     const int r = rgw::fsio::incarnation_read(dpp, neo(), *control, gw->inc,
@@ -2563,7 +2563,7 @@ TEST_F(FSIORadosEnds, ASuccessorsPredecessorNeverServesAgain)
    * still;  a later window ends it */
   ASSERT_TRUE(key());
   EXPECT_FALSE(window());
-  EXPECT_TRUE(key()->ended_by);
+  EXPECT_TRUE(key()->declared_by);
   past_grace();
   ASSERT_TRUE(window());
   window_passes();

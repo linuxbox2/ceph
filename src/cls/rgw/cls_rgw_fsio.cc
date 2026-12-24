@@ -3954,11 +3954,11 @@ int inc_succeed(inc_key& k, const inc_in& in)
   if (k->window && k->window->state == win_state::ENDED) {
     return -ESTALE;
   }
-  k->ended_by = {in.actor, cls_rgw_fsio_ended_by::EVERY};
+  k->declared_by = {in.actor, cls_rgw_fsio_declared_by::EVERY};
   if (!k->window || k->window->state != win_state::SUCCEEDED ||
       k->window->runner != in.actor) {
     set_window(*k, cls_rgw_fsio_window{win_state::SUCCEEDED, in.actor,
-				       cls_rgw_fsio_ended_by::EVERY});
+				       cls_rgw_fsio_declared_by::EVERY});
   }
   return 0;
 }
@@ -4001,7 +4001,7 @@ int inc_end(inc_key& k, const inc_in& in)
   }
   auto w = *k->window;
   w.state = win_state::ENDED;
-  k->ended_by = {in.actor, w.max_gen};
+  k->declared_by = {in.actor, w.max_gen};
   set_window(*k, w);
   return 0;
 }
@@ -4035,7 +4035,7 @@ int inc_rearm(inc_key& k)
     return -ENOENT;
   }
   ++k->rearms;
-  if (!k->ended_by && k->window) {
+  if (!k->declared_by && k->window) {
     set_window(*k, std::nullopt);
   }
   return 0;

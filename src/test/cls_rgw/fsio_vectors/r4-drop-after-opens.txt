@@ -11,7 +11,7 @@ gw1 presumed dead, still running
 recoverer1 passes
 recoverer1 opens gw1's reclaim window
 recoverer1 decides gw1's window ends
-recoverer1: gw1 writes ended_by
+recoverer1: gw1 writes declared_by
 recoverer1: gw1 window ends
 gw1's write in flight lands late
 recoverer1: gw1 key removed

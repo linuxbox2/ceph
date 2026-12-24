@@ -174,8 +174,8 @@ enum class cls_rgw_fsio_check : uint8_t {
   R6_END_RECORDS_ACT,                  // the model:  an end records its act in the key, conditional on rearms, and drops nothing if that fails (R6's T)
   R6_ENDED_ADOPTED,                    // the model:  an ENDED window whose runner died is adopted, its drops finished (R6's T)
   R6_WINDOW_IN_KEY,                    // the model:  a reclaim window is part of its incarnation's key (R6's T)
-  R6_SUCCESSOR_ENDS,                   // the model:  a successor records ended_by in its predecessor's key as it starts (R6's T)
-  R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not ended (R6's G)
+  R6_SUCCESSOR_DECLARES,                   // the model:  a successor records declared_by in its predecessor's key as it starts (R6's T)
+  R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not declared dead (R6's G)
   MULTIGW_DECLARE_CHECKS_RETURN,          // the model:  declaring a gateway dead fails if it has come back since its key was read
   MULTIGW_LOCK_NAMES_HANDLE,              // the model:  the head refuses a lock call whose handle is not open there or is fenced
   MULTIGW_BEFORE_RECLAIM,                 // the model:  a client's old gateway is fenced of the file before its reclaim is answered
@@ -949,18 +949,18 @@ struct inc_in {
 /* a gateway that found it dead opens its window;  there is one, -EEXIST */
 int inc_open(inc_key& k, const inc_in& in);
 /* its successor, as it starts, takes its window over, or makes one, and
- * records ended_by:  it never serves again.  ENDED already, -ESTALE */
+ * records declared_by:  it never serves again.  ENDED already, -ESTALE */
 int inc_succeed(inc_key& k, const inc_in& in);
 /* a live gateway runs the window of a runner that died;  an ENDED one
  * stays ENDED, for its drops to be finished */
 int inc_adopt(inc_key& k, const inc_in& in);
-/* its runner ends it, before anything is dropped:  ended_by and ENDED */
+/* its runner ends it, before anything is dropped:  declared_by and ENDED */
 int inc_end(inc_key& k, const inc_in& in);
 /* the drops made:  the key goes, its window with it;  rearmed since it was
  * read, the window alone, and a later pass opens another */
 int inc_remove(inc_key& k, const inc_in& in);
 /* it rearms, listed again and not serving yet:  ends that read its rearms
- * before fail from here on, and a window a peer opened goes.  ended_by
+ * before fail from here on, and a window a peer opened goes.  declared_by
  * there, it is not to serve */
 int inc_rearm(inc_key& k);
 

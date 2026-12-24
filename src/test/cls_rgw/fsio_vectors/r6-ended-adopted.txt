@@ -17,7 +17,7 @@ recoverer1 passes
 recoverer1 opens gw1's reclaim window
 gw1 stops, its grace elapsed
 recoverer1 decides gw1's window ends
-recoverer1: gw1 writes ended_by
+recoverer1: gw1 writes declared_by
 recoverer1: gw1 window ends
 gw2 presumed dead, still running
 recoverer1: gw1 rows dropped
@@ -27,7 +27,7 @@ gw2 stops, its grace elapsed
 gw12 reads gw2's key
 gw1 restarts
 gw12's grace ends:  re-lists, reads gw2's key
-gw12's grace ends:  ended_by
+gw12's grace ends:  declared_by
 gw12's grace ends:  drops
 gw12's grace ends:  key removed
 recoverer1 passes

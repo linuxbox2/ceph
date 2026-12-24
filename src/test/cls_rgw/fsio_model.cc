@@ -677,7 +677,7 @@ struct Lk {
   /* FSIO_MODEL_R4 stage 2:  its node (the slot it started in;  a
    * successor beside a zombie shares it);  a successor started beside it
    * while it was a zombie;  the predecessor's rearms its successor read;
-   * its grace end's step (0 the re-list and re-read, 1 ended_by to
+   * its grace end's step (0 the re-list and re-read, 1 declared_by to
    * write, 2 the drops, 3 the key's removal) (round 13, 3.4) */
   uint64_t node = 0;
   uint8_t beside = 0;
@@ -685,13 +685,13 @@ struct Lk {
   uint8_t grace_step = 0;
   /* stage 2 (b3, 2026-12-14):  its rearm in steps (0 none, 1 the
    * increment made, 2 its node's record read, not superseded) and the
-   * increment's reply:  the key missing, or ended_by's writer;  a
+   * increment's reply:  the key missing, or declared_by's writer;  a
    * successor's read of its predecessor's key still to come */
   uint8_t rearm_step = 0, rearm_nokey = 0;
   uint8_t lapses = 0;            // FSIO_MODEL_R6_REARM:  its presumptions
   uint64_t rearm_eb = 0;
   uint8_t start_read = 0;
-  /* its grace end's bound:  the generation its re-read before ended_by
+  /* its grace end's bound:  the generation its re-read before declared_by
    * found (R4_ALL_GENS:  no key) */
   uint32_t grace_max = 0;
   /* stage 3 (K2c):  a revocation kept its NLM clients' granted locks,
@@ -940,14 +940,14 @@ struct Config {
   bool passes = false;
   /* FSIO_MODEL_R4 (with passes, never with failover):  R4's end protocol,
    * inflight/r4-model-plan.md stage 1:  keys with generations, rearms and
-   * ended_by;  windows with max_gen;  a zombie that rearms */
+   * declared_by;  windows with max_gen;  a zombie that rearms */
   bool r4 = false;
   /* FSIO_MODEL_R6_REARM (with passes, never with R4):  a rearm with no
    * lock generation:  a zombie watches again under its incarnation, its
    * own opens expired, its clients' locks kept;  R6's T (DECISIONS
    * 2026-12-17) against a peer's window and a successor's grace:  R4's
    * end protocol without its generations (inflight/fsio-r6-close.md
-   * §4.2), a gateway that finds itself ended stopping.  A recoverer may
+   * §4.2), a gateway that finds itself declared dead stopping.  A recoverer may
    * die too, once, and a gateway is presumed twice at most */
   bool r6_rearm = false;
   std::set<std::string> dup;     // FSIO_MODEL_DUP:  calls applied twice
@@ -2034,7 +2034,7 @@ struct Recov {
   uint64_t seq = 0;              // its lock writes' sequence
   uint64_t dead = 0;             // the gateway whose rows it decided on
   /* 1 a takeover, 2 a window's end;  by the key (ends_by_key()):  2
-   * ended_by, 3 ENDED (R4's with the drops), 5 the drops, 4 the key */
+   * declared_by, 3 ENDED (R4's with the drops), 5 the drops, 4 the key */
   uint8_t kind = 0;
   cls_rgw_fsio_lockf_delta plan; // the removals it planned
   uint64_t ver = 0;              // R6:  the window record's version read
@@ -2091,8 +2091,8 @@ constexpr uint32_t R4_GEN_LIMIT = 4;
 struct R4Key {
   uint32_t gen = 0;
   uint32_t rearms = 0;
-  uint64_t eb_writer = 0;        // ended_by's writer, 0 none
-  uint32_t eb_max = 0;           // ended_by's max_gen
+  uint64_t eb_writer = 0;        // declared_by's writer, 0 none
+  uint32_t eb_max = 0;           // declared_by's max_gen
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(gen, bl); encode(rearms, bl); encode(eb_writer, bl);
@@ -3745,7 +3745,7 @@ bool continues(const World& w, std::string s, const std::string& earlier)
  * records, not by the view:  an NFS unlink hides a session, and the
  * content an unwritten writer joined, from every join.  Left for the
  * pass:  a writer of a shadow being constructed or published, whose
- * gateway dropped that work when it ended.  Sent again, it finds nothing
+ * gateway dropped that work when it was declared dead.  Sent again, it finds nothing
  * more to move */
 void m_take_up(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& from,
 	       const cls_rgw_fsio_handle& to, uint64_t seq)
@@ -9349,7 +9349,7 @@ lock_bytes lk_held(const World& w, const Gw& g, size_t ci)
   return b;
 }
 
-/* whether an end goes by the key of fsio.incarnations:  ended_by,
+/* whether an end goes by the key of fsio.incarnations:  declared_by,
  * conditional on the rearms read, before anything is dropped (R4's 3.4,
  * R6's §4.2);  skipped, as the code did before it */
 bool ends_by_key()
@@ -10716,7 +10716,7 @@ std::optional<std::string> lk_no_grace(World& w, Gw& g, size_t ci)
  * row, a lock, a place in the waiting set -- applies only while the handle
  * it came through is open on the head.  An incarnation's opens go before
  * its rows do, and a reopen is a new handle, so one sent before its
- * incarnation ended never adds state after, however late it lands */
+ * incarnation was declared dead never adds state after, however late it lands */
 bool r4_adds(const fsio::lockf_in& in)
 {
   const auto& d = in.delta;
@@ -11086,14 +11086,14 @@ bool window_in_key()
   return cfg.r6_rearm && ends_by_key() && !FSIO_SKIP_CHECK(R6_WINDOW_IN_KEY);
 }
 
-/* FSIO_MODEL_R6_REARM:  a successor that starts records ended_by in its
+/* FSIO_MODEL_R6_REARM:  a successor that starts records declared_by in its
  * predecessor's key as it takes the window over:  its clients reclaim
  * there from now on, so the predecessor never serves again, whatever
  * becomes of the successor or of the window */
 void lk_successor_ends(World& w, uint64_t pred, uint64_t inc)
 {
   if (auto k = w.r4keys.find(pred); cfg.r6_rearm && ends_by_key() &&
-      k != w.r4keys.end() && !FSIO_SKIP_CHECK(R6_SUCCESSOR_ENDS)) {
+      k != w.r4keys.end() && !FSIO_SKIP_CHECK(R6_SUCCESSOR_DECLARES)) {
     k->second.eb_writer = inc;
   }
 }
@@ -11661,11 +11661,11 @@ std::optional<std::string> r4_expire_opens(
 }
 
 /* FSIO_MODEL_R4 (round 12, 3.4):  a recoverer's end of a window it runs,
- * in three steps:  ended_by in the key, conditional on the rearms its
+ * in three steps:  declared_by in the key, conditional on the rearms its
  * pass read (a rearm since, or a generation past the window's bound:  it
  * gives the window up);  ENDED, the drop bounded by max_gen, the node
  * record's sweep and the window's removal;  the key's removal,
- * conditional the same way (failed:  ended_by stays for the gateway) */
+ * conditional the same way (failed:  declared_by stays for the gateway) */
 std::optional<std::string> r4_recov_step(World& w, size_t r)
 {
   auto& c = w.recovs[r];
@@ -11807,7 +11807,7 @@ void r6_lose_dropped(World& w, uint64_t dead)
 }
 
 /* FSIO_MODEL_R6_REARM (inflight/fsio-r6-close.md §4.2):  a recoverer's end
- * of a window it runs, others between its steps:  ended_by in the key, if
+ * of a window it runs, others between its steps:  declared_by in the key, if
  * it still has the rearms its pass read before its listing;  ENDED,
  * asserted;  the drops and the node's record;  the window and, on the
  * same condition, the key (failed:  left to a later window) */
@@ -12687,7 +12687,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 				    rc.kind == 1 ? "taken over" :
 				    !ends_by_key() || rc.kind == 3 ?
 				    "window ends" :
-				    rc.kind == 2 ? "writes ended_by" :
+				    rc.kind == 2 ? "writes declared_by" :
 				    rc.kind == 5 ? "rows dropped" :
 				    "key removed"),
 	    [r, last](World& w) -> std::optional<std::string> {
@@ -13268,8 +13268,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }, lands});
     }
   }
-  /* FSIO_MODEL_R4_LATE:  an exec in flight since its incarnation ended or
-   * was presumed dead lands, whatever has happened since, or never does */
+  /* FSIO_MODEL_R4_LATE:  an exec in flight since its incarnation was presumed
+   * or declared dead lands, whatever has happened since, or never does */
   for (size_t li = 0; li < lk0.late.size(); ++li) {
     const auto& l0 = lk0.late[li];
     for (const bool lands : {true, false}) {
@@ -13456,7 +13456,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   /* FSIO_MODEL_R4:  it rearms instead of stopping, in steps (round 12,
    * 3.4), each interleaving with a successor's start and grace end:
    * 1. re-watched (listed again), the conditional rearms increment, its
-   *    reply kept:  the key missing, or ended_by's writer;
+   *    reply kept:  the key missing, or declared_by's writer;
    * 2. its node's record read:  a newer live incarnation there:
    *    superseded, it stops, unwatched, nothing healed ((b3), whatever the
    *    key said);  else
@@ -13506,7 +13506,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       g.zombie = 0;
       lk.rearmed = 1;
       lk.rearm_step = 0;
-      /* stage 3:  a peer acted (its key gone, or ended_by):  NLM revoked,
+      /* stage 3:  a peer acted (its key gone, or declared_by):  NLM revoked,
        * not carried */
       if ((key == w.r4keys.end() || key->second.eb_writer) &&
 	  !FSIO_SKIP_CHECK(R4_NLM_RELEASED_WHEN_PEER_ACTED)) {
@@ -13608,7 +13608,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   /* by the key:  listed again, not serving yet;  then the key's rearms
    * incremented:  an end that read it before fails from here on, and a
-   * peer's OPEN window goes with the same op.  The key gone, or ended_by
+   * peer's OPEN window goes with the same op.  The key gone, or declared_by
    * there:  its rows are dropped, or about to be, or its successor's
    * clients reclaim them.  Then it stops, to be started again, its opens
    * left for a peer to expire and hold (R6's grace);  else it expires
@@ -14107,7 +14107,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   /* FSIO_MODEL_R4:  its grace ends in steps (round 12, 3.4, and the
    * re-read chosen 2026-12-14):  it re-lists and re-reads the
    * predecessor's key (listed:  it waits, (b3) stopping the predecessor);
-   * ended_by, conditional on the rearms that read found (no key:  ended
+   * declared_by, conditional on the rearms that read found (no key:  ended
    * already;  failed:  it keeps the predecessor, and retries only once the
    * predecessor is unlisted and its grace over);  the drops bounded by the
    * generation that read found, the node record's sweep and the window's
@@ -14139,7 +14139,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       });
     /* step 1:  unlisted, and its grace over from its unlisting, as a
      * peer's presumption waits (round 14;  round 12's repair 5 waited only
-     * after a failed ended_by) */
+     * after a failed declared_by) */
     if (lk0.grace_step == 0 && graced) {
       add(fmt::format("gw{}'s grace ends:  re-lists, reads gw{}'s key",
 		      g0.inc, pred),
@@ -14156,7 +14156,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  });
     }
     if (lk0.grace_step == 1) {
-      add(fmt::format("gw{}'s grace ends:  ended_by", g0.inc),
+      add(fmt::format("gw{}'s grace ends:  declared_by", g0.inc),
 	  [](World& w, Gw& g) {
 	    auto& lk = *g.lk;
 	    if (auto k = w.r4keys.find(lk.pred); k != w.r4keys.end()) {
@@ -15193,22 +15193,22 @@ std::optional<std::string> lock_check_state(const World& w)
 	return fmt::format("gw{} serves generation {}, its key names {}",
 			   g.inc, g.lk->gen, k->second.gen);
       }
-      /* stage 2:  ended_by is written only on an unlisted incarnation,
+      /* stage 2:  declared_by is written only on an unlisted incarnation,
        * conditional on the rearms read, and a rearm clears it or stops */
       if (k->second.eb_writer) {
-	return fmt::format("gw{} serves with ended_by from gw{} in its key",
+	return fmt::format("gw{} serves with declared_by from gw{} in its key",
 			   g.inc, k->second.eb_writer);
       }
     }
   }
-  /* FSIO_MODEL_R6_REARM:  nor does one serve that a peer has ended */
+  /* FSIO_MODEL_R6_REARM:  nor does one serve that a peer has declared dead */
   if (cfg.r6_rearm && ends_by_key()) {
     for (const auto& g : w.gws) {
       auto k = w.r4keys.find(g.inc);
       if (g.alive && !g.zombie &&
 	  (k == w.r4keys.end() || k->second.eb_writer)) {
 	return fmt::format("gw{} serves, its key {}", g.inc,
-			   k == w.r4keys.end() ? "gone" : "with ended_by");
+			   k == w.r4keys.end() ? "gone" : "with declared_by");
       }
     }
   }
@@ -15276,7 +15276,7 @@ std::optional<std::string> lock_check_state(const World& w)
   std::vector<One> all;
   for (const auto& g : w.gws) {
     /* FSIO_MODEL_R4 stage 3, K2c's waiver:  a zombie's kept NLM locks once
-     * a peer acted on its key (ended_by, or the key gone) are lost without
+     * a peer acted on its key (declared_by, or the key gone) are lost without
      * notice;  its rearm releases them */
     bool waived = false;
     if (cfg.r4 && g.lk->nlm_locks_kept_at_revocation && g.zombie) {
@@ -16879,7 +16879,7 @@ TEST(FSIOModel, Explore)
       {"R6_END_RECORDS_ACT", cls_rgw_fsio_check::R6_END_RECORDS_ACT},
       {"R6_ENDED_ADOPTED", cls_rgw_fsio_check::R6_ENDED_ADOPTED},
       {"R6_WINDOW_IN_KEY", cls_rgw_fsio_check::R6_WINDOW_IN_KEY},
-      {"R6_SUCCESSOR_ENDS", cls_rgw_fsio_check::R6_SUCCESSOR_ENDS},
+      {"R6_SUCCESSOR_DECLARES", cls_rgw_fsio_check::R6_SUCCESSOR_DECLARES},
       {"R6_OWN_EXPIRY_LAST", cls_rgw_fsio_check::R6_OWN_EXPIRY_LAST},
       {"R4_NLM_RECLAIM_FROM_LIVE",
        cls_rgw_fsio_check::R4_NLM_RECLAIM_FROM_LIVE},

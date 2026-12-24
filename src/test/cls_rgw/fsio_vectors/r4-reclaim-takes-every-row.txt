@@ -31,7 +31,7 @@ gw1 presumed dead, still running
 recoverer2 passes
 gw1 rearms:  increment
 gw1 rearms:  reads its node's record
-recoverer2: gw2 writes ended_by
+recoverer2: gw2 writes declared_by
 gw1 rearms:  swaps
 recoverer2 passes
 recoverer2: gw2 window ends

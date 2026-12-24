@@ -21,6 +21,6 @@ gw1 opens its own window
 recoverer1 opens gw2's reclaim window
 gw1's write in flight lands late
 recoverer1 decides gw2's window ends
-recoverer1: gw2 writes ended_by
+recoverer1: gw2 writes declared_by
 recoverer1: gw2 window ends
 gw1 client1 lock R[0,2):  fsio_lockf

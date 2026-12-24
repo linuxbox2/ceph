@@ -1787,7 +1787,7 @@ int on_incarnation(cls_method_context_t hctx, ceph::buffer::list* in,
   if (k) {
     ret.rearms = k->rearms;
     ret.window_ver = k->window_ver;
-    ret.ended_by = k->ended_by;
+    ret.declared_by = k->declared_by;
   }
   ret.key_removed = !k;
   encode(ret, *out);

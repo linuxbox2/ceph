@@ -1377,7 +1377,7 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
   EXPECT_LE(size(s3), cap);
   EXPECT_LE(size(cls_rgw_fsio_inc_ret{
 		   UINT32_MAX, UINT64_MAX,
-		   cls_rgw_fsio_ended_by{UINT64_MAX, UINT32_MAX}, true}), cap);
+		   cls_rgw_fsio_declared_by{UINT64_MAX, UINT32_MAX}, true}), cap);
 }
 
 /* R6's end protocol (inflight/fsio-r6-close.md §4.2):  the changes to a
@@ -1419,7 +1419,7 @@ TEST(cls_rgw_fsio, inc_open)
   ASSERT_EQ(0, fsio::inc_open(k, with_gen));
   ASSERT_TRUE(k->window);
   EXPECT_EQ((cls_rgw_fsio_window{win::OPEN, P, 4}), *k->window);
-  EXPECT_FALSE(k->ended_by) << "an open window ends nothing";
+  EXPECT_FALSE(k->declared_by) << "an open window ends nothing";
   unchanged(0, k, [&](auto& k) { return fsio::inc_open(k, with_gen); });
   unchanged(-EEXIST, k, [&](auto& k) {
     return fsio::inc_open(k, as_read(k, Q));
@@ -1443,11 +1443,11 @@ TEST(cls_rgw_fsio, inc_succeed)
     }
     const auto peer = as_read(k, P);
     ASSERT_EQ(0, fsio::inc_succeed(k, as_read(k, S)));
-    ASSERT_TRUE(k->window && k->ended_by);
+    ASSERT_TRUE(k->window && k->declared_by);
     EXPECT_EQ(win::SUCCEEDED, k->window->state);
     EXPECT_EQ(S, k->window->runner);
-    EXPECT_EQ((cls_rgw_fsio_ended_by{S, cls_rgw_fsio_ended_by::EVERY}),
-	      *k->ended_by);
+    EXPECT_EQ((cls_rgw_fsio_declared_by{S, cls_rgw_fsio_declared_by::EVERY}),
+	      *k->declared_by);
     unchanged(0, k, [&](auto& k) {
       return fsio::inc_succeed(k, as_read(k, S));
     });
@@ -1460,8 +1460,8 @@ TEST(cls_rgw_fsio, inc_succeed)
     ASSERT_EQ(0, fsio::inc_adopt(k, as_read(k, Q)));
     EXPECT_EQ(win::OPEN, k->window->state);
     ASSERT_EQ(0, fsio::inc_rearm(k));
-    ASSERT_TRUE(k->ended_by) << "its successor forgotten";
-    EXPECT_EQ(S, k->ended_by->writer);
+    ASSERT_TRUE(k->declared_by) << "its successor forgotten";
+    EXPECT_EQ(S, k->declared_by->writer);
   }
   auto k = inc_new();
   ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
@@ -1494,7 +1494,7 @@ TEST(cls_rgw_fsio, inc_adopt)
   ASSERT_EQ(0, fsio::inc_adopt(k, by_p));
   EXPECT_EQ(win::ENDED, k->window->state);
   EXPECT_EQ(P, k->window->runner);
-  ASSERT_TRUE(k->ended_by);
+  ASSERT_TRUE(k->declared_by);
   unchanged(0, k, [&](auto& k) { return fsio::inc_adopt(k, by_p); });
   ASSERT_EQ(0, fsio::inc_remove(k, as_read(k, P)));
   EXPECT_FALSE(k);
@@ -1519,14 +1519,14 @@ TEST(cls_rgw_fsio, inc_end)
   const auto read = as_read(k, P);
   ASSERT_EQ(0, fsio::inc_end(k, read));
   EXPECT_EQ((cls_rgw_fsio_window{win::ENDED, P, 2}), *k->window);
-  EXPECT_EQ((cls_rgw_fsio_ended_by{P, 2}), *k->ended_by);
+  EXPECT_EQ((cls_rgw_fsio_declared_by{P, 2}), *k->declared_by);
   unchanged(0, k, [&](auto& k) { return fsio::inc_end(k, read); });
   /* a successor's, at its grace's end */
   auto s = inc_new();
   ASSERT_EQ(0, fsio::inc_succeed(s, as_read(s, S)));
   ASSERT_EQ(0, fsio::inc_end(s, as_read(s, S)));
   EXPECT_EQ(win::ENDED, s->window->state);
-  EXPECT_EQ(S, s->ended_by->writer);
+  EXPECT_EQ(S, s->declared_by->writer);
 }
 
 TEST(cls_rgw_fsio, inc_remove)
@@ -1551,7 +1551,7 @@ TEST(cls_rgw_fsio, inc_remove)
   ASSERT_EQ(0, fsio::inc_remove(k, read));
   ASSERT_TRUE(k);
   EXPECT_FALSE(k->window);
-  EXPECT_TRUE(k->ended_by) << "it may yet read it";
+  EXPECT_TRUE(k->declared_by) << "it may yet read it";
   unchanged(0, k, [&](auto& k) { return fsio::inc_remove(k, read); });
   /* and a later window is not taken for the one removed */
   ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
@@ -1569,7 +1569,7 @@ TEST(cls_rgw_fsio, inc_rearm)
   ASSERT_EQ(0, fsio::inc_rearm(k));
   EXPECT_EQ(1u, k->rearms);
   EXPECT_FALSE(k->window) << "a peer's window over a live gateway";
-  EXPECT_FALSE(k->ended_by);
+  EXPECT_FALSE(k->declared_by);
   unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, read); });
   /* it lapses again:  another window, its own length */
   ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
@@ -1577,7 +1577,7 @@ TEST(cls_rgw_fsio, inc_rearm)
   /* ended first:  it is told, and the window stays its runner's */
   ASSERT_EQ(0, fsio::inc_end(k, as_read(k, P)));
   ASSERT_EQ(0, fsio::inc_rearm(k));
-  EXPECT_TRUE(k->ended_by);
+  EXPECT_TRUE(k->declared_by);
   EXPECT_TRUE(k->window);
   fsio::inc_key none;
   unchanged(-ENOENT, none, [&](auto& k) { return fsio::inc_rearm(k); });

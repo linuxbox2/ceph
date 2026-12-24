@@ -813,7 +813,7 @@ private:
    * writes are not checked:  they meet the shadow's fence, harmless late */
   int leased();
   std::atomic<uint64_t> lease_gen{std::numeric_limits<uint64_t>::max()};
-  /* ESTALE returned once:  its incarnation ended since its open, and its
+  /* ESTALE returned once:  its lease lapsed since its open, and its
    * state is the pass's over that incarnation (§4.3);  its destruction is
    * a close, not one while open */
   std::atomic<bool> stale{false};

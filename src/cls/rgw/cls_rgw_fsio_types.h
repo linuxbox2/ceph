@@ -764,14 +764,14 @@ struct cls_rgw_fsio_window {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_window)
 
-/* who is ending an incarnation's state, or has:  a window's runner, or
+/* who is declaring an incarnation dead, or has:  a window's runner, or
  * its successor from its start;  and up to which lock generation (R4) */
-struct cls_rgw_fsio_ended_by {
+struct cls_rgw_fsio_declared_by {
   static constexpr uint32_t EVERY = 0xffffffff;
   uint64_t writer = 0;
   uint32_t max_gen = 0;
 
-  bool operator==(const cls_rgw_fsio_ended_by&) const = default;
+  bool operator==(const cls_rgw_fsio_declared_by&) const = default;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -786,18 +786,18 @@ struct cls_rgw_fsio_ended_by {
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
-  static std::list<cls_rgw_fsio_ended_by> generate_test_instances();
+  static std::list<cls_rgw_fsio_declared_by> generate_test_instances();
 };
-WRITE_CLASS_ENCODER(cls_rgw_fsio_ended_by)
+WRITE_CLASS_ENCODER(cls_rgw_fsio_declared_by)
 
-/* an FSIO incarnation not yet ended:  a key's value in fsio.incarnations,
+/* an FSIO incarnation not yet declared dead:  a key's value in fsio.incarnations,
  * its reclaim window with it, so the window is there only while a pass
  * can find it */
 struct cls_rgw_fsio_incarnation {
   ceph::real_time started;
   std::string node;               // rgw_fsio_node_id;  empty, none
   uint32_t rearms = 0;            // how often it has rearmed
-  std::optional<cls_rgw_fsio_ended_by> ended_by;
+  std::optional<cls_rgw_fsio_declared_by> declared_by;
   std::optional<cls_rgw_fsio_window> window;
   uint64_t window_ver = 0;        // counts the window's changes, its
                                   // removals too
@@ -809,7 +809,7 @@ struct cls_rgw_fsio_incarnation {
     encode(started, bl);
     encode(node, bl);
     encode(rearms, bl);
-    encode(ended_by, bl);
+    encode(declared_by, bl);
     encode(window, bl);
     encode(window_ver, bl);
     ENCODE_FINISH(bl);
@@ -819,7 +819,7 @@ struct cls_rgw_fsio_incarnation {
     decode(started, bl);
     decode(node, bl);
     decode(rearms, bl);
-    decode(ended_by, bl);
+    decode(declared_by, bl);
     decode(window, bl);
     decode(window_ver, bl);
     DECODE_FINISH(bl);

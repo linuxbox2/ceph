@@ -699,7 +699,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
 
   co_await execute(oid, WriteOp{}.exec(f::inc_rearm(op, &ret)));
   EXPECT_EQ(1u, ret.rearms);
-  EXPECT_FALSE(ret.ended_by);
+  EXPECT_FALSE(ret.declared_by);
   const auto rearmed = co_await read();
   EXPECT_TRUE(rearmed && !rearmed->window);
   /* decided before it rearmed */
@@ -716,7 +716,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
   co_await execute(oid, WriteOp{}.exec(f::inc_adopt(op, &ret)));
   op.window_ver = ret.window_ver;
   co_await execute(oid, WriteOp{}.exec(f::inc_end(op, &ret)));
-  EXPECT_TRUE(ret.ended_by && ret.ended_by->writer == peer);
+  EXPECT_TRUE(ret.declared_by && ret.declared_by->writer == peer);
   int r = 0;
   try {
     co_await execute(oid, WriteOp{}.exec(f::inc_succeed(op)));

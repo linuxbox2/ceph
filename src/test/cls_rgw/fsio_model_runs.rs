@@ -411,7 +411,7 @@ fn quick_locks() -> Vec<Run> {
      * dying again, fsio.incarnations (DECISIONS 2026-12-13) */
     const PASSES: Env = &[("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1")];
     /* R4's end protocol, stage 1 (inflight/r4-model-plan.md):  keys with
-     * generations, rearms and ended_by;  windows with max_gen;  a zombie
+     * generations, rearms and declared_by;  windows with max_gen;  a zombie
      * that rearms;  two recoverers over the passes */
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
@@ -507,7 +507,7 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-r4-deleg", "11", "1", &[ZOMBIE, NO_RESTART, DELEGS, R4]),
         ("quick-locks-11-r4-denies", "11", "1", &[ZOMBIE, NO_RESTART, DENIES, R4]),
         /* R4 stage 2:  a successor started beside its zombie:  its grace
-         * end's ended_by and bounded drop against the zombie's rearm, the
+         * end's declared_by and bounded drop against the zombie's rearm, the
          * superseded test */
         ("quick-locks-11-r4-succ", "11", "1", &[ZOMBIE, R4]),
         /* R4 stage 3:  gw1's clients NLM (K2c):  their locks kept across a
@@ -1339,7 +1339,7 @@ fn skip_table() -> Vec<Check> {
         ("R6_END_RECORDS_ACT", locks, none, true),
         ("R6_ENDED_ADOPTED", locks, none, true),
         ("R6_WINDOW_IN_KEY", locks, none, true),
-        ("R6_SUCCESSOR_ENDS", locks, none, true),
+        ("R6_SUCCESSOR_DECLARES", locks, none, true),
         ("R6_OWN_EXPIRY_LAST", locks, none, true),
         ("OLH_CLEAR_STRIPS", null,
          &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "r"), ("FSIO_MODEL_CRASHES", "0"),

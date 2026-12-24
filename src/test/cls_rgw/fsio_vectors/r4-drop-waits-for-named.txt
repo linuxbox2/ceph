@@ -27,7 +27,7 @@ gw1 rearms:  increment
 recoverer1 passes
 gw1 rearms:  reads its node's record
 recoverer2 passes
-recoverer1: gw1 writes ended_by
+recoverer1: gw1 writes declared_by
 gw1's opens' expiry in flight never lands
 gw1 rearms:  swaps
 gw1 takes up its opens, serves

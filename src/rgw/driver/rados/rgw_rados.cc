@@ -14289,7 +14289,7 @@ int RGWRados::fsio_presence_start(const DoutPrefixProvider* dpp,
       /* R6 (DECISIONS 2026-12-12):  each predecessor's reclaim window
        * taken over, so no live gateway's end drops what its clients
        * reclaim here, and it never serves again (2026-12-19).  One ENDED,
-       * or with no key, has ended:  its rows are gone, or its window's
+       * or with no key, has been declared dead:  its rows are gone, or its window's
        * runner is dropping them, and nothing of it is this gateway's */
       for (auto i = fsio_predecessors.begin(); i != fsio_predecessors.end(); ) {
 	const auto p = *i;
@@ -14371,8 +14371,8 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
     return 0;
   }
   if (fsio_rearming.load()) {
-    /* ended:  until rearmed, nothing is written;  a handle from before
-     * the end is stale for good */
+    /* lapsed:  until rearmed, nothing is written;  a handle from before
+     * the lapse is stale for good */
     return gen && *gen != fsio_watch->generation() ? -ESTALE : -EAGAIN;
   }
   const auto lease = cct->_conf.get_val<std::chrono::seconds>("rgw_fsio_lease");
@@ -14383,7 +14383,7 @@ int RGWRados::fsio_lease(const DoutPrefixProvider* dpp,
     return -EAGAIN;
   }
   if (gen && fsio_watch->generation() != *gen) {
-    ldpp_dout_fmt(dpp, 1, "FSIO:  the incarnation ended since the "
+    ldpp_dout_fmt(dpp, 1, "FSIO:  the lease lapsed since the "
 		  "handle's open:  its state may be expired");
     return -ESTALE;
   }
@@ -14520,20 +14520,20 @@ bool RGWRados::fsio_rearm(uint64_t gen)
     }
   }
   /* R6 (fsio-r6-close.md §4.2):  listed again and not serving, its key's
-   * rearms counted:  an end decided before fails from here on.  Ended by
-   * another meanwhile, its clients' state is dropped or reclaimed
+   * rearms counted:  an end decided before fails from here on.  Declared
+   * dead by another meanwhile, its clients' state is dropped or reclaimed
    * elsewhere, and it does not serve again (until R4's revocation);  its
    * opens are left for a peer to expire and hold */
   while (fsio_control_ioc) {
-    std::optional<cls_rgw_fsio_ended_by> ended;
+    std::optional<cls_rgw_fsio_declared_by> declared;
     const int r = rgw::fsio::incarnation_rearm(
       &dp, driver->get_neorados(), *fsio_control_ioc, fsio_incarnation(),
-      &ended);
-    if (r == -ENOENT || (r == 0 && ended)) {
-      ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  incarnation {} was ended{} while "
+      &declared);
+    if (r == -ENOENT || (r == 0 && declared)) {
+      ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  incarnation {} was declared dead{} while "
 		    "it was presumed dead:  FSIO has stopped here, and this "
 		    "gateway must be restarted", fsio_incarnation(),
-		    ended ? fmt::format(" by incarnation {}", ended->writer) :
+		    declared ? fmt::format(" by incarnation {}", declared->writer) :
 		    std::string{});
       fsio_watch->stop();		// and fsio_rearming stays
       std::lock_guard l{fsio_rearm_mtx};

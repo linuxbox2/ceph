@@ -17,7 +17,7 @@ gw1 restarts beside its zombie, its clients staying
 gw11 reads gw1's key
 gw1 superseded, stops
 gw11's grace ends:  re-lists, reads gw1's key
-gw11's grace ends:  ended_by
+gw11's grace ends:  declared_by
 gw11's grace ends:  gw1's opens expired first
 gw11's grace ends:  drops
 gw11's grace ends:  key removed
@@ -33,13 +33,13 @@ gw12 client1 open
 gw12 client1 close
 recoverer2 passes
 gw12's grace ends:  re-lists, reads gw2's key
-gw12's grace ends:  ended_by
+gw12's grace ends:  declared_by
 gw12's grace ends:  drops
 recoverer1 opens gw2's reclaim window
 recoverer1 decides gw2's window ends
 gw12's grace ends:  key removed
 recoverer1 passes
-recoverer1: gw2 writes ended_by
+recoverer1: gw2 writes declared_by
 recoverer2 passes
 recoverer1: gw2 window ends
 recoverer2 passes

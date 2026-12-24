@@ -1,7 +1,7 @@
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_SECONDS=60
 # R4 round 13's review, M1:  a predecessor superseded at a pass of its
 # own ((b3)) stops with a lock write under way;  no grace drains it.  Its
-# successor's grace end re-lists, finds it unlisted, writes ended_by,
+# successor's grace end re-lists, finds it unlisted, writes declared_by,
 # drops and removes the key, and the recoverers end its window;  then the
 # exec sent before the stop lands, and its row is left in the record with
 # no key and no window.  Now the successor's step 1 waits the

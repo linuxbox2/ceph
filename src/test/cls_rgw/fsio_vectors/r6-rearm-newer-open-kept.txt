@@ -19,7 +19,7 @@ recoverer1 passes
 gw2 restarts
 gw1 client2 lock W[0,2) notify:  fsio_lockf
 gw12's grace ends:  re-lists, reads gw2's key
-gw12's grace ends:  ended_by
+gw12's grace ends:  declared_by
 gw1 client2 close
 recoverer2 passes
 gw1 client2 close:  fsio_lockf

@@ -22,8 +22,8 @@ gw12 reads gw2's key
 gw11's grace ends:  re-lists, reads gw1's key
 recoverer2 passes
 gw12's grace ends:  re-lists, reads gw2's key
-gw11's grace ends:  ended_by
-gw12's grace ends:  ended_by
+gw11's grace ends:  declared_by
+gw12's grace ends:  declared_by
 gw11's grace ends:  drops
 gw12's grace ends:  drops
 recoverer1 opens gw1's reclaim window

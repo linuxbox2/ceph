@@ -171,7 +171,7 @@ int send(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 
 int incarnation_rearm(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		      const neorados::IOContext& control, uint64_t incarnation,
-		      std::optional<cls_rgw_fsio_ended_by>* ended)
+		      std::optional<cls_rgw_fsio_declared_by>* declared)
 {
   cls_rgw_fsio_inc_ret ret;
   neorados::WriteOp op;
@@ -181,7 +181,7 @@ int incarnation_rearm(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
 		   "rearming over"); r < 0) {
     return r;
   }
-  *ended = ret.ended_by;
+  *declared = ret.declared_by;
   return 0;
 }
 
@@ -226,7 +226,7 @@ int window_end(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
     return r;
   }
   rec->window_ver = ret.window_ver;
-  rec->ended_by = ret.ended_by;
+  rec->declared_by = ret.declared_by;
   if (rec->window) {
     rec->window->state = cls_rgw_fsio_window_state::ENDED;
   }

@@ -1431,14 +1431,14 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_inc_op)
 struct cls_rgw_fsio_inc_ret {
   uint32_t rearms = 0;
   uint64_t window_ver = 0;
-  std::optional<cls_rgw_fsio_ended_by> ended_by;
+  std::optional<cls_rgw_fsio_declared_by> declared_by;
   bool key_removed = false;      // remove:  not only the window
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(rearms, bl);
     encode(window_ver, bl);
-    encode(ended_by, bl);
+    encode(declared_by, bl);
     encode(key_removed, bl);
     ENCODE_FINISH(bl);
   }
@@ -1446,7 +1446,7 @@ struct cls_rgw_fsio_inc_ret {
     DECODE_START(1, bl);
     decode(rearms, bl);
     decode(window_ver, bl);
-    decode(ended_by, bl);
+    decode(declared_by, bl);
     decode(key_removed, bl);
     DECODE_FINISH(bl);
   }
