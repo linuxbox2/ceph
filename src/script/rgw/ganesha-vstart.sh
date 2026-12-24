@@ -211,17 +211,35 @@ if ! $ATTACH; then
 		chown -R "$OWNER" "$BUILD_DIR"/{asok,dev,out,ceph.conf,keyring} \
 			"$BUILD_DIR/s3tests.conf" 2>/dev/null || true
 	}
+	# stopped once its pid file's lock is free, which a new radosgw must
+	# take:  the pid in the file need not be the process holding the lock
+	# (2026-12-24:  one stopped while still starting held it for some
+	# seconds after that pid had gone);  radosgw ends itself 120 s after
+	# a SIGTERM (handle_sigterm's alarm)
 	stop_radosgw() {
 		local pid
 		pid="$(cat "$RGW_PID" 2>/dev/null || true)"
 		# a pid file can outlive its process, and the pid be reused
-		[[ -n "$pid" && "$(cat "/proc/$pid/comm" 2>/dev/null)" == radosgw ]] ||
-			return 0
-		srun kill "$pid"
-		$DRY_RUN || for _ in $(seq 30); do
-			kill -0 "$pid" 2>/dev/null || break
+		if [[ -n "$pid" && "$(cat "/proc/$pid/comm" 2>/dev/null)" == radosgw ]]; then
+			srun kill "$pid"
+		fi
+		$DRY_RUN && return 0
+		[[ -f "$RGW_PID" ]] || return 0
+		for _ in $(seq 120); do
+			flock -n "$RGW_PID" true && return 0
 			sleep 1
 		done
+		echo "error: $RGW_PID still locked 120 s after radosgw was stopped:  $(fuser "$RGW_PID" 2>&1)" >&2
+		return 1
+	}
+	# radosgw answers on 8000, within a minute
+	rgw_answers() {
+		$DRY_RUN && return 0
+		for _ in $(seq 60); do
+			curl -s -o /dev/null http://localhost:8000 && return 0
+			sleep 1
+		done
+		return 1
 	}
 	stop_stack() {
 		local m dir n
@@ -285,7 +303,17 @@ if ! $ATTACH; then
 	fi
 
 	echo "==> radosgw on 8000, restarted to serve them"
-	stop_radosgw
+	# vstart's, up first:  one stopped while still starting can take long
+	# to stop (2026-12-24)
+	if ! rgw_answers; then
+		echo "error: vstart's radosgw does not answer on 8000;  its log:  out/radosgw.8000.log" >&2
+		give_back
+		exit 1
+	fi
+	if ! stop_radosgw; then
+		give_back
+		exit 1
+	fi
 	srun "$BUILD_DIR/bin/radosgw" -c "$BUILD_DIR/ceph.conf" \
 		--log-file="$BUILD_DIR/out/radosgw.8000.log" \
 		--debug-rgw="$DEBUG_RGW" --debug-ms=0 \
@@ -293,20 +321,10 @@ if ! $ATTACH; then
 		--admin-socket="$BUILD_DIR/out/radosgw.8000.asok" \
 		--pid-file="$RGW_PID" -n client.rgw.8000 \
 		'--rgw_frontends=beast port=8000'
-	if ! $DRY_RUN; then
-		up=false
-		for _ in $(seq 60); do
-			if curl -s -o /dev/null http://localhost:8000; then
-				up=true
-				break
-			fi
-			sleep 1
-		done
-		if ! $up; then
-			echo "error: radosgw does not answer on 8000;  its log:  out/radosgw.8000.log" >&2
-			give_back
-			exit 1
-		fi
+	if ! rgw_answers; then
+		echo "error: radosgw does not answer on 8000;  its log:  out/radosgw.8000.log" >&2
+		give_back
+		exit 1
 	fi
 
 	SAMPLE="$SRC_DIR/qa/workunits/rgw/s3tests-rs/s3tests.conf.SAMPLE"
