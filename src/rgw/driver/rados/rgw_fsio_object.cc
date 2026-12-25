@@ -36,6 +36,7 @@
 #include "rgw_bucket_logging.h"
 #include "rgw_bucket_logging_types.h"
 #include "rgw_bucket_sync.h"
+#include "rgw_fsio_incarnations.h"
 #include "rgw_fsio_state_index.h"
 #include "rgw_fsio_lock.h"
 #include "rgw_obj_manifest.h"
@@ -5816,6 +5817,45 @@ int RadosFSIOObject::fence_chunk(const DoutPrefixProvider* dpp,
   return -EAGAIN;
 }
 
+int RadosFSIOObject::add_declared_writers(const DoutPrefixProvider* dpp,
+					  const cls_rgw_fsio_id& from,
+					  cls_rgw_fsio_expired* expired)
+{
+  auto* rados = store->getRados();
+  if (target_live || spared || !rados->fsio_control_ioc) {
+    return 0;
+  }
+  std::optional<cls_rgw_fsio_lockf> rec;
+  bc::flat_map<uint64_t, cls_rgw_fsio_opens> opens;
+  if (int r = read_lockf(store, head_oid, head_ioc, &rec, &opens); r < 0) {
+    return r;
+  }
+  for (const auto& [inc, o] : opens) {
+    if (inc == target || inc == h.incarnation) {
+      continue;
+    }
+    const bool writes = std::any_of(
+      o.handles.begin(), o.handles.end(), [&](const auto& ho) {
+	const auto c = ho.second.chunk_sets.find(from);
+	return c != ho.second.chunk_sets.end() && c->second.writers;
+      });
+    if (!writes) {
+      continue;
+    }
+    /* its opens here were made under its key, so no key now is one
+     * removed:  declared dead, as declared_by in it says */
+    rgw::fsio::incarnation_record k;
+    const int r = rgw::fsio::incarnation_read(
+      dpp, store->get_neorados(), *rados->fsio_control_ioc, inc, &k);
+    if (r == -ENOENT || (r == 0 && k.declared_by)) {
+      expired->add(inc);
+    } else if (r < 0) {
+      return r;
+    }
+  }
+  return 0;
+}
+
 int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
 				  const cls_rgw_fsio_id& from,
 				  const std::string& aborted)
@@ -5859,6 +5899,12 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   in.finalizer = h;
   in.from = from;
   in.expired = gone();
+  if (int r = add_declared_writers(dpp, from, &in.expired); r < 0) {
+    if (placed_intent) {
+      unplace(dpp, *placed_intent, placed_intent->token);
+    }
+    return r;
+  }
   in.intent = placed_intent;
   in.aborted = aborted;
   cls_rgw_fsio_finalize_ret ret;

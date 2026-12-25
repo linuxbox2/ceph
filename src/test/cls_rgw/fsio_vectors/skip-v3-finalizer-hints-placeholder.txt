@@ -1,28 +1,33 @@
 # V3_FINALIZER_HINTS_PLACEHOLDER:  the shortest trace the search finds with the check
-# skipped (1180061 states by search, 2026-11-18);  replayed alone it
+# skipped (4788158 states by search, 2026-12-24);  replayed alone it
 # reproduces the violation at once.
 # skip: V3_FINALIZER_HINTS_PLACEHOLDER
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1
-# skips-search;  a write now constructs at its first data write.)
 # (2026-12-01, the join/construct split:  re-recorded from
 # skips-search;  a write now constructs at its first data write.)
+# (2026-12-24, invariant 18:  re-recorded from skips-search;  the old trace
+# had the zombie publish after the expirer's early finalize, which now waits
+# until gw1 is declared dead.)
 gw1 read-olh-write
 gw1 ocnt-add I1
 gw1 open-write I1
 gw1 construct C0
 gw1 ready S1.12
 gw1 ocnt-remove I1
-gw1 partition
+gw1 crash
+expirer grace 1
+expirer declares 1 dead
 expirer decide-finalize S1.12
 s3 suspend-versioning
-gw1 close-write S1.12
-gw1 publish-hint
-gw1 publish S1.12
-gw1 publish-gc
 expirer publish-hint for S1.12
 expirer placeholder I2
 expirer crash
-expirer grace 1
 expirer grace 100
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+expirer reclone S1.13
+expirer publish S1.13
+expirer drop-hint 1
 gc R1000
-# => placeholder I2 left at the end (claim k2)
+gc S1.12
+# => placeholder I2 left at the end (claim k1)

@@ -4,6 +4,13 @@
 # publishes the shadow again.  With only the write skipped, the claim
 # is merely left over.  A walk's trace (2026-11-19).
 # skip: Z6_INSTANCE_WRITE_DROPS_CLAIM,Z6_RESOLUTION_TESTS_ID_TAG
+# disabled: unreachable since invariant 18 (2026-12-24):  the expirer's
+# finalize of the zombie's ready shadow waits until it is past its op
+# timeout and declared dead, and the model stops a zombie past its op
+# timeout (the lease, DECISIONS 2026-12-08), so its steps after that
+# finalize are never available;  a search found no other trace in 940 s.
+# The check stands:  the vector is enabled again with the recovery
+# core's fencing (16a, step 3's S5), which drops that stop.
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1
 # (2026-12-01, the join/construct split:  adapted from the committed
 # trace;  gw1 construct C0 added before step 7;  S1.10 renamed S1.12 from step 8;  S1.13 renamed S1.14 from step 21.)

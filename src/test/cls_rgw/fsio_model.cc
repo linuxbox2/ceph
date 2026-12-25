@@ -7388,10 +7388,13 @@ bool declared(const World& w, uint64_t inc)
       k != w.r4keys.end() && k->second.eb_writer) {
     return true;
   }
+  /* FSIO_MODEL_REARM:  rearmed, its state the pass's, as the code's own
+   * pass at a rearm takes it under the same incarnation, at once */
   return std::any_of(w.gws.begin(), w.gws.end(), [inc](const Gw& g) {
-    return g.lk && (g.lk->pred == inc ||
-		    std::find(g.lk->preds.begin(), g.lk->preds.end(), inc) !=
-		    g.lk->preds.end());
+    return g.rearmed_from == inc ||
+      (g.lk && (g.lk->pred == inc ||
+		std::find(g.lk->preds.begin(), g.lk->preds.end(), inc) !=
+		g.lk->preds.end()));
   });
 }
 
@@ -10093,7 +10096,27 @@ int lk_open(World& w, Gw& g, bool writes, fsio::join_out& out,
   return m_ready(w.head, hd(g), co.bound, {{0, 0}});
 }
 
-/* FSIO_MODEL_LOCK_WRITERS:  a ready shadow `dead` writes */
+/* another incarnation than `inc` writes `cs`, not declared dead:  a
+ * finalize names each one declared dead (add_declared_writers()) */
+bool lk_other_writer(const World& w, uint64_t inc, const fid_t& cs)
+{
+  for (const auto& [i, o] : w.head.opens) {
+    if (i == inc || declared(w, i)) {
+      continue;
+    }
+    for (const auto& [h, ho] : o.handles) {
+      if (const auto c = ho.chunk_sets.find(cs);
+	  c != ho.chunk_sets.end() && c->second.writers) {
+	return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* FSIO_MODEL_LOCK_WRITERS:  a ready shadow `dead` writes, and no other
+ * incarnation:  one bound to it (a reclaim joined it, step 3a) publishes
+ * it at its close, and a finalize is refused meanwhile */
 bool lk_session_waits(const World& w, uint64_t dead)
 {
   const auto o = w.head.opens.find(dead);
@@ -10103,9 +10126,10 @@ bool lk_session_waits(const World& w, uint64_t dead)
   const auto ocs = inc_chunk_sets(o->second);
   return std::any_of(
     w.head.hdr->chunk_sets.begin(), w.head.hdr->chunk_sets.end(),
-    [&ocs](const auto& e) {
+    [&](const auto& e) {
       const auto c = ocs.find(e.id);
-      return e.state == state::READY && c != ocs.end() && c->second.writers;
+      return e.state == state::READY && c != ocs.end() && c->second.writers &&
+	!lk_other_writer(w, dead, e.id);
     });
 }
 
@@ -10136,28 +10160,24 @@ std::optional<std::string> lk_finalize(World& w, uint64_t dead,
       }
     }
   }
-  fsio::expired_t expired;
-  expired.add(dead);
   /* a live writer bound to it (a reclaim joined it, step 3a):  the class
    * refuses, and the driver leaves the session to that writer's close */
-  auto live_writer = [&](const fid_t& cs) {
-    for (const auto& [inc, o] : w.head.opens) {
-      if (inc == dead) {
-	continue;
-      }
-      for (const auto& [h, ho] : o.handles) {
-	if (const auto c = ho.chunk_sets.find(cs);
-	    c != ho.chunk_sets.end() && c->second.writers) {
-	  return true;
-	}
+  for (const auto& f : from) {
+    /* and each other writer declared dead (add_declared_writers()) */
+    fsio::expired_t expired;
+    expired.add(dead);
+    for (const auto& [i, o] : w.head.opens) {
+      if (i != dead && i != by.incarnation && declared(w, i) &&
+	  std::any_of(o.handles.begin(), o.handles.end(), [&](const auto& ho) {
+	    const auto c = ho.second.chunk_sets.find(f);
+	    return c != ho.second.chunk_sets.end() && c->second.writers;
+	  })) {
+	expired.add(i);
       }
     }
-    return false;
-  };
-  for (const auto& f : from) {
     fid_t to;
     if (int r = m_fenced_finalize(w.head, by, f, expired, to); r < 0) {
-      if (r == -CLS_RGW_ERR_FSIO_CONFLICT && live_writer(f)) {
+      if (r == -CLS_RGW_ERR_FSIO_CONFLICT && lk_other_writer(w, dead, f)) {
 	continue;
       }
       return fmt::format("the finalize of gw{}'s session returned {}", dead, r);
@@ -13189,8 +13209,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	   * finalize below takes it;  a takeover would leave it and come
 	   * again */
 	  const bool opens = lk_holds_opens(w0.head, dead) &&
-	    (lk_holds_other_opens(w0.head, dead) || declared(w0, dead) ||
-	     FSIO_SKIP_CHECK(READY_WAITS_FOR_DECLARED));
+	    (lk_holds_other_opens(w0.head, dead) ||
+	     ((declared(w0, dead) || FSIO_SKIP_CHECK(READY_WAITS_FOR_DECLARED)) &&
+	      lk_session_waits(w0, dead)));
 	  if ((l.waiting.contains(dead) || opens) && !live &&
 	      !(cfg.r6_rearm && ends_by_key() && w0.watches.contains(dead))) {
 	    acts.push_back({fmt::format("{} decides gw{} taken over", who, dead),

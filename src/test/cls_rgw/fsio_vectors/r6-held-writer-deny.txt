@@ -5,12 +5,14 @@
 # (the ganesha failover pass's finding, 2026-12-18):  its open is on a
 # shadow, so the expiry leaves it, and the fenced finalize takes it.  In
 # force ((g-a)), the finalize holds its access and the deny waits.
+# (2026-12-24, invariant 18:  the takeover's finalize once gw1 is declared
+# dead, at its restart:  the takeover moved after it.)
 gw1 client1 open for writing
 gw1 client1 open record lands
 gw1 client1 lock R[0,2) notify
 gw1 crash
-recoverer1 decides gw1 taken over
 gw1 restarts
+recoverer1 decides gw1 taken over
 gw2 client1 open denying reads
 recoverer1: gw1 taken over
 gw2 client1 deny reads:  fsio_lockf

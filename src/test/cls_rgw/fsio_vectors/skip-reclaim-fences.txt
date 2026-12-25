@@ -6,6 +6,11 @@
 # never ends (a cycle).  With it, the reclaim fences gw2's handles and
 # holds that count until the window's end, and no takeover is needed.
 # skip: RECLAIM_FENCES
+# disabled: since a finalize names every writer declared dead
+# (add_declared_writers(), 2026-12-24), gw2's unfenced writer no longer
+# holds the shadow, and no takeover repeats.  The check stands:  the
+# vector is enabled again with the recovery core's fencing (16a, step
+# 3's S5), when a gateway presumed dead calls through a fenced handle.
 # replay: search
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1
 gw1 crash

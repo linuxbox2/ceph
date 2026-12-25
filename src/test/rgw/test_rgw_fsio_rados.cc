@@ -2471,6 +2471,105 @@ TEST_F(FSIORados, ADeadGatewaysReadyShadowWaitsUntilDeclared)
   EXPECT_EQ(0u, incarnation_hints(head, "ready", gw.inc));
 }
 
+/* a ready shadow two dead gateways write, both declared dead:  the passes
+ * publish it, though each pass names only its own target dead */
+TEST_F(FSIORados, AReadyShadowTwoDeadGatewaysWriteIsPublished)
+{
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  OtherGateway a{*bucket};
+  OtherGateway b{*bucket};
+  auto control = rgw::init_iocontext(
+    dpp, neo(), env->site.get_zone_params().control_pool, rgw::create,
+    ceph::async::use_blocked);
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::optional<neorados::IOContext> control;
+    ~Restore() {
+      r->fsio_lock_coordinator = std::move(co);
+      r->fsio_control_ioc = std::move(control);
+      g_conf().set_val_or_die("rgw_fsio_op_timeout", "30");
+    }
+  } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc};
+  g_conf().set_val_or_die("rgw_fsio_op_timeout", "1");
+  rados->fsio_control_ioc = control;
+  rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(),
+    [&](uint64_t inc) { return inc != a.inc && inc != b.inc; },
+    [](const DoutPrefixProvider*) { return 0; });
+  for (auto* g : {&a, &b}) {
+    ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, g->inc,
+					    g->record()));
+  }
+  const uint64_t handle = 5;
+
+  ASSERT_EQ(0, put("ready", "data"));
+  const auto head = head_of("ready");
+  const auto ioc = ioc_of(head.pool);
+  a.hint(rgw_obj_key("ready"), head.oid, handle);
+  cls_rgw_fsio_join_ret jret;
+  ASSERT_EQ(0, a.join(head, ioc, handle, true, &jret));
+  cls_rgw_fsio_construct_op cin;
+  cin.caller = {a.inc, handle};
+  cin.seq = 2;
+  cin.cs = jret.bound;
+  cin.marker = a.marker;
+  cls_rgw_fsio_construct_ret cret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::construct(cin, &cret));
+  ASSERT_EQ(0, a.run(std::move(op), head.oid, ioc));
+  cls_rgw_fsio_runs_op rin;
+  rin.caller = cin.caller;
+  rin.cs = cret.bound;
+  rin.runs = {{0, 0}};
+  neorados::WriteOp rop;
+  rop.exec(neorados::cls::rgw_fsio::ready(rin));
+  ASSERT_EQ(0, a.run(std::move(rop), head.oid, ioc));
+  /* the second gateway's writer joins that shadow */
+  b.hint(rgw_obj_key("ready"), head.oid, handle);
+  cls_rgw_fsio_join_ret bret;
+  ASSERT_EQ(0, b.join(head, ioc, handle, true, &bret));
+  ASSERT_EQ(cret.bound, bret.bound);
+
+  auto ready = [&] {
+    const auto r = records_of(head, a.inc);
+    return r.hdr && std::any_of(
+      r.hdr->chunk_sets.begin(), r.hdr->chunk_sets.end(),
+      [&](const auto& e) {
+	return e.id == cret.bound && e.state == cls_rgw_fsio_cs_state::READY;
+      });
+  };
+  auto writing = [&](const OtherGateway& g) {
+    const auto o = records_of(head, g.inc).opens;
+    return o && o->handles.contains(handle);
+  };
+  ASSERT_TRUE(ready());
+  ASSERT_TRUE(writing(a));
+  ASSERT_TRUE(writing(b));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  EXPECT_TRUE(ready()) << "published while only presumed dead";
+  for (auto* g : {&a, &b}) {
+    ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), control, g->inc,
+					   rados->fsio_incarnation()));
+  }
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  EXPECT_FALSE(ready()) << "not published once both are declared dead";
+  EXPECT_FALSE(writing(a));
+  EXPECT_FALSE(writing(b));
+  for (auto* g : {&a, &b}) {
+    ASSERT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, g->inc));
+  }
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  EXPECT_FALSE(ready()) << "not published once both keys are gone";
+  EXPECT_EQ(0u, incarnation_hints(head, "ready", a.inc));
+  EXPECT_EQ(0u, incarnation_hints(head, "ready", b.inc));
+}
+
 /* FSIO_LOCKING_DESIGN.md §9 (R2):  a node's record:  each joining
  * incarnation finds those before it, its predecessors, and joins;  a swept
  * one leaves;  joining again, or sweeping one absent, changes nothing */

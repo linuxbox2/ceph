@@ -5,12 +5,14 @@
 # peer presumed dead, and that peer's finalize, decided before, lands on the
 # session in use.  In force, the new handle is past every one a peer can
 # name, and the finalize finds a live writer.
+# (2026-12-24, invariant 18:  the finalize once gw1 is declared dead:  the step added before it.)
 gw1 open-write
 gw1 construct C0
 gw1 ready S1.12
 gw1 write S1.12
 gw1 partition
 expirer grace 1
+expirer declares 1 dead
 expirer decide-finalize S1.12
 gw1 rearms
 expirer fenced-finalize S1.12

@@ -864,6 +864,12 @@ private:
     return (!target_live && !spared && of_target(publisher)) ||
       publisher == h;
   }
+  /* a finalize's `expired` beyond gone():  each other incarnation writing
+   * `from` that has been declared dead, whose writer would otherwise hold
+   * the shadow, its own pass naming only itself (FSIO invariant 18) */
+  int add_declared_writers(const DoutPrefixProvider* dpp,
+			   const cls_rgw_fsio_id& from,
+			   cls_rgw_fsio_expired* expired);
   /* the calls' `expired`:  the target, presumed dead;  none when live or
    * spared */
   cls_rgw_fsio_expired gone() const {

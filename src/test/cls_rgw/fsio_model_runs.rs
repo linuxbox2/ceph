@@ -1008,6 +1008,9 @@ const REARM_SKIP: Env = &[("FSIO_MODEL_REARM", "1"), ("FSIO_MODEL_ROLES", "w"),
                           ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
                           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 
+/* a skipped check expected not caught, searched for a while */
+const CAPPED: Env = &[("FSIO_MODEL_SECONDS", "120")];
+
 /* a writer's open reclaimed at another gateway, its window open (step 3a),
  * capped */
 const RECLAIM_WRITER: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
@@ -1053,7 +1056,12 @@ fn skip_table() -> Vec<Check> {
         ("W7_PUBLISH_COUNTS_READERS_ONLY", ver,
          &[("FSIO_MODEL_ROLES", "w+r"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_ZOMBIES", "0")],
          true),
-        ("V1_FINALIZE_REQUIRES_ABORTED_CLAIM", ver, none, true),
+        /* unreachable since invariant 18 (2026-12-24):  its traces had a
+         * zombie act after the expirer's early finalize, which now waits
+         * until it is declared dead, past its op timeout, when the model
+         * has stopped it;  its vectors disabled, returning with the
+         * core's fencing (16a, step 3's S5).  Capped till then */
+        ("V1_FINALIZE_REQUIRES_ABORTED_CLAIM", ver, CAPPED, false),
         ("W9_HINT_SPARES_WRITTEN_VERSION", ver, none, true),
         ("W9_HINT_WAITS_FOR_WRITER", ver, none, true),
         /* since the join/construct split (2026-12-01), expiry removes a dead
@@ -1257,10 +1265,12 @@ fn skip_table() -> Vec<Check> {
         ("V_IDENTITY_SEQ_GUARD", ver, V_OVER_WW, true),
         ("V_IDENTITY_TRACKED", ver, V_OVER_WW, true),
         ("V_IDENTITY_TRACKED_IN_ORDER", ver, V_OVER_WW, true),
+        /* as V1's (2026-12-24):  its vector disabled;  capped */
         ("V_EXPIRER_UNDISPLACES_AFTER_FINALIZE", ver,
          &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
            ("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"),
-           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1")], true),
+           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+           ("FSIO_MODEL_SECONDS", "120")], false),
         /* the joined-but-unconstructed writer keyed by its join (a walk
          * found it:  crashes and zombies) */
         ("V_JOIN_KEYS_UNCONSTRUCTED", ver,
@@ -1385,15 +1395,18 @@ fn skip_table() -> Vec<Check> {
         ("READY_WAITS_FOR_DECLARED", unv,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0")], true),
         /* step 3a (DECISIONS 2026-12-24):  a writer's open reclaim fences
-         * the dead gateway's handles on the head (kept as a vector:  its
-         * writer count, unfenced, is never removed, and its takeover
-         * never ends) */
-        ("RECLAIM_FENCES", locks, RECLAIM_WRITER, true),
+         * the dead gateway's handles on the head.  Skipped, nothing shows:
+         * a dead gateway's writer left unfenced holds the shadow only
+         * until it is declared dead, when a finalize names it, and only a
+         * gateway presumed dead that still calls shows the fence, which
+         * the model stops.  Its vector disabled;  caught again with the
+         * core's fencing (16a, step 3's S5);  capped till then */
+        ("RECLAIM_FENCES", locks, RECLAIM_WRITER, false),
         /* and a call naming a fenced handle fails.  Skipped, nothing
          * shows:  the model stops a zombie past its op timeout, so no
          * fenced handle calls;  the class's unit test
          * (reclaim_fences_the_dead_writer) is the evidence.  Caught once
-         * the core's fencing (16a) lets that zombie call;  capped till
+         * the core's fencing (16a, step 3's S5) lets that zombie call;  capped till
          * then */
         ("FENCED_HANDLE_REFUSED", locks, RECLAIM_WRITER, false),
     ]

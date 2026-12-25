@@ -10,6 +10,13 @@
 # V1 was tested on the header's cur_instance, which a created name's
 # header lacks;  it is now the publishing record's claimed instance.
 # skip: V1_FINALIZE_REQUIRES_ABORTED_CLAIM
+# disabled: unreachable since invariant 18 (2026-12-24):  the expirer's
+# finalize of the zombie's ready shadow waits until it is past its op
+# timeout and declared dead, and the model stops a zombie past its op
+# timeout (the lease, DECISIONS 2026-12-08), so its steps after that
+# finalize are never available;  a search found no other trace (20,000,000
+# states).  The check stands:  the vector is enabled again with the
+# recovery core's fencing (16a, step 3's S5), which drops that stop.
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=none FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0 FSIO_MODEL_CREATE=1
 gw1 read-olh-write
 gw1 open-write 
