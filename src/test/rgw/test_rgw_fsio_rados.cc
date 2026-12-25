@@ -2219,6 +2219,78 @@ TEST_F(FSIORados, AWritersReclaimFencesTheDeadGateway)
   EXPECT_EQ(-ESTALE, w->close(dpp, 0)) << "a fenced handle's call landed";
 }
 
+/* B6 (DECISIONS 2026-12-24):  a lock write names the handles it carries,
+ * and the head refuses one fenced.  This gateway holds a lock on a file it
+ * writes, and a release of another fails, kept for the re-check;  another
+ * gateway's reclaim fences it.  Its next lock call returns ESTALE, the
+ * kept release, its handle fenced too, dropped */
+TEST_F(FSIORados, AFencedHandlesLockCallReturnsEstale)
+{
+  using rgw::sal::Object;
+  using rgw::fsio::lock_type;
+  const auto* dpp = env->dpp.get();
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    ~Restore() { r->fsio_lock_coordinator = std::move(co); }
+  } restore{rados, rados->fsio_lock_coordinator};
+  auto co = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(), [](uint64_t) { return true; },
+    [](const DoutPrefixProvider*) { return 0; });
+  rados->fsio_lock_coordinator = co;
+  const uint64_t self = rados->fsio_incarnation();
+  ASSERT_EQ(0, put("f", pattern(9 * MiB, 1)));
+  const auto head = head_of("f");
+  const auto ioc = ioc_of(head.pool);
+  auto w = open("f", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  auto owner = [](const char* name, uint64_t open_id) {
+    Object::FSIOObject::LockOwner o;
+    o.client.owner_type = static_cast<uint32_t>(
+      rgw::fsio::lock_owner_type::NFS4_LOCK);
+    o.client.client_id = open_id;
+    o.client.client_owner = name;
+    o.open_id = open_id;
+    o.owner = name;
+    return o;
+  };
+  const auto a = owner("a", 1), b = owner("b", 2);
+  const auto W = static_cast<uint8_t>(lock_type::WRITE);
+  ASSERT_EQ(0, w->lock(dpp, a, W, {0, 10, false}, 0, false, {}, nullptr));
+  ASSERT_EQ(0, w->lock(dpp, b, W, {20, 10, false}, 0, false, {}, nullptr));
+  /* b's release fails unsent:  kept */
+  co->inject_write_error = -EIO;
+  (void)w->unlock(dpp, b, {20, 10, false});
+  ASSERT_EQ(1u, co->unreleased());
+  const uint64_t last = records_of(head, self).opens->handles.rbegin()->first;
+  OtherGateway gw{*bucket};
+  cls_rgw_fsio_join_op in;
+  in.caller = {gw.inc, 1};
+  in.seq = 1;
+  in.writer = true;
+  in.nonce = 1;
+  in.counter_seed = 10;
+  in.marker = gw.marker;
+  in.expired.add(self, last);
+  in.reclaim_client = "c";
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::join(in, nullptr));
+  ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+  ASSERT_EQ(last, records_of(head, self).opens->fenced);
+  EXPECT_EQ(-ESTALE,
+	    w->lock(dpp, a, W, {40, 10, false}, 0, false, {}, nullptr))
+    << "a fenced handle's lock write landed";
+  EXPECT_EQ(0u, co->unreleased()) << "the fenced release kept";
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, co->read(dpp, ioc, head.oid, &rec));
+  ASSERT_TRUE(rec);
+  EXPECT_EQ(2u, rec->table.owners().size())
+    << "the fenced gateway's rows changed";
+  EXPECT_EQ(-ESTALE, w->close(dpp, 0));
+}
+
 /* step 3a, W1 (DECISIONS 2026-12-24):  a gateway checks its own lease
  * before each chunk write.  A write that needs no call on the head (its
  * shadow built, its run reserved, already overwriting) fails while the

@@ -24,7 +24,7 @@
 #include "rgw_fsio_geometry.h"
 #include "rgw_sal.h"
 
-namespace rgw::fsio { class MandatoryLocks; struct LockPlanned; }
+namespace rgw::fsio { class MandatoryLocks; class LockCoordinator; struct LockPlanned; }
 
 namespace rgw::sal {
 
@@ -826,6 +826,14 @@ private:
   /* the dead incarnations' removals `plan` makes from the record:
    * through the coordinator, or a write of this gateway's own;  `what`,
    * for the log */
+  /* a lock write of this handle's, through the coordinator:  each plan
+   * names it (B6);  refused as fenced, ESTALE, as exec() */
+  int lock_update(rgw::fsio::LockCoordinator& co,
+		  const DoutPrefixProvider* dpp,
+		  fu2::function_view<rgw::fsio::LockPlanned(
+		    const std::optional<cls_rgw_fsio_lockf>&)> fn,
+		  bool releases = false, cls_rgw_fsio_lockf_ret* ret = nullptr,
+		  fu2::function_view<void(int)> done = [](int) {});
   int remove_dead(const DoutPrefixProvider* dpp,
 		  fu2::function_view<rgw::fsio::LockPlanned(
 		    const std::optional<cls_rgw_fsio_lockf>&)> plan,

@@ -398,6 +398,11 @@ struct cls_rgw_fsio_setattrs_op {
    * change instead of waited on (DECISIONS 2026-12-06) */
   std::optional<std::string> stale_tag;
 
+  /* recovery core 1.3 (B6):  the handle whose session the change is
+   * part of, the conditional setid clear's;  none, a change no open makes,
+   * which no fence refuses (FSIO invariant 16a) */
+  std::optional<cls_rgw_fsio_handle> caller;
+
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(expected_id_tag, bl);
@@ -413,6 +418,7 @@ struct cls_rgw_fsio_setattrs_op {
     encode(instance_mtime, bl);
     encode(current_lineage_tag, bl);
     encode(stale_tag, bl);
+    encode(caller, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -432,6 +438,7 @@ struct cls_rgw_fsio_setattrs_op {
     decode(instance_mtime, bl);
     decode(current_lineage_tag, bl);
     decode(stale_tag, bl);
+    decode(caller, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1692,6 +1699,9 @@ struct cls_rgw_fsio_lockf_op {
    * beside that incarnation's opens, so their held access does not
    * conflict with it.  Not `expired`, which any write may name */
   boost::container::flat_set<uint64_t> reclaims_from;
+  /* recovery core 1.3 (B6):  the caller's handles whose requests the call
+   * carries, `delta`'s and `earlier`'s;  one fenced, the call is refused */
+  boost::container::flat_set<uint64_t> handles;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1704,6 +1714,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(expired, bl);
     encode(earlier, bl);
     encode(reclaims_from, bl);
+    encode(handles, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1717,6 +1728,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(expired, bl);
     decode(earlier, bl);
     decode(reclaims_from, bl);
+    decode(handles, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

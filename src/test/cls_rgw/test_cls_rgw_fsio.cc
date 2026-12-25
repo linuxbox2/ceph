@@ -5677,13 +5677,14 @@ int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 	  cls_rgw_fsio_effects* fx = nullptr, uint64_t seq = 0,
 	  std::vector<cls_rgw_fsio_lockf_queue> queue = {},
 	  int8_t waiting = 0, boost::container::flat_set<uint64_t> expired = {},
-	  boost::container::flat_set<uint64_t> reclaims_from = {})
+	  boost::container::flat_set<uint64_t> reclaims_from = {},
+	  boost::container::flat_set<uint64_t> handles = {})
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
   return fsio::lockf_apply(h, {inc, d, waiting, std::move(queue),
 			       seq ? seq : ++lockf_seq, std::move(expired), {},
-			       std::move(reclaims_from)},
+			       std::move(reclaims_from), std::move(handles)},
 			   out ? *out : o, fx ? *fx : f);
 }
 
@@ -6463,9 +6464,24 @@ TEST(cls_rgw_fsio, reclaim_fences_the_dead_writer)
   fsio::join_out jout;
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
 	    fsio::join(h, {GW1, next_seq(), false, 1, 10, {}}, jout, fx));
+  /* B6:  a lock write carrying a fenced handle, alone or merged with one
+   * past the fence;  the setid clear of a fenced handle's session */
+  const auto lk = owner_ops(1, 2, false,
+			    {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}});
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    lockf(h, I1, lk, nullptr, nullptr, 0, {}, 0, {}, {}, {GW1.handle}));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    lockf(h, I1, lk, nullptr, nullptr, 0, {}, 0, {}, {},
+		  {GW1.handle, GW1.handle + 1}));
+  EXPECT_FALSE(h.lockf) << "a refused lock write applied";
+  auto sin = chmod_in(h, 0100640);
+  sin.caller = GW1;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED, fsio::setattrs(h, sin));
   /* a handle of its after the fence, as after a rearm */
   EXPECT_EQ(0, fsio::join(h, {{I1, GW1.handle + 1}, next_seq(), false, 1, 10,
 			      {}}, jout, fx));
+  EXPECT_EQ(0, lockf(h, I1, lk, nullptr, nullptr, 0, {}, 0, {}, {},
+		     {GW1.handle + 1}));
   /* its window's end */
   fsio::expire_out eout;
   ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, fx, true));

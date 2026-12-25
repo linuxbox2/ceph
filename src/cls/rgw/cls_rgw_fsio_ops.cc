@@ -776,6 +776,7 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
   sin.stale_tag = op.stale_tag;
+  sin.caller = op.caller;
   sin.locked = l.all.count("user.rgw.object-retention") ||	// RGW_ATTR_OBJECT_RETENTION
     l.all.count("user.rgw.object-legal-hold");		// RGW_ATTR_OBJECT_LEGAL_HOLD
   if (l.attrs.unix1) {
@@ -1880,7 +1881,7 @@ int rgw_fsio_lockf(cls_method_context_t hctx, ceph::buffer::list* in,
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx) {
     fsio::lockf_in lin{op.incarnation, op.delta, op.waiting, op.queue,
 		       op.seq, op.expired, op.earlier,
-		       op.reclaims_from};
+		       op.reclaims_from, op.handles};
     fsio::lockf_out lout;
     int r = fsio::lockf_apply(h, lin, lout, fx);
     ret.present = lout.present;

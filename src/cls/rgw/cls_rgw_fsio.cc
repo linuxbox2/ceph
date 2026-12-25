@@ -3003,6 +3003,9 @@ int apply_change(attr_state& v, const setattrs_in& in)
 
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 {
+  if (in.caller && fenced(h, *in.caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   /* step 1:  a rename holds the name (§6.3);  NFS's change only, an S3
    * one waiting for no NFS state (invariant 14, inflight/fsio-rename.md
    * P-5) */
@@ -3552,6 +3555,12 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       out.version = h.lockf->version;
     }
   };
+  /* recovery core 1.3 (B6):  a call carrying a fenced handle's requests */
+  if (std::any_of(in.handles.begin(), in.handles.end(), [&](uint64_t hd) {
+	return fenced(h, {in.incarnation, hd});
+      })) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
   /* §4:  a sequenced call:  one not newer than the last its incarnation
    * applied is a resend, whatever became of the record since;  a caller
    * with no open here, the record's own last write */

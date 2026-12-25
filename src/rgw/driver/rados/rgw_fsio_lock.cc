@@ -539,6 +539,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
     in.delta.remove_owners.insert(in.delta.remove_owners.end(),
 				  d.remove_owners.begin(),
 				  d.remove_owners.end());
+    in.handles.insert(p.handles.begin(), p.handles.end());
   }
   /* the waiting set:  left, if nothing waits on another gateway's lock;
    * entering it is a write of its own */
@@ -574,7 +575,8 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
   }
   l.lock();
   const int e = ceph::from_error_code(ec);
-  if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ESTALE) {
+  if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ESTALE &&
+      e != -CLS_RGW_ERR_FSIO_FENCED) {
     /* applied or not, not known:  each call is answered so, as alone;  a
      * release's removals kept for the re-check */
     f.known = false;
@@ -582,7 +584,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
     if (e != -ENOENT &&
 	std::any_of(batch.begin(), batch.end(),
 		    [](const Call* c) { return c->releases; })) {
-      keep_unreleased(f, in.delta, in.expired);	// the head gone:  its state too
+      keep_unreleased(f, in.delta, in.expired, in.handles);	// the head gone:  its state too
     }
     for (auto* c : batch) {
       c->r = e;
@@ -593,7 +595,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
     return true;
   }
   if (e < 0 || r.refused) {
-    return give_up();			// one at a time
+    return give_up();			// one at a time;  a fenced handle's alone
   }
   ldpp_dout_fmt(dpp, 10, "FSIO:  {} lock calls on {} in one write",
 		batch.size(), oid);
@@ -736,6 +738,10 @@ int LockCoordinator::write(
     }
     in.earlier = f.unreleased;
     in.expired = f.unreleased_expired;
+    for (const auto& hs : f.unreleased_handles) {
+      in.handles.insert(hs.begin(), hs.end());
+    }
+    in.handles.insert(p.handles.begin(), p.handles.end());
     const size_t carried = in.earlier.size();
     if (!p.delta && in.waiting <= 0 && in.earlier.empty()) {
       return 0;
@@ -750,7 +756,7 @@ int LockCoordinator::write(
       if (int e = lease(dpp); e < 0) {
 	if (releases) {
 	  f.known = false;
-	  keep_unreleased(f, in.delta, in.expired);	// for the re-check
+	  keep_unreleased(f, in.delta, in.expired, p.handles);	// for the re-check
 	}
 	return e == -EAGAIN ? -EBUSY : e;	// no conflict:  asked again
       }
@@ -776,6 +782,8 @@ int LockCoordinator::write(
      * gone, and its state with it */
     if (carried && ((e == 0 && !r.refused) || e == -ENOENT)) {
       f.unreleased.erase(f.unreleased.begin(), f.unreleased.begin() + carried);
+      f.unreleased_handles.erase(f.unreleased_handles.begin(),
+				 f.unreleased_handles.begin() + carried);
       if (f.unreleased.empty()) {
 	f.unreleased_expired.clear();
       }
@@ -793,6 +801,7 @@ int LockCoordinator::write(
       }
       if (p.on_refusal && r.conflict) {
 	next = p.on_refusal(*r.conflict);	// queued, no read
+	next->handles.insert(p.handles.begin(), p.handles.end());
 	continue;
       }
       e = -ESTALE;			// planned from a stale copy, or a race
@@ -852,10 +861,23 @@ int LockCoordinator::write(
     if (e == -CLS_RGW_ERR_FSIO_CONFLICT) {
       return -EAGAIN;		// §7.3:  the record's re-check refused it
     }
+    if (e == -CLS_RGW_ERR_FSIO_FENCED) {
+      /* recovery core 1.3 (B6):  a handle it carries was fenced by a
+       * reclaim elsewhere;  nothing applied.  The kept releases, if any,
+       * go alone, and the call is planned again;  else the call's own:
+       * its caller's, a release's dropped */
+      if (carried) {
+	resend_unreleased(dpp, oid, f, l, tell);
+	continue;
+      }
+      ldpp_dout_fmt(dpp, 1, "FSIO:  a lock write on {} carries a fenced "
+		    "handle", oid);
+      return e;
+    }
     if (e != -ESTALE) {
       f.known = false;		// applied or not, not known
       if (releases && e != -ENOENT) {
-	keep_unreleased(f, in.delta, in.expired);	// the head gone:  its state too
+	keep_unreleased(f, in.delta, in.expired, p.handles);	// the head gone:  its state too
       }
       return e;
     }
@@ -915,8 +937,15 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
   const int r = update(
     dpp, ioc, oid, marker,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      p = plan_wake(rec ? rec->table : lock_table{}, waits_of(oid));
+      const auto waits = waits_of(oid);
+      p = plan_wake(rec ? rec->table : lock_table{}, waits);
       auto d = planned(p);
+      /* B6:  the handles of the requests it grants */
+      for (const auto id : p.woken) {
+	if (const auto* q = waits.find(id)) {
+	  d.handles.insert(q->handle);
+	}
+      }
       /* a request still waiting may be waiting on a copy stale elsewhere:
        * read before concluding so (and a wake that reads sees an emptied
        * record, §4.3) */
@@ -936,7 +965,8 @@ int LockCoordinator::wake(const DoutPrefixProvider* dpp,
 
 void LockCoordinator::keep_unreleased(File& f,
 				      const cls_rgw_fsio_lockf_delta& d,
-			   const boost::container::flat_set<uint64_t>& expired)
+			   const boost::container::flat_set<uint64_t>& expired,
+			   const boost::container::flat_set<uint64_t>& handles)
 {
   cls_rgw_fsio_lockf_delta r;
   r.remove_clients = d.remove_clients;
@@ -952,7 +982,35 @@ void LockCoordinator::keep_unreleased(File& f,
       !r.remove_denies.empty() || !r.remove_owners.empty() ||
       !r.lock_ops.empty()) {
     f.unreleased.push_back(std::move(r));
+    f.unreleased_handles.push_back(handles);
     f.unreleased_expired.insert(expired.begin(), expired.end());
+  }
+}
+
+void LockCoordinator::resend_unreleased(const DoutPrefixProvider* dpp,
+					const std::string& oid, File& f,
+					std::unique_lock<std::mutex>& l,
+					lock_set<uint64_t>* tell)
+{
+  auto kept = std::move(f.unreleased);
+  auto kept_handles = std::move(f.unreleased_handles);
+  const auto kept_expired = std::move(f.unreleased_expired);
+  f.unreleased.clear();
+  f.unreleased_handles.clear();
+  f.unreleased_expired.clear();
+  for (size_t i = 0; i < kept.size(); ++i) {
+    cls_rgw_fsio_lockf_delta applied;
+    const int r = write(
+      dpp, oid, f, l, [&](const std::optional<cls_rgw_fsio_lockf>&) {
+	LockPlanned p{kept[i]};
+	p.expired = kept_expired;
+	p.handles = kept_handles[i];
+	return p;
+      }, true, nullptr, tell, &applied);
+    if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  a kept release on {} of a fenced "
+		    "handle:  dropped", oid);
+    }
   }
 }
 

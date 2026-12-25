@@ -116,6 +116,10 @@ struct LockPlanned {
   /* R6's grace:  the dead incarnations a deny's or delegation's reclaim is
    * from (cls_rgw_fsio_lockf_op's) */
   boost::container::flat_set<uint64_t> reclaims_from;
+  /* recovery core 1.3 (B6):  this gateway's handles whose requests the
+   * delta carries (cls_rgw_fsio_lockf_op's);  one fenced, the write
+   * returns FENCED */
+  boost::container::flat_set<uint64_t> handles;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
 LockPlanned planned(const lock_plan& p);
@@ -292,6 +296,9 @@ private:
      * again is always safe.  In memory:  an abend leaves them to recovery,
      * whose window's end drops the rows no client reclaims */
     std::vector<cls_rgw_fsio_lockf_delta> unreleased;
+    /* each one's handles, by position (B6):  one refused as fenced is
+     * dropped, its rows the reclaim's or its window's end's */
+    std::vector<boost::container::flat_set<uint64_t>> unreleased_handles;
     /* the incarnations presumed dead whose rows they remove (a drop's
      * `expired`), sent with every write carrying them:  a dead incarnation
      * stays dead, so the set never goes stale */
@@ -299,7 +306,14 @@ private:
   };
   /* a failed release's removals, kept on its file */
   static void keep_unreleased(File& f, const cls_rgw_fsio_lockf_delta& d,
-			  const boost::container::flat_set<uint64_t>& expired);
+			  const boost::container::flat_set<uint64_t>& expired,
+			  const boost::container::flat_set<uint64_t>& handles);
+  /* B6:  a write carrying kept releases returned FENCED:  each sent alone,
+   * one refused as fenced dropped, the rest kept or applied */
+  void resend_unreleased(const DoutPrefixProvider* dpp,
+			 const std::string& oid, File& f,
+			 std::unique_lock<std::mutex>& l,
+			 lock_set<uint64_t>* tell);
 
   neorados::RADOS& rados;
   const uint64_t incarnation;

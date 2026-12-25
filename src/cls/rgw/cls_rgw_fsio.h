@@ -752,6 +752,7 @@ struct setattrs_in {
    * change to its user metadata or identity returns -EPERM.  Read by the
    * method, not sent */
   bool locked = false;
+  std::optional<cls_rgw_fsio_handle> caller;	// cls_rgw_fsio_setattrs_op's
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 
@@ -820,7 +821,8 @@ int s3_setattrs(cls_rgw_fsio_head& h,
 		const s3_setattrs_in& in, s3_setattrs_out& out);
 
 /* FSIO_LOCKING_DESIGN.md §4 (L5, semantic writes):  a gateway's write of
- * the lock record.  A resend is answered first, already applied.  The
+ * the lock record.  A call carrying a fenced handle is refused first
+ * (FENCED);  a resend is then answered, already applied.  The
  * delta may touch only the caller's own clients' rows, denies and
  * delegations, else EPERM.  A waiting write (`queue`) lists the caller
  * only while another incarnation's lock blocks its request, else ESTALE.
@@ -841,6 +843,7 @@ struct lockf_in {
   /* cls_rgw_fsio_lockf_op's:  applied first, in order;  `delta` last */
   std::vector<cls_rgw_fsio_lockf_delta> earlier;
   boost::container::flat_set<uint64_t> reclaims_from;	// likewise
+  boost::container::flat_set<uint64_t> handles;		// likewise
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_version version;   // the record's, if present

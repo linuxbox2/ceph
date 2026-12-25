@@ -2100,8 +2100,13 @@ int RadosFSIOObject::clear_setid(const DoutPrefixProvider* dpp)
   std::string id_tag = tag.to_str();
   cls_rgw_fsio_setattrs_op in;
   in.clear_setid = wcs;
+  in.caller = h;
   int r = fsio_setattrs_on_head(dpp, store, info, key.name, std::move(in),
 				&id_tag, &head_mtime, origin);
+  if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+    stale = true;			// as exec()'s
+    r = -ESTALE;
+  }
   ldpp_dout_fmt(dpp, 10, "FSIO:  the conditional setid clear on {}:  {}",
 		head_oid, r);
   return r;
@@ -4035,8 +4040,8 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
     }
   }
   auto grant = [&](bool move) {
-    return coordinator->update(
-      dpp, head_ioc, head_oid, info.bucket.marker,
+    return lock_update(*coordinator,
+      dpp,
       [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
 	auto p = rgw::fsio::planned(rgw::fsio::plan_deleg(
 	  rec ? rec->table : lock_table{}, me, want));
@@ -4082,8 +4087,8 @@ int RadosFSIOObject::share(const DoutPrefixProvider* dpp,
   /* §7.5:  the open's deny replaced, under its client's row;  the
    * record's re-check judges it against other gateways' opens:  a
    * conflict is -EAGAIN there */
-  const int r = coordinator->update(
-    dpp, head_ioc, head_oid, info.bucket.marker,
+  const int r = lock_update(*coordinator,
+    dpp,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       auto p = rgw::fsio::planned(rgw::fsio::plan_deny(
 	rec ? rec->table : rgw::fsio::lock_table{},
@@ -4110,7 +4115,7 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   const rgw::fsio::lock_request q{wait_id, key_of(o),
 				  static_cast<rgw::fsio::lock_type>(type), r, {},
 				  lock_client_of(o.client, h.incarnation),
-				  notify};
+				  notify, h.handle};
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
   cls_rgw_fsio_lockf_ret ret;
@@ -4189,8 +4194,8 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
   };
   size_t pred_owners = 0, matched = 0;	// the reclaim's, for its log
   std::vector<std::string> seen;
-  auto call = [&] { return co->update(
-    dpp, head_ioc, head_oid, info.bucket.marker,
+  auto call = [&] { return lock_update(*co,
+    dpp,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       /* §6:  no other gateway's write delegation is here:  the open this
        * lock comes under broke it (fsio_join recalls one, D1b), and while
@@ -4322,7 +4327,8 @@ int RadosFSIOObject::lock(const DoutPrefixProvider* dpp, const LockOwner& o,
    * the client asks again.  The class's own answers applied nothing */
   auto unknown = [](int r) {
     return r < 0 && r != -EAGAIN && r != -EBUSY && r != -ENOENT &&
-      r != -ENOLCK && r != -EINVAL && r != -EPERM && r != -EEXIST;
+      r != -ENOLCK && r != -EINVAL && r != -EPERM && r != -EEXIST &&
+      r != -ESTALE;			// fenced (B6)
   };
   if (downgrade && unknown(rr)) {
     ldpp_dout_fmt(dpp, 1, "FSIO:  downgrade on {}:  its write returned {}:  "
@@ -4490,8 +4496,8 @@ int RadosFSIOObject::remove_lock(const DoutPrefixProvider* dpp,
   const auto c = lock_client_of(o.client, h.incarnation);
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
-  const int rr = co->update(
-    dpp, head_ioc, head_oid, info.bucket.marker,
+  const int rr = lock_update(*co,
+    dpp,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       auto plan = [&](lock_table t) {
 	return op == rgw::fsio::lock_op::RETRACT ?
@@ -4566,8 +4572,8 @@ int RadosFSIOObject::lock_cancel(const DoutPrefixProvider* dpp,
     return -ENOENT;
   }
   int result = -ENOENT;
-  (void)co->update(
-    dpp, head_ioc, head_oid, info.bucket.marker,
+  (void)lock_update(*co,
+    dpp,
     [&](const std::optional<cls_rgw_fsio_lockf>&) {
       return rgw::fsio::LockPlanned{};
     }, false, nullptr,
@@ -4591,8 +4597,8 @@ int RadosFSIOObject::lock_release(const DoutPrefixProvider* dpp,
   }
   rgw::fsio::lock_plan p;
   std::vector<fu2::unique_function<void()>> grants;
-  const int rr = co->update(
-    dpp, head_ioc, head_oid, info.bucket.marker,
+  const int rr = lock_update(*co,
+    dpp,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       p = rgw::fsio::plan_release(rec ? rec->table : lock_table{},
 				  co->waits_of(head_oid), h.incarnation,
@@ -5144,8 +5150,8 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
   int r = 0;
   if (std::any_of(auth.begin(), auth.end(),
 		  [&](uint64_t i) { return denied.contains(i); })) {
-    r = co->update(
-      dpp, head_ioc, head_oid, info.bucket.marker,
+    r = lock_update(*co,
+      dpp,
       [&](const std::optional<cls_rgw_fsio_lockf>& now) {
 	auto p = rgw::fsio::plan_deny_rebind(
 	  now, [&](const cls_rgw_fsio_lockf& rec,
@@ -5263,6 +5269,27 @@ int RadosFSIOObject::read_dead(const DoutPrefixProvider* dpp,
 		  o->second.handles.rbegin()->first, head_oid, target_last);
   }
   return 0;
+}
+
+int RadosFSIOObject::lock_update(
+  rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
+  fu2::function_view<rgw::fsio::LockPlanned(
+    const std::optional<cls_rgw_fsio_lockf>&)> fn,
+  bool releases, cls_rgw_fsio_lockf_ret* ret,
+  fu2::function_view<void(int)> done)
+{
+  const int r = co.update(
+    dpp, head_ioc, head_oid, info.bucket.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
+      auto p = fn(rec);
+      p.handles.insert(h.handle);
+      return p;
+    }, releases, ret, done);
+  if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+    stale = true;			// as exec()'s
+    return -ESTALE;
+  }
+  return r;
 }
 
 int RadosFSIOObject::remove_dead(

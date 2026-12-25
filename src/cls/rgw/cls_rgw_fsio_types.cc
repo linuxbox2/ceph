@@ -576,6 +576,9 @@ void cls_rgw_fsio_setattrs_op::dump(ceph::Formatter *f) const
   encode_json("mtime", mtime, f);
   encode_json("now", now, f);
   encode_json("target", static_cast<uint32_t>(target), f);
+  if (caller) {
+    encode_json("caller", *caller, f);
+  }
 }
 
 std::list<cls_rgw_fsio_setattrs_op> cls_rgw_fsio_setattrs_op::generate_test_instances()
@@ -591,6 +594,7 @@ std::list<cls_rgw_fsio_setattrs_op> cls_rgw_fsio_setattrs_op::generate_test_inst
   i.now = ceph::real_time(std::chrono::seconds(7));
   o.push_back(i);
   i.target = cls_rgw_fsio_setattrs_target::INSTANCE_HEAD;
+  i.caller = cls_rgw_fsio_handle{3, 4};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1706,6 +1710,7 @@ void cls_rgw_fsio_lockf_op::dump(ceph::Formatter *f) const
   encode_json("expired", expired, f);
   encode_json("earlier", earlier, f);
   encode_json("reclaims_from", reclaims_from, f);
+  encode_json("handles", handles, f);
 }
 
 std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances()
@@ -1720,6 +1725,7 @@ std::list<cls_rgw_fsio_lockf_op> cls_rgw_fsio_lockf_op::generate_test_instances(
   i.seq = 5;
   i.expired = {7};
   i.earlier.push_back(cls_rgw_fsio_lockf_delta::generate_test_instances().front());
+  i.handles = {3, 4};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

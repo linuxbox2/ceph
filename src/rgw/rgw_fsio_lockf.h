@@ -691,6 +691,7 @@ struct lock_request {
   lock_set<lock_row> blockers;     // owner rows, from lock_table::check()
   lock_client client;              // key.row is its row when last checked, or none
   bool notify = false;             // told when it could be granted, not granted
+  uint64_t handle = 0;             // the FSIO handle it was made on (B6)
 
   bool operator==(const lock_request&) const = default;
 };
