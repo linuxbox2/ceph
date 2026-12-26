@@ -2548,7 +2548,9 @@ TEST_F(FSIORados, ADeadGatewaysReadyShadowWaitsUntilDeclared)
  * key gone, landed a writer session late, no hint leading a pass to it;
  * the next join of the file runs the pass over the head for it:  its
  * writer open fenced and removed, the shadow it alone wrote published, its
- * record gone */
+ * record gone.  The head also holds more incarnations' records than a
+ * join's reply could carry (§2.7 rule 4):  the join finds them in the head
+ * it read before */
 TEST_F(FSIORados, AJoinClearsALateSessionOfAGatewayWithNoKey)
 {
   auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
@@ -2620,6 +2622,19 @@ TEST_F(FSIORados, AJoinClearsALateSessionOfAGatewayWithNoKey)
   ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
   ASSERT_TRUE(rados->fsio_key_maybe_gone(gw.inc));
   EXPECT_TRUE(ready()) << "no hint, no pass there";
+  /* records of incarnations above every key read, so none is taken for
+   * gone:  each a last sequence number */
+  std::vector<std::string> others;
+  for (uint64_t i = 1; i <= 16; ++i) {
+    cls_rgw_fsio_opens o;
+    o.seqs[1] = 1;
+    ceph::buffer::list bl;
+    encode(o, bl);
+    others.push_back(fmt::format("user.rgw.fsio.m.{:016x}", later + 100 + i));
+    neorados::WriteOp sop;
+    sop.setxattr(others.back(), std::move(bl));
+    ASSERT_EQ(0, gw.run(std::move(sop), head.oid, ioc));
+  }
 
   auto obj = bucket->get_object(rgw_obj_key("late"));
   auto [r, fh] = fsio_open(obj.get(), dpp,
@@ -2628,6 +2643,11 @@ TEST_F(FSIORados, AJoinClearsALateSessionOfAGatewayWithNoKey)
   EXPECT_FALSE(ready()) << "its shadow left unpublished";
   EXPECT_FALSE(records_of(head, gw.inc).opens) << "its record left";
   EXPECT_EQ(0, fh->close(dpp, 0));
+  for (const auto& name : others) {
+    neorados::WriteOp xop;
+    xop.rmxattr(name);
+    (void)gw.run(std::move(xop), head.oid, ioc);
+  }
 }
 
 /* a ready shadow two dead gateways write, both declared dead:  the passes

@@ -479,6 +479,9 @@ private:
     /* §6.1, §6.2:  why it is not served, if it is not:  compressed or
      * encrypted, a Swift large-object manifest, a cloud-tiered stub */
     const char* declined = nullptr;
+    /* recovery core 1.2:  the other incarnations with an opens record on
+     * it, as read */
+    boost::container::flat_set<uint64_t> incarnations;
   };
   int read_source(const DoutPrefixProvider* dpp, const std::string& oid,
 		  const neorados::IOContext& ioc, Source* src);
@@ -507,6 +510,9 @@ private:
     ceph::buffer::list id_tag;
     ceph::buffer::list ver;
     bool removed = false;	// a delete marker is current (§4.1, 8i)
+    /* recovery core 1.2:  the other incarnations with an opens record on
+     * the OLH head, as read */
+    boost::container::flat_set<uint64_t> incarnations;
   };
   /* 0 and the OLH, `removed` for a delete marker;  -ENOENT when the head
    * is no OLH */

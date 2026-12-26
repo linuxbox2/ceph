@@ -3,6 +3,7 @@
 
 #include "rgw_fsio_object.h"
 
+#include <charconv>
 #include <future>
 #include <algorithm>
 #include <fmt/ranges.h>
@@ -149,6 +150,25 @@ const std::vector<std::string> CLONE_DROPS{"user.rgw.fsio.", RGW_ATTR_MANIFEST,
 bool is_null(const std::string& instance)
 {
   return instance.empty() || instance == "null";
+}
+/* recovery core 1.2:  the incarnations with an opens record among a head's
+ * attributes (user.rgw.fsio.m.<incarnation>), less `self` */
+bc::flat_set<uint64_t> recorded_incarnations(
+  const bc::flat_map<std::string, ceph::buffer::list>& attrs, uint64_t self)
+{
+  static constexpr std::string_view prefix = "user.rgw.fsio.m.";
+  bc::flat_set<uint64_t> incs;
+  for (auto i = attrs.lower_bound(std::string(prefix));
+       i != attrs.end() && i->first.starts_with(prefix); ++i) {
+    const auto hex = std::string_view(i->first).substr(prefix.size());
+    uint64_t inc = 0;
+    const auto [end, ec] = std::from_chars(hex.data(), hex.data() + hex.size(),
+					   inc, 16);
+    if (ec == std::errc() && end == hex.data() + hex.size() && inc != self) {
+      incs.insert(inc);
+    }
+  }
+  return incs;
 }
 } // anonymous namespace
 
@@ -364,6 +384,7 @@ int RadosFSIOObject::read_source(const DoutPrefixProvider* dpp,
   if (ec) {
     return ceph::from_error_code(ec);
   }
+  src->incarnations = recorded_incarnations(attrs, h.incarnation);
   /* §3.5:  before the tags are moved out below */
   src->lineage_tag = fsio_lineage_tag(attrs);
   src->identity = cls_rgw_fsio::load_head_attrs(
@@ -415,6 +436,8 @@ int RadosFSIOObject::read_olh(const DoutPrefixProvider* dpp, Olh* olh)
   op.get_xattr(RGW_ATTR_OLH_INFO, &info_bl, &info_ec);
   op.get_xattr(RGW_ATTR_OLH_ID_TAG, &olh->id_tag, &tag_ec);
   op.get_xattr(RGW_ATTR_OLH_VER, &olh->ver, &ver_ec);
+  bc::flat_map<std::string, ceph::buffer::list> attrs;
+  op.get_xattrs(&attrs);
   sys::error_code ec;
   store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
 				std::move(op), nullptr,
@@ -428,6 +451,7 @@ int RadosFSIOObject::read_olh(const DoutPrefixProvider* dpp, Olh* olh)
   if (info_ec || !info_bl.length()) {
     return -ENOENT;		// no OLH:  the head is the object's
   }
+  olh->incarnations = recorded_incarnations(attrs, h.incarnation);
   try {
     RGWOLHInfo oi;
     auto it = info_bl.cbegin();
@@ -548,6 +572,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
     if (r < 0 && r != -ENOENT) {
       return r;
     }
+    const bool read_olh_head = r == 0;
     if (r == 0 && olh.removed) {
       /* §3.1 step 0, §4.1, 8i:  a delete marker:  the name has no current
        * version;  only a writer's create joins, absent, guarded by the
@@ -721,7 +746,10 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       return r;
     }
     seq = in.seq;
-    clear_dead_records(dpp, ret->incarnations);
+    /* the head as read before the join:  one recorded since is a late
+     * landing, which the next join finds (FSIO invariant 16a) */
+    clear_dead_records(dpp, read_olh_head ? olh.incarnations :
+				  src->incarnations);
     if (ret->lockf && mandatory) {
       (void)mandatory->refresh();	// §6.2;  failed, its I/O reads it
     }
@@ -4404,7 +4432,12 @@ int RadosFSIOObject::confirm_mandatory(const DoutPrefixProvider* dpp,
   /* who has it open as the lock was written -- an open since then found
    * the lock record, and read it:  the write's reply's list;  too large for
    * the reply, or a resend's reply (answered already applied, before the
-   * class lists them), read */
+   * class lists them), read.  The read follows the write and needs no
+   * atomicity with it (§6.2):  every open of the write's time that remains
+   * is in it;  one closed since does no more I/O on that open;  one opened
+   * since read the lock record before any I/O, and confirms needlessly;  a
+   * takeover since, having removed a dead writer's open, shows in the same
+   * read's header (`finalizing`) */
   rgw::fsio::lock_map<uint64_t, uint8_t> who;
   /* a fenced finalize under way has removed its dead writers' opens, and
    * their late writes land until it has fenced every chunk (§3.7) */

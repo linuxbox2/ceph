@@ -742,7 +742,6 @@ void cls_rgw_fsio_join_ret::dump(ceph::Formatter *f) const
   encode_json("others", others, f);
   encode_json("last_run", last_run, f);
   encode_json("lockf", lockf, f);
-  encode_json("incarnations", incarnations, f);
 }
 
 std::list<cls_rgw_fsio_join_ret> cls_rgw_fsio_join_ret::generate_test_instances()
@@ -756,7 +755,6 @@ std::list<cls_rgw_fsio_join_ret> cls_rgw_fsio_join_ret::generate_test_instances(
   i.others = true;
   i.last_run = cls_rgw_fsio_run{7, 9};
   i.lockf = true;
-  i.incarnations = {3, 4};
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

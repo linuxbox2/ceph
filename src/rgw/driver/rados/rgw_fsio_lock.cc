@@ -604,6 +604,11 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
   if (in.delta.shrinks()) {
     auto& tell = batch.front()->tell;
     if (r.already_applied || r.waiting_overflow) {
+      /* read after the write, not with it, which needs no atomicity:  a
+       * waiter the write found listed still has the file open (its request
+       * comes under an open), so it is among these;  one that queued since
+       * found the lock shrunk, the class serializing the two (§4.3);  the
+       * others re-check and find nothing to do */
       (void)open_incarnations(dpp, f.ioc, oid, &tell);
     } else {
       tell = r.waiting;
@@ -814,6 +819,7 @@ int LockCoordinator::write(
 		    [](const auto& d) { return d.shrinks(); });
       if (shrank) {
 	if (r.already_applied || r.waiting_overflow) {
+	  /* read after the write, needing no atomicity, as in merged() */
 	  (void)open_incarnations(dpp, f.ioc, oid, tell);
 	} else {
 	  tell->insert(r.waiting.begin(), r.waiting.end());

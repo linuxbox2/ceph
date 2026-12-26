@@ -1888,6 +1888,91 @@ TEST_F(FsioHead, LockWriteResentAfterTheRecordWent)
   EXPECT_FALSE(ret.present);
 }
 
+/* design §2.7 rule 4:  a lock write's reply stays within the cap on the
+ * OSD however many incarnations it would name:  the mandatory grant's
+ * opens, then the waiting set a shrinking write wakes, each replaced by
+ * its overflow flag for the caller to read from the head */
+TEST_F(FsioHead, LockReplyOverflowsToItsFlags)
+{
+  static constexpr uint64_t N = 16;
+  auto lockf = [&](const std::string& head, const cls_rgw_fsio_lockf_op& op,
+		   cls_rgw_fsio_lockf_ret* ret) {
+    ObjectWriteOperation w;
+    buffer::list inbl, out;
+    encode(op, inbl);
+    int rval = 0;
+    w.exec(cls::rgw::method::fsio_lockf, inbl, &out, &rval);
+    const int r = ioctx.operate(head, &w, OPERATION_RETURNVEC);
+    EXPECT_LE(out.length(), CLS_RGW_FSIO_REPLY_MAX_BYTES);
+    if (r == 0) {
+      auto it = out.cbegin();
+      decode(*ret, it);
+    }
+    return r;
+  };
+  auto locker = [&](uint64_t seq, bool mandatory) {
+    cls_rgw_fsio_lockf_op op;
+    op.incarnation = GW1.incarnation;
+    op.marker = MARKER;
+    op.seq = seq;
+    rgw::fsio::lock_client c;
+    c.owner_type =
+      static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+    c.incarnation = GW1.incarnation;
+    c.client_id = 1;
+    op.delta.add_clients[{GW1.incarnation, 1}] = c;
+    op.delta.add_owners[{GW1.incarnation, 2}] = rgw::fsio::lock_owner{
+      {GW1.incarnation, 1}, 1, 0, "o", false, mandatory};
+    op.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK,
+				 {GW1.incarnation, 2},
+				 rgw::fsio::lock_type::WRITE, {0, 2, false}});
+    return op;
+  };
+  /* N other incarnations with the file open */
+  {
+    std::string key;
+    const auto head = make_head(key);
+    for (uint64_t i = 1; i <= N; ++i) {
+      join(head, 1, false, cls_rgw_fsio_handle{GW1.incarnation + 1000 + i, 1});
+    }
+    cls_rgw_fsio_lockf_ret ret;
+    ASSERT_EQ(0, lockf(head, locker(1, true), &ret));
+    EXPECT_TRUE(ret.opens_overflow);
+    EXPECT_TRUE(ret.opens.empty());
+  }
+  /* N other incarnations waiting on its lock, which it then releases */
+  {
+    std::string key;
+    const auto head = make_head(key);
+    cls_rgw_fsio_lockf_ret ret;
+    ASSERT_EQ(0, lockf(head, locker(1, false), &ret));
+    for (uint64_t i = 1; i <= N; ++i) {
+      const uint64_t inc = GW1.incarnation + 1000 + i;
+      cls_rgw_fsio_lockf_op w;
+      w.incarnation = inc;
+      w.marker = MARKER;
+      w.seq = 1;
+      w.waiting = 1;
+      cls_rgw_fsio_lockf_queue q;
+      q.key = rgw::fsio::lock_owner{{inc, 1}, 1, 0, "w", false, false};
+      q.type = rgw::fsio::lock_type::WRITE;
+      q.range = {0, 2, false};
+      w.queue.push_back(q);
+      ASSERT_EQ(0, lockf(head, w, &ret)) << "waiter " << i;
+    }
+    cls_rgw_fsio_lockf_op un;
+    un.incarnation = GW1.incarnation;
+    un.marker = MARKER;
+    un.seq = 2;
+    un.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK,
+				 {GW1.incarnation, 2},
+				 rgw::fsio::lock_type::WRITE, {0, 2, false}});
+    ASSERT_EQ(0, lockf(head, un, &ret));
+    EXPECT_TRUE(ret.waiting_overflow);
+    EXPECT_TRUE(ret.waiting.empty());
+  }
+}
+
 /* design §2.2 (DECISIONS 2026-12-08):  fsio_olh_clear, clear_olh()'s and
  * olh_cancel_modification()'s remove of an OLH head in a bucket FSIO
  * serves:  their guards, then the head removed, or stripped to
