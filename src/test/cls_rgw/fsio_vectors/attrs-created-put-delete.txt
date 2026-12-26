@@ -10,6 +10,7 @@
 # which is never a parent (§3.1 step 0, §3.6).  Kept as a regression,
 # expected clean.
 # env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=2 FSIO_MODEL_CREATE=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_RESENDS=0
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw1 open-write
 gw1 ready S1.10
 gw1 chmod 4755
@@ -21,6 +22,7 @@ s3 put
 s3 delete-read
 s3 delete
 expirer grace 1
+expirer declares 1 dead
 expirer hint R1000
 expirer decide-finalize S1.10
 expirer crash

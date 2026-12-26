@@ -205,6 +205,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   READY_WAITS_FOR_DECLARED,               // the model:  a missing gateway's ready shadow is published only once it is declared dead (invariant 18)
   FENCED_HANDLE_REFUSED,                  // the head:  a call naming a handle at or below its incarnation's fence (recovery core 1.3, step 3a)
   RECLAIM_FENCES,                         // fsio_join:  a writer's open reclaim fences the dead handles it names (step 3a)
+  EXPIRY_FENCES,                          // an expiry fences the handles whose opens it clears (recovery core 1.6, P7)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS

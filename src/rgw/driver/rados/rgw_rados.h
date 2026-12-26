@@ -2069,6 +2069,10 @@ public:
    * the split (a test's;  the split is work division, not safety) */
   int fsio_expirer_pass(const DoutPrefixProvider* dpp,
 			bool every_shard = false);
+  /* recovery core 1.2:  `inc` neither listed nor keyed at the last
+   * expirer pass, at or below the highest key it read:  its key likely
+   * removed, for good;  none before a pass.  The key itself decides */
+  bool fsio_key_maybe_gone(uint64_t inc) const;
 private:
   bool fsio_rearm(uint64_t gen);	// true:  lapsed again, to start over
   void fsio_expirer_run();
@@ -2089,6 +2093,9 @@ private:
    * share */
   bc::flat_set<uint64_t> fsio_expirer_last_live;
   bool fsio_expirer_listed = false;
+  /* the keys and the listing of the last pass, for fsio_key_maybe_gone() */
+  mutable std::mutex fsio_known_mtx;
+  bc::flat_set<uint64_t> fsio_known;
 public:
   /* a test's (the fsio-expirer driver hint):  the timer's passes held,
    * and the passes finished */

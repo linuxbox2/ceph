@@ -3,6 +3,10 @@
 # resends, outgrew its budget);  replayed alone it reproduces the
 # violation at once.
 # skip: V4_HINT_WAITS_FOR_GRACE
+# disabled: subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):
+# the expirer takes nothing of a gateway's until it is declared dead,
+# so the early step this trace takes is never available.  The check
+# stands, in the code.
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1
 # (2026-12-01, the join/construct split:  adapted from the committed
 # trace;  the writer's construct step added, ids renamed, a resend of

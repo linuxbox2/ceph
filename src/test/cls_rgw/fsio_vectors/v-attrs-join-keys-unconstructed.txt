@@ -12,6 +12,7 @@
 # replay: walk
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1
 # (2026-12-24, invariant 18:  the finalize once gw1 is declared dead:  the step added before it.)
+# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
 gw1 read-olh-write
 gw2 chmod 4711 (I1)
 gw1 ocnt-add I1
@@ -28,6 +29,7 @@ gw1 close-write S1.12
 gw1 publish-hint
 gw1 partition
 expirer grace 1
+gw1 is replaced:  declared dead
 expirer hint I2 for 1
 expirer ocnt I1 for 1
 expirer declares 1 dead

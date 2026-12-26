@@ -1900,6 +1900,9 @@ int counted_leave(cls_rgw_fsio_head& h, Gw& g, const fid_t& cs, bool writer,
     g.release_failed = 1;	// R6's grace, (g-a):  its access held, its
 				// hint kept (`access_held`)
   }
+  if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+    g.release_failed = 1;	// stale (ESTALE):  its state the pass's
+  }
   g.resend.reset();
   if (r == 0) {
     g.seq = seq;
@@ -2130,6 +2133,9 @@ struct World {
   /* R6's grace, (g-a):  incarnations whose reclaim window, or successor's
    * grace, has ended:  no key and no window, as a pass reads them */
   std::set<uint64_t> windows_over;
+  /* recovery core 1.1:  incarnations a replacement on their node declared
+   * dead at once (declared_by in the key), their windows running from then */
+  std::set<uint64_t> replaced;
   /* FSIO_MODEL_PASSES:  the incarnations the watchers list (a crashed
    * one until its watch lapses), and fsio.incarnations' keys
    * (DECISIONS 2026-12-13) */
@@ -2293,6 +2299,7 @@ struct World {
       r.encode(bl);
     }
     encode(windows_over, bl);
+    encode(replaced, bl);
     encode(static_cast<uint32_t>(crecs.size()), bl);
     for (const auto& [inc, ci] : crecs) {
       encode(inc, bl);
@@ -2382,11 +2389,9 @@ struct World {
   /* a gateway's list of presumed-dead incarnations:  never its own, which
    * it cannot know (a partitioned gateway does not see itself presumed
    * dead;  one that reconnects is a new incarnation) */
-  boost::container::flat_set<uint64_t> dead_for(const Gw& g) const {
-    auto d = dead();
-    d.erase(g.inc);
-    return d;
-  }
+  /* whose state a gateway's call may take as it passes (recovery core
+   * 1.1:  declared dead only;  takeable()) */
+  boost::container::flat_set<uint64_t> dead_for(const Gw& g) const;
   boost::container::flat_set<uint64_t> dead() const {
     boost::container::flat_set<uint64_t> d;
     for (auto& g : gws) {
@@ -3550,10 +3555,13 @@ void construct_abandon_actions(const Gw& g, size_t gi, uint64_t inc,
 	fsio::leave_out out;
 	cls_rgw_fsio_effects fx;
 	auto save = w.head;
-	if (counted_leave(w.head, g, g.step_cs, true, w.dead_for(g), out, fx,
-			nullptr) < 0 || !out.abandoned) {
+	if (int r = counted_leave(w.head, g, g.step_cs, true, w.dead_for(g),
+				  out, fx, nullptr); r < 0 || !out.abandoned) {
 	  w.head = save;                 // as first written:  no exit
 	  g.step = NONE;
+	  if (r < 0 && !FSIO_SKIP_CHECK(H1_FAILED_RELEASE_KEEPS_HINT)) {
+	    g.release_failed = 1;	// its hint kept, for the pass (H1)
+	  }
 	  return std::nullopt;
 	}
 	attr_abandon(w, save, g.step_cs);
@@ -3806,15 +3814,18 @@ void m_take_up(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& from,
   h.opens[to.incarnation].handles[to.handle] = std::move(now);
 }
 
+bool declared(const World& w, uint64_t inc);
+
 /* FSIO_MODEL_REARM:  a gateway every watch of which was dropped watches
  * again once its own ops are bounded (§4.3), its opens still its
  * clients';  what it had under way, and every state it left, is the
- * pass's */
+ * pass's.  One declared dead never serves again:  its rearm returns
+ * `declared` (invariant 18) */
 void rearm_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g0 = w0.gws[gi];
   if (!cfg.rearm || !g0.alive || !g0.zombie || g0.rearmed_from ||
-      !w0.graced.count(g0.inc)) {
+      !w0.graced.count(g0.inc) || declared(w0, g0.inc)) {
     return;
   }
   acts.push_back({fmt::format("gw{} rearms", glabel(g0)),
@@ -3991,6 +4002,16 @@ void take_up_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}});
   }
 }
+/* 16a (step 3's S5):  a zombie is not stopped by its lease:  past its op
+ * timeout it still acts, its calls left to the fences and to the pass a
+ * later join runs over its record (recovery core 1.2, 1.6 P7).  It stops at
+ * its window's end, when its fences are cleared:  what it sends after is
+ * the limit accepted 2026-12-25 (16a) */
+bool stopped_zombie(const World& w, const Gw& g)
+{
+  return g.zombie && w.windows_over.contains(g.inc);
+}
+
 
 void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
@@ -4004,8 +4025,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     fail_actions(g, gi, acts);
     return;
   }
-  if (g.zombie && w0.graced.count(g.inc)) {
-    return;                  // the lease:  stopped, its ops timed out (§4.3)
+  if (stopped_zombie(w0, g)) {
+    return;                  // its window over:  stopped (16a)
   }
   if (owed_drain_actions(g, gi, acts)) {
     return;
@@ -4018,8 +4039,17 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    std::optional<fid_t> drained;
-	    m_ready(w.head, hd(g), g.step_cs, {{0, 0}}, &drained);
+	    const int r = m_ready(w.head, hd(g), g.step_cs, {{0, 0}}, &drained);
 	    g.step = NONE;
+	    if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+	      /* stale (ESTALE):  the open fails, unacknowledged;  its state
+	       * the pass's, its hint kept */
+	      g.release_failed = 1;
+	      std::erase_if(g.opens, [&g](const LOpen& o) {
+		return o.writer && o.cs == g.step_cs;
+	      });
+	      return std::nullopt;
+	    }
 	    if (drained) {
 	      send_drains(w, {*drained});	// §4.1, F5:  a parent no longer held
 	    }
@@ -5119,8 +5149,8 @@ boost::container::flat_set<uint64_t> expirable(const World& w, boost::container:
  * (inflight/fsio-publish-link-fence.md, F2) */
 bool publish_live(const World& w, const Gw& p)
 {
-  /* crashed, or a zombie the lease stopped once graced (§4.3) */
-  if (!p.alive || (p.zombie && w.graced.count(p.inc))) {
+  /* crashed, or a zombie stopped at its window's end (16a) */
+  if (!p.alive || stopped_zombie(w, p)) {
     return false;
   }
   auto pv = w.versions.find(p.pub_instance);
@@ -5908,8 +5938,8 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
   if (!g.alive) {
     return;
   }
-  if (g.zombie && w0.graced.count(g.inc)) {
-    return;                  // the lease:  stopped, its ops timed out (§4.3)
+  if (stopped_zombie(w0, g)) {
+    return;                  // its window over:  stopped (16a)
   }
   if (owed_drain_actions(g, gi, acts)) {
     return;
@@ -6110,8 +6140,17 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	  [gi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    std::optional<fid_t> drained;
-	    m_ready(w.head, hd(g), g.step_cs, {{0, 0}}, &drained);
+	    const int r = m_ready(w.head, hd(g), g.step_cs, {{0, 0}}, &drained);
 	    g.step = NONE;
+	    if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+	      /* stale (ESTALE):  the open fails, unacknowledged;  its state
+	       * the pass's, its hint kept */
+	      g.release_failed = 1;
+	      std::erase_if(g.opens, [&g](const LOpen& o) {
+		return o.writer && o.cs == g.step_cs;
+	      });
+	      return std::nullopt;
+	    }
 	    if (drained) {
 	      send_drains(w, {*drained});	// §4.1, F5:  a parent no longer held
 	    }
@@ -7377,7 +7416,7 @@ void s3_actions(const World& w0, std::vector<Action>& acts)
  * in its key, or a successor restarted on its node */
 bool declared(const World& w, uint64_t inc)
 {
-  if (w.windows_over.contains(inc)) {
+  if (w.windows_over.contains(inc) || w.replaced.contains(inc)) {
     return true;
   }
   if (const auto rw = w.rwins.find(inc);
@@ -7396,6 +7435,43 @@ bool declared(const World& w, uint64_t inc)
 		std::find(g.lk->preds.begin(), g.lk->preds.end(), inc) !=
 		g.lk->preds.end()));
   });
+}
+
+/* recovery core 1.1:  of `dead`, the incarnations whose state a pass or a
+ * call may take:  declared dead;  one only presumed dead is left alone,
+ * its opens, constructions and shadows.  An expirer's own incarnations,
+ * no gateway's, are not held back */
+boost::container::flat_set<uint64_t> takeable(
+  const World& w, boost::container::flat_set<uint64_t> dead)
+{
+  for (auto i = dead.begin(); i != dead.end(); ) {
+    const auto inc = *i;
+    if (!declared(w, inc) &&
+	std::any_of(w.gws.begin(), w.gws.end(),
+		    [inc](const Gw& g) { return g.inc == inc; })) {
+      i = dead.erase(i);
+    } else {
+      ++i;
+    }
+  }
+  return dead;
+}
+
+boost::container::flat_set<uint64_t> World::dead_for(const Gw& g) const
+{
+  auto d = takeable(*this, dead());
+  d.erase(g.inc);
+  return d;
+}
+
+/* recovery core 1.6, P8:  a dead incarnation's listings are kept to its
+ * window's end;  a rearmed one's own pass takes them at once */
+bool hints_may_go(const World& w, uint64_t inc)
+{
+  return w.windows_over.contains(inc) ||
+    std::any_of(w.gws.begin(), w.gws.end(), [inc](const Gw& g) {
+      return g.rearmed_from == inc;
+    });
 }
 
 /* FSIO invariant 18:  every incarnation writing `cs` has been declared
@@ -7667,36 +7743,72 @@ void expirer_actions(const World& w0, std::vector<Action>& acts, size_t xi)
 	}});
   }
   /* FSIO invariant 18:  one past its grace is declared dead in time (its
-   * window's end, or a successor's start), not one that rearmed;  only
-   * where a ready shadow of its waits for that */
+   * window's end, or a successor's start), not one that rearmed;  with
+   * reclaim windows modelled, only where a ready shadow of its waits for
+   * that.  Without, its window's end (DECISIONS 2026-12-13 (B)), which
+   * every dead incarnation gets:  its held access and its fences go (R6's
+   * grace, (g-a);  recovery core 1.6, P7), and from then its hints (P8) */
+  /* recovery core 1.1:  replaced on its node, it is declared dead at once,
+   * its window running from then:  a zombie acts on, its state the pass's */
   for (auto inc : dead) {
-    if (xi != 0 || !w0.graced.count(inc) || declared(w0, inc) ||
-	!w0.head.hdr ||
+    if (xi != 0 || cfg.reclaim_windows || declared(w0, inc) ||
+	std::none_of(w0.gws.begin(), w0.gws.end(), [inc](const Gw& g) {
+	  return g.inc == inc && !g.rearmed_from;
+	}) ||
 	std::any_of(w0.gws.begin(), w0.gws.end(), [inc](const Gw& g) {
 	  return g.rearmed_from == inc;
 	})) {
       continue;
     }
-    const auto o = w0.head.opens.find(inc);
-    if (o == w0.head.opens.end()) {
+    acts.push_back({fmt::format("gw{} is replaced:  declared dead", inc),
+	[inc](World& w) -> std::optional<std::string> {
+	  w.replaced.insert(inc);
+	  return std::nullopt;
+	}});
+  }
+  for (auto inc : dead) {
+    if (xi != 0 || !w0.graced.count(inc) || w0.windows_over.contains(inc) ||
+	(cfg.reclaim_windows && declared(w0, inc)) ||
+	std::any_of(w0.gws.begin(), w0.gws.end(), [inc](const Gw& g) {
+	  return g.rearmed_from == inc;
+	})) {
       continue;
     }
-    const auto ocs = inc_chunk_sets(o->second);
-    const bool waits = std::any_of(
-      w0.head.hdr->chunk_sets.begin(), w0.head.hdr->chunk_sets.end(),
-      [&ocs](const auto& e) {
-	const auto c = ocs.find(e.id);
-	return e.state == state::READY && c != ocs.end() && c->second.writers;
-      });
-    if (!waits) {
-      continue;
+    if (cfg.reclaim_windows) {
+      const auto o = w0.head.opens.find(inc);
+      if (!w0.head.hdr || o == w0.head.opens.end()) {
+	continue;
+      }
+      const auto ocs = inc_chunk_sets(o->second);
+      const bool waits = std::any_of(
+	w0.head.hdr->chunk_sets.begin(), w0.head.hdr->chunk_sets.end(),
+	[&ocs](const auto& e) {
+	  const auto c = ocs.find(e.id);
+	  return e.state == state::READY && c != ocs.end() && c->second.writers;
+	});
+      if (!waits) {
+	continue;
+      }
     }
     acts.push_back({fmt::format("expirer declares {} dead", inc),
 	[inc](World& w) -> std::optional<std::string> {
 	  w.windows_over.insert(inc);
+	  if (cfg.reclaim_windows) {
+	    return std::nullopt;
+	  }
+	  fsio::expired_t e;
+	  e.add(inc);
+	  fsio::expire_out eo;
+	  cls_rgw_fsio_effects fx;
+	  if (int r = fsio::expire(w.head, {RECOVERER, 1}, e, std::nullopt,
+				   eo, fx, true); r < 0) {
+	    return fmt::format("the window's end of {} returned {}", inc, r);
+	  }
+	  apply_remove_head(w, fx);
 	  return std::nullopt;
 	}});
   }
+  dead = takeable(w0, std::move(dead));
   /* the pass (§4.3):  only a dead incarnation's hint leads the expirer to
    * the head;  everything below is the pass's work */
   if (!head_reached(w0, dead)) {
@@ -8192,10 +8304,11 @@ void adopt_to(World& w, size_t xi, const fid_t& to)
 void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 		       size_t xi)
 {
-  auto dead = w0.dead();
-  if (dead.empty()) {
+  if (w0.dead().empty()) {
     return;
   }
+  auto dead = takeable(w0, w0.dead());	// grace and the declaring are the
+					// base actions'
   if (w0.xs[xi].ex >= VF_DECIDED) {
     if (w0.xs[xi].crashes > 0) {
       acts.push_back({"expirer crash",
@@ -8452,9 +8565,9 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	  if (!live_claim &&            // a publish may still set it (H3b)
 	      (vi == w.versions.end() || !vi->second.ih.ocnt ||
 	       !ocnt_holds(*vi->second.ih.ocnt, h.incarnation)) &&
-	      (w.graced.count(h.incarnation) ||
+	      (hints_may_go(w, h.incarnation) ||
 	       FSIO_SKIP_CHECK(H2_HINT_DROPPED_AFTER_GRACE))) {
-	    w.hints.erase(h);              // after grace (H2)
+	    w.hints.erase(h);              // after its window (H2, P8)
 	  }
 	  return std::nullopt;
 	}});
@@ -8481,7 +8594,10 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	}
       }
     }
-    const bool graced = w.graced.count(owner) ||
+    /* recovery core 1.6, P8:  a listing that led to nothing is kept to
+     * its incarnation's window's end:  what it was made for may still be
+     * on its way */
+    const bool graced = hints_may_go(w, owner) ||
       FSIO_SKIP_CHECK(V4_HINT_WAITS_FOR_GRACE);
     /* 4., 5.:  the open hints the publisher wrote for its readers
      * (§4.2 step 3) cover nothing once the claim is aborted (H3d, H3e) */
@@ -8847,7 +8963,7 @@ bool kept_count_published(const cls_rgw_fsio_head& h, const fid_t& cs)
 void kept_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g = w0.gws[gi];
-  if (!g.alive || (g.zombie && w0.graced.count(g.inc)) || !g.kept ||
+  if (!g.alive || stopped_zombie(w0, g) || !g.kept ||
       g.step != NONE || g.take_up) {
     return;
   }
@@ -8890,7 +9006,7 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 {
   const auto& g = w0.gws[gi];
   if (!g.resend || g.resent >= cfg.resends || !g.alive ||
-      (g.zombie && w0.graced.count(g.inc))) {
+      stopped_zombie(w0, g)) {
     return;
   }
   static const char* names[] = {"fsio_join", "fsio_leave", "fsio_rebind",
@@ -9045,7 +9161,7 @@ void open_hints(const World& w0, size_t gi, std::vector<Action>& acts,
     };
   }
   const auto& g = w0.gws[gi];
-  if (!g.alive || (g.zombie && w0.graced.count(g.inc))) {
+  if (!g.alive || stopped_zombie(w0, g)) {
     return;
   }
   if (g.owe_head_hint) {
@@ -9102,19 +9218,17 @@ void drop_open_hints(const World& w0, std::vector<Action>& acts)
 	i->second.holds_access()) {
       continue;
     }
-    if (!w0.graced.count(h.incarnation) &&
+    if (!hints_may_go(w0, h.incarnation) &&
 	!FSIO_SKIP_CHECK(H2_HINT_DROPPED_AFTER_GRACE)) {
-      continue;                  // a late call may still land (H2)
+      continue;                  // a late call may still land (H2, P8)
     }
     acts.push_back({fmt::format("expirer drop-hint {}", h.incarnation),
 	[h](World& w) -> std::optional<std::string> {
 	  /* §4.3 step 6:  the last_seq its expired handles kept goes
-	   * first, then the hint (Z22).  With no reclaim windows modelled,
-	   * the step stands for the window's end too, which every dead
-	   * incarnation gets (DECISIONS 2026-12-13 (B)):  its held access
-	   * goes (R6's grace, (g-a)) */
+	   * first, then the hint (Z22);  its window over, what an expiry
+	   * held or fenced since goes too, as the pass's end_held() */
 	  cls_rgw_fsio_effects fx;
-	  if (!cfg.reclaim_windows) {
+	  {
 	    fsio::expired_t e;
 	    e.add(h.incarnation);
 	    fsio::expire_out eo;
@@ -9127,6 +9241,22 @@ void drop_open_hints(const World& w0, std::vector<Action>& acts)
 	  m_drop_seqs(w.head, h.incarnation, fx);
 	  apply_remove_head(w, fx);
 	  w.hints.erase(h);
+	  return std::nullopt;
+	}});
+  }
+  /* recovery core 1.2:  a join reads the key of each other incarnation on
+   * the head, and for one whose key is gone runs the pass over the head,
+   * as its open hint would lead one there:  what of its landed after its
+   * window's end, which no hint leads a pass to.  Any later join of any
+   * gateway's, one started since included */
+  for (const auto& [inc, rec] : w0.head.opens) {
+    const auto hint = presence_head(cls_rgw_fsio_handle{inc, 0});
+    if (!w0.windows_over.contains(inc) || w0.hints.count(hint)) {
+      continue;
+    }
+    acts.push_back({fmt::format("a later join finds gw{}'s key gone", inc),
+	[hint](World& w) -> std::optional<std::string> {
+	  w.hints.insert(hint);
 	  return std::nullopt;
 	}});
   }
@@ -15845,6 +15975,9 @@ std::optional<std::string> check_state(const World& w)
    * handle with FSIO state there, an open counted or its last sequence
    * number kept, has its open hint on the head */
   for (const auto& [inc, rec] : w.head.opens) {
+    if (w.windows_over.contains(inc)) {
+      continue;		// its key gone:  a later join clears it (recovery core 1.2)
+    }
     boost::container::flat_set<uint64_t> handles;
     for (const auto& [k, ho] : rec.handles) {
       handles.insert(k);
@@ -17115,6 +17248,7 @@ TEST(FSIOModel, Explore)
        cls_rgw_fsio_check::READY_WAITS_FOR_DECLARED},
       {"FENCED_HANDLE_REFUSED", cls_rgw_fsio_check::FENCED_HANDLE_REFUSED},
       {"RECLAIM_FENCES", cls_rgw_fsio_check::RECLAIM_FENCES},
+      {"EXPIRY_FENCES", cls_rgw_fsio_check::EXPIRY_FENCES},
     };
     /* one check, or two:  "A,B" */
     std::string names = c;

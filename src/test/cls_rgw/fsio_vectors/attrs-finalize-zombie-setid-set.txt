@@ -5,6 +5,7 @@
 # combined view set it again.  The one session is written to both
 # shadows.  Kept as a regression, expected clean.
 # env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
+# (2026-12-25, recovery core 1.1:  enabled again;  the committed trace, with "gwN is replaced:  declared dead" before the expirer's first step:  the expirer takes the zombie's state only once it is declared dead, and the zombie acts on until its window's end.)
 gw1 open-write
 gw1 construct C0
 gw1 ready S1.12
@@ -14,6 +15,7 @@ gw1 publish-hint
 gw1 partition
 gw1 resend fsio_leave
 s3 put
+gw1 is replaced:  declared dead
 expirer hint R1000
 gw1 publish S1.12
 expirer decide-finalize S1.12

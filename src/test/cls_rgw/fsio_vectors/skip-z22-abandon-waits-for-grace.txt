@@ -2,6 +2,10 @@
 # skipped (5,397,579 states by search, 2026-11-18);  replayed alone
 # it reproduces the violation at once.
 # skip: Z22_ABANDON_WAITS_FOR_GRACE
+# disabled: subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):
+# the expirer takes nothing of a gateway's until it is declared dead,
+# so the early step this trace takes is never available.  The check
+# stands, in the code.
 # env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=0
 # (2026-12-01, the join/construct split:  re-recorded from
 # skips-search;  a write now constructs at its first data write.)

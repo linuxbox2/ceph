@@ -588,6 +588,11 @@ int rgw_fsio_join(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.others = jout.others;
     ret.last_run = jout.last_run;
     ret.lockf = h.lockf.has_value();	// FSIO_LOCKING_DESIGN.md §6
+    for (const auto& [inc, o] : h.opens) {
+      if (inc != op.caller.incarnation) {
+	ret.incarnations.insert(inc);
+      }
+    }
     return r;
   }, op.writer && op.create != 0);
   if (r < 0) {

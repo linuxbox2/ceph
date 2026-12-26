@@ -5,6 +5,7 @@
 # generations over one byte.  Skipped, a reclaim takes the range from one
 # of them;  the client's new gateway lapses too, reads the row left as a
 # lock its client has yet to reclaim, and does not carry it.
+# (2026-12-25, recovery core 1.1:  a lock client's calls take nothing of a gateway's until it is declared dead;  "recoverer2: gw2's opens expired first" added before its window's end.)
 gw2 client1 open
 gw2 client1 lock R[0,2)
 gw2 client1 lock R[0,2):  fsio_lockf
@@ -34,6 +35,7 @@ gw1 rearms:  reads its node's record
 recoverer2: gw2 writes declared_by
 gw1 rearms:  swaps
 recoverer2 passes
+recoverer2: gw2's opens expired first
 recoverer2: gw2 window ends
 recoverer2: gw2 key removed
 gw1 takes up its opens, serves

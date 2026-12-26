@@ -15,6 +15,7 @@
 # clean with the check (the skips tier searches the skipped check).
 # (2026-12-01, the join/construct split:  adapted from the committed
 # trace;  gw1 construct C0 added before step 4;  S1.10 renamed S1.12 from step 5.)
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw1 read-olh-write
 gw1 ocnt-add I1
 gw1 open-write I1
@@ -31,6 +32,8 @@ gw1 crash
 gw2 read-olh-read
 gw2 ocnt-add I2
 gw2 open-read I2
+expirer grace 1
+expirer declares 1 dead
 expirer hint I2 for 1
 expirer complete I2
 # => (clean;  was, with the check skipped:  livelock:  1 states from which no end state is reachable)

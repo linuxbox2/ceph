@@ -721,6 +721,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
       return r;
     }
     seq = in.seq;
+    clear_dead_records(dpp, ret->incarnations);
     if (ret->lockf && mandatory) {
       (void)mandatory->refresh();	// §6.2;  failed, its I/O reads it
     }
@@ -2650,8 +2651,11 @@ int RadosFSIOObject::abandon(const DoutPrefixProvider* dpp, const Source& src)
 		wcs.to_str(), head_oid);
   if (!reading) {
     ocnt_remove(dpp);
-    open_hint(dpp, false, false);
-    hinted = false;
+    /* a failed fsio_leave keeps the hint, for the pass (H1) */
+    if (r == 0) {
+      open_hint(dpp, false, false);
+      hinted = false;
+    }
   }
   return -EAGAIN;
 }
@@ -4677,6 +4681,14 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 				     bool* cleared)
 {
   *cleared = true;
+  /* recovery core 1.1:  another incarnation only presumed dead is left
+   * alone, its opens, constructions and shadows, until it is declared
+   * dead, when it is fenced to its last handle and cleared (1.6, P7);
+   * its SMB rows and waiting listing go as below */
+  if (target != h.incarnation && !target_declared) {
+    *cleared = false;
+    return drop_dead_locks(dpp);
+  }
   if (int r = judge(dpp); r < 0 && r != -ENOENT && r != -ENODATA) {
     return r;
   }
@@ -4785,8 +4797,10 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
       return r;
     }
   }
-  /* step 6 waits for grace (H2):  a late call may still land */
-  if (!target_graced) {
+  /* step 6 waits for grace (H2):  a late call may still land;  another
+   * incarnation's, for its window's end (recovery core 1.6, P8) */
+  if (!target_graced ||
+      (target != h.incarnation && !target_window_over)) {
     *cleared = false;
     return 0;
   }
@@ -5881,6 +5895,47 @@ int RadosFSIOObject::add_declared_writers(const DoutPrefixProvider* dpp,
     }
   }
   return 0;
+}
+
+void RadosFSIOObject::clear_dead_records(const DoutPrefixProvider* dpp,
+					 const bc::flat_set<uint64_t>& incarnations)
+{
+  auto* rados = store->getRados();
+  if (!rados->fsio_control_ioc) {
+    return;
+  }
+  const auto shards = static_cast<uint32_t>(dpp->get_cct()->_conf.get_val<
+    uint64_t>("rgw_fsio_state_index_num_shards"));
+  const auto shard = rgw::fsio::state_index_shard_oid(
+    rgw::fsio::state_index_shard(head_oid, shards));
+  for (const auto inc : incarnations) {
+    if (!rados->fsio_key_maybe_gone(inc)) {
+      continue;
+    }
+    /* the last pass's read suggests it;  the key itself decides, since one
+     * may be added after a higher one was read */
+    rgw::fsio::incarnation_record k;
+    if (rgw::fsio::incarnation_read(dpp, store->get_neorados(),
+				    *rados->fsio_control_ioc, inc, &k) !=
+	-ENOENT) {
+      continue;
+    }
+    /* as declared dead, its window over (1.2):  the pass over this head
+     * for it, as one its open hint led there would run:  its opens
+     * fenced and removed, a shadow it alone writes published, its locks
+     * and held access gone with its record */
+    cls_rgw_fsio_hint hint;
+    hint.bucket = info.bucket;
+    hint.key = rgw_obj_key(key.name);
+    hint.incarnation = inc;
+    const int r = rados->fsio_expire_hint(dpp, shard, hint,
+					  {h.incarnation, 0},
+					  cls_rgw_fsio_expired::EVERY, false,
+					  true, true, true);
+    ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {} on {}, its key gone:  its "
+		  "record cleared{}", inc, head_oid,
+		  r < 0 ? fmt::format(":  {}", cpp_strerror(-r)) : "");
+  }
 }
 
 int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,

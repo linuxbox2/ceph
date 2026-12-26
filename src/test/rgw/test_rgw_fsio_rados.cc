@@ -1388,10 +1388,10 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
  * client, which never watches the liveness objects, is that incarnation,
  * every shard passed (the vstart's radosgw is live too, and the split
  * would give it some of the test's),
- * presumed dead by the first listing after its hints:  at presumption its
- * reader opens are expired and its delegation dropped;  after its grace
- * its abandoned construction is collected and its hints dropped, but the
- * one its held lock rows keep */
+ * presumed dead by the first listing after its hints, and left alone until
+ * it is declared dead (recovery core 1.1);  declared, its opens are
+ * expired and its abandoned construction collected;  at its window's end
+ * its hints are dropped, but the one its held lock rows keep */
 TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
 {
   struct Restore {
@@ -1605,49 +1605,51 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
     return l;
   };
   ASSERT_EQ(1u, lockf()->table.delegs.size());
-  /* presumed dead (§4.3 rule 3):  at presumption its reader opens are
-   * expired and its delegation dropped;  its abandoned construction and
-   * every open hint wait for its grace, a late call of its able to
-   * land until then (§3.8, H2) */
-  /* an open expired:  its handle's counts gone, its last sequence
-   * number kept until grace (§3, Z22) */
-  auto expired = [&](const rgw_raw_obj& head, uint64_t handle) {
-    const auto rec = records_of(head, dead).opens;
-    return rec && !rec->handles.contains(handle) && rec->seqs.contains(handle);
+  /* presumed dead, past its op timeout or not, its key with no declared_by:
+   * its opens, its abandoned construction and its hints left alone, a late
+   * call of its able to land (recovery core 1.1) */
+  auto untouched = [&] {
+    const auto r = records_of(rhead, dead).opens;
+    const auto d = records_of(dhead, dead).opens;
+    return r && r->handles.contains(rh.handle) &&
+      d && d->handles.contains(dh.handle) && constructing() &&
+      incarnation_hints(rhead, "r", dead) == 1u &&
+      incarnation_hints(whead, "w", dead) == 1u &&
+      incarnation_hints(dhead, "d", dead) == 1u;
   };
-  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
-  EXPECT_TRUE(expired(rhead, rh.handle))
-    << "the reader's open kept at presumption";
-  EXPECT_EQ(1u, incarnation_hints(rhead, "r", dead))
-    << "the hint dropped before its grace";
-  EXPECT_TRUE(constructing()) << "collected before its grace";
-  EXPECT_EQ(1u, incarnation_hints(whead, "w", dead))
-    << "the hint dropped before its grace";
-  rados->fsio_presence->local_barrier();
-  EXPECT_FALSE(recorder.invalidated(whk)) << "invalidated before its grace";
-  {
+  auto lock_held = [&](std::string_view when) {
     const auto at = lockf();
-    ASSERT_TRUE(at) << "the held lock went with the takeover";
+    ASSERT_TRUE(at) << "the held lock went " << when;
     /* held for its client's reclaim until its window ends (DECISIONS
      * 2026-12-12) */
     EXPECT_FALSE(at->table.delegs.empty())
-      << "the delegation dropped at presumption";
-    EXPECT_EQ(1u, at->table.owners().size()) << "the lock not held";
-  }
-  EXPECT_TRUE(expired(dhead, dh.handle)) << "its open kept";
-  EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead));
-  /* past its op timeout, its reclaim window open:  the construction
-   * collected;  each expired handle's last sequence number dropped, its
-   * counts held on the head until the window ends (DECISIONS 2026-12-17,
-   * (g-a)), their hints kept to lead the window's end to them */
+      << "the delegation dropped " << when;
+    EXPECT_EQ(1u, at->table.owners().size()) << "the lock not held " << when;
+  };
+  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
+  EXPECT_TRUE(untouched()) << "changed at presumption";
+  lock_held("at presumption");
   std::this_thread::sleep_for(std::chrono::seconds(3));
+  ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
+  EXPECT_TRUE(untouched()) << "changed past its op timeout, undeclared";
+  rados->fsio_presence->local_barrier();
+  EXPECT_FALSE(recorder.invalidated(whk)) << "invalidated undeclared";
+  lock_held("undeclared");
+  /* declared dead by a successor's start, its key kept, its window not
+   * over:  the construction collected;  each expired handle's counts held
+   * on the head until the window ends (DECISIONS 2026-12-17, (g-a)), and
+   * its last sequence number kept to it too (recovery core 1.6, P8), their
+   * hints kept to lead the window's end to them */
+  ASSERT_EQ(0, rgw::fsio::window_succeed(env->dpp.get(), store->get_neorados(),
+					 control, dead,
+					 rados->fsio_incarnation()));
   ASSERT_EQ(0, rados->fsio_expirer_pass(env->dpp.get(), true));
   auto held = [&](const rgw_raw_obj& head, uint64_t handle) {
     const auto rec = records_of(head, dead).opens;
-    return rec && !rec->seqs.contains(handle) && rec->holds_access();
+    return rec && rec->seqs.contains(handle) && rec->holds_access();
   };
   EXPECT_TRUE(held(rhead, rh.handle))
-    << "the reader's access not held, or its last sequence number kept";
+    << "the reader's access not held, or its last sequence number dropped";
   EXPECT_EQ(1u, incarnation_hints(rhead, "r", dead));
   EXPECT_FALSE(constructing()) << "the abandoned construction kept";
   EXPECT_TRUE(records_of(whead, dead).opens)
@@ -1656,15 +1658,14 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
   rados->fsio_presence->local_barrier();
   EXPECT_TRUE(recorder.invalidated(whk))
     << "the abandoned session's end not invalidated";
+  lock_held("before its window's end");
   {
-    const auto at = lockf();
-    ASSERT_TRUE(at) << "the held lock went before its window's end";
-    EXPECT_FALSE(at->table.delegs.empty())
-      << "the delegation dropped before its window's end";
-    EXPECT_EQ(1u, at->table.owners().size()) << "the lock not held";
+    const auto d = records_of(dhead, dead).opens;
+    EXPECT_TRUE(d && !d->handles.contains(dh.handle))
+      << "its open not expired once declared";
   }
   EXPECT_TRUE(held(dhead, dh.handle))
-    << "the open's access not held, or its last sequence number kept";
+    << "the open's access not held, or its last sequence number dropped";
   EXPECT_EQ(1u, incarnation_hints(dhead, "d", dead));
   /* declared dead, its window over:  its key gone.  A pass ends its held
    * access and drops its lock rows;  the next drops the hint the lock rows
@@ -2541,6 +2542,92 @@ TEST_F(FSIORados, ADeadGatewaysReadyShadowWaitsUntilDeclared)
   ASSERT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
   ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
   EXPECT_EQ(0u, incarnation_hints(head, "ready", gw.inc));
+}
+
+/* recovery core 1.2 (step 3's S5):  a gateway whose window has ended, its
+ * key gone, landed a writer session late, no hint leading a pass to it;
+ * the next join of the file runs the pass over the head for it:  its
+ * writer open fenced and removed, the shadow it alone wrote published, its
+ * record gone */
+TEST_F(FSIORados, AJoinClearsALateSessionOfAGatewayWithNoKey)
+{
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  OtherGateway gw{*bucket};
+  auto control = rgw::init_iocontext(
+    dpp, neo(), env->site.get_zone_params().control_pool, rgw::create,
+    ceph::async::use_blocked);
+  /* a later incarnation's key, so the pass's read places gw's below it */
+  const uint64_t later = gw.inc + 1;
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::optional<neorados::IOContext> control;
+    const DoutPrefixProvider* dpp;
+    neorados::RADOS* n;
+    uint64_t later;
+    ~Restore() {
+      if (r->fsio_control_ioc) {
+	(void)rgw::fsio::incarnation_remove(dpp, *n, *r->fsio_control_ioc,
+					    later);
+      }
+      r->fsio_lock_coordinator = std::move(co);
+      r->fsio_control_ioc = std::move(control);
+    }
+  } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc, dpp,
+	    &neo(), later};
+  rados->fsio_control_ioc = control;
+  rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(), [&](uint64_t inc) { return inc != gw.inc; },
+    [](const DoutPrefixProvider*) { return 0; });
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, later,
+					  gw.record()));
+  const uint64_t handle = 5;
+
+  ASSERT_EQ(0, put("late", "data"));
+  const auto head = head_of("late");
+  const auto ioc = ioc_of(head.pool);
+  /* its writer session, with no hint:  landed after its window's end */
+  cls_rgw_fsio_join_ret jret;
+  ASSERT_EQ(0, gw.join(head, ioc, handle, true, &jret));
+  cls_rgw_fsio_construct_op cin;
+  cin.caller = {gw.inc, handle};
+  cin.seq = 2;
+  cin.cs = jret.bound;
+  cin.marker = gw.marker;
+  cls_rgw_fsio_construct_ret cret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::construct(cin, &cret));
+  ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+  cls_rgw_fsio_runs_op rin;
+  rin.caller = cin.caller;
+  rin.cs = cret.bound;
+  rin.runs = {{0, 0}};
+  neorados::WriteOp rop;
+  rop.exec(neorados::cls::rgw_fsio::ready(rin));
+  ASSERT_EQ(0, gw.run(std::move(rop), head.oid, ioc));
+  auto ready = [&] {
+    const auto r = records_of(head, gw.inc);
+    return r.hdr && std::any_of(
+      r.hdr->chunk_sets.begin(), r.hdr->chunk_sets.end(),
+      [&](const auto& e) {
+	return e.id == cret.bound && e.state == cls_rgw_fsio_cs_state::READY;
+      });
+  };
+  ASSERT_TRUE(ready());
+  ASSERT_TRUE(records_of(head, gw.inc).opens);
+  /* the pass's read of the keys, gw's absent */
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  ASSERT_TRUE(rados->fsio_key_maybe_gone(gw.inc));
+  EXPECT_TRUE(ready()) << "no hint, no pass there";
+
+  auto obj = bucket->get_object(rgw_obj_key("late"));
+  auto [r, fh] = fsio_open(obj.get(), dpp,
+			   rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
+  ASSERT_EQ(0, r);
+  EXPECT_FALSE(ready()) << "its shadow left unpublished";
+  EXPECT_FALSE(records_of(head, gw.inc).opens) << "its record left";
+  EXPECT_EQ(0, fh->close(dpp, 0));
 }
 
 /* a ready shadow two dead gateways write, both declared dead:  the passes

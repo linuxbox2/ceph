@@ -4,6 +4,10 @@
 # gateway's file before it is declared dead.  With it, the finalize waits
 # until gw1 is past its op timeout and declared dead (its window's end).
 # skip: READY_WAITS_FOR_DECLARED
+# disabled: subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):
+# the expirer takes nothing of a gateway's until it is declared dead,
+# so the early step this trace takes is never available.  The check
+# stands, in the code.
 # env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0
 gw1 open-write
 gw1 construct C0

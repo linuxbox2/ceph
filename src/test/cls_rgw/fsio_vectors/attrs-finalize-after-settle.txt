@@ -9,6 +9,7 @@
 # env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
 # (2026-12-24, invariant 18:  a ready shadow waits for its writers to be
 # declared dead:  `expirer declares 2 dead` added after its grace.)
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw1 chown 0
 gw1 open-read
 gw2 chmod 4755
@@ -25,9 +26,9 @@ gw2 follow S2.13
 gw2 close-read S2.13
 gw2 crash
 gw1 write S2.13 (unprivileged)
-expirer expire
 expirer grace 2
 expirer declares 2 dead
+expirer expire
 expirer expire
 gw1 close-write S2.13
 expirer decide-finalize S2.13

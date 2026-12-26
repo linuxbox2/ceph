@@ -9,12 +9,14 @@
 # unless the name is being created.  Kept as a regression, expected clean.
 # replay: walk
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=marker FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=0 FSIO_MODEL_CREATE=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ZOMBIES=0
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw1 read-olh-write
 gw1 open-write 
 gw1 construct-gc S1.10
 gw1 crash
 gw2 read-olh-read
 expirer grace 1
+expirer declares 1 dead
 expirer abandon S1.10
 gw2 open-read 
 # => (clean;  was:  gw2 opened a name with no current version to read, not bound to its creation's ready shadow)

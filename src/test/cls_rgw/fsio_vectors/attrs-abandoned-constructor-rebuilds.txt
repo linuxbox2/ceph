@@ -10,6 +10,7 @@
 # shadow's session, whether or not its writers are sent back.
 # replay: walk
 # env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw2 chmod 4755
 s3 put
 gw1 chmod 4755
@@ -22,12 +23,13 @@ gw1 construct-gc S1.12
 gc S1.12
 gw1 construct-leave S1.12
 gw1 crash
+expirer grace 1
+expirer declares 1 dead
 expirer expire
 gw2 open-write
 s3 delete
 s3 put
 gw2 construct C1
-expirer grace 1
 gw2 ready S1.14
 expirer drop-hint 1
 gw2 write S1.14 (unprivileged)

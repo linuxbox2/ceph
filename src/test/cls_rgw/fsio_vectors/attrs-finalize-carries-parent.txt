@@ -5,6 +5,7 @@
 # content's record is pruned and the publish takes nothing.  Kept as a
 # regression, expected clean.
 # env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw1 open-write
 gw1 chmod 4755
 gw1 construct C0
@@ -15,6 +16,7 @@ gw1 publish-hint
 gw1 crash
 s3 put
 expirer grace 1
+expirer declares 1 dead
 expirer hint R1000
 expirer decide-finalize S1.12
 expirer crash

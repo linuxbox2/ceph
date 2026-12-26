@@ -477,12 +477,36 @@ void hold_writers(cls_rgw_fsio_opens& o, uint64_t inc, uint64_t caller,
  * so nothing written (§4.1);  a writer open on a shadow goes only by a
  * fenced finalize (§3.7, Y3) */
 /* recovery core 1.3 (step 3a):  a handle at or below its incarnation's
- * fence on this head */
+ * fence on this head;  never a pass's, handle 0, which names no open */
 bool fenced(const cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c)
 {
   const auto i = h.opens.find(c.incarnation);
-  return i != h.opens.end() && i->second.fenced &&
+  return i != h.opens.end() && i->second.fenced && c.handle &&
     c.handle <= i->second.fenced && !FSIO_SKIP_CHECK(FENCED_HANDLE_REFUSED);
+}
+
+/* recovery core 1.6, P7:  only an open that has been fenced is cleared,
+ * so a call of its handle still in flight cannot put it back:  another
+ * incarnation's handles up to `last`, the highest whose open a call
+ * cleared (never one past it, which it may open since), fenced,
+ * below the first that still holds a writer open (on a shadow), which may
+ * still call;  the fence goes at the window's end */
+void fence_cleared(cls_rgw_fsio_opens& o, uint64_t last)
+{
+  if (FSIO_SKIP_CHECK(EXPIRY_FENCES)) {
+    return;
+  }
+  for (const auto& [hd, ho] : o.handles) {
+    if (hd > last) {
+      break;
+    }
+    if (std::any_of(ho.chunk_sets.begin(), ho.chunk_sets.end(),
+		    [](const auto& c) { return c.second.writers > 0; })) {
+      last = hd - 1;
+      break;
+    }
+  }
+  o.fenced = std::max(o.fenced, last);
 }
 
 /* `fence` (step 3a, DECISIONS 2026-12-24):  a writer's open reclaim from
@@ -512,12 +536,16 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
       i->second.held_readers = 0;
       i->second.held_writers = 0;
     }
+    uint64_t cleared = 0;		// the highest handle whose open goes
     for (auto& [hd, ho] : i->second.handles) {    // each one meant (Z4)
       if (!presumed_dead(expired, {inc, hd})) {
 	continue;
       }
       bool on_shadow = false;
       for (auto& [cs, c] : ho.chunk_sets) {
+	if (c.readers > 0) {
+	  cleared = hd;
+	}
 	if (hold) {
 	  /* a moved or closed writer's reader count is no open of its
 	   * client's, and a move's is counted again below */
@@ -527,6 +555,9 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
 	c.readers = 0;
 	const auto* e = h.hdr ? h.hdr->find(cs) : nullptr;
 	if (!e || !e->is_shadow() || (fence && inc != caller)) {
+	  if (c.writers > 0) {
+	    cleared = hd;
+	  }
 	  hold_writers(i->second, inc, caller, c.writers);
 	  c.writers = 0;
 	}
@@ -544,6 +575,8 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
     }
     if (fence && inc != caller) {
       i->second.fenced = std::max(i->second.fenced, last);
+    } else if (cleared && inc != caller) {
+      fence_cleared(i->second, cleared);
     }
   }
 }
@@ -1094,6 +1127,11 @@ void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id,
 	}
       }
       ho.chunk_sets.erase(id);
+    }
+  }
+  if (presumed_dead(expired, constructor) && constructor.incarnation != caller) {
+    if (auto o = h.opens.find(constructor.incarnation); o != h.opens.end()) {
+      fence_cleared(o->second, constructor.handle);
     }
   }
 }
@@ -2748,6 +2786,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
       }
     }
   }
+  boost::container::flat_map<uint64_t, uint64_t> cleared;
   for (auto& [inc, o] : h.opens) {
     for (auto& [hd, ho] : o.handles) {
       auto c = ho.chunk_sets.find(from);
@@ -2757,6 +2796,10 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 	}
 	/* every one presumed dead, checked above */
 	hold_writers(o, inc, finalizer.incarnation, c->second.writers);
+	if (c->second.writers && inc != finalizer.incarnation) {
+	  auto& l = cleared[inc];
+	  l = std::max(l, hd);
+	}
 	c->second.writers = 0;
       }
       if (ho.kept_reader == from &&
@@ -2764,6 +2807,9 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 	drop_kept(ho);			// C8 (b):  its session ends here
       }
     }
+  }
+  for (const auto& [inc, last] : cleared) {
+    fence_cleared(h.opens.at(inc), last);
   }
   {
     /* what the move's count held drains:  marked, for the pass's

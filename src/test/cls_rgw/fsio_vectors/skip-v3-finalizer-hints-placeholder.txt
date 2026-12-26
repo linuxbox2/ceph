@@ -8,26 +8,27 @@
 # (2026-12-24, invariant 18:  re-recorded from skips-search;  the old trace
 # had the zombie publish after the expirer's early finalize, which now waits
 # until gw1 is declared dead.)
+# (2026-12-25, recovery core 1.1:  re-recorded from a search;  the expirer takes a gateway's state only once it is declared dead.)
 gw1 read-olh-write
 gw1 ocnt-add I1
 gw1 open-write I1
 gw1 construct C0
 gw1 ready S1.12
 gw1 ocnt-remove I1
-gw1 crash
+gw1 partition
 expirer grace 1
-expirer declares 1 dead
+gw1 is replaced:  declared dead
 expirer decide-finalize S1.12
 s3 suspend-versioning
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 publish S1.12
+gw1 publish-gc
 expirer publish-hint for S1.12
 expirer placeholder I2
 expirer crash
 expirer grace 100
-expirer decide-finalize S1.12
-expirer fenced-finalize S1.12
-expirer reclone S1.13
-expirer publish S1.13
-expirer drop-hint 1
+expirer declares 1 dead
+expirer declares 100 dead
 gc R1000
-gc S1.12
-# => placeholder I2 left at the end (claim k1)
+# => placeholder I2 left at the end (claim k3)

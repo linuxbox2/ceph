@@ -1075,11 +1075,26 @@ TEST(cls_rgw_fsio, Z22_resend_is_already_applied)
   z22_resend_is_already_applied();
 }
 
+namespace {
+/* a body about what an expired handle's call finds beside its fence
+ * (recovery core 1.6, P7), which refuses it first:  the fence is
+ * expiry_fences_the_cleared_handles()'s */
+struct WithoutExpiryFence {
+  WithoutExpiryFence() {
+    fsio::also_skipped_check = cls_rgw_fsio_check::EXPIRY_FENCES;
+  }
+  ~WithoutExpiryFence() {
+    fsio::also_skipped_check = cls_rgw_fsio_check::NONE;
+  }
+};
+} // anonymous namespace
+
 /* Z22:  expiry removes a presumed-dead handle's counts but keeps its
  * last_seq until grace, so a resend still in flight changes nothing,
  * even with the header gone (design §3) */
 void z22_expiry_keeps_the_seq()
 {
+  WithoutExpiryFence nofence;
   auto h = head("C0");
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
@@ -1207,6 +1222,7 @@ TEST(cls_rgw_fsio, Z22_settle_keeps_a_sibling_seq)
  * expired open's access is held, to its reclaim window's end */
 void removed_head_keeps_expired_seqs()
 {
+  WithoutExpiryFence nofence;
   auto h = head("C0");
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
@@ -1253,6 +1269,7 @@ TEST(cls_rgw_fsio, Z22_removed_head_keeps_expired_seqs)
  * new binding alone */
 void writer_binding_stays_in_its_header()
 {
+  WithoutExpiryFence nofence;
   auto h = head("C0");
   fsio::join_out out;
   cls_rgw_fsio_effects fx;
@@ -1278,6 +1295,48 @@ void writer_binding_stays_in_its_header()
 TEST(cls_rgw_fsio, writer_binding_stays_in_its_header)
 {
   writer_binding_stays_in_its_header();
+}
+
+/* recovery core 1.6, P7:  an expiry fences the handles whose opens it
+ * clears, so a call of one still in flight is refused, never a new open
+ * nobody owns;  not a handle past them, nor one whose writer open on a
+ * shadow stays, which may still call;  the window's end clears it */
+void expiry_fences_the_cleared_handles()
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  fsio::expire_out eout;
+  cls_rgw_fsio_effects fx;
+  fsio::expired_t past;
+  past.add(I1, GW1.handle);
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, past, std::nullopt, eout, fx));
+  ASSERT_TRUE(h.opens.contains(I1));
+  EXPECT_EQ(GW1.handle, h.opens.at(I1).fenced);
+  fsio::join_out out;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    fsio::join(h, {GW1, next_seq(), false, 1, 10, {}}, out, fx));
+  EXPECT_EQ(nullptr, h.find(GW1));
+  constexpr cls_rgw_fsio_handle later{I1, GW1.handle + 1};
+  EXPECT_EQ(0, fsio::join(h, {later, next_seq(), false, 1, 10, {}}, out, fx))
+    << "a handle past them";
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, past, std::nullopt, eout, fx, true));
+  ASSERT_TRUE(h.opens.contains(I1));
+  EXPECT_EQ(0u, h.opens.at(I1).fenced) << "its window's end";
+
+  auto s = head("C0");
+  construct(s, GW1);			// its writer open on a ready shadow
+  join_reader(s, later);
+  fsio::expired_t both;
+  both.add(I1, later.handle);
+  ASSERT_EQ(0, fsio::expire(s, EXPIRER, both, std::nullopt, eout, fx));
+  EXPECT_EQ(nullptr, s.find(later));
+  ASSERT_NE(nullptr, s.find(GW1)) << "its writer open stays";
+  EXPECT_EQ(0u, s.opens.at(I1).fenced) << "nothing below the writer";
+}
+
+TEST(cls_rgw_fsio, expiry_fences_the_cleared_handles)
+{
+  expiry_fences_the_cleared_handles();
 }
 
 using runs = std::vector<cls_rgw_fsio_run>;
@@ -1328,7 +1387,18 @@ TEST(cls_rgw_fsio, Z11_runs_carried_to_the_finalize)
   cls_rgw_fsio_id to;
   ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
   EXPECT_EQ((runs{{0, 3}, {8, 9}, {50, 57}}), h.hdr->find(to)->shadow->extent);
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::extend(h, GW1, s, {60, 60}));
+  /* its handle fenced with its open (recovery core 1.6, P7);  beside the
+   * fence, `from` is frozen */
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED, fsio::extend(h, GW1, s, {60, 60}));
+  {
+    WithoutExpiryFence nofence;
+    auto u = head("C0");
+    ASSERT_EQ(0, join_and_construct(u, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+    const auto t = out.bound;
+    ASSERT_EQ(0, fsio::ready(u, GW1, t, runs{{0, 3}}));
+    ASSERT_EQ(0, fsio::fenced_finalize(u, EXPIRER, t, {I1}, to));
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::extend(u, GW1, t, {60, 60}));
+  }
 }
 
 /* §2.7 rule 4, W18:  every reply fits osd_max_write_op_reply_len, which
@@ -3259,6 +3329,7 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::WRITER_BINDING_STAYS_IN_HEADER,
      writer_binding_stays_in_its_header},
     {cls_rgw_fsio_check::Z11_EXTENT_CAPS_RUNS, z11_extent_caps_runs},
+    {cls_rgw_fsio_check::EXPIRY_FENCES, expiry_fences_the_cleared_handles},
   };
   for (const auto& [check, body] : table) {
     fsio::skipped_check = check;
@@ -3749,7 +3820,8 @@ TEST(cls_rgw_fsio_construct, noncurrent_null_clones_the_head)
 }
 
 /* §3.8, H1:  a writer whose open a fenced finalize took, not released:
- * its leave still fails, so its hint stays for the expirer */
+ * its leave still fails, so its hint stays for the expirer;  refused as
+ * fenced (recovery core 1.6, P7), and beside the fence by its open gone */
 TEST(cls_rgw_fsio_construct, finalized_writer_leave_still_fails)
 {
   auto h = head("C0");
@@ -3758,7 +3830,13 @@ TEST(cls_rgw_fsio_construct, finalized_writer_leave_still_fails)
   ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
   fsio::leave_out lo;
   cls_rgw_fsio_effects fx;
-  EXPECT_EQ(-EINVAL, fsio::leave(h, GW1, next_seq(), s, true, {}, lo, fx));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    fsio::leave(h, GW1, next_seq(), s, true, {}, lo, fx));
+  WithoutExpiryFence nofence;
+  auto u = head("C0");
+  const auto t = construct(u, GW1);
+  ASSERT_EQ(0, fsio::fenced_finalize(u, EXPIRER, t, {I1}, to));
+  EXPECT_EQ(-EINVAL, fsio::leave(u, GW1, next_seq(), t, true, {}, lo, fx));
 }
 
 /* W15, (b):  a constructor that gives up abandons the shadow with moved
@@ -6245,7 +6323,9 @@ void lockf_held_access()
    * end clears what was held and leaves the open */
   auto r = head("C0");
   join_reader(r, GW1);
-  ASSERT_EQ(0, fsio::expire(r, EXPIRER, {I1}, std::nullopt, eout, fx));
+  fsio::expired_t before;		// a pass names the last handle hinted
+  before.add(I1, GW1.handle);
+  ASSERT_EQ(0, fsio::expire(r, EXPIRER, before, std::nullopt, eout, fx));
   constexpr cls_rgw_fsio_handle rearmed{I1, 2};
   join_reader(r, rearmed);
   ASSERT_EQ(0, fsio::expire(r, EXPIRER, {I1}, std::nullopt, eout, fx, true));
@@ -6256,7 +6336,7 @@ void lockf_held_access()
    * access is held, so it keeps the hint the window's end needs */
   auto l = head("C0");
   join_reader(l, GW1);
-  ASSERT_EQ(0, fsio::expire(l, EXPIRER, {I1}, std::nullopt, eout, fx));
+  ASSERT_EQ(0, fsio::expire(l, EXPIRER, before, std::nullopt, eout, fx));
   const auto late = join_reader(l, rearmed);
   fsio::leave_out lout;
   ASSERT_EQ(0, fsio::leave(l, rearmed, next_seq(), late, false, {}, lout, fx));

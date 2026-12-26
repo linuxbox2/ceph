@@ -878,6 +878,12 @@ private:
   int add_declared_writers(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_id& from,
 			   cls_rgw_fsio_expired* expired);
+  /* recovery core 1.2:  after a join, each other incarnation on the head
+   * whose key is gone, as declared dead with its window over:  the pass
+   * over this head for it, so what of its landed late, which no hint leads
+   * a pass to, does not stay.  Best effort, the join done */
+  void clear_dead_records(const DoutPrefixProvider* dpp,
+			  const boost::container::flat_set<uint64_t>& incarnations);
   /* the calls' `expired`:  the target, presumed dead;  none when live or
    * spared */
   cls_rgw_fsio_expired gone() const {

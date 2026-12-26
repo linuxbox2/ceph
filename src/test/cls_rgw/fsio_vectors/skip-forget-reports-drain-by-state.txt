@@ -16,18 +16,19 @@
 # env: FSIO_MODEL_ROLES=w+r FSIO_MODEL_S3_OPS=1 FSIO_MODEL_KEEP_TAIL=1 FSIO_MODEL_DUP=fsio_forget
 # (2026-12-01, the join/construct split:  re-recorded from
 # skips-search;  a write now constructs at its first data write.)
+# (2026-12-25, recovery core 1.1:  re-recorded from a search;  the expirer takes a gateway's state only once it is declared dead.)
 gw1 open-write
 gw1 construct C0
 gw1 ready S1.12
 gw1 close-write S1.12
 gw1 publish-hint
-gw1 partition
+gw1 resend fsio_leave
 gw1.2 open-read
+gw1.2 resend fsio_join
 s3 copy-onto-itself
 gw1 publish S1.12
 gw1 publish-gc
 gw1.2 close-read C0
 gw1.2 drain S1.13
-expirer grace 1
 gc R1001
-# => FSIO state left at the end (1 entries, 0 incarnation records)
+# => FSIO state left at the end (1 entries, 0 incarnation records: S1.14:5 drained (by gw1.2 drain S1.13))

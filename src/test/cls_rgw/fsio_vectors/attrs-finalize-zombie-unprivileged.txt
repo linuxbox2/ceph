@@ -6,13 +6,8 @@
 # them, `from` and `to` are one session (§3.7):  attr_view() combines
 # them, a clear naming `from` applies to `to`.  Kept as a regression,
 # expected clean.
-# disabled: unreachable since invariant 18 (2026-12-24):  the fenced
-# finalize waits until the zombie is past its op timeout and declared
-# dead, and the model stops a zombie past its op timeout (the lease,
-# DECISIONS 2026-12-08), so its write here is never available.  It
-# returns if the model drops that stop for the recovery core's fencing
-# (invariant 16a);  enabled or retired with that decision.
 # env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
+# (2026-12-25, recovery core 1.1:  enabled again;  the committed trace, with "gwN is replaced:  declared dead" before the expirer's first step:  the expirer takes the zombie's state only once it is declared dead, and the zombie acts on until its window's end.)
 gw1 open-write
 gw1 chmod 4755
 gw1 construct C0
@@ -20,6 +15,7 @@ gw1 ready S1.12
 gw1 partition
 gw1 resend fsio_construct
 s3 put
+gw1 is replaced:  declared dead
 expirer decide-finalize S1.12
 expirer crash
 expirer grace 100

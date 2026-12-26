@@ -12,8 +12,10 @@
 # env: FSIO_MODEL_ROLES=w+r FSIO_MODEL_S3_OPS=0 FSIO_MODEL_LOST_REPLY=1 FSIO_MODEL_RESENDS=0
 # (2026-12-01, the join/construct split:  re-recorded from
 # skips-search;  a write now constructs at its first data write.)
+# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
 gw1 open-write (reply lost)
 gw1 partition
+gw1 is replaced:  declared dead
 expirer expire
 gw1 resend fsio_join (reply lost)
 # => the head holds 1.1's state with no open hint

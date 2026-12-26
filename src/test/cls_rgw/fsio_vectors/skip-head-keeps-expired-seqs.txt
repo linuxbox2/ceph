@@ -13,12 +13,14 @@
 # skip: HEAD_KEEPS_EXPIRED_SEQS,WRITER_BINDING_STAYS_IN_HEADER
 # replay: walk
 # env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=2 FSIO_MODEL_UNLINK=1
+# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
 gw1 partition
 gw2 open-read
 gw1 open-read
 s3 delete-read
 gw1 open-write
 nfs unlink
+gw1 is replaced:  declared dead
 expirer expire
 gw2 close-read C0
 gw2 drain S1.10

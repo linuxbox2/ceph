@@ -1,3 +1,8 @@
+# disabled: subsumed (step 3's S5, 2026-12-26):  a peer finalizes only
+# once gw1 is declared dead (invariant 18), and one declared dead never
+# rearms, so the rearm this trace takes is never available;  the search
+# over its configuration is complete and finds none.  The check stands,
+# in the code.
 # skip: R4_RESUME_NEW_HANDLE
 # env: FSIO_MODEL_REARM=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0
 # R4 round 17 (DECISIONS 2026-12-16):  a rearmed gateway takes its opens up

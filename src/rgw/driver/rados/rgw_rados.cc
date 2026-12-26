@@ -15092,6 +15092,13 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   }
   fsio_expirer_last_live = live;
   fsio_expirer_listed = true;
+  {
+    std::lock_guard l{fsio_known_mtx};
+    fsio_known = live;
+    for (const auto& [inc, rec] : keys) {
+      fsio_known.insert(inc);
+    }
+  }
   size_t done = 0;
   /* R6:  one that rearmed since it was presumed, and lapsed again, is
    * presumed anew, its grace and its handles from here;  a listing between
@@ -15295,6 +15302,13 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+bool RGWRados::fsio_key_maybe_gone(uint64_t inc) const
+{
+  std::lock_guard l{fsio_known_mtx};
+  return !fsio_known.empty() && inc < *fsio_known.rbegin() &&
+    !fsio_known.contains(inc);
+}
+
 int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
 {
   /* the FSIO expirer's pass over this incarnation (design §4.3;  plan
@@ -15414,6 +15428,15 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
   if (hint.kind == cls_rgw_fsio_hint_kind::CLIENT_OPEN) {
     return 0;
   }
+  /* recovery core 1.1:  another incarnation only presumed dead is left
+   * alone until it is declared dead:  its counts on instance heads, its
+   * publishes;  a head's open hint still drops its SMB rows
+   * (expire_own_head()) */
+  if (!live && !declared && hint.incarnation != caller.incarnation &&
+      (hint.kind != cls_rgw_fsio_hint_kind::OPEN ||
+       hint.target == cls_rgw_fsio_hint_target::INSTANCE_HEAD)) {
+    return 0;
+  }
   /* the target's oid, which keys the hint, as the handle that added it
    * named it */
   std::string oid;
@@ -15465,6 +15488,12 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
       /* state it still holds there:  a later pass's */
       ldpp_dout_fmt(dpp, 1, "FSIO:  {} still holds incarnation {}'s state:  "
 		    "its hint kept", target.oid, hint.incarnation);
+      return 0;
+    }
+    /* recovery core 1.6, P8:  a listing that led to nothing is kept until
+     * its incarnation's window is over, since what it was made for may
+     * still be on its way;  its own pass's, at its rearm, goes */
+    if (!live && !window_over && hint.incarnation != caller.incarnation) {
       return 0;
     }
   } else if (r != -ENOENT) {

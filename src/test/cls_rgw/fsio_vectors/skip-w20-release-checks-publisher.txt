@@ -1,6 +1,9 @@
 # W20_RELEASE_CHECKS_PUBLISHER:  the shortest trace the search finds with the check
 # skipped (7075180 states by search, 2026-11-18);  replayed alone it
 # reproduces the violation at once.
+# disabled: subsumed by recovery core 1.6, P7 (step 3's S5, 2026-12-25):
+# the fenced finalize fences the zombie publisher's handle, so its
+# release is refused first.  The check stands, in the code.
 # skip: W20_RELEASE_CHECKS_PUBLISHER
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=null FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRER_CRASHES=0
 # (2026-12-01, the join/construct split:  re-recorded from

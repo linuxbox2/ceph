@@ -14,6 +14,10 @@
 # gw2's access is held, which leads a pass to S1.10 as well, so both are
 # skipped.
 # skip: CLOSE_EINVAL_REREADS,R6_HELD_ACCESS
+# disabled: subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):
+# the expirer takes nothing of a gateway's until it is declared dead,
+# so the early step this trace takes is never available.  The check
+# stands, in the code.
 # replay: walk
 # env: FSIO_MODEL_ROLES=fff FSIO_MODEL_S3_OPS=2
 s3 put

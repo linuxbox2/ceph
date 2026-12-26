@@ -1033,7 +1033,10 @@ fn skip_table() -> Vec<Check> {
     let none: Env = &[];
     vec![
         ("W5_FINALIZE_RECHECKS_STATE", unv, none, true),
-        ("W6_EXPIRE_TAKES_OVER_PUBLISH", unv, none, true),
+        /* subsumed by recovery core 1.6, P8 (step 3's S5, 2026-12-25):  the
+         * leak it guards came from the hint dropped before a late publish;
+         * hints are kept to the window's end.  Its vector disabled, capped */
+        ("W6_EXPIRE_TAKES_OVER_PUBLISH", unv, CAPPED, false),
         ("W3_FINALIZE_CREATES_TO_PUBLISHING", unv, none, true),
         ("W3_RESUMED_FINALIZE_TAKES_OVER", unv, none, true),
         ("W3_PUBLISHING_TO_RETIRES_FROM", unv,
@@ -1056,21 +1059,28 @@ fn skip_table() -> Vec<Check> {
         ("W7_PUBLISH_COUNTS_READERS_ONLY", ver,
          &[("FSIO_MODEL_ROLES", "w+r"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_ZOMBIES", "0")],
          true),
-        /* unreachable since invariant 18 (2026-12-24):  its traces had a
-         * zombie act after the expirer's early finalize, which now waits
-         * until it is declared dead, past its op timeout, when the model
-         * has stopped it;  its vectors disabled, returning with the
-         * core's fencing (16a, step 3's S5).  Capped till then */
-        ("V1_FINALIZE_REQUIRES_ABORTED_CLAIM", ver, CAPPED, false),
+        /* since invariant 18 (2026-12-24) the expirer's finalize of a
+         * zombie's ready shadow waits until it is declared dead;  caught
+         * again in a created name (step 3's S5, 2026-12-25:  the zombie
+         * acts to its window's end) */
+        ("V1_FINALIZE_REQUIRES_ABORTED_CLAIM", ver,
+         &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "none"),
+           ("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"),
+           ("FSIO_MODEL_CREATE", "1")], true),
         ("W9_HINT_SPARES_WRITTEN_VERSION", ver, none, true),
-        ("W9_HINT_WAITS_FOR_WRITER", ver, none, true),
+        /* subsumed by recovery core 1.6, P8, as W6's (2026-12-25) */
+        ("W9_HINT_WAITS_FOR_WRITER", ver, CAPPED, false),
         /* since the join/construct split (2026-12-01), expiry removes a dead
          * writer's open on a chunk set that is not a shadow, the published
          * one its completion left included:  skipped, nothing shows;  its
          * vector kept as a regression */
         ("V2_COMPLETE_REMOVES_DEAD_WRITERS", ver, none, false),
         ("V3_FINALIZER_HINTS_PLACEHOLDER", ver, &[("FSIO_MODEL_ROLES", "w")], true),
-        ("V4_HINT_WAITS_FOR_GRACE", ver, none, true),
+        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  the
+         * expirer takes nothing of a gateway's until it is declared dead,
+         * nor drops its hints before its window's end (P8);  skipped,
+         * nothing shows.  Its vector disabled, capped */
+        ("V4_HINT_WAITS_FOR_GRACE", ver, CAPPED, false),
         ("V4_PUBLISHER_KEEPS_HINT", null,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SHORTEST", "0")], true),
@@ -1117,7 +1127,13 @@ fn skip_table() -> Vec<Check> {
          * the header;  walks catch them, the search within its cap does
          * not (kept as vectors) */
         ("MULTI_DRAIN_HEADER_READ", unv, &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2")], true),
-        ("CLOSE_EINVAL_REREADS,R6_HELD_ACCESS", unv, &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")], true),
+        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  the
+         * expirer takes nothing of a gateway's until it is declared dead,
+         * so no access of its is held before then;  skipped, nothing
+         * shows.  Its vector disabled, capped */
+        ("CLOSE_EINVAL_REREADS,R6_HELD_ACCESS", unv,
+         &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2"),
+           ("FSIO_MODEL_SECONDS", "120")], false),
         /* D6 amended (2026-12-04):  an NFS unlink hides the name (kept as
          * vectors) */
         ("UNLINK_HIDES_NAME", unv, UNLINK_WW, true),
@@ -1220,9 +1236,14 @@ fn skip_table() -> Vec<Check> {
          * kept as a regression */
         ("Z22_EXPIRY_KEEPS_SEQ", unv,
          &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0")], false),
+        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  the
+         * expirer takes nothing of a gateway's until it is declared dead,
+         * past its grace too;  skipped, nothing shows.  Its vector
+         * disabled, capped */
         ("Z22_ABANDON_WAITS_FOR_GRACE", unv,
-         &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SHORTEST", "0")],
-         true),
+         &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SHORTEST", "0"),
+           ("FSIO_MODEL_SECONDS", "120")],
+         false),
         /* Z6:  the claim written back is caught as left over;  the
          * resolution's ID-tag test only with it, by its vector */
         ("Z6_INSTANCE_WRITE_DROPS_CLAIM", ver,
@@ -1236,9 +1257,13 @@ fn skip_table() -> Vec<Check> {
         ("RESUME_RESOLVES_CLAIM", ver,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_SHORTEST", "0")],
          true),
+        /* subsumed by recovery core 1.6, P7 (step 3's S5, 2026-12-25):  the
+         * fenced finalize fences the zombie publisher's handle, so its
+         * release is refused before this check.  Its vector disabled,
+         * capped */
         ("W20_RELEASE_CHECKS_PUBLISHER", null,
          &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"),
-           ("FSIO_MODEL_EXPIRER_CRASHES", "0")], true),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SECONDS", "120")], false),
         /* stage 3 (2026-12-06):  the order key on one instance, the
          * keyed setid clear, no-target changes to the live sessions (kept
          * as vectors:  their searches reach past the cap) */
@@ -1265,12 +1290,11 @@ fn skip_table() -> Vec<Check> {
         ("V_IDENTITY_SEQ_GUARD", ver, V_OVER_WW, true),
         ("V_IDENTITY_TRACKED", ver, V_OVER_WW, true),
         ("V_IDENTITY_TRACKED_IN_ORDER", ver, V_OVER_WW, true),
-        /* as V1's (2026-12-24):  its vector disabled;  capped */
+        /* as V1's:  caught again since step 3's S5 (2026-12-25) */
         ("V_EXPIRER_UNDISPLACES_AFTER_FINALIZE", ver,
          &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
            ("FSIO_MODEL_VSTART", "marker"), ("FSIO_MODEL_CREATE", "1"),
-           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
-           ("FSIO_MODEL_SECONDS", "120")], false),
+           ("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1")], true),
         /* the joined-but-unconstructed writer keyed by its join (a walk
          * found it:  crashes and zombies) */
         ("V_JOIN_KEYS_UNCONSTRUCTED", ver,
@@ -1345,7 +1369,16 @@ fn skip_table() -> Vec<Check> {
         ("R4_RECLAIM_TAKES_EVERY_ROW", locks, R4_LATE_NLM_SKIP, true),
         ("DOWNGRADE_ASKED_AGAIN", locks, none, true),
         ("LOCKS_END_WITH_LAST_OPEN", locks, none, true),
-        ("R4_LAST_OPEN_ITS_GENERATION", locks, R4_LATE_SKIP, true),
+        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  no peer
+         * removes the lapsed gateway's open before it is declared dead, so
+         * its take-up keeps the moved client's open (1.4) and the close is
+         * never the generation's last.  Its vector disabled, capped */
+        ("R4_LAST_OPEN_ITS_GENERATION", locks,
+         &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+           ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+           ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
+           ("FSIO_MODEL_SECONDS", "120")], false),
         /* R4 round 16 (each kept as a vector, with its own bounds) */
         ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
         ("R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),
@@ -1356,7 +1389,12 @@ fn skip_table() -> Vec<Check> {
         ("R4_UNDO_LEAVES_HELD_WRITE", locks, R4_LATE_SKIP, true),
         ("R4_DROP_WAKES_ITS_OWN", locks, R4_LATE_NLM_SKIP, true),
         /* R4 round 17, the session half's rearm (each kept as a vector) */
-        ("R4_RESUME_NEW_HANDLE", REARM_SKIP, none, true),
+        /* subsumed (step 3's S5, 2026-12-26):  a peer finalizes only once
+         * its writers are declared dead (invariant 18), takes nothing of a
+         * presumed-dead gateway's (recovery core 1.1), and one declared dead
+         * never rearms:  nothing a peer decided lands on a rearmed session.
+         * Its search complete, not caught;  its vector disabled */
+        ("R4_RESUME_NEW_HANDLE", REARM_SKIP, none, false),
         ("R4_WRITER_RESUMES", REARM_SKIP, none, true),
         ("R4_WRITER_JOINS_SAME_CONTENT", REARM_SKIP,
          &[("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_UNLINK", "1")], true),
@@ -1392,23 +1430,40 @@ fn skip_table() -> Vec<Check> {
         ("MULTIGW_REMOVE_TAIL_TAG", none, none, true),
         /* FSIO invariant 18, a missing gateway's ready shadow (2026-12-24):
          * kept as a vector */
+        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  the
+         * expirer takes nothing of a gateway's until it is declared dead,
+         * its ready shadows with the rest;  skipped, nothing shows.  Its
+         * vector disabled, capped */
         ("READY_WAITS_FOR_DECLARED", unv,
-         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0")], true),
+         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"),
+           ("FSIO_MODEL_SECONDS", "120")], false),
         /* step 3a (DECISIONS 2026-12-24):  a writer's open reclaim fences
          * the dead gateway's handles on the head.  Skipped, nothing shows:
          * a dead gateway's writer left unfenced holds the shadow only
          * until it is declared dead, when a finalize names it, and only a
-         * gateway presumed dead that still calls shows the fence, which
-         * the model stops.  Its vector disabled;  caught again with the
-         * core's fencing (16a, step 3's S5);  capped till then */
+         * gateway presumed dead that still calls shows the fence.  With
+         * zombies and passes (step 3's S5) still not caught:  the lock
+         * model's zombie writer sends nothing past the reclaim the fence
+         * would refuse (the vector's reason);  the class's unit test is the
+         * evidence.  Its vector disabled, capped */
         ("RECLAIM_FENCES", locks, RECLAIM_WRITER, false),
-        /* and a call naming a fenced handle fails.  Skipped, nothing
-         * shows:  the model stops a zombie past its op timeout, so no
-         * fenced handle calls;  the class's unit test
-         * (reclaim_fences_the_dead_writer) is the evidence.  Caught once
-         * the core's fencing (16a, step 3's S5) lets that zombie call;  capped till
-         * then */
-        ("FENCED_HANDLE_REFUSED", locks, RECLAIM_WRITER, false),
+        /* and a call naming a fenced handle fails;  and (recovery core 1.6,
+         * P7, step 3's S5) an expiry, an abandon or a fenced finalize fences
+         * the handles whose opens it removes.  Not caught since 2026-12-26:
+         * a failed late call keeps its hint (H1), and a late call that lands
+         * is a new one, its open hint added before its join, or a resend the
+         * kept last sequence number answers, so no late call leaves state
+         * without a hint, fenced or not.  The class's unit tests are the
+         * evidence (expiry_fences_the_cleared_handles, and the FENCED
+         * expectations of Z11_runs_carried_to_the_finalize and
+         * finalized_writer_leave_still_fails).  Their vectors disabled,
+         * capped */
+        ("FENCED_HANDLE_REFUSED", unv,
+         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1"),
+           ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_SECONDS", "120")], false),
+        ("EXPIRY_FENCES", unv,
+         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1"),
+           ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_SECONDS", "120")], false),
     ]
 }
 

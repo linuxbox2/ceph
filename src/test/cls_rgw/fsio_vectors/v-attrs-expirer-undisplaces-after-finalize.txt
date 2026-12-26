@@ -8,14 +8,8 @@
 # chmod lands on I2 after its step 3a read:  lost from the version it
 # links.  The expirer clears the tag only once the finalize succeeds.
 # skip: V_EXPIRER_UNDISPLACES_AFTER_FINALIZE
-# disabled: unreachable since invariant 18 (2026-12-24):  the expirer's
-# finalize of the zombie's ready shadow waits until it is past its op
-# timeout and declared dead, and the model stops a zombie past its op
-# timeout (the lease, DECISIONS 2026-12-08), so its steps after that
-# finalize are never available;  a search found no other trace (20,000,000
-# states).  The check stands:  the vector is enabled again with the
-# recovery core's fencing (16a, step 3's S5), which drops that stop.
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_VSTART=marker FSIO_MODEL_CREATE=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1
+# (2026-12-25, recovery core 1.1:  the committed trace, with "gw1 is replaced:  declared dead" before the expirer's first step:  the expirer takes gw1's state only once it is declared dead, and gw1 acts on until its window's end.)
 gw1 read-olh-write (exclusive)
 gw1 open-write 
 gw1 ready S1.10
@@ -31,6 +25,7 @@ gw1 resend fsio_join
 gw2 ocnt-add I2
 gw2 open-write I2
 gw2 resend fsio_join
+gw1 is replaced:  declared dead
 expirer decide-finalize S1.10
 gw1 placeholder I3
 gw1 close-leave S1.10

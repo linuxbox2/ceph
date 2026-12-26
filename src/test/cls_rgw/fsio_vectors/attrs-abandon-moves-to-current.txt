@@ -11,6 +11,7 @@
 # content while an object exists.
 # replay: walk
 # env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
+# (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
 gw2 open-write
 gw1 open-write
 gw1 construct C0
@@ -23,6 +24,7 @@ s3 put
 s3 put
 s3 delete-read
 gw2 construct C0
+expirer declares 1 dead
 expirer abandon S1.13
 gc S1.13
 s3 delete

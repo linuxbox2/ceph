@@ -212,6 +212,9 @@ struct cls_rgw_fsio_join_ret {
   std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
   /* FSIO_LOCKING_DESIGN.md §6:  the head holds a lock record */
   bool lockf = false;
+  /* recovery core 1.2:  the other incarnations with a record here, whose
+   * keys the joining gateway looks at */
+  boost::container::flat_set<uint64_t> incarnations;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -222,6 +225,7 @@ struct cls_rgw_fsio_join_ret {
     encode(others, bl);
     encode(last_run, bl);
     encode(lockf, bl);
+    encode(incarnations, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -233,6 +237,7 @@ struct cls_rgw_fsio_join_ret {
     decode(others, bl);
     decode(last_run, bl);
     decode(lockf, bl);
+    decode(incarnations, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

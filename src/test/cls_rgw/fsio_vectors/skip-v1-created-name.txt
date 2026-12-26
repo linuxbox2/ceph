@@ -10,14 +10,9 @@
 # V1 was tested on the header's cur_instance, which a created name's
 # header lacks;  it is now the publishing record's claimed instance.
 # skip: V1_FINALIZE_REQUIRES_ABORTED_CLAIM
-# disabled: unreachable since invariant 18 (2026-12-24):  the expirer's
-# finalize of the zombie's ready shadow waits until it is past its op
-# timeout and declared dead, and the model stops a zombie past its op
-# timeout (the lease, DECISIONS 2026-12-08), so its steps after that
-# finalize are never available;  a search found no other trace (20,000,000
-# states).  The check stands:  the vector is enabled again with the
-# recovery core's fencing (16a, step 3's S5), which drops that stop.
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=none FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0 FSIO_MODEL_CREATE=1
+# (2026-12-25, step 3's S5:  enabled again, re-recorded from a search with the zombie acting to its window's end.)
+# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
 gw1 read-olh-write
 gw1 open-write 
 gw1 ready S1.10
@@ -28,28 +23,32 @@ gw1 placeholder I2
 gw1 close-leave S1.10
 gw1 publish-read S1.10
 gw1 release-abort I2
+gw1 partition
+gw1 resend fsio_leave
+expirer grace 1
+gw1 is replaced:  declared dead
+expirer decide-finalize S1.10
 gw1 publish-release S1.10
 gw1 unplace-aborted I2
 gw1 publish-hint
-gw1 placeholder I2
-gw1 partition
-gw1 resend fsio_leave
-expirer decide-finalize S1.10
+gw1 placeholder I3
 gw1 close-leave S1.10
 gw1 publish-read S1.10
-gw1 instance-write I2
-gw1 link I2
+gw1 instance-write I3
+gw1 link I3
 gw1 crash
-expirer publish-hint for S1.10
-expirer placeholder I3
-expirer fenced-finalize S1.10
-expirer crash
-expirer grace 1
-expirer grace 100
-expirer hint I2 for 1
-expirer abort I3
-expirer decide-finalize S1.10
 expirer publish-hint for S1.10
 expirer placeholder I4
 expirer fenced-finalize S1.10
+expirer crash
+expirer grace 100
+expirer declares 1 dead
+expirer declares 100 dead
+expirer hint I3 for 1
+expirer abort I4
+expirer decide-finalize S1.10
+expirer publish-hint for S1.10
+expirer placeholder I5
+expirer fenced-finalize S1.10
 expirer reclone S1.12
+# => fenced finalize of S1.10, already published
