@@ -81,9 +81,8 @@ edition = "2021"
 //!            instead, by random walks capped at a minute each;  every
 //!            vector capped at a minute;  and the skip checks kept as
 //!            vectors
-//!   group    commit, sample, and quick's longer configurations searched
-//!            depth-first for two minutes each:  the walks' breadth and
-//!            the searches' first depths
+//!   group    commit and sample (its capped searches dropped, DECISIONS
+//!            2026-12-27)
 //!   daily    quick, vectors, skips and sample:  every search in full
 //!   daily-1, daily-2  daily's two slices, together exactly daily
 //!
@@ -755,7 +754,33 @@ const QUICK_LONG: &[&str] = &[
     /* an NFS remove, its remover cut off (2026-12-23):  past 2,000,000
      * states */
     "quick-multigw-11-remove-zombie",
+    /* 2026-12-27:  no finish in 15 minutes (18,000,000 states), and past
+     * the state limit in 4 minutes */
+    "quick-wr-deleg", "quick-multigw-11-change-timed",
 ];
+
+/* commit, dev:  searches past a minute that finish in minutes, walked
+ * there;  searched in full in quick, smoke and so daily (DECISIONS
+ * 2026-12-27:  a search kept where it finishes in minutes).  Measured
+ * 2026-12-27 */
+const QUICK_MINUTES: &[&str] = &[
+    "quick-ww-discard",                  // 363 s
+    "smoke-wr",                          // 209 s
+    "smoke-attrs-w-s3",                  // 703 s
+];
+
+/* the same for vectors:  walked in commit and dev, searched in vectors */
+const VECTOR_MINUTES: &[&str] = &[
+    "fence-while-building",              // 150 s
+];
+
+fn walked_per_change(name: &str) -> bool {
+    QUICK_LONG.contains(&name) || QUICK_MINUTES.contains(&name)
+}
+
+fn vector_walked_per_change(r: &Run) -> bool {
+    VECTOR_MINUTES.iter().any(|v| r.name == format!("vector-{v}"))
+}
 
 /* quick, daily:  QUICK_LONG walked, capped */
 const QUICK_WALK_SECONDS: &str = "600";
@@ -774,30 +799,26 @@ fn quick_tier(seed: u64) -> Vec<Run> {
         .collect()
 }
 
-/* group:  quick's longer configurations' searches, capped */
-const GROUP_SECONDS: &str = "120";
-
+/* group:  commit and sample;  no capped search (DECISIONS 2026-12-27) */
 fn group(src: &Path, seed: u64) -> Vec<Run> {
     let mut v = commit(src, seed);
     v.extend(sample(seed));
-    for mut r in quick().into_iter().filter(|r| QUICK_LONG.contains(&r.name.as_str())) {
-        r.name = r.name.replacen("quick-", "group-search-", 1);
-        r.env.push(("FSIO_MODEL_SECONDS".into(), GROUP_SECONDS.into()));
-        v.push(r);
-    }
     v
 }
 
 fn commit(src: &Path, seed: u64) -> Vec<Run> {
     let mut v = Vec::new();
     for (i, mut r) in quick().into_iter().enumerate() {
-        if QUICK_LONG.contains(&r.name.as_str()) {
+        if walked_per_change(&r.name) {
             r = walked(r, "commit-walks-", seed + i as u64);
             r.env.push(("FSIO_MODEL_SECONDS".into(), COMMIT_SECONDS.into()));
         }
         v.push(r);
     }
     for mut r in vectors(src) {
+        if vector_walked_per_change(&r) {
+            sampled(&mut r);
+        }
         r.env.push(("FSIO_MODEL_SECONDS".into(), COMMIT_SECONDS.into()));
         v.push(r);
     }
@@ -805,9 +826,12 @@ fn commit(src: &Path, seed: u64) -> Vec<Run> {
     v
 }
 
-/* a quick search's configuration, sampled */
+/* a quick or smoke search's configuration, sampled */
 fn walked(mut r: Run, prefix: &str, seed: u64) -> Run {
-    r.name = r.name.replacen("quick-", prefix, 1);
+    r.name = match r.name.strip_prefix("quick-").or_else(|| r.name.strip_prefix("smoke-")) {
+        Some(rest) => format!("{prefix}{rest}"),
+        None => r.name,
+    };
     r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
     r.env.push(("FSIO_MODEL_SEED".into(), seed.to_string()));
     r
@@ -825,7 +849,7 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
     let mut v: Vec<Run> = smoke().into_iter().chain(quick())
         .filter(|r| PICK.contains(&r.name.as_str()))
         .enumerate()
-        .map(|(i, r)| if QUICK_LONG.contains(&r.name.as_str()) {
+        .map(|(i, r)| if walked_per_change(&r.name) {
             walked(r, "dev-walks-", seed + i as u64)
         } else {
             r
@@ -836,7 +860,12 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
                              ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
                              ("FSIO_MODEL_CRASHES", "0"),
                              ("FSIO_MODEL_EXPIRER_CRASHES", "0")]));
-    v.extend(vectors(src));
+    v.extend(vectors(src).into_iter().map(|mut r| {
+        if vector_walked_per_change(&r) {
+            sampled(&mut r);
+        }
+        r
+    }));
     for r in &mut v {
         r.env.push(("FSIO_MODEL_SECONDS".into(), DEV_SECONDS.into()));
     }
