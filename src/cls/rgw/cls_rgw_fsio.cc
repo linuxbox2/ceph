@@ -486,14 +486,20 @@ bool fenced(const cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c)
 }
 
 /* recovery core 1.6, P7:  only an open that has been fenced is cleared,
- * so a call of its handle still in flight cannot put it back:  another
- * incarnation's handles up to `last`, the highest whose open a call
- * cleared (never one past it, which it may open since), fenced,
- * below the first that still holds a writer open (on a shadow), which may
- * still call;  the fence goes at the window's end */
-void fence_cleared(cls_rgw_fsio_opens& o, uint64_t last)
+ * so a call of its handle still in flight cannot put it back.  Another
+ * incarnation the caller read declared dead (`whole`):  every handle of it
+ * here, one it opens later too, since it never serves again (DECISIONS
+ * 2026-12-26).  One not so named:  its handles up to `last`, the highest
+ * whose open a call cleared, below the first that still holds a writer
+ * open (on a shadow), which may be live and still call.  The fence goes
+ * at the window's end */
+void fence_cleared(cls_rgw_fsio_opens& o, uint64_t last, bool whole)
 {
   if (FSIO_SKIP_CHECK(EXPIRY_FENCES)) {
+    return;
+  }
+  if (whole) {
+    o.fenced = cls_rgw_fsio_expired::EVERY;
     return;
   }
   for (const auto& [hd, ho] : o.handles) {
@@ -575,8 +581,10 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
     }
     if (fence && inc != caller) {
       i->second.fenced = std::max(i->second.fenced, last);
-    } else if (cleared && inc != caller) {
-      fence_cleared(i->second, cleared);
+    } else if (inc != caller &&
+	       (cleared || expired.declared.contains(inc))) {
+      /* declared dead, fenced whole whatever this call took of it */
+      fence_cleared(i->second, cleared, expired.declared.contains(inc));
     }
   }
 }
@@ -960,7 +968,7 @@ uint32_t held_count(const cls_rgw_fsio_handle_opens& ho,
 
 /* §4.1, C8 (b):  the reader count a closed writer kept on a shadow,
  * given up when that shadow is published or discarded */
-void drop_kept(cls_rgw_fsio_handle_opens& ho)
+void drop_kept_reader(cls_rgw_fsio_handle_opens& ho)
 {
   if (!ho.kept_reader) {
     return;
@@ -972,16 +980,26 @@ void drop_kept(cls_rgw_fsio_handle_opens& ho)
   ho.kept_reader.reset();
 }
 
-void drop_kept(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id)
+/* P7 (2026-12-27):  a publish or a discard fences each incarnation in
+ * `declared` whose kept reader it drops, as an expiry fences what it
+ * clears */
+void drop_kept_reader(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id,
+	       const expired_t* declared = nullptr)
 {
   if (FSIO_SKIP_CHECK(PUBLISH_DROPS_KEPT_READERS)) {
     return;
   }
   for (auto& [inc, o] : h.opens) {
+    bool dropped = false;
     for (auto& [hd, ho] : o.handles) {
       if (ho.kept_reader == id) {
-	drop_kept(ho);
+	drop_kept_reader(ho);
+	dropped = true;
       }
+    }
+    if (dropped && declared && declared->declared.contains(inc) &&
+	!FSIO_SKIP_CHECK(DROP_FENCES_KEPT_READERS)) {
+      fence_cleared(o, 0, true);
     }
   }
 }
@@ -1131,7 +1149,8 @@ void clear_constructing(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& id,
   }
   if (presumed_dead(expired, constructor) && constructor.incarnation != caller) {
     if (auto o = h.opens.find(constructor.incarnation); o != h.opens.end()) {
-      fence_cleared(o->second, constructor.handle);
+      fence_cleared(o->second, constructor.handle,
+		    expired.declared.contains(constructor.incarnation));
     }
   }
 }
@@ -1876,7 +1895,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     }
     out.left = named;
     if (o->kept_reader == named) {
-      drop_kept(*o);
+      drop_kept_reader(*o);
       std::vector<cls_rgw_fsio_id> drained;
       settle(h, drained, fx, caller);
       if (!drained.empty()) {
@@ -1987,7 +2006,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	if (h.hdr->cur_shadow && *h.hdr->cur_shadow == cs) {
 	  h.hdr->cur_shadow.reset();
 	}
-	drop_kept(h, cs);		// C8 (b)
+	drop_kept_reader(h, cs, &expired);	// C8 (b), P7
 	--c.writers;
 	std::vector<cls_rgw_fsio_id> drained;
 	settle(h, drained, fx, caller);
@@ -2026,7 +2045,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     if (e->is_shadow() && e->state == state::READY && !discard &&
 	!handoff && o->kept_reader != cs &&
 	!FSIO_SKIP_CHECK(LEAVE_KEEPS_CLOSING_WRITER)) {
-      drop_kept(*o);
+      drop_kept_reader(*o);
       ++o->chunk_sets[cs].readers;
       o->kept_reader = cs;
       out.kept = true;
@@ -2201,8 +2220,11 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
     return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   const auto publisher = sh->publishing->publisher;
-  /* complete:  a dead publisher's, or one handed off (8j) */
+  /* complete:  a dead publisher's, one this caller's expiry took over
+   * (W6, 2026-12-27), or one handed off (8j) */
   if (in.complete ? (!presumed_dead(in.expired, publisher) &&
+		     (publisher != in.caller ||
+		      FSIO_SKIP_CHECK(COMPLETE_TAKES_OWN_TAKEOVER)) &&
 		     !sh->uncompleted_publish) :
       publisher != in.caller) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;
@@ -2213,19 +2235,26 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
   sh->manifest_at = at::INSTANCE;
   sh->instance = sh->publishing->instance;
   sh->publishing.reset();
-  drop_kept(h, sh_id);			// C8 (b)
+  drop_kept_reader(h, sh_id, &in.expired);	// C8 (b)
   sh->uncompleted_publish.reset();
   if (in.complete && !FSIO_SKIP_CHECK(V2_COMPLETE_REMOVES_DEAD_WRITERS)) {
     /* the writer opens of the dead:  the publisher's, whoever now holds
-     * its publish (§4.2, V2) */
+     * its publish (§4.2, V2);  a declared-dead incarnation whose writer
+     * open it removes is fenced whole (P7, 2026-12-27) */
     for (auto& [inc, o] : h.opens) {
+      bool removed = false;
       for (auto& [hd, ho] : o.handles) {
 	auto c = ho.chunk_sets.find(sh_id);
 	if (c != ho.chunk_sets.end() &&
 	    presumed_dead(in.expired, {inc, hd})) {
+	  removed |= c->second.writers > 0;
 	  hold_writers(o, inc, in.caller.incarnation, c->second.writers);
 	  c->second.writers = 0;
 	}
+      }
+      if (removed && in.expired.declared.contains(inc) &&
+	  !FSIO_SKIP_CHECK(COMPLETE_FENCES_WRITERS)) {
+	fence_cleared(o, 0, true);
       }
     }
   } else if (auto* o = h.find(publisher)) {
@@ -2420,7 +2449,7 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     sh->manifest_at = at::HEAD;
     sh->publishing.reset();
     sh->uncompleted_publish.reset();
-    drop_kept(h, sh_id);		// C8 (b)
+    drop_kept_reader(h, sh_id, &in.expired);	// C8 (b)
     if (auto* o = h.find(in.caller)) {
       auto c = o->chunk_sets.find(sh_id);
       if (c != o->chunk_sets.end() && c->second.writers) {
@@ -2601,11 +2630,13 @@ namespace {
 
 /* a publishing shadow's recorded publisher alone acts on its publish:  a
  * release, a retarget (§3, W20) */
+/* every publisher call's one answer for a publish no longer the caller's
+ * (taken over, completed, released or finalized):  CONFLICT (2026-12-27) */
 int check_publisher(cls_rgw_fsio_chunk_set* e,
 		    const cls_rgw_fsio_handle& caller)
 {
   if (!e || e->state != state::PUBLISHING) {
-    return -EINVAL;
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   if ((!e->publishing || e->publishing->publisher != caller) &&
       !FSIO_SKIP_CHECK(W20_RELEASE_CHECKS_PUBLISHER)) {
@@ -2623,7 +2654,7 @@ int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     return -CLS_RGW_ERR_FSIO_FENCED;
   }
   if (!h.hdr) {
-    return -EINVAL;
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   auto* e = h.hdr->find(cs);
   /* §2.2, A3:  idempotent by its effect:  a repeat finding the shadow
@@ -2646,7 +2677,7 @@ int retarget(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     return -CLS_RGW_ERR_FSIO_FENCED;
   }
   if (!h.hdr) {
-    return -EINVAL;
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   auto* e = h.hdr->find(cs);
   if (int r = check_publisher(e, caller); r < 0) {
@@ -2804,12 +2835,20 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
       }
       if (ho.kept_reader == from &&
 	  !FSIO_SKIP_CHECK(PUBLISH_DROPS_KEPT_READERS)) {
-	drop_kept(ho);			// C8 (b):  its session ends here
+	drop_kept_reader(ho);			// C8 (b):  its session ends here
       }
     }
   }
   for (const auto& [inc, last] : cleared) {
-    fence_cleared(h.opens.at(inc), last);
+    fence_cleared(h.opens.at(inc), last, expired.declared.contains(inc));
+  }
+  /* a declared-dead incarnation is fenced whole, its writer open or only
+   * its kept reader count taken (C8 (b)) */
+  for (const auto inc : expired.declared) {
+    if (auto o = h.opens.find(inc);
+	o != h.opens.end() && inc != finalizer.incarnation) {
+      fence_cleared(o->second, 0, true);
+    }
   }
   {
     /* what the move's count held drains:  marked, for the pass's

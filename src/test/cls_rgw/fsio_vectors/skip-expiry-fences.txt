@@ -1,25 +1,18 @@
-# disabled: not caught since 2026-12-26 (step 3's S5):  gw1's failed
-# construct-leave keeps its hint (H1), in the driver's abandon and the
-# model, and no late call of a zombie's that lands leaves state without a
-# hint, fenced or not.  The class's expiry_fences_the_cleared_handles is
-# the evidence.  The check stands, in the code.
-# EXPIRY_FENCES:  step 3's S5, 2026-12-25 (recovery core 1.6, P7).
-# gw1, cut off while it builds a shadow, is past its op timeout;  the
-# expirer abandons its construction, removing its writer open.  Without
-# the check nothing fences gw1's handle, and its construct-leave lands
-# after, leaving its last sequence number on the head with no hint.
+# EXPIRY_FENCES:  step 3's S5 (recovery core 1.6, P7);  re-recorded
+# 2026-12-26 for the invariant that a cleared handle never holds an open
+# again before its window's end, its scenario injected by hand.  gw2, cut
+# off holding a reader open, is replaced and so declared dead;  the
+# expirer clears its open, which fences the whole incarnation on the head.
+# Without the check nothing is fenced, and gw2's reopen after an S3 PUT
+# lands on the handle whose open was cleared.  (The trace first recorded
+# was caught only through the missing H1 rule in the abandon, 2026-12-26.)
 # skip: EXPIRY_FENCES
-# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
-# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
-gw1 open-write
-gw1 chmod 4755
-gw1 construct C0
-gw1 construct-gc S1.12
-gw1 partition
-gw1 resend fsio_construct
+# env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1 FSIO_MODEL_REOPEN=1
+gw2 open-read
+gw2 partition
+expirer grace 2
+gw2 is replaced:  declared dead
+expirer expire
 s3 put
-expirer grace 1
-gw1 is replaced:  declared dead
-expirer abandon S1.12
-gw1 construct-leave S1.12
-# => the head holds 1.1's state with no open hint
+gw2 reopen-read
+# => 2.1's open was cleared, and it holds one again on S2.10:  a late call of its landed

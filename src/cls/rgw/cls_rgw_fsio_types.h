@@ -139,6 +139,10 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_handle)
 struct cls_rgw_fsio_expired {
   static constexpr uint64_t EVERY = std::numeric_limits<uint64_t>::max();
   boost::container::flat_map<uint64_t, uint64_t> last;
+  /* recovery core 1.6, P7:  those of `last` the caller read declared dead
+   * in their keys:  what is cleared of one fences the whole incarnation on
+   * the head, since it never serves again */
+  boost::container::flat_set<uint64_t> declared;
 
   cls_rgw_fsio_expired() = default;
   /* every handle of each */
@@ -163,15 +167,21 @@ struct cls_rgw_fsio_expired {
     const auto i = last.find(h.incarnation);
     return i != last.end() && h.handle <= i->second;
   }
+  void add_declared(uint64_t incarnation, uint64_t last_handle = EVERY) {
+    add(incarnation, last_handle);
+    declared.insert(incarnation);
+  }
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(last, bl);
+    encode(declared, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(last, bl);
+    decode(declared, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -561,10 +571,13 @@ struct cls_rgw_fsio_opens {
    * so nothing is granted against an open its clients may reclaim */
   uint32_t held_readers = 0;
   uint32_t held_writers = 0;
-  /* recovery core 1.3 (step 3a, DECISIONS 2026-12-24):  the highest of its
-   * handles fenced here by a reclaim from it while presumed dead;  every
-   * call naming one at or below it is refused.  0, none.  Kept until its
-   * reclaim window's end clears it with the held access */
+  /* recovery core 1.3:  the highest of its handles fenced here;  every
+   * call naming one at or below it is refused, never handle 0.  0, none;
+   * cls_rgw_fsio_expired::EVERY, the whole incarnation.  Set by a reclaim
+   * from it while presumed dead (step 3a, DECISIONS 2026-12-24), and by an
+   * expiry, an abandon or a fenced finalize clearing it (P7, 2026-12-25;
+   * the whole incarnation once it is declared dead, 2026-12-26).  Kept
+   * until its reclaim window's end clears it with the held access */
   uint64_t fenced = 0;
 
   bool holds_access() const {

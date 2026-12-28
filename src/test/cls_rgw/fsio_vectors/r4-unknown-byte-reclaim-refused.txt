@@ -1,0 +1,34 @@
+# 1.5a (DECISIONS 2026-12-27), found by the commit tier's
+# locks-11-r4-late-failover-crash-ops2 walks.  gw1's client holds
+# W[0,eof) and sends a downgrade, R[1,3), still in flight when gw1 is
+# presumed dead;  the client moves to gw2.  The downgrade lands late, and
+# gw2's own client takes R[1,3) beside it.  The moved client reclaims
+# byte 2 as the W it was told, its downgrade's outcome unknown to it:  a
+# plain request for it would be refused, so the reclaim is, and the
+# client holds nothing there.  Expected clean.
+# replay: walk
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_SECONDS=60
+gw1 client1 open
+gw1 client1 lock W[0,eof) notify
+gw1 client1 lock W[0,eof) notify:  fsio_lockf
+gw1 client1 lock R[1,3)
+gw1 presumed dead, still running
+recoverer2 passes
+gw1 client1 fails over to gw2
+recoverer1 passes
+gw1 stops, its grace elapsed
+gw2 client1 open
+gw2 client1 lock R[1,3)
+recoverer1 decides gw1 taken over
+gw1's write in flight lands late
+recoverer1: gw1 taken over
+gw2 client1 lock R[1,3):  fsio_lockf
+gw2 client1 lock W[0,eof) notify
+gw2 client1 lock W[0,eof) notify:  fsio_lockf
+gw2 client2 open
+gw2 client1 cancel 1
+recoverer1 opens gw1's reclaim window
+gw2 client2 reclaims [0]
+recoverer1 decides gw1's window ends
+gw2 client2 reclaim [0]:  fsio_lockf
+gw2 client2 reclaims [2]

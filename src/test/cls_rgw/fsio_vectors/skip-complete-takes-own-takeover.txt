@@ -1,0 +1,36 @@
+# COMPLETE_TAKES_OWN_TAKEOVER:  DECISIONS 2026-12-27, found by the harness
+# (DeadPublishersPublishWaitsForItsWindow).  gw1 writes and links its
+# version, then crashes before its fsio_publish;  declared dead, its
+# publish is taken over by the expirer's expiry (W6), so the publisher is
+# the expirer.  Its completion names only gw1 in `expired`, as the
+# driver's pass does;  without the check the class refuses it, the entry
+# stays publishing, and the expirer tries again without end.
+# skip: COMPLETE_TAKES_OWN_TAKEOVER
+# replay: walk
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_SECONDS=60
+s3 rewrite-version I1
+gw1 read-olh-write
+gw1 ocnt-add I1
+gw1 open-write I1
+gw1 resend fsio_join
+gc C0
+gw1 construct C1
+gw1 ready S1.12
+gw1 ocnt-remove I1
+gw1 write S1.12
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 placeholder I2
+gw1 close-leave S1.12
+gw1 publish-read S1.12
+gw1 instance-write I2
+gw1 link I2
+gw1 crash
+gw1 is replaced:  declared dead
+expirer hint I2 for 1
+expirer grace 1
+expirer declares 1 dead
+expirer hint I2 for 1
+expirer hint I2 for 1
+expirer complete I2
+# => walk exceeds 200 steps without an end

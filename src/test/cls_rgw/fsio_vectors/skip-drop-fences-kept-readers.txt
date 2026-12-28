@@ -1,0 +1,26 @@
+# DROP_FENCES_KEPT_READERS:  P7 (DECISIONS 2026-12-27), found by the commit
+# tier's ff-rearm walks.  gw2 closes its write while gw1 writes on, so it
+# keeps a reader count on the shadow (C8 (b));  it is replaced, so declared
+# dead, and gw1's publish drops that kept count.  The publish names gw2 as
+# declared dead and fences it whole;  without the check nothing is fenced,
+# and gw2's zombie opens the file again under the handle whose open the
+# publish removed.
+# skip: DROP_FENCES_KEPT_READERS
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=1 FSIO_MODEL_SECONDS=60
+gw1 open-write
+s3 delete-read
+gw2 open-write
+gw2 construct C0
+gw1 resend fsio_join
+gw2 ready S1.13
+gw1 construct C0
+gw2 partition
+gw2 close-write S1.13
+gw1 close-write S1.13
+gw2 resend fsio_leave
+expirer grace 2
+gw2 is replaced:  declared dead
+s3 delete
+gw1 publish-hint
+gw1 publish S1.13
+gw2 open-read

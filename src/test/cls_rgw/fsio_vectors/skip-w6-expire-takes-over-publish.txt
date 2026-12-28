@@ -1,25 +1,33 @@
-# W6_EXPIRE_TAKES_OVER_PUBLISH:  the shortest trace the search finds with
-# the check skipped (3,982,084 states over 14 passes, 2026-12-01, after the
-# join/construct split);  its search outgrew the skips tier's time cap,
-# so it is kept as a vector.  A publisher partitioned after its publish
-# hint, its publish landing after the expirer took its hint:  the old
-# content and its leaf clone are never collected.
-# disabled: subsumed by recovery core 1.6, P8 (step 3's S5, 2026-12-25):
-# the leak came from the hint dropped while a late call could land;
-# hints are kept to the window's end.  The check stands, in the code.
+# W6_EXPIRE_TAKES_OVER_PUBLISH:  a walk's trace with the check skipped
+# (the skips tier's walks, 2026-12-27;  re-enabled, the 2026-12-25
+# subsumption not holding).  gw1, declared dead after its publish hint,
+# is a zombie;  the expirer finalizes its shadow, and without the
+# takeover the zombie's publish lands after the expirer took its hint:
+# the old content and its clone are never collected.
 # skip: W6_EXPIRE_TAKES_OVER_PUBLISH
-# env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1
+# replay: walk
+# env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1 FSIO_MODEL_SECONDS=60
+s3 put
+gc C0
 gw1 open-write
-gw1 construct C0
+gw1 resend fsio_join
+gw1 construct C1
+gw2 open-read
 gw1 ready S1.12
 gw1 close-write S1.12
+gw2 close-read C1
+gw2 resend fsio_leave
 gw1 publish-hint
 gw1 partition
-gw2 crash
-s3 stop
-expirer grace 2
-expirer hint R1000
+gw1 is replaced:  declared dead
+expirer hint R1001
+expirer decide-finalize S1.12
 gw1 publish S1.12
+gw2 crash
+expirer fenced-finalize S1.12
+expirer grace 2
 expirer grace 1
+expirer declares 1 dead
 expirer drop-hint 1
-# => leaked:  C0,R1000
+expirer declares 2 dead
+# => leaked:  C1,R1001

@@ -1299,8 +1299,10 @@ TEST(cls_rgw_fsio, writer_binding_stays_in_its_header)
 
 /* recovery core 1.6, P7:  an expiry fences the handles whose opens it
  * clears, so a call of one still in flight is refused, never a new open
- * nobody owns;  not a handle past them, nor one whose writer open on a
- * shadow stays, which may still call;  the window's end clears it */
+ * nobody owns.  Of an incarnation not named declared dead, not a handle
+ * past them, nor one whose writer open on a shadow stays, which may still
+ * call;  of one declared dead, the whole incarnation.  The window's end
+ * clears it */
 void expiry_fences_the_cleared_handles()
 {
   auto h = head("C0");
@@ -1332,6 +1334,27 @@ void expiry_fences_the_cleared_handles()
   EXPECT_EQ(nullptr, s.find(later));
   ASSERT_NE(nullptr, s.find(GW1)) << "its writer open stays";
   EXPECT_EQ(0u, s.opens.at(I1).fenced) << "nothing below the writer";
+
+  /* declared dead (DECISIONS 2026-12-26):  the whole incarnation, the
+   * writer whose open stays and a handle it opens later too, since it
+   * never serves again;  the window's end clears it */
+  auto d = head("C0");
+  construct(d, GW1);
+  join_reader(d, later);
+  fsio::expired_t declared;
+  declared.add_declared(I1, later.handle);
+  ASSERT_EQ(0, fsio::expire(d, EXPIRER, declared, std::nullopt, eout, fx));
+  EXPECT_EQ(nullptr, d.find(later));
+  ASSERT_NE(nullptr, d.find(GW1)) << "its writer open stays, for the finalize";
+  EXPECT_EQ(fsio::expired_t::EVERY, d.opens.at(I1).fenced);
+  constexpr cls_rgw_fsio_handle newer{I1, GW1.handle + 2};
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	    fsio::join(d, {newer, next_seq(), false, 1, 10, {}}, out, fx))
+    << "a handle it opens later";
+  EXPECT_EQ(nullptr, d.find(newer));
+  ASSERT_EQ(0, fsio::expire(d, EXPIRER, declared, std::nullopt, eout, fx,
+			    true));
+  EXPECT_EQ(0u, d.opens.at(I1).fenced) << "its window's end";
 }
 
 TEST(cls_rgw_fsio, expiry_fences_the_cleared_handles)
@@ -1402,7 +1425,12 @@ TEST(cls_rgw_fsio, Z11_runs_carried_to_the_finalize)
 }
 
 /* §2.7 rule 4, W18:  every reply fits osd_max_write_op_reply_len, which
- * FSIO requires at 128 bytes, at its largest */
+ * FSIO requires at 128 bytes, at its largest:  every optional set, every
+ * string at its bound.  A field whose size grows with the head's state
+ * does not belong in a reply (the join's incarnations, 2026-12-26):  it
+ * goes in an ordinary read, or behind an overflow flag as fsio_lockf's
+ * opens and waiting set do, left empty here as the class leaves them past
+ * the cap.  A reply that gains a field gains it here too */
 TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
 {
   constexpr size_t cap = 128;
@@ -1448,6 +1476,40 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
   EXPECT_LE(size(cls_rgw_fsio_inc_ret{
 		   UINT32_MAX, UINT64_MAX,
 		   cls_rgw_fsio_declared_by{UINT64_MAX, UINT32_MAX}, true}), cap);
+  const auto max_time = ceph::real_time(std::chrono::seconds(UINT32_MAX));
+  cls_rgw_fsio_setattrs_ret sa;
+  sa.mtime = max_time;
+  sa.token = cls_rgw_fsio_view_token{cls_rgw_fsio_view_token::kind::published,
+				     std::string(33, 't'), big};
+  EXPECT_LE(size(sa), cap);
+  cls_rgw_fsio_ready_ret rd;
+  rd.drained = big;
+  EXPECT_LE(size(rd), cap);
+  cls_rgw_fsio_record_ret rec;
+  rec.result = cls_rgw_fsio_record_ret::INTENT;
+  rec.record.size = rec.record.tc = UINT64_MAX;
+  rec.record.mtime = max_time;
+  rec.record.intent = cls_rgw_fsio_trunc_intent{UINT64_MAX, UINT64_MAX};
+  rec.record.recorder = cls_rgw_fsio_handle{UINT64_MAX, UINT64_MAX};
+  rec.record.other_recorders = true;
+  EXPECT_LE(size(rec), cap);
+  EXPECT_LE(size(cls_rgw_fsio_truncate_ret{true, true}), cap);
+  cls_rgw_fsio_forget_ret fg;
+  fg.drained = big;
+  EXPECT_LE(size(fg), cap);
+  EXPECT_LE(size(cls_rgw_fsio_ocnt_add_ret{true, true}), cap);
+  cls_rgw_fsio_inc_add_ret ia;
+  ia.incarnation = UINT64_MAX;
+  EXPECT_LE(size(ia), cap);
+  cls_rgw_fsio_lockf_ret lk;
+  lk.present = lk.already_applied = lk.refused = lk.waiting_overflow =
+    lk.opens_overflow = lk.finalizing = true;
+  lk.version = {UINT64_MAX, UINT64_MAX};
+  lk.conflict = rgw::fsio::lock_conflict{{UINT64_MAX, UINT64_MAX},
+					 rgw::fsio::lock_type::WRITE,
+					 {UINT64_MAX, UINT64_MAX, true}};
+  EXPECT_LE(size(lk), cap);
+  EXPECT_LE(size(cls_rgw_fsio_olh_clear_ret{true}), cap);
 }
 
 /* R6's end protocol (inflight/fsio-r6-close.md §4.2):  the changes to a
@@ -2197,6 +2259,97 @@ TEST(cls_rgw_fsio_versioned, complete_admits_only_a_dead_publisher)
   EXPECT_EQ(0u, h.bound(out.bound).writers);       // the dead writer's open
 }
 
+/* P7 (2026-12-27):  a completion removing the writer open of an
+ * incarnation it names declared dead fences it whole, so its zombie does
+ * not open again;  one only presumed dead is left unfenced */
+void complete_fences_writers()
+{
+  for (const bool declared : {false, true}) {
+    auto h = olh();
+    fsio::join_out out;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {},
+					"I1"}, out, fx));
+    ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
+    auto c0 = join_reader(h, GW2, "I1");
+    ASSERT_EQ(0, fsio::rebind(h, GW2, next_seq(), c0, out.bound, 1));
+    fsio::publish_intent intent{"I2", "tok", 77};
+    fsio::leave_out lout;
+    cls_rgw_fsio_effects lfx;
+    ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), out.bound, true, {}, lout,
+			     lfx, &intent));
+    fsio::replace_in in;
+    in.mode = fsio::replace_mode::PUBLISH;
+    in.versioned = true;
+    in.complete = true;
+    in.caller = EXPIRER;
+    in.shadow = out.bound;
+    if (declared) {
+      in.expired.add_declared(I1);
+    } else {
+      in.expired = {I1};
+    }
+    fsio::replace_out rout;
+    cls_rgw_fsio_effects rfx;
+    ASSERT_EQ(0, fsio::replace_head(h, in, rout, rfx));
+    const uint64_t fenced = h.opens.contains(I1) ? h.opens.at(I1).fenced : 0;
+    EXPECT_EQ(declared ? fsio::expired_t::EVERY : 0u, fenced)
+      << "declared " << declared;
+  }
+}
+
+TEST(cls_rgw_fsio_versioned, complete_fences_writers)
+{
+  complete_fences_writers();
+}
+
+/* W6 (2026-12-27):  a pass that took a dead publisher's versioned publish
+ * over completes it, naming only the dead publisher in `expired`:  the
+ * publisher is now the pass itself, and its completion is accepted */
+void complete_takes_own_takeover()
+{
+  auto h = olh();
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}, "I1"},
+				  out, fx));
+  ASSERT_EQ(0, fsio::ready(h, GW1, out.bound, {{0, 0}}));
+  auto c0 = join_reader(h, GW2, "I1");
+  ASSERT_EQ(0, fsio::rebind(h, GW2, next_seq(), c0, out.bound, 1));  // keeps the entry
+  fsio::publish_intent intent{"I2", "tok", 77};
+  fsio::leave_out lout;
+  cls_rgw_fsio_effects lfx;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), out.bound, true, {}, lout, lfx,
+			   &intent));
+  {
+    fsio::expire_out eout;
+    cls_rgw_fsio_effects efx;
+    ASSERT_EQ(0, fsio::expire(h, EXPIRER, {I1}, std::nullopt, eout, efx));
+  }
+  const auto* e = h.hdr->find(out.bound);
+  ASSERT_TRUE(e && e->publishing);
+  ASSERT_EQ(EXPIRER, e->publishing->publisher);
+  fsio::replace_in in;
+  in.mode = fsio::replace_mode::PUBLISH;
+  in.versioned = true;
+  in.complete = true;
+  in.caller = EXPIRER;
+  in.shadow = out.bound;
+  in.expired = {I1};
+  fsio::replace_out rout;
+  cls_rgw_fsio_effects rfx;
+  ASSERT_EQ(0, fsio::replace_head(h, in, rout, rfx));
+  e = h.hdr->find(out.bound);
+  ASSERT_TRUE(e);
+  EXPECT_EQ(state::PUBLISHED, e->state);
+  EXPECT_EQ("I2", e->instance);
+}
+
+TEST(cls_rgw_fsio_versioned, complete_takes_own_takeover)
+{
+  complete_takes_own_takeover();
+}
+
 /* W7:  every versioned leave returns the version of the content the open
  * read, so a gateway removes itself from a version a publisher counted
  * it in (design §2.5, §3.4) */
@@ -2558,15 +2711,17 @@ TEST(cls_rgw_fsio_repeat, release_repeat_changes_nothing)
   EXPECT_FALSE(e->publishing);
 }
 
-/* …but after the shadow has published, a release is stale:  EINVAL */
-TEST(cls_rgw_fsio_repeat, release_after_publish_is_einval)
+/* …but after the shadow has published, the publish is no longer the
+ * caller's:  CONFLICT, every publisher call's one answer (2026-12-27) */
+TEST(cls_rgw_fsio_repeat, release_after_publish_conflicts)
 {
   auto h = head("C0");
   const auto s = construct(h, GW1);
   join_reader(h, GW2);                 // keeps the published entry
   leave_writer(h, GW1, s);
   ASSERT_EQ(0, publish(h, GW1, s));
-  EXPECT_EQ(-EINVAL, fsio::publish_release(h, GW1, s));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::publish_release(h, GW1, s));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::retarget(h, GW1, s, "I3"));
 }
 
 /* §3.6, Y2:  a tail-keeping supersede (an append, a copy onto itself)
@@ -3243,6 +3398,60 @@ TEST(cls_rgw_fsio_construct, closing_writer_stays_bound_until_the_publish)
   closing_writer_stays_bound_until_the_publish();
 }
 
+/* P7 (DECISIONS 2026-12-27):  a publish or a discard dropping the kept
+ * reader of an incarnation it names declared dead fences it whole, so its
+ * zombie does not open again;  one not so named is left unfenced, its
+ * gateway's next call free to open */
+void drop_fences_the_kept_reader_it_drops()
+{
+  for (const bool discard : {false, true}) {
+    for (const bool declared : {false, true}) {
+      auto h = head("C0");
+      const auto s = construct(h, GW1);
+      fsio::join_out jo;
+      cls_rgw_fsio_effects fx;
+      ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}},
+				      jo, fx));
+      fsio::leave_out l1;
+      ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, true, {}, l1, fx));
+      ASSERT_TRUE(l1.kept);
+      fsio::expired_t named;
+      if (declared) {
+	named.add_declared(I1);
+      }
+      if (discard) {
+	fsio::leave_out ld;
+	ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), s, true, named, ld, fx,
+				 nullptr, false, true));
+      } else {
+	leave_writer(h, GW2, s);
+	fsio::replace_in in;
+	in.mode = fsio::replace_mode::PUBLISH;
+	in.r = cls_rgw_fsio_id{1000, 0};
+	in.caller = GW2;
+	in.shadow = s;
+	in.expired = named;
+	fsio::replace_out out;
+	ASSERT_EQ(0, fsio::replace_head(h, in, out, fx));
+      }
+      EXPECT_EQ(0u, h.bound(s).readers) << "the kept count stays";
+      const uint64_t fenced =
+	h.opens.contains(I1) ? h.opens.at(I1).fenced : 0;
+      EXPECT_EQ(declared ? fsio::expired_t::EVERY : 0u, fenced)
+	<< "discard " << discard << " declared " << declared;
+      fsio::join_out out2;
+      EXPECT_EQ(declared ? -CLS_RGW_ERR_FSIO_FENCED : 0,
+		fsio::join(h, {GW1, next_seq(), false, 1, 10, {}}, out2, fx))
+	<< "discard " << discard << " declared " << declared;
+    }
+  }
+}
+
+TEST(cls_rgw_fsio_construct, drop_fences_the_kept_reader_it_drops)
+{
+  drop_fences_the_kept_reader_it_drops();
+}
+
 /* §4.1, C8 (b):  the gateway's kept leave:  after the publish emptied its
  * record into its last sequence number, the kept leave ends that number;
  * with nothing of the handle's left, it returns EINVAL;  a writer's
@@ -3330,6 +3539,11 @@ TEST(cls_rgw_fsio, each_check_is_detected)
      writer_binding_stays_in_its_header},
     {cls_rgw_fsio_check::Z11_EXTENT_CAPS_RUNS, z11_extent_caps_runs},
     {cls_rgw_fsio_check::EXPIRY_FENCES, expiry_fences_the_cleared_handles},
+    {cls_rgw_fsio_check::DROP_FENCES_KEPT_READERS,
+     drop_fences_the_kept_reader_it_drops},
+    {cls_rgw_fsio_check::COMPLETE_TAKES_OWN_TAKEOVER,
+     complete_takes_own_takeover},
+    {cls_rgw_fsio_check::COMPLETE_FENCES_WRITERS, complete_fences_writers},
   };
   for (const auto& [check, body] : table) {
     fsio::skipped_check = check;
@@ -4488,7 +4702,8 @@ TEST(cls_rgw_fsio_versioned, retarget_records_the_displaced_version)
   EXPECT_EQ(std::optional<std::string>("I1"), h.hdr->find(cs)->publishing->displaced);
   ASSERT_EQ(0, fsio::retarget(h, GW1, cs, "I3"));
   EXPECT_EQ(std::optional<std::string>("I3"), h.hdr->find(cs)->publishing->displaced);
-  EXPECT_EQ(-EINVAL, fsio::retarget(h, GW1, cls_rgw_fsio_id{999, 9}, "I4"));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	    fsio::retarget(h, GW1, cls_rgw_fsio_id{999, 9}, "I4"));
 }
 
 /* step 5a rule 2:  while a publish records the version it displaces, an

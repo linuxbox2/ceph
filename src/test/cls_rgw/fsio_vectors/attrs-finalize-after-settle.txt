@@ -33,6 +33,6 @@ expirer expire
 gw1 close-write S2.13
 expirer decide-finalize S2.13
 expirer fenced-finalize S2.13
-gw1 release-kept S2.13
+gw1 kept leave S2.13
 expirer reclone S2.14
 expirer publish S2.14

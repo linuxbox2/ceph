@@ -8045,6 +8045,7 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
       call.owner = fsio_publish->owner;
       call.now = fsio_publish->now;
       call.last_write = fsio_publish->last_write;
+      call.expired = fsio_publish->declared;
       call.r = fsio_publish->r.value_or(r);
       call.keep_attr_prefixes = {RGW_ATTR_OLH_PREFIX};
       call.marker = bucket_info.bucket.marker;

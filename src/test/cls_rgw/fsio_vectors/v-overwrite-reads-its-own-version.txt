@@ -35,7 +35,7 @@ gw1 adopt-release S1.13
 gw1 publish-hint
 gw1 placeholder I4
 gw2 unplace I3
-gw2 release-kept S1.13
+gw2 kept leave S1.13
 gw2 ocnt-remove I1
 gw1 close-leave S1.13
 gw1 release-abort I4

@@ -1,0 +1,47 @@
+# TAKEOVER_WAITS_FOR_WINDOW:  DECISIONS 2026-12-27, found by the commit
+# tier's v-attrs-w-zombie walks.  gw1's second publish attempt is under
+# way when it is replaced, so declared dead, and its zombie runs on.  At
+# grace the expirer clears its displacement tag and its hint's expiry
+# takes the publish over, which does not abort the claim:  the zombie's
+# instance write and link still land, with attributes computed after the
+# takeover.  The expirer waits for the window's end;  without the check
+# it acts at grace.
+# skip: TAKEOVER_WAITS_FOR_WINDOW
+# replay: walk
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ATTRS=1 FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_SECONDS=60
+s3 put
+gw1 chown 0 (I2)
+gw1 read-olh-write
+gw1 setattrs-olh I2
+gw1 ocnt-add I2
+gw1 open-write I2
+gw1 resend fsio_join
+gw1 construct C1
+gw1 ready S1.12
+gw1 write S1.12
+gw1 ocnt-remove I2
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 placeholder I3
+gw1 close-leave S1.12
+gw1 publish-read S1.12
+gw1 displace I2
+gw1 publish-attrs S1.12
+gw1 release-abort I3
+gw1 publish-release S1.12
+gw1 unplace-aborted I3
+gw1 publish-hint
+gw1 placeholder I4
+gw1 close-leave S1.12
+gw1 publish-read S1.12
+gw1 partition
+expirer grace 1
+gw1 is replaced:  declared dead
+gw1 displace I2
+expirer undisplace I2
+expirer hint I4 for 1
+gw1 publish-attrs S1.12
+expirer hint I4 for 1
+gw1 instance-write I4
+gw1 link I4
+# => attributes of S1.12's publish as I4 (its publisher):  the core's uid=0 gid=0 mode=644 acl.owner=nfs acl.grants=2 tags= ctime=10 wtime=-1 delete_at=-1, the oracle's uid=0 gid=0 mode=644 acl.owner=nfs acl.grants=2 tags= ctime=8 wtime=-1 delete_at=-1 (replaced 0);  its parent lineage l2, versions I1=l0 I2=l2 I4=l9, records

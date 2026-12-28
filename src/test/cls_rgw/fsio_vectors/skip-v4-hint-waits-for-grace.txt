@@ -1,42 +1,49 @@
-# V4_HINT_WAITS_FOR_GRACE:  a walk's trace with the check skipped (walk 966 of
-# seed 1, 2026-11-18;  regenerated when the search, with
-# resends, outgrew its budget);  replayed alone it reproduces the
-# violation at once.
+# V4_HINT_WAITS_FOR_GRACE:  a walk's trace with the check skipped (the
+# skips tier's walks, 2026-12-27;  re-enabled, the 2026-12-25
+# subsumption not holding).  The check now carries P8's rule too:  a
+# dead incarnation's publish hint on an instance head is kept to its
+# window's end.  Skipped, the expirer drops gw1's hint at once;  the
+# zombie places I2 after it, and nothing removes the placeholder.
 # skip: V4_HINT_WAITS_FOR_GRACE
-# disabled: subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):
-# the expirer takes nothing of a gateway's until it is declared dead,
-# so the early step this trace takes is never available.  The check
-# stands, in the code.
-# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1
-# (2026-12-01, the join/construct split:  adapted from the committed
-# trace;  the writer's construct step added, ids renamed, a resend of
-# its construct for one of its join, an expire step the lazy join
-# leaves nothing to do dropped.)
-# (2026-12-24, invariant 18:  `expirer declares 1 dead` added before the
-# finalize of gw1's ready shadow.)
-s3 put
+# replay: walk
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1 FSIO_MODEL_SECONDS=60
+s3 stop
 gw1 read-olh-write
 gw2 read-olh-read
-gw2 ocnt-add I2
-gw2 open-read I2
-gw1 ocnt-add I2
-gw2 resend fsio_join
-gw2 close-read C1
-gw2 ocnt-remove I2
-gw1 open-write I2
-gw1 construct C1
+gw2 ocnt-add I1
+gw2 open-read I1
+gw1 ocnt-add I1
+gw2 close-read C0
+gw2 resend fsio_leave
+gw1 open-write I1
+gw1 resend fsio_join
+gw1 construct C0
+gw2 ocnt-remove I1
 gw1 ready S2.12
-gw1 ocnt-remove I2
-gw1 write S2.12
-gw1 resend fsio_construct
 gw1 close-write S2.12
 gw1 publish-hint
 gw1 partition
-expirer hint I3 for 1
+gw1 is replaced:  declared dead
 gw2 partition
-gw1 placeholder I3
+expirer hint I2 for 1
+gw2 is replaced:  declared dead
+gw1 placeholder I2
+expirer ocnt I1 for 1
 expirer grace 1
+expirer grace 2
+gw1 crash
 expirer declares 1 dead
+expirer decide-finalize S2.12
+expirer publish-hint for S2.12
+expirer placeholder I3
+expirer fenced-finalize S2.12
+expirer crash
+expirer grace 100
+expirer abort I3
+gw2 crash
+expirer ocnt I1 for 1
+expirer declares 100 dead
+expirer hint I3 for 100
 expirer decide-finalize S2.12
 expirer publish-hint for S2.12
 expirer placeholder I4
@@ -44,9 +51,9 @@ expirer fenced-finalize S2.12
 expirer reclone S2.13
 expirer instance-write I4
 expirer link I4
-gw2 crash
 expirer publish S2.13
-expirer grace 2
-gc S2.12
 expirer drop-hint 1
-# => placeholder I3 left at the end (claim k2)
+expirer declares 2 dead
+expirer hint I3 for 100
+gc S2.12
+# => placeholder I2 left at the end (claim k1)

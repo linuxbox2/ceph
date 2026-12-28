@@ -37,7 +37,7 @@ gw3 close-read S1.13
 gw3 write S1.13
 gw2 close-read C1
 gw3 close-write S1.13
-gw2 release-kept S1.13
+gw2 kept leave S1.13
 expirer grace 2
 gw3 publish-hint
 gw3 resend fsio_leave

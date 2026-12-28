@@ -3644,7 +3644,8 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_id& id, bool writer,
 			   cls_rgw_fsio_leave_ret* ret,
 			   const cls_rgw_fsio_intent* intent, bool handoff,
-			   bool discard, bool kept)
+			   bool discard, bool kept,
+			   const cls_rgw_fsio_expired* expired)
 {
   Timed timed{*this, Phase::leave};	// plan 9g
   int r = sequenced(dpp, [&] (neorados::WriteOp& op) {
@@ -3658,6 +3659,9 @@ int RadosFSIOObject::leave(const DoutPrefixProvider* dpp,
     in.kept = kept;
     if (intent) {
       in.intent = *intent;	// §4.2 step 2:  the claim, the epoch returned
+    }
+    if (expired) {
+      in.expired = *expired;
     }
     op.exec(neorados::cls::rgw_fsio::leave(in, ret));
   });
@@ -4688,7 +4692,8 @@ int RadosFSIOObject::judge(const DoutPrefixProvider* dpp,
   } catch (const ceph::buffer::error&) {
     return -EIO;
   }
-  if (expiring && !target_live && !target_graced) {
+  if (expiring && !target_live &&
+      !(target == h.incarnation ? target_graced : target_window_over)) {
     spared = std::any_of(
       d.chunk_sets.begin(), d.chunk_sets.end(), [this](const auto& c) {
 	return c.state == cls_rgw_fsio_cs_state::PUBLISHING && c.publishing &&
@@ -5482,6 +5487,15 @@ int RadosFSIOObject::resolve_own(const DoutPrefixProvider* dpp,
 	expect = *c;
       }
       p.expect = expect;
+      boost::container::flat_map<std::string, ceph::buffer::list> ha;
+      sys::error_code hec;
+      store->get_neorados().execute(neorados::Object{head_oid}, head_ioc,
+				    neorados::ReadOp{}.get_xattrs(&ha), nullptr,
+				    ceph::async::use_blocked[hec]);
+      r = hec ? ceph::from_error_code(hec) :
+	add_declared_kept_readers(dpp, ha, from, &p.declared);
+    }
+    if (r == 0) {
       const auto until = ceph::mono_clock::now() +
 	dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
 	  "rgw_fsio_publish_wait");
@@ -5891,6 +5905,26 @@ int RadosFSIOObject::fence_chunk(const DoutPrefixProvider* dpp,
   return -EAGAIN;
 }
 
+namespace {
+
+/* its opens on a head were made under its key, so no key now is one
+ * removed:  declared dead, as declared_by in it says */
+int add_if_declared(const DoutPrefixProvider* dpp, RadosStore* store,
+		    const neorados::IOContext& control, uint64_t inc,
+		    cls_rgw_fsio_expired* expired)
+{
+  rgw::fsio::incarnation_record k;
+  const int r = rgw::fsio::incarnation_read(dpp, store->get_neorados(),
+					    control, inc, &k);
+  if (r == -ENOENT || (r == 0 && k.declared_by)) {
+    expired->add_declared(inc);
+    return 0;
+  }
+  return r;
+}
+
+} // anonymous namespace
+
 int RadosFSIOObject::add_declared_writers(const DoutPrefixProvider* dpp,
 					  const cls_rgw_fsio_id& from,
 					  cls_rgw_fsio_expired* expired)
@@ -5916,14 +5950,46 @@ int RadosFSIOObject::add_declared_writers(const DoutPrefixProvider* dpp,
     if (!writes) {
       continue;
     }
-    /* its opens here were made under its key, so no key now is one
-     * removed:  declared dead, as declared_by in it says */
-    rgw::fsio::incarnation_record k;
-    const int r = rgw::fsio::incarnation_read(
-      dpp, store->get_neorados(), *rados->fsio_control_ioc, inc, &k);
-    if (r == -ENOENT || (r == 0 && k.declared_by)) {
-      expired->add(inc);
-    } else if (r < 0) {
+    if (int r = add_if_declared(dpp, store, *rados->fsio_control_ioc, inc,
+				expired); r < 0) {
+      return r;
+    }
+  }
+  return 0;
+}
+
+int RadosFSIOObject::add_declared_kept_readers(
+  const DoutPrefixProvider* dpp,
+  const boost::container::flat_map<std::string, ceph::buffer::list>& attrs,
+  const cls_rgw_fsio_id& shadow, cls_rgw_fsio_expired* expired)
+{
+  auto* rados = store->getRados();
+  if (!rados->fsio_control_ioc) {
+    return 0;
+  }
+  static constexpr std::string_view prefix = "user.rgw.fsio.m.";
+  for (const auto& [k, v] : attrs) {
+    if (!k.starts_with(prefix)) {
+      continue;
+    }
+    const auto inc = std::stoull(k.substr(prefix.size()), nullptr, 16);
+    if (inc == h.incarnation) {
+      continue;
+    }
+    cls_rgw_fsio_opens o;
+    try {
+      auto it = v.cbegin();
+      decode(o, it);
+    } catch (const ceph::buffer::error&) {
+      return -EIO;
+    }
+    if (std::none_of(o.handles.begin(), o.handles.end(), [&](const auto& ho) {
+	  return ho.second.kept_reader == shadow;
+	})) {
+      continue;
+    }
+    if (int r = add_if_declared(dpp, store, *rados->fsio_control_ioc, inc,
+				expired); r < 0) {
       return r;
     }
   }
@@ -7342,6 +7408,11 @@ int RadosFSIOObject::publish(const DoutPrefixProvider* dpp)
 	fsio_lineage_tag(ha),
 	ht != ha.end() ? ht->second : ceph::buffer::list{}, replaced,
 	p.parent_lineage_tag);
+      spec.declared = {};
+      if (int e = add_declared_kept_readers(dpp, ha, wcs, &spec.declared); e < 0) {
+	publish_hint(dpp, false, r);
+	return e;
+      }
     }
     if (int e = replication_status(dpp, p, *spec.expected_tags, &attrs);
 	e < 0) {
@@ -7524,7 +7595,8 @@ int RadosFSIOObject::instance_hint(const DoutPrefixProvider* dpp, bool add,
 
 int RadosFSIOObject::shadow_readers(const DoutPrefixProvider* dpp,
 				    const cls_rgw_fsio_id& id,
-				    bc::flat_set<cls_rgw_fsio_handle>* readers)
+				    bc::flat_set<cls_rgw_fsio_handle>* readers,
+				    cls_rgw_fsio_expired* declared)
 {
   boost::container::flat_map<std::string, ceph::buffer::list> attrs;
   sys::error_code ec;
@@ -7558,7 +7630,7 @@ int RadosFSIOObject::shadow_readers(const DoutPrefixProvider* dpp,
       }
     }
   }
-  return 0;
+  return add_declared_kept_readers(dpp, attrs, id, declared);
 }
 
 int RadosFSIOObject::place(const DoutPrefixProvider* dpp,
@@ -7686,12 +7758,12 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
   /* 3:  the readers bound to the shadow, each hinted on the new instance
    * head before the open count names it (H3) */
   bc::flat_set<cls_rgw_fsio_handle> readers;
-  int e = shadow_readers(dpp, wcs, &readers);
+  Prepared p;
+  int e = shadow_readers(dpp, wcs, &readers, &p.declared);
   for (auto i = readers.begin(); e == 0 && i != readers.end(); ++i) {
     e = instance_hint(dpp, true, cls_rgw_fsio_hint_kind::OPEN,
 		      intent.instance, *i);
   }
-  Prepared p;
   if (e == 0) {
     e = prepare_publish(dpp, &p);
   }
@@ -8339,6 +8411,9 @@ int RadosFSIOObject::complete_versioned(const DoutPrefixProvider* dpp,
     in.complete = true;
     in.expired = gone();
   }
+  for (const auto inc : p->declared.declared) {
+    in.expired.add_declared(inc);
+  }
   cls_rgw_fsio_replace_ret ret;
   if (int r = publish_wait(dpp, until, [&] {
 	neorados::WriteOp op;
@@ -8658,9 +8733,27 @@ int RadosFSIOObject::end_write(const DoutPrefixProvider* dpp, uint32_t flags)
     /* §3.4, §3.5 item 4, 8h:  its publish refused before its leave:  the
      * shadow retired if this was its last writer, else left to the
      * writers still bound;  no size report, claim or publish hint.  A
-     * version already written was completed above, never discarded */
+     * version already written was completed above, never discarded.  It
+     * names the declared-dead incarnations whose kept reader the retire
+     * drops, which fences them (P7, DECISIONS 2026-12-27) */
+    cls_rgw_fsio_expired declared;
+    {
+      boost::container::flat_map<std::string, ceph::buffer::list> ha;
+      sys::error_code ec;
+      store->get_neorados().execute(
+	neorados::Object{head_oid}, head_ioc,
+	neorados::ReadOp{}.get_xattrs(&ha), nullptr,
+	ceph::async::use_blocked[ec]);
+      if (ec) {
+	return ceph::from_error_code(ec);
+      }
+      if (int e = add_declared_kept_readers(dpp, ha, wcs, &declared); e < 0) {
+	return e;
+      }
+    }
     cls_rgw_fsio_leave_ret ret;
-    const int r = leave(dpp, wcs, true, &ret, nullptr, false, true);
+    const int r = leave(dpp, wcs, true, &ret, nullptr, false, true, false,
+			&declared);
     if (r < 0 && r != -EINVAL) {
       return r;
     }

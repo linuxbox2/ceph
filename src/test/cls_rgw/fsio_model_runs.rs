@@ -48,6 +48,11 @@ edition = "2021"
 //!            daily-1:  quick, about 60 minutes
 //!            daily-2:  skips, vectors, sample, about 52 minutes
 //!
+//! For a change:  dev, then commit.  After several commits, the big
+//! validation:  daily (DECISIONS 2026-12-27:  no capped search in any
+//! tier;  a search kept only where it finishes in minutes, the rest
+//! walked).
+//!
 //! Tiers:
 //!   smoke    small bounds over every configuration kind;  for every change
 //!   quick    the checkpoint tier, before a commit:  every configuration's
@@ -67,8 +72,9 @@ edition = "2021"
 //!            check's:  a search from each, in its "# env:" configuration
 //!   skips    every skip check, each expected to be caught:  replayed
 //!            from its vector (a "# skip:" header) when it has one, else
-//!            searched (SHORTEST, STOP_AT_FIRST);  the refinement
-//!            expected clean
+//!            searched (SHORTEST, STOP_AT_FIRST);  a refinement, expected
+//!            clean, walked for a minute, its search not finishing
+//!            (DECISIONS 2026-12-27)
 //!   skips-search  every skip check by search, vector or not
 //!   commit   the check before a commit:  quick's searches that finish
 //!            within a minute;  its longer configurations sampled
@@ -116,9 +122,11 @@ edition = "2021"
 //! violation is also written as <out>/<name>.vector.txt.
 //!
 //! A run passes when it is clean, or, for a skip check, when it finds a
-//! violation;  a run that reaches FSIO_MODEL_LIMIT or its time is reported
-//! as a partial sample, not a pass, and the partial runs are listed at the
-//! end.  The exit status is non-zero if any run fails.
+//! violation;  walks that reach their time are "clean (sampled)";  a
+//! search that reaches FSIO_MODEL_LIMIT or its time is reported as
+//! partial, not a pass, and the partial runs are listed at the end:  each
+//! is a search to shrink until it finishes, or to walk (DECISIONS
+//! 2026-12-27).  The exit status is non-zero if any run fails.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -841,13 +849,17 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
  * needs (a search stops where the loop revisits a state);  "# replay:
  * search" searches on from a skipped check's prefix rather than
  * replaying it alone, which a state with no end state reachable needs;
- * "# disabled: <why>" leaves it out of every tier, listed at a run's end */
+ * "# replay: walks" samples from the prefix by random walks for a minute,
+ * for a vector whose search from it does not finish in minutes (DECISIONS
+ * 2026-12-27:  no capped search);  "# disabled: <why>" leaves it out of
+ * every tier, listed at a run's end */
 struct Vector {
     path: PathBuf,
     skip: Option<String>,
     disabled: Option<String>,
     env: Vec<(String, String)>,
     walk: bool,
+    walks: bool,
     search: bool,
     /* "# expect-violation: <until>":  expected to fail until that step */
     expect: bool,
@@ -872,10 +884,12 @@ fn read_all_vectors_in(dir: &Path) -> Vec<Vector> {
         .map(|p| {
             let text = std::fs::read_to_string(&p).unwrap_or_default();
             let mut v = Vector { path: p, skip: None, disabled: None, env: Vec::new(),
-                                 walk: false, search: false, expect: false };
+                                 walk: false, walks: false, search: false, expect: false };
             for l in text.lines() {
                 if l.trim() == "# replay: walk" {
                     v.walk = true;
+                } else if l.trim() == "# replay: walks" {
+                    v.walks = true;
                 } else if l.trim() == "# replay: search" {
                     v.search = true;
                 } else if let Some(c) = l.strip_prefix("# skip: ") {
@@ -904,6 +918,8 @@ fn vector_run(v: &Vector) -> Run {
     r.env.push(("FSIO_MODEL_PREFIX".into(), v.path.to_string_lossy().into()));
     if v.walk {
         r.env.push(("FSIO_MODEL_WALKS".into(), "1".into()));
+    } else if v.walks {
+        sampled(&mut r);
     }
     if let Some(c) = &v.skip {
         r.env.push(("FSIO_MODEL_SKIP_CHECK".into(), c.clone()));
@@ -971,38 +987,53 @@ type Check = (&'static str, Env, Env, bool);
 
 /* R4 stage 3's skips:  gw1's clients NLM, a zombie that rearms against
  * two recoverers */
-const R4_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
-                           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
-                           ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
-                           ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1"),
-                           ("FSIO_MODEL_R4_NLM", "1")];
 
 /* R4 round 15's:  writes in flight that no grace bounds */
 const R4_LATE_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
                             ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
                             ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
                             ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1")];
-const R4_NLM_FAILOVER_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
-                                    ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
-                                    ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
-                                    ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
-                                    ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1")];
 const R4_NLM_FAILOVER_FAILS_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
                                     ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
                                     ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                                     ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
                                     ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1"),
                                     ("FSIO_MODEL_LOCK_FAILS", "1")];
-const R4_NLM_CRASH_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "1"),
-                                 ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
-                                 ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
-                                 ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
-                                 ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1")];
 const R4_LATE_NLM_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
                                 ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
                                 ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
                                 ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
                                 ("FSIO_MODEL_R4_NLM", "1")];
+/* the configurations the rewritten R4 model's walks caught its checks in
+ * (2026-12-26) */
+const R4_LATE_FAILOVER_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_LOCK_OPS", "2"),
+                                     ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
+                                     ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                                     ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1"),
+                                     ("FSIO_MODEL_R4_LATE", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1")];
+const R4_LATE_NLM_FAILS_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_LOCK_OPS", "2"),
+                                      ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
+                                      ("FSIO_MODEL_LOCK_RESTART", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                                      ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                                      ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
+                                      ("FSIO_MODEL_R4_NLM", "1"), ("FSIO_MODEL_LOCK_FAILS", "1")];
+/* and those whose checks it no longer shows, capped */
+const R4_NLM_CRASH_CAPPED: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "1"),
+                                   ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_RESTART", "0"),
+                                   ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+                                   ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1"),
+                                   ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_NLM", "1"),
+                                   ("FSIO_MODEL_SECONDS", "120")];
+const R4_LATE_CAPPED: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+                              ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                              ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                              ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
+                              ("FSIO_MODEL_SECONDS", "120")];
+const R4_LATE_NLM_CAPPED: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+                                  ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                                  ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                                  ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
+                                  ("FSIO_MODEL_R4_NLM", "1"), ("FSIO_MODEL_SECONDS", "120")];
 
 const REARM_SKIP: Env = &[("FSIO_MODEL_REARM", "1"), ("FSIO_MODEL_ROLES", "w"),
                           ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
@@ -1033,10 +1064,10 @@ fn skip_table() -> Vec<Check> {
     let none: Env = &[];
     vec![
         ("W5_FINALIZE_RECHECKS_STATE", unv, none, true),
-        /* subsumed by recovery core 1.6, P8 (step 3's S5, 2026-12-25):  the
-         * leak it guards came from the hint dropped before a late publish;
-         * hints are kept to the window's end.  Its vector disabled, capped */
-        ("W6_EXPIRE_TAKES_OVER_PUBLISH", unv, CAPPED, false),
+        /* 2026-12-25 held it subsumed by P8;  the skips tier's walks caught
+         * it (2026-12-27):  without the takeover a zombie's publish lands
+         * after the expirer took its hint.  Its vector re-enabled */
+        ("W6_EXPIRE_TAKES_OVER_PUBLISH", unv, CAPPED, true),
         ("W3_FINALIZE_CREATES_TO_PUBLISHING", unv, none, true),
         ("W3_RESUMED_FINALIZE_TAKES_OVER", unv, none, true),
         ("W3_PUBLISHING_TO_RETIRES_FROM", unv,
@@ -1076,14 +1107,17 @@ fn skip_table() -> Vec<Check> {
          * vector kept as a regression */
         ("V2_COMPLETE_REMOVES_DEAD_WRITERS", ver, none, false),
         ("V3_FINALIZER_HINTS_PLACEHOLDER", ver, &[("FSIO_MODEL_ROLES", "w")], true),
-        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  the
-         * expirer takes nothing of a gateway's until it is declared dead,
-         * nor drops its hints before its window's end (P8);  skipped,
-         * nothing shows.  Its vector disabled, capped */
-        ("V4_HINT_WAITS_FOR_GRACE", ver, CAPPED, false),
+        /* 2026-12-25 held it subsumed by 1.1;  the skips tier's walks
+         * caught it (2026-12-27):  the check carries P8's keeping of the
+         * hint to the window's end.  Its vector re-enabled */
+        ("V4_HINT_WAITS_FOR_GRACE", ver, CAPPED, true),
+        /* subsumed in the model by the window rule (2026-12-27):  the
+         * expirer aborts a zombie's claim only at its window's end, when
+         * the zombie has stopped;  the check stands, in the code (16a's
+         * second limit) */
         ("V4_PUBLISHER_KEEPS_HINT", null,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"),
-           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SHORTEST", "0")], true),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SHORTEST", "0")], false),
         ("NULL_IS_HEAD", null, none, true),
         ("NULL_REMOVAL_RETIRES", null, none, true),
         ("PUBLISH_FOLLOWS_STATE", null, none, true),
@@ -1344,50 +1378,30 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
            ("FSIO_MODEL_PASSES", "1")], true),
-        /* R4 stage 3 (K2c):  the kept-state carry, and NLM released when a
-         * peer acted */
-        ("R4_KEPT_STATE_CARRY", locks, R4_NLM_SKIP, true),
-        ("R4_NLM_RELEASED_WHEN_PEER_ACTED", locks, R4_NLM_SKIP, true),
-        /* R4 round 15, H2:  a write in flight past every grace (each kept
-         * as a vector) */
-        ("R4_GRANT_UNDER_OPEN", locks, R4_LATE_SKIP, true),
-        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_SKIP, true),
-        ("R4_CARRY_HELD_CHECK", locks, R4_LATE_NLM_SKIP, true),
-        /* R4 round 15, M2 (kept as a vector) */
-        ("R4_CARRY_CHECKS_RANGES", locks, R4_NLM_FAILOVER_SKIP, true),
-        ("R4_NLM_RECLAIM_FROM_LIVE", locks, R4_NLM_FAILOVER_SKIP, true),
-        ("R4_CARRY_COUNTS_CARRIED", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
+        /* R4's live checks, its lock model rewritten to the recovery core
+         * (2026-12-26:  no revocation, no generations, no carry;  the
+         * checks of those removed with them).  Each kept as a vector,
+         * re-recorded by a walk in the configuration below */
+        ("R4_GRANT_UNDER_OPEN", locks, R4_LATE_FAILOVER_SKIP, true),
+        ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_FAILOVER_SKIP, true),
+        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_NLM_FAILS_SKIP, true),
+        ("R4_UNDO_ONLY_WEAKENS", locks, R4_LATE_NLM_FAILS_SKIP, true),
+        ("R4_REARM_REJOINS", locks, R4_LATE_NLM_SKIP, true),
+        ("R4_UNDO_LEAVES_HELD_WRITE", locks, R4_LATE_SKIP, true),
         ("RECLAIM_FINDS_OWN", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
-        /* R4 round 17:  a client back at the gateway it left (kept as a
-         * vector) */
-        ("R4_RECLAIM_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
-        ("R4_LOCK_ASKS_LIBRGW", locks, R4_NLM_CRASH_SKIP, true),
-        /* a call in flight at a lapse, or whose write failed (each kept as
-         * a vector, with its own bounds) */
-        ("R4_KEEPS_UNDER_A_CALL", locks, R4_LATE_NLM_SKIP, true),
-        ("R4_DOWNGRADE_BY_RECORD", locks, R4_LATE_NLM_SKIP, true),
-        ("R4_RECLAIM_TAKES_EVERY_ROW", locks, R4_LATE_NLM_SKIP, true),
         ("DOWNGRADE_ASKED_AGAIN", locks, none, true),
         ("LOCKS_END_WITH_LAST_OPEN", locks, none, true),
-        /* subsumed by recovery core 1.1 (step 3's S5, 2026-12-25):  no peer
-         * removes the lapsed gateway's open before it is declared dead, so
-         * its take-up keeps the moved client's open (1.4) and the close is
-         * never the generation's last.  Its vector disabled, capped */
-        ("R4_LAST_OPEN_ITS_GENERATION", locks,
-         &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
-           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
-           ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
-           ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
-           ("FSIO_MODEL_SECONDS", "120")], false),
-        /* R4 round 16 (each kept as a vector, with its own bounds) */
-        ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_SKIP, true),
-        ("R4_SENT_ROWS_ARE_USED,R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),
-        ("R4_REARM_REJOINS", locks, R4_LATE_NLM_SKIP, true),
-        ("R4_UNDO_ONLY_WEAKENS", locks, R4_LATE_SKIP, true),
-        /* R4 round 17, the lock half (each kept as a vector) */
-        ("R4_DEADLINE_TAKES_UP", locks, R4_LATE_SKIP, true),
-        ("R4_UNDO_LEAVES_HELD_WRITE", locks, R4_LATE_SKIP, true),
-        ("R4_DROP_WAKES_ITS_OWN", locks, R4_LATE_NLM_SKIP, true),
+        /* not shown by the rewritten model (2026-12-26), each searched ten
+         * minutes and walked in three configurations, capped:  ganesha
+         * asking librgw (`lock_ask_always`, built) mattered where its own
+         * list and the record disagreed, after a revocation;  the rows a
+         * carry sent, and a drop waking its own waiters, by the same
+         * cause.  The checks stand, in the code;  their vectors archived
+         * (`archive/r4/vectors/`) */
+        ("R4_RECLAIM_ASKS_LIBRGW", locks, R4_NLM_CRASH_CAPPED, false),
+        ("R4_LOCK_ASKS_LIBRGW", locks, R4_NLM_CRASH_CAPPED, false),
+        ("R4_SENT_ROWS_ARE_USED", locks, R4_LATE_CAPPED, false),
+        ("R4_DROP_WAKES_ITS_OWN", locks, R4_LATE_NLM_CAPPED, false),
         /* R4 round 17, the session half's rearm (each kept as a vector) */
         /* subsumed (step 3's S5, 2026-12-26):  a peer finalizes only once
          * its writers are declared dead (invariant 18), takes nothing of a
@@ -1399,9 +1413,13 @@ fn skip_table() -> Vec<Check> {
         ("R4_WRITER_JOINS_SAME_CONTENT", REARM_SKIP,
          &[("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_UNLINK", "1")], true),
         /* R4 round 15, M1 and item 25:  an op that names an incarnation which
-         * rearmed since (each kept as a vector) */
-        ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, true),
-        ("EXPIRE_NAMES_HANDLES", locks, R4_LATE_SKIP, true),
+         * rearmed since.  Subsumed (recovery core 1.1, 2026-12-26):  a
+         * presumed-dead gateway's opens are never expired, and one declared
+         * dead never rearms, so nothing a peer decided lands on a rearmed
+         * incarnation.  Searched to the state limit (20M states), not
+         * caught;  their vectors disabled */
+        ("LOCKF_WAITING_FOLLOWS_OPENS", locks, R4_LATE_SKIP, false),
+        ("EXPIRE_NAMES_HANDLES", locks, R4_LATE_SKIP, false),
         /* R6's grace and termination (inflight/fsio-r6-close.md;  each kept
          * as a vector) */
         ("R6_HELD_ACCESS", locks, none, true),
@@ -1449,21 +1467,42 @@ fn skip_table() -> Vec<Check> {
         ("RECLAIM_FENCES", locks, RECLAIM_WRITER, false),
         /* and a call naming a fenced handle fails;  and (recovery core 1.6,
          * P7, step 3's S5) an expiry, an abandon or a fenced finalize fences
-         * the handles whose opens it removes.  Not caught since 2026-12-26:
-         * a failed late call keeps its hint (H1), and a late call that lands
-         * is a new one, its open hint added before its join, or a resend the
-         * kept last sequence number answers, so no late call leaves state
-         * without a hint, fenced or not.  The class's unit tests are the
-         * evidence (expiry_fences_the_cleared_handles, and the FENCED
-         * expectations of Z11_runs_carried_to_the_finalize and
-         * finalized_writer_leave_still_fails).  Their vectors disabled,
-         * capped */
+         * the handles whose opens it removes, a declared-dead incarnation's
+         * whole (2026-12-26).  Caught by the invariant that a cleared handle
+         * never holds an open again, with a zombie that reopens after an S3
+         * PUT (2026-12-26;  the trace first found by injecting its start) */
         ("FENCED_HANDLE_REFUSED", unv,
-         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1"),
-           ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_SECONDS", "120")], false),
+         &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1"),
+           ("FSIO_MODEL_REOPEN", "1")], true),
         ("EXPIRY_FENCES", unv,
-         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1"),
-           ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_SECONDS", "120")], false),
+         &[("FSIO_MODEL_ROLES", "wr"), ("FSIO_MODEL_S3_OPS", "1"),
+           ("FSIO_MODEL_REOPEN", "1")], true),
+        /* P7 (DECISIONS 2026-12-27):  a publish or a discard fences a declared-dead
+         * incarnation whose kept reader it drops.  Caught by the same
+         * invariant, the trace the commit tier's ff-rearm walks found */
+        ("DROP_FENCES_KEPT_READERS", unv,
+         &[("FSIO_MODEL_REARM", "1"), ("FSIO_MODEL_ROLES", "ff"),
+           ("FSIO_MODEL_S3_OPS", "1")], true),
+        /* DECISIONS 2026-12-27:  the expirer takes over a zombie's
+         * versioned publish, and clears its displacement tag, at its
+         * window's end;  at grace, the zombie's link lands after the
+         * takeover.  The trace the commit tier's v-attrs-w-zombie walks
+         * found */
+        /* DECISIONS 2026-12-27:  a completing publish accepts the publish
+         * its caller's expiry took over (W6);  without it the expirer's
+         * completion is refused and retried without end.  The trace the
+         * harness's DeadPublishersPublishWaitsForItsWindow led to */
+        /* P7 (DECISIONS 2026-12-27):  a completion fences a declared-dead
+         * incarnation whose writer open it removes.  No configuration
+         * shows it since a zombie's versioned publish waits for its
+         * window's end (TAKEOVER_WAITS_FOR_WINDOW);  it rests on the
+         * class's unit test, as RECLAIM_FENCES does, and is walked */
+        ("COMPLETE_FENCES_WRITERS", ver, &[("FSIO_MODEL_ROLES", "f")], false),
+        ("COMPLETE_TAKES_OWN_TAKEOVER", ver,
+         &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1")], true),
+        ("TAKEOVER_WAITS_FOR_WINDOW", ver,
+         &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "w"),
+           ("FSIO_MODEL_S3_OPS", "1")], true),
     ]
 }
 
@@ -1504,6 +1543,22 @@ fn skip_vectors(src: &Path) -> Vec<Run> {
         .collect()
 }
 
+/* the walks' seed, the invocation's (main sets it) */
+static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/* random walks for a minute in place of a search that does not finish in
+ * minutes:  "not caught in N walks", never a capped search's partial
+ * result (DECISIONS 2026-12-27) */
+const SAMPLED_SECONDS: &str = "60";
+
+fn sampled(r: &mut Run) {
+    r.env.retain(|(k, _)| k != "FSIO_MODEL_SECONDS" && k != "FSIO_MODEL_WALKS" &&
+                 k != "FSIO_MODEL_SEED");
+    r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
+    r.env.push(("FSIO_MODEL_SECONDS".into(), SAMPLED_SECONDS.into()));
+    r.env.push(("FSIO_MODEL_SEED".into(), SEED.get().copied().unwrap_or(1).to_string()));
+}
+
 fn skip_search(check: &str) -> Run {
     skips_search().into_iter().find(|r| r.name == format!("skip-{check}")).unwrap()
 }
@@ -1523,6 +1578,11 @@ fn skips_search() -> Vec<Run> {
             for (k, v) in own.iter() {
                 r.env.retain(|(ek, _)| ek != k);
                 r.env.push((k.to_string(), v.to_string()));
+            }
+            /* a refinement, expected clean:  its search does not finish,
+             * so it is sampled (DECISIONS 2026-12-27) */
+            if !*caught {
+                sampled(&mut r);
             }
             r.expect_violation = *caught;
             r
@@ -1986,6 +2046,7 @@ fn main() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_secs())
     });
+    let _ = SEED.set(seed);
     let mut runs = Vec::new();
     for t in &tiers {
         match t.as_str() {
@@ -2119,11 +2180,16 @@ fn main() {
             let capped = states.map_or(false, |s| s.to_string() == LIMIT) ||
                 text.contains("time limit reached");
             let found = kinds.map_or(false, |k| k > 0);
+            /* walks at their time are a sample, its result "not caught in N
+             * walks";  only a search at its cap is partial (DECISIONS
+             * 2026-12-27) */
+            let walked_run = text.contains("sampled by");
             let verdict = match (r.expect_violation, found, capped) {
                 (true, true, _) => "caught",
                 (true, false, _) if r.measure => "missed (sampling)",
                 (true, false, _) => "MISSED",
                 (false, true, _) => "VIOLATION",
+                (false, false, true) if walked_run => "clean (sampled)",
                 (false, false, true) => "partial (cap)",
                 (false, false, false) => "clean",
             };

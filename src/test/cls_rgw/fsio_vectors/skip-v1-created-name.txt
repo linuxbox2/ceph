@@ -11,44 +11,30 @@
 # header lacks;  it is now the publishing record's claimed instance.
 # skip: V1_FINALIZE_REQUIRES_ABORTED_CLAIM
 # env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_VSTART=none FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=0 FSIO_MODEL_CREATE=1
-# (2026-12-25, step 3's S5:  enabled again, re-recorded from a search with the zombie acting to its window's end.)
-# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
+# (2026-12-27:  re-recorded from a walk, the expirer waiting for a zombie's versioned publish to its window's end:  the zombie releases its publish, the expirer decides the ready shadow, and the zombie publishes again.)
 gw1 read-olh-write
 gw1 open-write 
 gw1 ready S1.10
 gw1 write S1.10
+gw1 resend fsio_construct
 gw1 close-write S1.10
 gw1 publish-hint
 gw1 placeholder I2
 gw1 close-leave S1.10
-gw1 publish-read S1.10
 gw1 release-abort I2
+gw1 publish-release S1.10
 gw1 partition
-gw1 resend fsio_leave
 expirer grace 1
 gw1 is replaced:  declared dead
-expirer decide-finalize S1.10
-gw1 publish-release S1.10
 gw1 unplace-aborted I2
+expirer decide-finalize S1.10
+expirer publish-hint for S1.10
 gw1 publish-hint
 gw1 placeholder I3
 gw1 close-leave S1.10
+expirer placeholder I2
 gw1 publish-read S1.10
 gw1 instance-write I3
-gw1 link I3
-gw1 crash
-expirer publish-hint for S1.10
-expirer placeholder I4
-expirer fenced-finalize S1.10
-expirer crash
-expirer grace 100
-expirer declares 1 dead
-expirer declares 100 dead
-expirer hint I3 for 1
-expirer abort I4
-expirer decide-finalize S1.10
-expirer publish-hint for S1.10
-expirer placeholder I5
 expirer fenced-finalize S1.10
 expirer reclone S1.12
 # => fenced finalize of S1.10, already published

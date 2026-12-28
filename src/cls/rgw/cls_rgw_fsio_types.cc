@@ -428,6 +428,7 @@ std::list<cls_rgw_fsio_hint> cls_rgw_fsio_hint::generate_test_instances()
 void cls_rgw_fsio_expired::dump(ceph::Formatter *f) const
 {
   encode_json("last", last, f);
+  encode_json("declared", declared, f);
 }
 
 std::list<cls_rgw_fsio_expired> cls_rgw_fsio_expired::generate_test_instances()
@@ -435,6 +436,7 @@ std::list<cls_rgw_fsio_expired> cls_rgw_fsio_expired::generate_test_instances()
   std::list<cls_rgw_fsio_expired> o;
   cls_rgw_fsio_expired i{3};
   i.add(4, 12);
+  i.declared.insert(3);
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

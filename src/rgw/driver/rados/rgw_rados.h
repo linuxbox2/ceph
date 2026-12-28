@@ -343,6 +343,9 @@ struct fsio_publish_spec {
   ceph::real_time now;
   /* the session's last data write, its record's time (§3.5, A.4) */
   std::optional<ceph::real_time> last_write;
+  /* the incarnations declared dead whose kept readers it drops, fenced
+   * (P7, DECISIONS 2026-12-27) */
+  cls_rgw_fsio_expired declared;
 };
 
 /* FSIO_RADOS_DESIGN.md §4.2 step 4:  a versioned publish's instance

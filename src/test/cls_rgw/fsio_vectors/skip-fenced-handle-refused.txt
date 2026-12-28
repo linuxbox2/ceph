@@ -1,25 +1,15 @@
-# disabled: not caught since 2026-12-26 (step 3's S5):  gw1's failed
-# construct-leave keeps its hint (H1), in the driver's abandon and the
-# model, and no late call of a zombie's that lands leaves state without a
-# hint, fenced or not.  The class's unit tests' FENCED expectations are
-# the evidence.  The check stands, in the code.
-# FENCED_HANDLE_REFUSED:  step 3a, 2026-12-24;  caught since step 3's S5
-# (2026-12-25), which lets a zombie act to its window's end.  The
-# expirer's abandon fences gw1's handle (P7);  without the check the
-# fence refuses nothing, and gw1's construct-leave lands after, leaving
-# its last sequence number on the head with no hint.
+# FENCED_HANDLE_REFUSED:  step 3a (2026-12-24);  re-recorded 2026-12-26
+# with skip-expiry-fences' trace.  The expirer's clear fences gw2's
+# incarnation (P7);  without the check the fence refuses nothing, and
+# gw2's late reopen lands on the cleared handle.  (The trace first
+# recorded was caught only through the missing H1 rule in the abandon.)
 # skip: FENCED_HANDLE_REFUSED
-# env: FSIO_MODEL_ROLES=w FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ATTRS=1
-# (2026-12-25, recovery core 1.1:  the expirer takes a gateway's state only once it is declared dead;  "gwN is replaced:  declared dead", or its grace and "expirer declares N dead", placed before the first expirer step that takes it.)
-gw1 open-write
-gw1 chmod 4755
-gw1 construct C0
-gw1 construct-gc S1.12
-gw1 partition
-gw1 resend fsio_construct
+# env: FSIO_MODEL_ROLES=wr FSIO_MODEL_S3_OPS=1 FSIO_MODEL_REOPEN=1
+gw2 open-read
+gw2 partition
+expirer grace 2
+gw2 is replaced:  declared dead
+expirer expire
 s3 put
-expirer grace 1
-gw1 is replaced:  declared dead
-expirer abandon S1.12
-gw1 construct-leave S1.12
-# => the head holds 1.1's state with no open hint
+gw2 reopen-read
+# => 2.1's open was cleared, and it holds one again on S2.10:  a late call of its landed

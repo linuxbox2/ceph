@@ -341,6 +341,28 @@ bool holds_own(const std::optional<cls_rgw_fsio_lockf>& rec, uint64_t inc)
     std::any_of(rec->table.clients.begin(), rec->table.clients.end(),
 		[inc](const auto& c) { return c.second.incarnation == inc; });
 }
+
+/* the rows of `inc`'s a write adds, kept from every later plan before it
+ * is sent:  one whose outcome is not known may still land, and a row
+ * planned again over it would be refused EEXIST */
+void reserve_rows(std::atomic<uint64_t>& next, uint64_t inc,
+		  const cls_rgw_fsio_lockf_delta& d)
+{
+  auto past = [&](const rgw::fsio::lock_row& row) {
+    if (row.incarnation != inc) {
+      return;
+    }
+    for (auto cur = next.load();
+	 cur <= row.n && !next.compare_exchange_weak(cur, row.n + 1);) {
+    }
+  };
+  for (const auto& [row, c] : d.add_clients) {
+    past(row);
+  }
+  for (const auto& [row, o] : d.add_owners) {
+    past(row);
+  }
+}
 } // anonymous namespace
 
 std::shared_ptr<LockCoordinator::File> LockCoordinator::file_of(
@@ -559,6 +581,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
       return give_up();
     }
   }
+  reserve_rows(next_row_n, inc, in.delta);
   cls_rgw_fsio_lockf_ret r;
   sys::error_code ec;
   neorados::WriteOp op;
@@ -766,6 +789,7 @@ int LockCoordinator::write(
 	return e == -EAGAIN ? -EBUSY : e;	// no conflict:  asked again
       }
     }
+    reserve_rows(next_row_n, inc, in.delta);
     cls_rgw_fsio_lockf_ret r;
     sys::error_code ec;
     neorados::WriteOp op;
@@ -1195,13 +1219,16 @@ int live_incarnations(const DoutPrefixProvider* dpp, neorados::RADOS& rados,
     }
   }
   /* recovery core step 2:  a watch names a RADOS client;  the key says
-   * whose incarnation it is */
+   * whose incarnation it is.  A key with declared_by is never live,
+   * whatever its client's watches show (recovery core 1.1:  declared dead
+   * is final):  a process that took a new incarnation (P1) watches through
+   * the same client, and so may a hung one its replacement declared */
   std::map<uint64_t, incarnation_record> incs;
   if (int r = incarnations_read(dpp, rados, control_ioc, &incs); r < 0) {
     return r;
   }
   for (const auto& [inc, rec] : incs) {
-    if (clients.contains(rec.client)) {
+    if (clients.contains(rec.client) && !rec.declared_by) {
       out->insert(inc);
     }
   }

@@ -1383,6 +1383,44 @@ TEST_F(FSIORados, EveryDroppedWatchRearms)
   ASSERT_EQ(0, r2->close(env->dpp.get(), 0));
 }
 
+/* recovery core 1.1, P1 (2026-12-26):  a key with declared_by is never
+ * live, whatever its client's watches show:  an incarnation naming this
+ * gateway's client, which watches, is listed until it is declared dead,
+ * and not after */
+TEST_F(FSIORados, ADeclaredIncarnationIsNeverLive)
+{
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto* rados = store->getRados();
+  ASSERT_TRUE(rados->fsio_watch);
+  ASSERT_TRUE(rados->fsio_control_ioc);
+  const auto* dpp = env->dpp.get();
+  auto& neo = store->get_neorados();
+  const auto control = *rados->fsio_control_ioc;
+  const uint64_t old = rados->fsio_incarnation() + 1000;
+  rgw::fsio::incarnation_record rec{ceph::real_clock::now(), ""};
+  rec.client = neo.instance_id();	// the same client, watching
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo, control, old, rec));
+  struct RemoveKey {
+    const DoutPrefixProvider* dpp;
+    neorados::RADOS& neo;
+    const neorados::IOContext& control;
+    uint64_t inc;
+    ~RemoveKey() {
+      (void)rgw::fsio::incarnation_remove(dpp, neo, control, inc);
+    }
+  } remove_key{dpp, neo, control, old};
+  const int n = g_conf()->rgw_num_control_oids;
+  auto listed = [&] {
+    boost::container::flat_set<uint64_t> live;
+    EXPECT_EQ(0, rgw::fsio::live_incarnations(dpp, neo, control, n, &live));
+    return live.contains(old);
+  };
+  EXPECT_TRUE(listed()) << "its client watches";
+  ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo, control, old,
+					 rados->fsio_incarnation()));
+  EXPECT_FALSE(listed()) << "declared dead, listed all the same";
+}
+
 /* step 10 (design §4.3;  inflight/fsio-expirer-step10.md, increment 2):
  * the FSIO expirer takes over another incarnation's state:  a second RADOS
  * client, which never watches the liveness objects, is that incarnation,
@@ -2966,7 +3004,9 @@ protected:
     watch = std::make_shared<rgw::fsio::Watch>(*gw->rados);
     EXPECT_EQ(0, watch->start(dpp, env->site.get_zone_params().control_pool,
 			      g_conf()->rgw_num_control_oids));
-    EXPECT_TRUE(listed());
+    /* a declared incarnation is never live, watching or not */
+    const auto k = key();
+    EXPECT_EQ(k && !k->declared_by, listed());
     std::optional<cls_rgw_fsio_declared_by> declared;
     const int r = rgw::fsio::incarnation_rearm(dpp, *gw->rados, *control,
 					       gw->inc, &declared);
@@ -9839,6 +9879,65 @@ TEST_F(FSIORadosVersionedAttrs, TakenOverPublishIsNotKept)
   }
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, w->end_write(env->dpp.get(), 0));
   EXPECT_FALSE(hdl->linking_kept()) << "kept to relink a taken-over publish";
+}
+
+/* DECISIONS 2026-12-27:  another gateway's pass spares a dead publisher's
+ * versioned publish until its window's end, its grace past or not:  a
+ * takeover does not abort the claim, and a zombie's instance write and
+ * link could land after it.  At the window's end the pass takes it over
+ * and completes it, the version current;  the publisher's fences gone
+ * with its window (16a's second limit), its kept link finds the publish
+ * no longer its own:  CONFLICT, and the link is not kept */
+TEST_F(FSIORadosVersionedAttrs, DeadPublishersPublishWaitsForItsWindow)
+{
+  std::string i1;
+  ASSERT_EQ(0, put("obj", pattern(9 * MiB, 1), &i1));
+  auto w = open("obj", true);
+  ASSERT_TRUE(w);
+  ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+  auto* hdl = rados_fsio(w);
+  hdl->after_instance_write([&] { hdl->busy_publish_calls(1000); });
+  EXPECT_EQ(-EAGAIN, w->end_write(env->dpp.get(), 0));
+  ASSERT_TRUE(hdl->linking_kept());
+  hdl->busy_publish_calls(0);
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto mine = hdl->handle();
+  const auto head = head_of("obj");
+  cls_rgw_fsio_hint hint;
+  hint.kind = cls_rgw_fsio_hint_kind::OPEN;
+  hint.target = cls_rgw_fsio_hint_target::HEAD;
+  hint.bucket = bucket->get_key();
+  hint.key = rgw_obj_key("obj");
+  hint.incarnation = mine.incarnation;
+  hint.handle = mine.handle;
+  /* the pass of a gateway that is not this one */
+  const cls_rgw_fsio_handle peer{mine.incarnation + 1, 0};
+  auto publisher = [&]() -> std::optional<cls_rgw_fsio_handle> {
+    const auto r = records_of(head, mine.incarnation);
+    if (r.hdr) {
+      for (const auto& e : r.hdr->chunk_sets) {
+	if (e.state == cls_rgw_fsio_cs_state::PUBLISHING && e.publishing) {
+	  return e.publishing->publisher;
+	}
+      }
+    }
+    return std::nullopt;
+  };
+  ASSERT_EQ(std::optional(mine), publisher());
+  EXPECT_EQ(0, rados->fsio_expire_hint(
+	      env->dpp.get(), OtherGateway::shard(head.oid), hint, peer,
+	      mine.handle, false, true, false, true));
+  EXPECT_EQ(std::optional(mine), publisher())
+    << "taken over before its window's end";
+  EXPECT_EQ(0, rados->fsio_expire_hint(
+	      env->dpp.get(), OtherGateway::shard(head.oid), hint, peer,
+	      mine.handle, false, true, true, true));
+  EXPECT_NE(std::optional(mine), publisher())
+    << "not taken over at its window's end";
+  EXPECT_EQ(hdl->placed_instance(), olh_instance("obj"))
+    << "the pass's completion did not make the version current";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, w->end_write(env->dpp.get(), 0));
+  EXPECT_FALSE(hdl->linking_kept()) << "kept to relink a completed publish";
 }
 
 /* §4.2:  a later PUT's version, at a newer epoch, wins:  the publish links

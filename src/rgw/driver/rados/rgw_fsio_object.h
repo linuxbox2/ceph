@@ -628,6 +628,8 @@ private:
     rgw_owner bowner;
     RGWBucketSyncPolicyHandlerRef sync;
     ceph::real_time mtime;
+    /* versioned:  the publish's `expired`, add_declared_kept_readers() */
+    cls_rgw_fsio_expired declared;
   };
   int prepare_publish(const DoutPrefixProvider* dpp, Prepared* p);
   /* §3.5, C1:  PENDING when the sync policy exports the object with the
@@ -681,7 +683,8 @@ private:
   int leave(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
 	    bool writer, cls_rgw_fsio_leave_ret* ret,
 	    const cls_rgw_fsio_intent* intent = nullptr, bool handoff = false,
-	    bool discard = false, bool kept = false);
+	    bool discard = false, bool kept = false,
+	    const cls_rgw_fsio_expired* expired = nullptr);
   /* §4.1, C8 (b):  the kept binding checked against the head:  `live`
    * while its shadow is unpublished;  else ended (end_kept()) */
   int check_kept(const DoutPrefixProvider* dpp, bool* live);
@@ -712,9 +715,11 @@ private:
   int instance_hint(const DoutPrefixProvider* dpp, bool add,
 		    cls_rgw_fsio_hint_kind kind, const std::string& instance,
 		    const cls_rgw_fsio_handle& who);
-  /* §4.2 step 3:  the handles with readers bound to a shadow */
+  /* §4.2 step 3:  the handles with readers bound to a shadow;  and the
+   * publish's `expired`, add_declared_kept_readers() */
   int shadow_readers(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
-		     bc::flat_set<cls_rgw_fsio_handle>* readers);
+		     bc::flat_set<cls_rgw_fsio_handle>* readers,
+		     cls_rgw_fsio_expired* declared);
   /* §4.2 step 1:  an instance id and a token, the publish hint naming the
    * instance head, and its placeholder holding the claim */
   int place(const DoutPrefixProvider* dpp, cls_rgw_fsio_intent* intent);
@@ -858,14 +863,15 @@ private:
   }
   bool target_live = false;
   bool target_graced = true;
-  /* before its grace, the target holds a versioned publish on this head:
+  /* before its window's end (its grace, for this gateway's own earlier
+   * incarnation), the target holds a versioned publish on this head:
    * named in no call's `expired` here, its publish not the pass's, since
-   * a takeover does not abort its claim and its instance write, rewrite
-   * and link would land after (DECISIONS 2026-12-08, the lease and
-   * grace;  the model's expirable()) */
+   * a takeover does not abort its claim and a zombie's instance write,
+   * rewrite and link would land after (DECISIONS 2026-12-08, moved to
+   * the window's end 2026-12-27;  the model's expirable()) */
   bool spared = false;
   /* the header `spared` was decided on, which guards the call naming the
-   * target;  none after grace */
+   * target;  none once it cannot be spared */
   std::optional<ceph::buffer::list> judged;
   /* `spared` and `judged`, from the header as it is now */
   int judge(const DoutPrefixProvider* dpp, cls_rgw_fsio_hdr* hdr = nullptr);
@@ -884,18 +890,30 @@ private:
   int add_declared_writers(const DoutPrefixProvider* dpp,
 			   const cls_rgw_fsio_id& from,
 			   cls_rgw_fsio_expired* expired);
+  /* a publish's `expired`:  each other incarnation with a kept reader on
+   * `shadow` (C8 (b)) that has been declared dead, so the publish dropping
+   * it fences it (P7, DECISIONS 2026-12-27);  from the head's attributes
+   * as read */
+  int add_declared_kept_readers(
+    const DoutPrefixProvider* dpp,
+    const boost::container::flat_map<std::string, ceph::buffer::list>& attrs,
+    const cls_rgw_fsio_id& shadow, cls_rgw_fsio_expired* expired);
   /* recovery core 1.2:  after a join, each other incarnation on the head
    * whose key is gone, as declared dead with its window over:  the pass
    * over this head for it, so what of its landed late, which no hint leads
    * a pass to, does not stay.  Best effort, the join done */
   void clear_dead_records(const DoutPrefixProvider* dpp,
 			  const boost::container::flat_set<uint64_t>& incarnations);
-  /* the calls' `expired`:  the target, presumed dead;  none when live or
-   * spared */
+  /* the calls' `expired`:  the target, presumed dead, and declared dead
+   * if its key says so (P7:  what is cleared of it fences it whole);  none
+   * when live or spared */
   cls_rgw_fsio_expired gone() const {
     cls_rgw_fsio_expired e;
     if (!target_live && !spared) {
       e.add(target, target_last);
+      if (target_declared) {
+	e.declared.insert(target);
+      }
     }
     return e;
   }

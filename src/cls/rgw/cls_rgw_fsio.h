@@ -137,35 +137,24 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_REBIND_FINDS_DEAD,             // lockf_apply:  an UNLOCK of a dead owner finds it (R6)
   LOCKF_ROWS_HELD,                     // lockf_apply:  a write planned from rows gone since
   LOCKS_END_WITH_LAST_OPEN,            // fsio_leave:  a gateway's last open on a head takes its lock rows
-  R4_LAST_OPEN_ITS_GENERATION,         // the model:  of its live generation alone (R4)
   DOWNGRADE_ASKED_AGAIN,               // the gateway:  a downgrade whose write failed is not answered so (model)
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
   MANDATORY_OPEN_READS_LOCKS,          // the gateway:  an open that finds a lock record reads it before I/O
   MANDATORY_WAITS_FOR_FENCE,           // lockf_apply:  a mandatory grant reports a fenced finalize under way
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
   INCARNATIONS_LISTED,                 // the model:  an incarnation adds itself to fsio.incarnations as FSIO starts (R6)
-  R4_KEPT_STATE_CARRY,                 // the model:  a rearm's carry rebinds the NLM locks a revocation kept (R4)
-  R4_NLM_RELEASED_WHEN_PEER_ACTED,     // the model:  a rearm finding a peer acted releases kept NLM locks (R4)
   R4_GRANT_UNDER_OPEN,                 // the model:  a grant applies only while its handle is open on the head (R4)
   R4_DROP_AFTER_OPENS,                 // the model:  a dead incarnation's rows dropped only once its opens are gone (R4)
   LOCKF_WAITING_FOLLOWS_OPENS,         // lockf, settle:  a waiting entry goes with its incarnation's opens, never by name alone
   EXPIRE_NAMES_HANDLES,                // an expiry:  past the last handle its caller saw of an incarnation, nothing goes
-  R4_CARRY_HELD_CHECK,                 // the model:  the kept-state carry applies only over rows still held (R4)
-  R4_CARRY_CHECKS_RANGES,              // the model:  and over each range of them (R4)
-  R4_NLM_RECLAIM_FROM_LIVE,            // the model:  an NLM client's reclaim takes its lock from a gateway listed again (R4)
   R4_SENT_ROWS_ARE_USED,               // the model:  a row number is used once its write is sent (R4)
   R4_RECLAIM_ASKS_LIBRGW,              // the model:  a reclaim is answered by librgw, never from ganesha's own lock list (R4)
   R4_LOCK_ASKS_LIBRGW,                 // the model:  and so is a new lock (R4)
-  R4_KEEPS_UNDER_A_CALL,               // the model:  a kept lock stays kept with a call in flight over it (R4)
-  R4_DOWNGRADE_BY_RECORD,              // the model:  an unanswered downgrade is carried as the record has it (R4)
-  R4_RECLAIM_TAKES_EVERY_ROW,          // the model:  a reclaim takes its range from every generation's row (R4)
   R4_REARM_REJOINS,                    // the model:  a rearm takes up every open its gateway has (R4)
-  R4_DEADLINE_TAKES_UP,                // the model:  and so does a revocation with no rearm (R4)
   R4_UNDO_LEAVES_HELD_WRITE,           // the model:  a kept undo leaves a write lock held before its call (R4)
   R4_UNDO_ONLY_WEAKENS,                // the model:  a kept undo only weakens a write lock still held (R4)
   R4_DROP_WAKES_ITS_OWN,               // the model:  a peer's drop wakes the incarnation whose rows went (R4)
   R4_DROP_WAITS_FOR_NAMED,             // the model:  a peer's drop waits only for opens its expiry can name (R4)
-  R4_CARRY_COUNTS_CARRIED,             // the model:  a carry tried again finds what its first try carried (R4)
   RECLAIM_FINDS_OWN,                   // the model:  a reclaim tried again finds the range under its client's own row
   R4_RESUME_NEW_HANDLE,                // the model:  a rearm takes its opens up under a new handle (R4)
   R4_WRITER_RESUMES,                   // the model:  a writer that has written resumes its own session at a rearm, never the view (R4)
@@ -206,6 +195,11 @@ enum class cls_rgw_fsio_check : uint8_t {
   FENCED_HANDLE_REFUSED,                  // the head:  a call naming a handle at or below its incarnation's fence (recovery core 1.3, step 3a)
   RECLAIM_FENCES,                         // fsio_join:  a writer's open reclaim fences the dead handles it names (step 3a)
   EXPIRY_FENCES,                          // an expiry fences the handles whose opens it clears (recovery core 1.6, P7)
+  DROP_FENCES_KEPT_READERS,                    // a publish or a discard fences a declared-dead incarnation whose kept reader it drops (P7, 2026-12-27)
+  COMPLETE_FENCES_WRITERS,                        // a completing publish fences a declared-dead incarnation whose writer open it removes (P7, 2026-12-27)
+  COMPLETE_TAKES_OWN_TAKEOVER,                    // a completing publish accepts the publish its caller's expiry took over (W6, 2026-12-27)
+  TAKEOVER_WAITS_FOR_WINDOW,                      // the expirer takes over a zombie's versioned publish at its window's end, not grace (model, 2026-12-27)
+  R4_DECLARED_STOPS,                      // the model:  a gateway that finds itself declared dead at its rearm does not serve again (recovery core 1.1, P1)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
