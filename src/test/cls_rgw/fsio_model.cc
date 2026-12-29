@@ -157,7 +157,8 @@
  * FSIO_MODEL_LOCK_WRITERS=1 lets a client open for writing too, its first
  * write made with its open:  a shadow, ready, published at its close, or
  * by a takeover's fenced finalize.  One session at a time, the model's
- * limit.  Not with R4, mandatory locks or lost replies.
+ * limit.  With FSIO_MODEL_RESENDS its opens and closes lose their replies too,
+ * and are sent again (W-5).
  * FSIO_MODEL_MULTIGW=1 runs the recovery core's design on its own:
  * fsio_model_multigw.h;  FSIO_MODEL_REC=1 its recording of size, time and
  * truncates:  fsio_model_rec.h.  FSIO_MODEL_TAKEOVER=1 a reclaim that finds the
@@ -2092,7 +2093,8 @@ int counted_join(cls_rgw_fsio_head& h, Gw& g, fsio::join_in& in,
   if (r == 0) {
     g.seq = in.seq;
   }
-  if (r == 0 && g.resent < cfg.resends) {
+  /* a reclaim's:  the lock model's own (H-2) */
+  if (r == 0 && g.resent < cfg.resends && in.reclaim_client.empty()) {
     g.resend = Resend{Counted::JOIN, in.seq, in.writer, in.nonce, in.expired,
 		      in.instance};
   }
@@ -14530,6 +14532,7 @@ std::optional<std::string> r4_take_up(World& w, Gw& g)
     }
   }
   const auto old = hd(g);
+  g.resend.reset();		// under the handle it had:  its pass's to end
   const bool skip = FSIO_SKIP_CHECK(R4_REARM_REJOINS);
   if (!skip) {
     ++g.handle;
@@ -15859,9 +15862,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }});
     }
   }
-  /* LOCK_REMOVES:  the last numbers of handles others' calls emptied (Z22) end
-   * with a dead gateway's window, or in the pass of one back over its own, no
-   * call of theirs on its way:  till then they keep a removed file's head */
+  /* LOCK_REMOVES:  the last sequence numbers of handles others' calls emptied
+   * (Z22) end with a dead gateway's window, or in the pass of one back over its
+   * own, no call of theirs on its way:  till then they keep a removed file's
+   * head */
   if (gi == 0 && cfg.lock_removes) {
     for (const auto& [inc, o] : w0.head.opens) {
       const auto g = std::find_if(w0.gws.begin(), w0.gws.end(),
@@ -15879,7 +15883,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  (g != w0.gws.end() && !g->lk->late.empty())) {
 	continue;
       }
-      acts.push_back({fmt::format("a pass ends gw{}'s last numbers", inc),
+      acts.push_back({fmt::format("a pass ends gw{}'s last sequence numbers", inc),
 	  [i = inc, dead](World& w) -> std::optional<std::string> {
 	cls_rgw_fsio_effects fx;
 	if (dead) {
@@ -16901,6 +16905,52 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
   }
   if (cfg.lock_others) {
     lk_other_actions(w0, g0, add);
+  }
+  /* W-5:  the reply to its last open or close lost, the call is sent again, after
+   * whatever others have done since:  it changes nothing */
+  if (cfg.lock_writers && g0.resend && g0.resent < cfg.resends) {
+    const bool join = g0.resend->kind == Counted::JOIN;
+    if (join || g0.resend->kind == Counted::LEAVE) {
+      add(fmt::format("gw{} resend {}", g0.inc, join ? "fsio_join" : "fsio_leave"),
+	  [join](World& w, Gw& g) -> std::optional<std::string> {
+	const auto r = *std::exchange(g.resend, std::nullopt);
+	++g.resent;
+	const auto before = w.head;
+	cls_rgw_fsio_effects fx;
+	int ret = 0;
+	bool again = false;
+	if (join) {
+	  fsio::join_in in{hd(g), r.seq, r.writer, r.nonce, 10, r.expired,
+			   r.instance};
+	  fsio::join_out out;
+	  ret = m_join(w.head, in, out, fx);
+	  again = ret == 0 && !out.already_applied;
+	} else {
+	  fsio::leave_out out;
+	  ret = m_leave(w.head, hd(g), r.seq, r.cs, r.writer, r.expired, out, fx,
+			nullptr, false, false, r.kept);
+	  again = ret == 0 && !out.already_applied;
+	}
+	const auto changed = [&] {
+	  ceph::buffer::list a, b;
+	  encode(before, a);
+	  encode(w.head, b);
+	  return !a.contents_equal(b);
+	};
+	if (again) {
+	  return fmt::format("gw{}'s {}, sent again, is made again", g.inc,
+			     join ? "open" : "close");
+	}
+	if (ret == 0 && changed()) {
+	  return fmt::format("gw{}'s {}, sent again, changes the head", g.inc,
+			     join ? "open" : "close");
+	}
+	if (ret < 0) {
+	  w.head = before;
+	}
+	return std::nullopt;
+      });
+    }
   }
   /* its shadow published or gone, or the handle released */
   if (lk0.kept_on) {
@@ -19180,7 +19230,7 @@ std::optional<std::string> lock_check_end(const World& w)
   if (cfg.lock_removes && w.head.exists && w.head.tracking_only()) {
     std::string of;
     for (const auto& [inc, o] : w.head.opens) {
-      of += fmt::format("  gw{}:  {} handles, {} last numbers, {} kept, lock number {}, "
+      of += fmt::format("  gw{}:  {} handles, {} last sequence numbers, {} kept, the last lock write's {}, "
 			"fenced {}, held for reclaim {}", inc, o.handles.size(),
 			o.seqs.size(), o.kept_seqs.size(), o.lockf_seq, o.fenced,
 			o.held_for_reclaim.size() + o.held_delegs.size());
@@ -21059,8 +21109,6 @@ TEST(FSIOModel, Explore)
   cfg.r4_late = cfg.r4 && env_int("FSIO_MODEL_R4_LATE", 0) != 0;
   cfg.lapses = env_int("FSIO_MODEL_LAPSES", 2);
   cfg.recoverer_crashes = env_int("FSIO_MODEL_RECOVERER_CRASHES", 1);
-  ASSERT_FALSE(cfg.lock_writers && cfg.resends)
-    << "FSIO_MODEL_LOCK_WRITERS:  not with resends";
   ASSERT_FALSE(cfg.r4 && !cfg.passes)
     << "FSIO_MODEL_R4 needs FSIO_MODEL_LOCKS, _RECLAIM_WINDOWS and _PASSES";
   if (auto d = std::getenv("FSIO_MODEL_DUP")) {
