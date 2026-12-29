@@ -15306,8 +15306,7 @@ int RGWRados::fsio_expirer_pass(const DoutPrefixProvider* dpp,
 bool RGWRados::fsio_key_maybe_gone(uint64_t inc) const
 {
   std::lock_guard l{fsio_known_mtx};
-  return !fsio_known.empty() && inc < *fsio_known.rbegin() &&
-    !fsio_known.contains(inc);
+  return !fsio_known.empty() && !fsio_known.contains(inc);
 }
 
 int RGWRados::fsio_expire_own(const DoutPrefixProvider* dpp)
@@ -15430,12 +15429,9 @@ int RGWRados::fsio_expire_hint(const DoutPrefixProvider* dpp,
     return 0;
   }
   /* recovery core 1.1:  another incarnation only presumed dead is left
-   * alone until it is declared dead:  its counts on instance heads, its
-   * publishes;  a head's open hint still drops its SMB rows
-   * (expire_own_head()) */
-  if (!live && !declared && hint.incarnation != caller.incarnation &&
-      (hint.kind != cls_rgw_fsio_hint_kind::OPEN ||
-       hint.target == cls_rgw_fsio_hint_target::INSTANCE_HEAD)) {
+   * alone until it is declared dead:  its opens, its publishes, its lock
+   * rows */
+  if (!live && !declared && hint.incarnation != caller.incarnation) {
     return 0;
   }
   /* the target's oid, which keys the hint, as the handle that added it

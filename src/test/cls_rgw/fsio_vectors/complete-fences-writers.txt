@@ -1,0 +1,31 @@
+# skip: COMPLETE_FENCES_WRITERS
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_ROLES=f FSIO_MODEL_S3_OPS=2
+# replay: walk
+# A dead publisher's version, written and linked, completed by the pass at the
+# declaration (2026-12-29):  its writer's open goes, and nothing late of its opens again
+s3 rewrite-version I1
+gw1 read-olh-write
+s3 stop
+gc C0
+gw1 ocnt-add I1
+gw1 open-write I1
+gw1 resend fsio_join
+gw1 construct C1
+gw1 ready S1.12
+gw1 ocnt-remove I1
+gw1 close-write S1.12
+gw1 publish-hint
+gw1 placeholder I2
+gw1 close-leave S1.12
+gw1 publish-read S1.12
+gw1 instance-write I2
+gw1 link I2
+gw1 partition
+gw1 is replaced:  declared dead
+expirer complete I2
+gw1 publish S1.12
+gw1 read-olh-read
+gw1 ocnt-add I2
+expirer ocnt I2 for 1
+expirer ocnt I2 for 1
+gw1 open-read I2

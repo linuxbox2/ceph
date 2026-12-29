@@ -50,6 +50,10 @@
 /* recovery core 1.3:  the caller's handle is fenced on this head (its
  * incarnation's `fenced`):  the gateway's state here is stale */
 #define CLS_RGW_ERR_FSIO_FENCED 2317
+/* an NFS attribute change, remove or rename while another gateway's client has
+ * a delegation of the file (FSIO_LOCKING_DESIGN.md §6.3, (C3), (C9)):  nothing
+ * changed;  the caller recalls it, and its client tries again */
+#define CLS_RGW_ERR_FSIO_DELEGATED 2318
 
 /* §4.4:  the content a name shows:  the tail tag of published content,
  * the shadow id of a live session that is the view, or none for a removed
@@ -411,17 +415,22 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_chunk_set)
 struct cls_rgw_fsio_fenced_finalize {
   cls_rgw_fsio_id from;
   cls_rgw_fsio_id to;
+  bool timed_out = false;         // a chunk's storage has not answered:  what
+                                  // waits on it is answered with an error
+                                  // (§4.3a 1.6a, 2026-12-29)
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(from, bl);
     encode(to, bl);
+    encode(timed_out, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(from, bl);
     decode(to, bl);
+    decode(timed_out, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -560,6 +569,13 @@ struct cls_rgw_fsio_opens {
    * each one's last_seq, kept until its grace has elapsed, so a resend
    * still in flight is answered already applied (§3, Z22) */
   boost::container::flat_map<uint64_t, uint64_t> seqs;
+  /* FSIO_LOCKING_DESIGN.md §9 (H-2, DECISIONS 2026-12-28):  by handle, the
+   * sequence number of a reclaiming join whose reply never came and which had
+   * not applied when its gateway asked (fsio_keep_seq):  it may land at any
+   * time, and must change nothing.  Unlike `seqs`, no later call of the
+   * handle's and no pass of the gateway's own ends it, only the end of its
+   * incarnation's reclaim window */
+  boost::container::flat_map<uint64_t, uint64_t> kept_seqs;
   /* FSIO_LOCKING_DESIGN.md §4:  the newest fsio_lockf the incarnation
    * applied.  Here, not in the lock record, so that a resend is answered
    * already applied whoever claims the record now, or if it has gone */
@@ -568,7 +584,11 @@ struct cls_rgw_fsio_opens {
    * incarnation's open access, the reader and writer counts another
    * incarnation's expiry took from its handles, summed;  held against new
    * share denies and delegations until its reclaim window's end clears it,
-   * so nothing is granted against an open its clients may reclaim */
+   * so nothing is granted against an open its clients may reclaim.
+   * Accepted limit (DECISIONS 2026-12-28, (C6)):  counts, naming no client,
+   * so a client's reclaim elsewhere takes nothing off them, and another's
+   * deny or delegation may be refused until the window's end though that
+   * client has since closed the file */
   uint32_t held_readers = 0;
   uint32_t held_writers = 0;
   /* recovery core 1.3:  the highest of its handles fenced here;  every
@@ -579,12 +599,23 @@ struct cls_rgw_fsio_opens {
    * the whole incarnation once it is declared dead, 2026-12-26).  Kept
    * until its reclaim window's end clears it with the held access */
   uint64_t fenced = 0;
+  /* recovery core 1.4a (DECISIONS 2026-12-28, "A held open"):  the opens
+   * this gateway, alive, holds for reclaim, their client gone elsewhere:  each by
+   * the client's reclaim key and the open-owner.  Its counts above are the
+   * gateway's, not a client's, and stay as they are;  a reclaim takes the
+   * entry, and the gateway drops its own access */
+  boost::container::flat_set<std::pair<std::string, std::string>> held_for_reclaim;
+  /* and the clients whose delegation it holds so (2026-12-29):  under an open of
+   * its own, reclaimed after the client's others, so an entry of its own, which
+   * goes with the delegation's row */
+  boost::container::flat_set<std::string> held_delegs;
 
   bool holds_access() const {
     return held_readers || held_writers;
   }
   bool idle() const {
-    return handles.empty() && seqs.empty() && !holds_access() && !fenced;
+    return handles.empty() && seqs.empty() && !holds_access() && !fenced &&
+      held_for_reclaim.empty() && held_delegs.empty() && kept_seqs.empty();
   }
 
   void encode(ceph::buffer::list& bl) const {
@@ -595,6 +626,9 @@ struct cls_rgw_fsio_opens {
     encode(held_readers, bl);
     encode(held_writers, bl);
     encode(fenced, bl);
+    encode(held_for_reclaim, bl);
+    encode(held_delegs, bl);
+    encode(kept_seqs, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -605,6 +639,9 @@ struct cls_rgw_fsio_opens {
     decode(held_readers, bl);
     decode(held_writers, bl);
     decode(fenced, bl);
+    decode(held_for_reclaim, bl);
+    decode(held_delegs, bl);
+    decode(kept_seqs, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -755,7 +792,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_hint)
  * rest */
 enum class cls_rgw_fsio_window_state : uint8_t {
   OPEN = 1,         // run by a live gateway
-  SUCCEEDED = 2,    // taken over by the incarnation's successor
+  SUCCEEDED = 2,    // made no more (2026-12-29);  the driver's use of it to go
   ENDED = 3,        // its rows dropped, or dropping
 };
 
@@ -826,6 +863,8 @@ struct cls_rgw_fsio_incarnation {
                                   // removals too
   uint64_t client = 0;            // its RADOS client:  the id its watches
                                   // and calls carry (recovery core step 2)
+  uint64_t successor = 0;         // the first, which restarted its window's
+                                  // count (2026-12-29)
 
   bool operator==(const cls_rgw_fsio_incarnation&) const = default;
 
@@ -838,6 +877,7 @@ struct cls_rgw_fsio_incarnation {
     encode(window, bl);
     encode(window_ver, bl);
     encode(client, bl);
+    encode(successor, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -849,6 +889,7 @@ struct cls_rgw_fsio_incarnation {
     decode(window, bl);
     decode(window_ver, bl);
     decode(client, bl);
+    decode(successor, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

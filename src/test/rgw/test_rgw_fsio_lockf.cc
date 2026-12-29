@@ -1039,7 +1039,7 @@ TEST(FsioLockTable, lock_op_by_the_owners_semantics) {
 
 /* a delegation's return is its own:  the client's row is the table's to
  * drop, once neither a lock nor a delegation uses it */
-TEST(FsioLockPlan, deleg_takes_replaces_and_returns) {
+TEST(FsioLockPlan, deleg_takes_declines_and_returns) {
   lock_table t;
   const auto c = lock_client::generate_test_instances().front();
   auto p = plan_deleg(t, c, lock_deleg::READ);
@@ -1050,13 +1050,15 @@ TEST(FsioLockPlan, deleg_takes_replaces_and_returns) {
   ASSERT_EQ(0, t.add_client(lr(1), c));
   t.delegs.push_back({lr(1), lock_deleg::READ});
   EXPECT_FALSE(plan_deleg(t, c, lock_deleg::READ).changes) << "held already";
+  /* (C7) */
   p = plan_deleg(t, c, lock_deleg::WRITE);
-  ASSERT_TRUE(p.changes);
-  EXPECT_TRUE(p.changes->add_clients.empty()) << "its row reused";
-  EXPECT_EQ((std::vector<lock_deleg>{{lr(1), lock_deleg::READ}}),
-	    p.changes->remove_delegs);
-  EXPECT_EQ((std::vector<lock_deleg>{{lr(1), lock_deleg::WRITE}}),
-	    p.changes->add_delegs);
+  EXPECT_EQ(-EAGAIN, p.result) << "the other type";
+  EXPECT_FALSE(p.changes);
+  for (const auto type : {lock_deleg::READ, lock_deleg::WRITE}) {
+    p = plan_deleg(t, c, type, false);
+    EXPECT_EQ(-EAGAIN, p.result) << "through another open";
+    EXPECT_FALSE(p.changes);
+  }
   p = plan_deleg(t, c, 0);
   ASSERT_TRUE(p.changes);
   EXPECT_EQ((std::vector<lock_deleg>{{lr(1), lock_deleg::READ}}),

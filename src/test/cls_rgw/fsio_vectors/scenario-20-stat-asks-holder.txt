@@ -1,0 +1,10 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=0 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_OTHERS=2 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11
+# Sc-20 (C8):  a GETATTR at another gateway while a client has changed the file
+# under its write delegation, unsent:  the holder asked, its answer or none, the
+# recall, the return.  Its gateway cut off:  the walks (past a whole search).
+# Searched whole from here, every step present (2026-12-29).
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw1 client1 changes the file under its delegation, unsent
+gw2 another client's GETATTR

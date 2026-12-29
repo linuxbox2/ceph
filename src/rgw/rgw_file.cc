@@ -3701,6 +3701,20 @@ namespace rgw {
       return -EBADF;	/* closed, not yet released */
     }
 
+    /* the recovery core 2.2:  a downgrade is a barrier, of the mode or of
+     * a deny, before anything changes.  The last writer's publishes, which
+     * records */
+    if (auto f = get_if<file>(&variant_type);
+	f && f->fsio_hdl && ! deleted() &&
+	(open->deny ||
+	 (open->is_write_open() && ! (posix_flags & (O_WRONLY | O_RDWR)) &&
+	  f->write_opens > 1))) {
+      const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw reopen2: ");
+      if (int r = f->fsio_hdl->commit(&dp, 0); r < 0) {
+	return r;
+      }
+    }
+
     int rc = change_open_mode(open, posix_flags);
     if (! rc) {
       auto f = get_if<file>(&variant_type);
@@ -4468,6 +4482,20 @@ namespace rgw {
         }
       }
 
+      /* the recovery core 2.2:  a close is a barrier, before what the open
+       * holds goes;  it cannot be refused, so a failure is its result.  The
+       * last writer's publishes, which records */
+      if (!open->global && f->fsio_hdl && ! deleted() &&
+	  ((write_open && f->write_opens > 0) || open->open_id ||
+	   open->deleg_type)) {
+	if (int r = f->fsio_hdl->commit(&dp, 0); r < 0) {
+	  ldpp_dout_fmt(&dp, 0, "ERROR: {} {}:  the barrier of a close:  {}",
+			__func__, object_name(), r);
+	  if (!publish_rc) {
+	    publish_rc = r;
+	  }
+	}
+      }
       /* §7.4:  released with its open_fd, once its writes are
        * published, while the handle is live */
       return_deleg(open);
@@ -4549,6 +4577,9 @@ namespace rgw {
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw deleg: ");
     /* another client's delegation on this open returned first */
     if (open->deleg_type && open->deleg_client->client_id != client.client_id) {
+      if (int e = f->fsio_hdl->commit(&dp, 0); e < 0) {
+	return e;
+      }
       return_deleg(open);
     }
     const uint32_t t = type == RGW_DELEG_WRITE ? FSIOObject::DELEG_WRITE :
@@ -6164,12 +6195,31 @@ int rgw_open(struct rgw_fs *rgw_fs,
     return rgw_fh->open(flags);
   }
 
+  if (fsio_posix & O_TRUNC) {
+    if (int r = rgw_fh->fsio_reclaim_hold(); r < 0) {
+      return r;			// §9 (R6, M2), as rgw_open2()'s
+    }
+  }
   /* do_open() clears FLAG_CREATING on success, for open2 as well as this
    * path -- see the note there */
   int rc = rgw_fh->open_global(fsio_posix, fsio_flags, &fo);
   rgw_fh->get_fs()->fsio_barrier();	// a create or truncate
   return rc;
 }
+
+namespace {
+/* §9 (R6, M2;  DECISIONS 2026-12-28, (43a-2)):  an open that truncates is a
+ * size change */
+int open_resize_hold(RGWFileHandle* rgw_fh, uint32_t posix_flags,
+		     const struct rgw_open_args* args = nullptr)
+{
+  if (! (posix_flags & O_TRUNC) &&
+      ! (args && (args->attr_mask & RGW_SETATTR_SIZE))) {
+    return 0;
+  }
+  return rgw_fh->fsio_reclaim_hold();
+}
+} // anonymous namespace
 
 /*
    open file, tracking open file handles
@@ -6232,6 +6282,9 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   }
   flags &= ~(RGW_OPEN_FLAG_DENY_MASK | RGW_OPEN_FLAG_SMB |
 	     RGW_OPEN_FLAG_RECLAIM);
+  if (int r = open_resize_hold(rgw_fh, posix_flags, args); r < 0) {
+    return r;
+  }
   /* §9 (R3, R6, DECISIONS 2026-12-12 (B′)):  the open recorded for its
    * open-owner at a dead incarnation, and its denies, retired before it
    * joins;  none, nothing to reclaim */
@@ -6361,6 +6414,9 @@ int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags)
     return -EINVAL;
   }
 
+  if (int r = open_resize_hold(&open->fh, posix_flags); r < 0) {
+    return r;
+  }
   int rc = open->fh.reopen2(open, posix_flags);
   if (rc == 0) {
     rc = open->fh.share(open, flags & RGW_OPEN_FLAG_DENY_MASK);

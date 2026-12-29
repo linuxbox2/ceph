@@ -1,0 +1,26 @@
+# skip: MANDATORY_TAKE_UP_READS_LOCKS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_PASSES=1 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_MANDATORY=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2
+# replay: walk
+# (S6, 2026-12-28):  a mandatory lock granted while a gateway with the file open
+# was cut off;  back, it reads the file's locks before it serves it
+gw2 client1 open
+gw1 client1 open
+gw1 client1 lock R[0,eof)
+gw2 presumed dead, still running
+gw2 rearms, watches again
+gw2 rearms:  increment
+recoverer1 passes
+gw1 client1 lock R[0,eof):  fsio_lockf
+gw1 client1 write
+gw2 rearms:  reads its node's record
+gw1 client1 write lands
+gw2 rearms:  swaps
+gw1 client1 lock:  gw2 reads the locks
+gw1 client1 lock:  its own gateway checks it
+gw2 takes up its opens, serves
+gw2 client1 lock R[0,2) notify
+gw1 client1 lock:  granted
+gw1 client1 unlock [0,2)
+gw2 client1 lock R[0,2) notify:  fsio_lockf
+gw2 client1 write
+gw2 client1 write lands

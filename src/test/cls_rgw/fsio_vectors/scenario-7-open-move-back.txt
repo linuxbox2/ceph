@@ -1,0 +1,20 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ROLES=21
+# Sc-7:  a client moves away with its open and its lock, its gateway back in
+# contact, another client of that gateway, refused the lock, closing there.
+# Searched whole from here, every step present (2026-12-28).  Its window open,
+# its gateway is declared dead, and back in contact it stops (2026-12-29).
+gw2 client1 open
+gw2 client1 close
+gw1 client1 open
+gw1 client2 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client2 lock R[0,2)
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw2 client2 reads what its open had
+gw2 client2 reclaims its open, its locks with it
+gw1 rearms, watches again
+gw1 rearms:  increment

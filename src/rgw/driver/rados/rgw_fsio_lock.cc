@@ -303,11 +303,14 @@ int LockCoordinator::apply(const DoutPrefixProvider* dpp,
 			   const neorados::IOContext& ioc,
 			   const std::string& oid, const std::string& marker,
 			   const cls_rgw_fsio_lockf_delta& delta,
+			   const boost::container::flat_set<uint64_t>& handles,
 			   cls_rgw_fsio_lockf_ret* ret)
 {
   return update(dpp, ioc, oid, marker,
-		[&delta](const std::optional<cls_rgw_fsio_lockf>&) {
-		  return LockPlanned{delta};
+		[&](const std::optional<cls_rgw_fsio_lockf>&) {
+		  LockPlanned p{delta};
+		  p.handles = handles;
+		  return p;
 		}, false, ret);
 }
 
@@ -599,7 +602,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
   l.lock();
   const int e = ceph::from_error_code(ec);
   if (e < 0 && e != -CLS_RGW_ERR_FSIO_CONFLICT && e != -ESTALE &&
-      e != -CLS_RGW_ERR_FSIO_FENCED) {
+      e != -CLS_RGW_ERR_FSIO_FENCED && e != -EBADF) {
     /* applied or not, not known:  each call is answered so, as alone;  a
      * release's removals kept for the re-check */
     f.known = false;
@@ -618,7 +621,7 @@ bool LockCoordinator::merged(const DoutPrefixProvider* dpp,
     return true;
   }
   if (e < 0 || r.refused) {
-    return give_up();			// one at a time;  a fenced handle's alone
+    return give_up();			// one at a time;  a fenced or closed handle's alone
   }
   ldpp_dout_fmt(dpp, 10, "FSIO:  {} lock calls on {} in one write",
 		batch.size(), oid);
@@ -891,11 +894,12 @@ int LockCoordinator::write(
     if (e == -CLS_RGW_ERR_FSIO_CONFLICT) {
       return -EAGAIN;		// §7.3:  the record's re-check refused it
     }
-    if (e == -CLS_RGW_ERR_FSIO_FENCED) {
+    if (e == -CLS_RGW_ERR_FSIO_FENCED || e == -EBADF) {
       /* recovery core 1.3 (B6):  a handle it carries was fenced by a
-       * reclaim elsewhere;  nothing applied.  The kept releases, if any,
-       * go alone, and the call is planned again;  else the call's own:
-       * its caller's, a release's dropped */
+       * reclaim elsewhere, or (g3) no handle it names is open here, which
+       * a write adding lock state needs;  nothing applied.  The kept
+       * releases, if any, go alone, which no fence prevents, and the call
+       * is planned again;  else the call's own, its caller's */
       if (carried) {
 	resend_unreleased(dpp, oid, f, l, tell);
 	continue;
@@ -1030,17 +1034,13 @@ void LockCoordinator::resend_unreleased(const DoutPrefixProvider* dpp,
   f.unreleased_expired.clear();
   for (size_t i = 0; i < kept.size(); ++i) {
     cls_rgw_fsio_lockf_delta applied;
-    const int r = write(
+    (void)write(
       dpp, oid, f, l, [&](const std::optional<cls_rgw_fsio_lockf>&) {
 	LockPlanned p{kept[i]};
 	p.expired = kept_expired;
 	p.handles = kept_handles[i];
 	return p;
       }, true, nullptr, tell, &applied);
-    if (r == -CLS_RGW_ERR_FSIO_FENCED) {
-      ldpp_dout_fmt(dpp, 1, "FSIO:  a kept release on {} of a fenced "
-		    "handle:  dropped", oid);
-    }
   }
 }
 

@@ -1,0 +1,21 @@
+# skip: VIEW_READ_DISCARDED
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_DATA=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_ROLES=11
+# replay: walk
+# file::inval_seq:  attributes read before a grant, and cached after it, do not
+# show what another gateway recorded between
+gw2 client1 open
+gw2 client1 lock R[0,eof)
+gw2 client1 lock R[0,eof):  fsio_lockf
+gw2 client1 lock W[1,3)
+gw1 client1 open
+gw1 client1 lock W[1,3)
+gw1 GETATTR reads the attributes
+gw2 client1 lock W[1,3):  fsio_lockf
+gw2 client1 writes data under its lock
+gw2 client1 close
+gw2 client1 close:  fsio_lockf
+gw1 a change's notice arrives
+gw1 client1 lock W[1,3):  fsio_lockf
+gw1 client1 lock R[0,eof)
+gw1 client1 lock R[0,eof):  fsio_lockf
+gw1 caches the attributes it read

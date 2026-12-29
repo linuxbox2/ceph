@@ -35,4 +35,5 @@ expirer decide-finalize S2.13
 expirer fenced-finalize S2.13
 gw1 kept leave S2.13
 expirer reclone S2.14
+expirer finalize-done S2.14
 expirer publish S2.14

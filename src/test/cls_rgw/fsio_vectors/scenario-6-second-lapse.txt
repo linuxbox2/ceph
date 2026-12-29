@@ -1,0 +1,8 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_ROLES=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=2 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=1
+# Sc-6:  a gateway cut off, back, and cut off again:  the clock's restart, a
+# second window.
+# Searched whole from here, every step present (2026-12-28).
+gw1 client1 open
+gw1 client1 lock W[0,eof)
+gw1 client1 lock W[0,eof):  fsio_lockf
+gw1 presumed dead, still running

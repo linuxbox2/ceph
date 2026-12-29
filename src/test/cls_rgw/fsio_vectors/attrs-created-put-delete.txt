@@ -30,5 +30,6 @@ expirer grace 100
 expirer decide-finalize S1.10
 expirer fenced-finalize S1.10
 expirer reclone S1.12
+expirer finalize-done S1.12
 expirer publish S1.12
 # => (clean;  was:  attributes of S1.12's publish, the core's unreplaced)

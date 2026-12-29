@@ -315,9 +315,10 @@ public:
   int expire_own_head(const DoutPrefixProvider* dpp, bool* cleared);
   /* the head's lock table, as read;  empty if none */
   int lock_record(const DoutPrefixProvider* dpp, rgw::fsio::lock_table* t);
-  /* §9, R (DECISIONS 2026-12-11, 2026-12-12):  `target`'s SMB rows and
-   * waiting listing removed, by a write naming it dead;  `all`, every row
-   * of its, delegations included (grace's or its window's end) */
+  /* §9, R (DECISIONS 2026-12-11, 2026-12-12, 2026-12-28):  `target`,
+   * declared dead:  its rows no client can reclaim and its waiting listing
+   * removed, by a write naming it dead;  `all`, every row of its,
+   * delegations included (grace's or its window's end) */
   int drop_dead_locks(const DoutPrefixProvider* dpp, bool all = false);
   /* R6's grace, (g-a) (DECISIONS 2026-12-17):  `target`'s reclaim window
    * (or its successor's grace) has ended:  the open access held for its
@@ -340,8 +341,9 @@ public:
 		   const std::string& owner,
 		   bc::flat_map<uint64_t, uint64_t>* from,
 		   bc::flat_set<uint64_t>* recorded);
-  /* R6 (M2):  -EBUSY while the head holds a row of a dead incarnation
-   * whose reclaim window has not ended (none yet included).  `removal`
+  /* R6 (M2):  -EBUSY while the head holds a row a client can reclaim, of
+   * a dead incarnation whose reclaim window has not ended (none yet
+   * included).  `removal`
    * (§6.3):  -EAGAIN, the delegations recalled, while a live gateway's
    * client holds one */
   int reclaim_hold(const DoutPrefixProvider* dpp, bool removal);

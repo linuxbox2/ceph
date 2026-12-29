@@ -378,6 +378,7 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-v-attrs-w-zombie", V_ATTRS_W_ZOMBIE));
     v.extend(quick_locks());
     v.extend(shut_quick());
+    v.extend(small_quick());
     v
 }
 
@@ -398,6 +399,9 @@ fn quick_locks() -> Vec<Run> {
     const ZOMBIE: Env = &[("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const DELEGS: Env = &[("FSIO_MODEL_LOCK_DELEGS", "1")];
     const WINDOWS: Env = &[("FSIO_MODEL_LOCK_WINDOWS", "1")];
+    /* the first client of each gateway gives no reclaim key (an ordinary SMB
+     * handle, 2026-12-28) */
+    const KEYLESS: Env = &[("FSIO_MODEL_LOCK_WINDOWS", "1"), ("FSIO_MODEL_LOCK_KEYLESS", "1")];
     const MANDATORY: Env = &[("FSIO_MODEL_LOCK_MANDATORY", "1"), ("FSIO_MODEL_RESENDS", "0")];
     const RESTART: Env = &[("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0")];
     const NO_RESTART: Env = &[("FSIO_MODEL_LOCK_RESTART", "0")];
@@ -407,6 +411,13 @@ fn quick_locks() -> Vec<Run> {
     const EXPIRERS2: Env = &[("FSIO_MODEL_EXPIRERS", "2"),
                              ("FSIO_MODEL_RECLAIM_WINDOWS", "1")];
     const FAILOVER: Env = &[("FSIO_MODEL_LOCK_FAILOVER", "1")];
+    const DATA: Env = &[("FSIO_MODEL_LOCK_DATA", "1")];
+    const OTHERS: Env = &[("FSIO_MODEL_LOCK_OTHERS", "2")];
+    /* the file removed, by an NFS remove or a rename or S3, and its name made
+     * again (R-9, 2026-12-29) */
+    const REMOVES: Env = &[("FSIO_MODEL_LOCK_OTHERS", "3"), ("FSIO_MODEL_LOCK_REMOVES", "1")];
+    const PATIENT: Env = &[("FSIO_MODEL_LOCK_PATIENT", "1")];
+    const NO_ZOMBIES: Env = &[("FSIO_MODEL_ZOMBIES", "0")];
     const WRITERS: Env = &[("FSIO_MODEL_LOCK_WRITERS", "1")];
     /* an open's record, written not waited, which its reclaim needs
      * (DECISIONS 2026-12-12 (B′)) */
@@ -419,10 +430,11 @@ fn quick_locks() -> Vec<Run> {
      * that rearms;  two recoverers over the passes */
     const R4: Env = &[("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                       ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1")];
-    /* R6's T (inflight/fsio-r6-close.md §4.2):  a rearm with no lock
-     * generation, against a peer's window and a successor's grace, each
-     * end recorded in the incarnation's key */
-    const R6_REARM: Env = &[("FSIO_MODEL_R6_REARM", "1")];
+    /* R6's T (inflight/fsio-r6-close.md §4.2):  a rearm against a peer's
+     * window and a successor's grace, each end recorded in the incarnation's
+     * key.  With the take-up, as the protocol has it (2026-12-28:  an option
+     * of its own had none) */
+    const R6_REARM: Env = &[("FSIO_MODEL_R4", "1")];
     const NO_RESENDS: Env = &[("FSIO_MODEL_RESENDS", "0")];
     const NLM: Env = &[("FSIO_MODEL_R4_NLM", "1")];
     const LATE: Env = &[("FSIO_MODEL_R4_LATE", "1")];
@@ -443,6 +455,141 @@ fn quick_locks() -> Vec<Run> {
         ("quick-locks-11-restart-resend", "11", "1", &[&[("FSIO_MODEL_ZOMBIES", "0")]]),
         ("quick-locks-11-restart-deleg", "11", "1", &[RESTART, DELEGS]),
         ("quick-locks-11-restart-windows", "11", "1", &[RESTART, WINDOWS]),
+        ("quick-locks-11-restart-keyless", "11", "1", &[RESTART, KEYLESS]),
+        ("quick-locks-21-restart-keyless", "21", "1", &[RESTART, KEYLESS, PASSES]),
+        ("quick-locks-11-r6-rearm-keyless", "11", "1",
+         &[ZOMBIE, EXPIRERS2, PASSES, R6_REARM, KEYLESS]),
+        /* NFSv4, NLM and SMB clients on one file (2026-12-28) */
+        ("quick-locks-3-r4-mixed", "3", "2", &[ZOMBIE, R4, &[("FSIO_MODEL_LOCK_KINDS", "4sn")]]),
+        /* a client with a deny, a delegation and an open record moves to a
+         * live gateway (2026-12-28) */
+        ("quick-locks-21-r4-late-denies-delegs-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-11-r4-denies-delegs-failover-crash", "11", "1",
+         &[NO_RESENDS, NO_RESTART, R4, FAILOVER, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-11-r4-late-denies-delegs-failover-fails", "11", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, FAILS, DENIES, DELEGS, RECORDS]),
+        /* mandatory locks, writers, a gateway back or its client failed over: its
+         * writes shut out before another is told of a lock (2026-12-29) */
+        ("quick-locks-11-r4-mandatory-writers-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, MANDATORY, WRITERS]),
+        ("quick-locks-11-r4-late-denies-delegs", "11", "1",
+         &[ZOMBIE, R4, LATE, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-21-r4-late-mixed-all-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, DENIES, DELEGS, RECORDS,
+           &[("FSIO_MODEL_LOCK_KINDS", "4n,s")]]),
+        /* the open move (2026-12-28):  SMB clients, their locks stacked;  and
+         * written sessions, their gateway back in contact */
+        ("quick-locks-11-r4-smb-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, &[("FSIO_MODEL_LOCK_KINDS", "s,s")]]),
+        ("quick-locks-21-r4-late-smb-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, &[("FSIO_MODEL_LOCK_KINDS", "s4,s")]]),
+        ("quick-locks-11-r4-late-smb-failover-fails", "11", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, FAILS, &[("FSIO_MODEL_LOCK_KINDS", "s,4")]]),
+        ("quick-locks-11-r4-writers-failover", "11", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, WRITERS, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-21-r4-writers-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, WRITERS, RECORDS]),
+        /* a request waits behind a client of its own gateway that moves away
+         * with the lock (2026-12-28) */
+        ("quick-locks-21-r4-mixed-failover-ops2", "21", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, &[("FSIO_MODEL_LOCK_KINDS", "4n,s")]]),
+        /* NLM's own rules (locking design §4.5):  a lock past the shared
+         * open's idle close, an unlock with nothing open */
+        ("quick-locks-11-r4-late-nlm-idle-fails", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILS, LATE, &[("FSIO_MODEL_LOCK_KINDS", "n,n")]]),
+        ("quick-locks-21-r4-nlm-idle", "21", "1",
+         &[ZOMBIE, R4, &[("FSIO_MODEL_LOCK_KINDS", "nn,4")]]),
+        ("quick-locks-21-r4-late-mixed-fails", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILS, LATE, &[("FSIO_MODEL_LOCK_KINDS", "4s,n")]]),
+        ("quick-locks-21-r4-late-mixed-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, &[("FSIO_MODEL_LOCK_KINDS", "n4,s")]]),
+        ("quick-locks-21-r4-mixed-keyless", "21", "1",
+         &[ZOMBIE, R4, &[("FSIO_MODEL_LOCK_KINDS", "4k,n")]]),
+        ("quick-locks-21-r4-mixed-denies", "21", "1",
+         &[ZOMBIE, R4, DENIES, RECORDS, &[("FSIO_MODEL_LOCK_KINDS", "4s,n")]]),
+        ("quick-locks-21-r4-mixed-delegs", "21", "1",
+         &[ZOMBIE, R4, DELEGS, RECORDS, &[("FSIO_MODEL_LOCK_KINDS", "4s,n")]]),
+        ("quick-locks-11-r4-late-keyless-fails", "11", "3",
+         &[ZOMBIE, NO_RESTART, R4, KEYLESS, FAILS, LATE]),
+        /* clients with no open, from any gateway, and what gateways ask of each
+         * other (locking design §6.3, §4.5;  2026-12-29):  an attribute change,
+         * a stat, a remove, a rename;  a recall;  the NLM client timeout */
+        ("quick-locks-11-others-delegs", "11", "2", &[ZOMBIE, NO_RESTART, OTHERS, DELEGS]),
+        ("quick-locks-21-others-delegs-view", "21", "2",
+         &[ZOMBIE, NO_RESTART, OTHERS, DELEGS, DATA]),
+        ("quick-locks-11-others-nlm", "11", "2",
+         &[ZOMBIE, NO_RESTART, OTHERS, &[("FSIO_MODEL_LOCK_KINDS", "n,n")]]),
+        ("quick-locks-21-others-mixed", "21", "2",
+         &[ZOMBIE, NO_RESTART, OTHERS, &[("FSIO_MODEL_LOCK_KINDS", "n4,s")]]),
+        ("quick-locks-11-r4-others-delegs", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, OTHERS, DELEGS]),
+        ("quick-locks-11-r4-late-others-delegs-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, OTHERS, DELEGS]),
+        ("quick-locks-21-r4-others-mixed-failover", "21", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, OTHERS, DELEGS, RECORDS,
+           &[("FSIO_MODEL_LOCK_KINDS", "4n,4")]]),
+        ("quick-locks-11-r4-others-smb-crash", "11", "2",
+         &[NO_RESENDS, NO_RESTART, R4, FAILOVER, OTHERS,
+           &[("FSIO_MODEL_LOCK_KINDS", "s,4")]]),
+        /* a client's opens changed (2026-12-29):  a delegation kept past the
+         * file's close, a second asked for (C1, C7);  a reopen (D-13);  writers
+         * with mandatory locks, and those with a restart */
+        ("quick-locks-11-opens-delegs", "11", "3", &[ZOMBIE, NO_RESTART, DELEGS]),
+        ("quick-locks-11-r4-opens-delegs-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, DELEGS, RECORDS]),
+        ("quick-locks-21-r4-opens-denies-delegs-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-21-reopen", "21", "1",
+         &[ZOMBIE, NO_RESTART, DENIES, DELEGS, WRITERS, DATA]),
+        ("quick-locks-21-r4-reopen-failover", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, DENIES, DELEGS, WRITERS, RECORDS]),
+        ("quick-locks-11-writers-mandatory", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, WRITERS, RECORDS, MANDATORY]),
+        ("quick-locks-11-r4-writers-mandatory-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, WRITERS, RECORDS, MANDATORY]),
+        ("quick-locks-11-mandatory-restart", "11", "2", &[NO_RESENDS, MANDATORY]),
+        ("quick-locks-11-r4-smb-mandatory-restart", "11", "2",
+         &[NO_RESENDS, R4, WINDOWS, MANDATORY]),
+        ("quick-locks-21-removes", "21", "1",
+         &[ZOMBIE, NO_RESTART, NO_ZOMBIES, REMOVES, WRITERS, DENIES, DELEGS, DATA]),
+        ("quick-locks-21-r4-removes-mixed", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, REMOVES, &[("FSIO_MODEL_LOCK_KINDS", "4n,s")]]),
+        ("quick-locks-21-r4-late-removes", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, REMOVES, DENIES, DELEGS, DATA, RECORDS]),
+        ("quick-locks-21-r4-removes-writers", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, REMOVES, WRITERS, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-21-r4-removes-mandatory", "21", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, REMOVES, WRITERS, MANDATORY, RECORDS]),
+        ("quick-locks-21-r4-removes-crash", "21", "1",
+         &[NO_RESENDS, NO_RESTART, R4, FAILOVER, REMOVES, WRITERS, DELEGS, RECORDS]),
+        /* what batches 1 and 2 left (2026-12-29):  patient clients;  a second open
+         * under a delegation;  the data a READ gives, writers and moves with it;  a
+         * resize against mandatory locks */
+        ("quick-locks-11-patient-nlm-timeout", "11", "2",
+         &[ZOMBIE, NO_RESTART, OTHERS, PATIENT, NO_ZOMBIES, &[("FSIO_MODEL_LOCK_KINDS", "n,4")]]),
+        ("quick-locks-11-patient-lost", "11", "2",
+         &[ZOMBIE, NO_RESTART, OTHERS, PATIENT, NO_ZOMBIES, DELEGS, &[("FSIO_MODEL_LOCK_LOST", "1")]]),
+        ("quick-locks-21-others-writers-data", "21", "2",
+         &[ZOMBIE, NO_RESTART, OTHERS, DELEGS, WRITERS, DATA]),
+        ("quick-locks-21-r4-others-data-failover", "21", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, OTHERS, DELEGS, RECORDS, DATA]),
+        ("quick-locks-11-others-writers-mandatory", "11", "1",
+         &[ZOMBIE, NO_RESTART, NO_ZOMBIES, OTHERS, WRITERS, MANDATORY]),
+        /* the one NFS view at a grant and at an open (locking design §2,
+         * (L-4), revised 2026-12-29):  data written under a lock */
+        ("quick-locks-11-view", "11", "3", &[ZOMBIE, NO_RESTART, DATA]),
+        ("quick-locks-21-view-mixed", "21", "2",
+         &[ZOMBIE, NO_RESTART, DATA, &[("FSIO_MODEL_LOCK_KINDS", "4n,s")]]),
+        ("quick-locks-11-view-delegs", "11", "2", &[ZOMBIE, NO_RESTART, DATA, DELEGS]),
+        ("quick-locks-11-view-mandatory", "11", "2",
+         &[ZOMBIE, NO_RESTART, DATA, WINDOWS, MANDATORY]),
+        ("quick-locks-21-r4-view-failover", "21", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, DATA, &[("FSIO_MODEL_LOCK_KINDS", "4n,s")]]),
+        ("quick-locks-11-r4-late-view-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, LATE, DATA]),
+        ("quick-locks-11-r4-view-writers-failover", "11", "2",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, WRITERS, RECORDS, DATA]),
         /* share denies under their client's row (R1, 2026-12-11):  with
          * lost replies;  a restart, its reclaim rebinding the deny;  a
          * zombie, whose takeover expires its opens */
@@ -572,6 +719,9 @@ fn quick_locks() -> Vec<Run> {
          &[ZOMBIE, NO_RESTART, R4, NLM, FAILS, LATE]),
         ("quick-locks-11-r4-late-ops2-fails", "11", "2",
          &[ZOMBIE, NO_RESTART, R4, FAILS, LATE]),
+        /* [MS-FSA] owners across a lapse, by the same rules (2026-12-28) */
+        ("quick-locks-11-r4-late-windows-fails", "11", "3",
+         &[ZOMBIE, NO_RESTART, R4, WINDOWS, FAILS, LATE]),
         /* R4 round 17:  NLM with a gateway's death:  a client whose second
          * gateway, or whose gateway's successor, dies comes back */
         ("quick-locks-11-r4-nlm-failover-crash", "11", "1",
@@ -594,7 +744,8 @@ fn quick_locks() -> Vec<Run> {
          &[EXPIRERS2, FAILOVER, NO_RESTART, LOST, &[("FSIO_MODEL_RESENDS", "0"),
                                               ("FSIO_MODEL_PASSES", "1")]]),
         ("quick-locks-21-lost-r4-late-nlm-failover", "21", "1",
-         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE, LOST]),
+         &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, FAILOVER, LATE, LOST,
+           &[("FSIO_MODEL_LOCK_KINDS", "4n,4")]]),
     ];
     configs
         .iter()
@@ -667,6 +818,18 @@ const REARM_RUNS: &[(&str, Env)] = &[
                                ("FSIO_MODEL_SIZES", "1"), ("FSIO_MODEL_RESENDS", "0")]),
     ("quick-ww-rearm-handoff", &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
                                  ("FSIO_MODEL_HANDOFF", "1"), ("FSIO_MODEL_DISCARD", "1")]),
+    /* a hand-off while a finalize carries its writer over (2026-12-29) */
+    ("quick-ww-rearm-handoff-carried", &[("FSIO_MODEL_ROLES", "ww"), ("FSIO_MODEL_S3_OPS", "1"),
+                                         ("FSIO_MODEL_HANDOFF", "1")]),
+    /* a lock held across the rearm, whatever becomes of the content (W-8) */
+    ("quick-ff-rearm-locks", &[("FSIO_MODEL_ROLES", "ff"), ("FSIO_MODEL_S3_OPS", "2"),
+                               ("FSIO_MODEL_UNLINK", "1"), ("FSIO_MODEL_REARM_LOCKS", "1")]),
+    ("quick-fw-rearm-locks", &[("FSIO_MODEL_ROLES", "fw"), ("FSIO_MODEL_S3_OPS", "2"),
+                               ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_REARM_LOCKS", "1")]),
+    ("quick-f-rearm-locks", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"),
+                              ("FSIO_MODEL_CREATE", "1"), ("FSIO_MODEL_UNLINK", "1"),
+                              ("FSIO_MODEL_REARM_LOCKS", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                              ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")]),
 ];
 
 /* dev:  one cheap run per mechanism, picked by their times (2026-12-02,
@@ -726,11 +889,45 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-r4-late-failover-succ", "quick-locks-11-r4-nlm-failover",
     "quick-locks-11-r4-nlm-failover-succ", "quick-locks-11-r4-late-nlm-failover-succ",
     "quick-locks-11-r4-nlm-failover-fails", "quick-locks-11-r4-late-nlm-failover-fails",
-    "quick-locks-11-r4-late-nlm-ops2-fails", "quick-locks-11-r4-late-ops2-fails",
+    "quick-locks-11-r4-late-nlm-ops2-fails", "quick-locks-11-r4-late-ops2-fails", "quick-locks-11-r4-late-windows-fails",
+    "quick-locks-21-restart-keyless", "quick-locks-11-r6-rearm-keyless",
+    "quick-locks-11-r4-late-nlm-idle-fails", "quick-locks-21-r4-nlm-idle",
+    "quick-locks-21-r4-mixed-failover-ops2",
+    "quick-locks-11-r4-smb-failover", "quick-locks-21-r4-late-smb-failover",
+    "quick-locks-11-r4-late-smb-failover-fails", "quick-locks-11-r4-writers-failover",
+    "quick-locks-21-r4-writers-failover",
+    "quick-locks-21-r4-late-denies-delegs-failover",
+    "quick-locks-11-r4-denies-delegs-failover-crash",
+    "quick-locks-11-r4-late-denies-delegs-failover-fails",
+    "quick-locks-11-r4-mandatory-writers-failover",
+    "quick-locks-11-r4-late-denies-delegs", "quick-locks-21-r4-late-mixed-all-failover",
+    "quick-locks-3-r4-mixed", "quick-locks-21-r4-late-mixed-fails",
+    "quick-locks-21-r4-late-mixed-failover", "quick-locks-21-r4-mixed-keyless",
+    "quick-locks-21-r4-mixed-denies", "quick-locks-21-r4-mixed-delegs",
+    "quick-locks-11-r4-late-keyless-fails",
+    "quick-locks-11-patient-nlm-timeout", "quick-locks-11-patient-lost",
+    "quick-locks-21-others-writers-data", "quick-locks-21-r4-others-data-failover",
+    "quick-locks-11-others-writers-mandatory",
+    "quick-locks-11-opens-delegs", "quick-locks-11-r4-opens-delegs-failover",
+    "quick-locks-21-r4-opens-denies-delegs-failover", "quick-locks-21-reopen",
+    "quick-locks-21-removes", "quick-locks-21-r4-removes-mixed",
+    "quick-locks-21-r4-late-removes", "quick-locks-21-r4-removes-writers",
+    "quick-locks-21-r4-removes-mandatory", "quick-locks-21-r4-removes-crash",
+    "quick-locks-21-r4-reopen-failover", "quick-locks-11-writers-mandatory",
+    "quick-locks-11-r4-writers-mandatory-failover", "quick-locks-11-mandatory-restart",
+    "quick-locks-11-r4-smb-mandatory-restart",
+    "quick-locks-11-others-delegs", "quick-locks-21-others-delegs-view",
+    "quick-locks-11-others-nlm", "quick-locks-21-others-mixed",
+    "quick-locks-11-r4-others-delegs", "quick-locks-11-r4-late-others-delegs-failover",
+    "quick-locks-21-r4-others-mixed-failover", "quick-locks-11-r4-others-smb-crash",
+    "quick-locks-11-view", "quick-locks-21-view-mixed", "quick-locks-11-view-delegs",
+    "quick-locks-11-view-mandatory", "quick-locks-21-r4-view-failover",
+    "quick-locks-11-r4-late-view-failover", "quick-locks-11-r4-view-writers-failover",
     /* R4 round 17 (2026-12-16) */
     "quick-w-rearm", "quick-f-rearm", "quick-ff-rearm", "quick-fw-rearm-expirers2",
     "quick-ff-rearm-unlink", "quick-ff-rearm-attrs", "quick-ww-rearm-sizes",
-    "quick-ww-rearm-handoff",
+    "quick-ww-rearm-handoff", "quick-ww-rearm-handoff-carried", "quick-ff-rearm-locks",
+    "quick-fw-rearm-locks",
     "quick-locks-11-r4-nlm-failover-crash", "quick-locks-11-r4-late-nlm-failover-crash",
     "quick-locks-11-r4-late-nlm-crash", "quick-locks-11-r4-late-failover-crash-ops2",
     "quick-locks-11-r4-late-nlm-failover-crash-ops2",
@@ -855,6 +1052,10 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
             r
         })
         .collect();
+    /* three gateways, one's death with two others writing its session, each
+     * carried over, more than once (2026-12-29) */
+    v.push(walked(run("quick-fff", &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")]),
+                  "dev-walks-", seed + 100));
     /* round 26:  a gateway reading while it writes, under an S3 PUT */
     v.push(run("dev-f-s3", &[("FSIO_MODEL_ROLES", "f"), ("FSIO_MODEL_S3_OPS", "1"),
                              ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
@@ -1040,6 +1241,20 @@ const R4_LATE_FAILOVER_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_LO
                                      ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
                                      ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1"),
                                      ("FSIO_MODEL_R4_LATE", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1")];
+const R4_LATE_FAILS_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_LOCK_OPS", "2"),
+                                  ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
+                                  ("FSIO_MODEL_LOCK_RESTART", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                                  ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                                  ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_R4_LATE", "1"),
+                                  ("FSIO_MODEL_LOCK_FAILS", "1")];
+const OPEN_MOVE: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_LOCK_OPS", "2"),
+                         ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
+                         ("FSIO_MODEL_LOCK_RESTART", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
+                         ("FSIO_MODEL_RECLAIM_WINDOWS", "1"), ("FSIO_MODEL_PASSES", "1"),
+                         ("FSIO_MODEL_R4", "1"), ("FSIO_MODEL_LOCK_FAILOVER", "1")];
+const NLM_IDLE: Env = &[("FSIO_MODEL_ROLES", "1"), ("FSIO_MODEL_LOCK_KINDS", "n"),
+                        ("FSIO_MODEL_LOCK_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                        ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0")];
 const R4_LATE_NLM_FAILS_SKIP: Env = &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_LOCK_OPS", "2"),
                                       ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0"),
                                       ("FSIO_MODEL_LOCK_RESTART", "0"), ("FSIO_MODEL_EXPIRERS", "2"),
@@ -1412,12 +1627,21 @@ fn skip_table() -> Vec<Check> {
          * checks of those removed with them).  Each kept as a vector,
          * re-recorded by a walk in the configuration below */
         ("R4_GRANT_UNDER_OPEN", locks, R4_LATE_FAILOVER_SKIP, true),
-        ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_FAILOVER_SKIP, true),
-        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_NLM_FAILS_SKIP, true),
-        ("R4_UNDO_ONLY_WEAKENS", locks, R4_LATE_NLM_FAILS_SKIP, true),
+        /* not caught since a takeover waits for declared dead (2026-12-28):  an
+         * incarnation declared dead never comes back, so none of its opens
+         * is past what an expiry names;  walked, its vector disabled */
+        ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_FAILOVER_SKIP, false),
+        /* subsumed in the model since its lock writes name their handle
+         * (2026-12-27):  a declared-dead incarnation's late write is
+         * refused as fenced (B6, P7) before a drop's order matters, and
+         * once its handle closes by (g3);  walked, the check in the code.
+         * Its vector disabled */
+        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_NLM_FAILS_SKIP, false),
         ("R4_REARM_REJOINS", locks, R4_LATE_NLM_SKIP, true),
-        ("R4_UNDO_LEAVES_HELD_WRITE", locks, R4_LATE_SKIP, true),
-        ("RECLAIM_FINDS_OWN", locks, R4_NLM_FAILOVER_FAILS_SKIP, true),
+        /* since R1 (2026-12-28) a reclaim waits for its write's outcome, so
+         * none is asked twice for a failed write:  not caught, walked;  the
+         * rule stays, for a client that asks again all the same */
+        ("RECLAIM_FINDS_OWN", locks, R4_NLM_FAILOVER_FAILS_SKIP, false),
         ("DOWNGRADE_ASKED_AGAIN", locks, none, true),
         ("LOCKS_END_WITH_LAST_OPEN", locks, none, true),
         /* not shown by the rewritten model (2026-12-26), each searched ten
@@ -1427,7 +1651,9 @@ fn skip_table() -> Vec<Check> {
          * carry sent, and a drop waking its own waiters, by the same
          * cause.  The checks stand, in the code;  their vectors archived
          * (`archive/r4/vectors/`) */
-        ("R4_RECLAIM_ASKS_LIBRGW", locks, R4_NLM_CRASH_CAPPED, false),
+        /* caught again by the skips tier's walks (2026-12-27):  a client
+         * that comes back after its gateway's key went */
+        ("R4_RECLAIM_ASKS_LIBRGW,R6_WINDOW_DECLARES", locks, R4_NLM_CRASH_CAPPED, true),
         ("R4_LOCK_ASKS_LIBRGW", locks, R4_NLM_CRASH_CAPPED, false),
         ("R4_SENT_ROWS_ARE_USED", locks, R4_LATE_CAPPED, false),
         ("R4_DROP_WAKES_ITS_OWN", locks, R4_LATE_NLM_CAPPED, false),
@@ -1452,7 +1678,12 @@ fn skip_table() -> Vec<Check> {
         /* R6's grace and termination (inflight/fsio-r6-close.md;  each kept
          * as a vector) */
         ("R6_HELD_ACCESS", locks, none, true),
-        ("R6_END_RECORDS_ACT", locks, none, true),
+        /* with the window's opening declaring its gateway dead (2026-12-29) one
+         * back after it stops:  what these three guard is reached only with
+         * that skipped too.  By itself it is not caught by the locks' runs;
+         * R-13's, a reclaim before the old gateway's writes are shut out */
+        ("R6_WINDOW_DECLARES", locks, R4_LATE_SKIP, false),
+        ("R6_END_RECORDS_ACT,R6_WINDOW_DECLARES", locks, none, true),
         ("R6_ENDED_ADOPTED", locks, none, true),
         ("R6_WINDOW_IN_KEY", locks, none, true),
         ("R6_SUCCESSOR_DECLARES", locks, none, true),
@@ -1522,16 +1753,147 @@ fn skip_table() -> Vec<Check> {
          * completion is refused and retried without end.  The trace the
          * harness's DeadPublishersPublishWaitsForItsWindow led to */
         /* P7 (DECISIONS 2026-12-27):  a completion fences a declared-dead
-         * incarnation whose writer open it removes.  No configuration
-         * shows it since a zombie's versioned publish waits for its
-         * window's end (TAKEOVER_WAITS_FOR_WINDOW);  it rests on the
-         * class's unit test, as RECLAIM_FENCES does, and is walked */
-        ("COMPLETE_FENCES_WRITERS", ver, &[("FSIO_MODEL_ROLES", "f")], false),
+         * incarnation whose writer open it removes */
+        ("COMPLETE_FENCES_WRITERS", ver, &[("FSIO_MODEL_ROLES", "f")], true),
         ("COMPLETE_TAKES_OWN_TAKEOVER", ver,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1")], true),
-        ("TAKEOVER_WAITS_FOR_WINDOW", ver,
-         &[("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "w"),
-           ("FSIO_MODEL_S3_OPS", "1")], true),
+        /* the reclaim's takeover and the open move (DECISIONS 2026-12-28), on
+         * their own models:  each search is short */
+        ("TAKEOVER_ABORTS_CLAIM", TAKEOVER,
+         &[("FSIO_MODEL_TAKEOVER_VERSIONED", "1")], true),
+        ("TAKEOVER_READS_AGAIN", TAKEOVER,
+         &[("FSIO_MODEL_TAKEOVER_VERSIONED", "1")], true),
+        ("TAKEOVER_KEEPS_HINT", TAKEOVER,
+         &[("FSIO_MODEL_TAKEOVER_VERSIONED", "1")], true),
+        ("TAKEOVER_REWRITE_ID_TAG", TAKEOVER,
+         &[("FSIO_MODEL_TAKEOVER_VERSIONED", "1"), ("FSIO_MODEL_TAKEOVER_LOSSES", "0"),
+           ("FSIO_MODEL_TAKEOVER_PUTS", "1"), ("FSIO_MODEL_TAKEOVER_ATTRS", "1")], true),
+        /* a failed lock write (locking design §4.2, 2026-12-28):  its call
+         * waits for the outcome (R1), kept as a vector.  The outcome found
+         * before a rearm's take-up (P4) is not caught:  the take-up's new
+         * handle keeps a late write from adding anything ((g3)), and the
+         * call goes on waiting;  walked */
+        ("LOCKF_CALL_WAITS", locks, none, true),
+        ("LOCKF_CHECK_BEFORE_TAKE_UP", locks, R4_LATE_FAILS_SKIP, false),
+        /* R4:  an unlock succeeds though its write's outcome is unknown, its
+         * removal kept till done.  Not answered so, nothing here shows:  the
+         * client is told less, never wrong;  walked */
+        ("LOCKF_REMOVAL_KEPT", locks,
+         &[("FSIO_MODEL_ROLES", "1"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_RESENDS", "0"),
+           ("FSIO_MODEL_LOCK_RESTART", "0"), ("FSIO_MODEL_LOCK_OPS", "2"),
+           ("FSIO_MODEL_LOCK_FAILS", "1")], true),
+        ("LOCKF_REMOVAL_ANSWERED", locks, R4_LATE_FAILS_SKIP, false),
+        ("LOCKF_UNLOCK_OVER_WOKEN", locks, none, true),
+        ("LOCKF_UNLOCK_ENDS_TRYING", locks, none, true),
+        ("SETATTRS_DELEGATED", locks, none, true),
+        ("REMOVE_DELEGATED", locks, none, true),
+        ("LOCKF_NO_DELEG_WHILE_HELD", locks, none, true),
+        ("HELD_COUNTS_AT_ITS_OWN", locks, none, true),
+        ("TAKE_UP_LEAVES_CLOSED_WRITER", locks, none, true),
+        ("KEPT_LEAVE_SETTLES", locks, none, true),
+        ("REARM_KEEPS_LOCKS", locks, none, true),
+        ("HANDOFF_NAMES_ITS_SHADOW", locks, none, true),
+        ("HELD_TAKEN_READS_LOCKS", locks, none, true),
+        ("WINDOW_END_CLEARS_HELD", locks, none, true),
+        ("DELEG_IS_AN_OPEN", locks, none, true),
+        ("REOPEN_TRUNCATES_LAST", locks, none, true),
+        ("DELEG_HERE_IS_AN_OPEN", locks, none, true),
+        /* C4:  a delay, not a wrong answer:  the time to reclaim over, the old
+         * gateway closes the file all the same;  walked */
+        ("DELEG_MOVED_FREES_OPEN", locks, R4_LATE_FAILOVER_SKIP, false),
+        ("NLM_TIMEOUT_ASKED_WHEN_WANTED", locks, none, true),
+        ("RECALL_REMOVES_NOBODYS", locks, none, true),
+        ("STAT_ANSWER_NOT_CACHED", locks, none, true),
+        ("VIEW_READ_MOVES", locks, none, true),
+        ("REOPEN_BOTH_OR_NEITHER", locks, none, true),
+        ("RECLAIM_CONFIRMS_MANDATORY", locks, none, true),
+        ("MANDATORY_TAKE_UP_READS_LOCKS", locks, none, true),
+        ("DELEG_ONE_PER_CLIENT", locks, none, true),
+        ("STAT_ASKS_HOLDER", locks, none, true),
+        ("RECALL_COUNTS_GRANT", locks, none, true),
+        ("RECALL_SPARES_HELD", locks, none, true),
+        ("REMOVE_READS_DEAD_ROWS", locks, none, true),
+        ("NLM_TIMEOUT_CHECKED_AT_RELEASE", locks, none, true),
+        ("VIEW_AT_GRANT", locks, none, true),
+        ("VIEW_AT_OPEN", locks, none, true),
+        ("VIEW_BARRIER_AT_WAKE", locks, none, true),
+        ("VIEW_BARRIER", locks, none, true),
+        ("VIEW_READ_DISCARDED", locks, none, true),
+        ("LOCKF_IO_OWN_VIEW", locks, none, true),
+        ("MOVE_IGNORES_BROUGHT", locks, none, true),
+        ("LOCKF_DELEG_JUDGES_ADDED", locks, none, true),
+        ("MOVE_NUMBER_KEPT", locks, none, true),
+        ("LOCKS_END_WITH_PUBLISH", locks, none, true),
+        /* F10:  a delay, not a wrong answer:  the re-check sends them anyway;
+         * walked */
+        ("LOCKF_REFUSED_SENDS_KEPT", locks, R4_LATE_FAILS_SKIP, false),
+        /* the fence is checked only for a call that adds lock state
+         * (2026-12-28).  Not caught:  no run here has a close made with a
+         * fenced handle that removes and nothing else;  walked */
+        ("LOCKF_FENCE_SPARES_REMOVALS", locks, R4_LATE_FAILOVER_SKIP, false),
+        /* the open move:  a reclaimed open brings its locks;  more to move than
+         * reserved, or a lock write crossing it, planned again (H-1);  the
+         * gateway's waiters re-checked;  a reader's reclaim fences (C5) */
+        ("MOVE_WITH_OPEN", locks, none, true),
+        ("MOVE_RECHECKS_WAITERS", locks, none, true),
+        ("MOVE_JOIN_DECIDES,R6_WINDOW_DECLARES", locks, none, true),
+        /* a record outliving its window is not made by any run here */
+        ("MOVE_RECORD_HOLDS_ACCESS", locks, R4_LATE_SKIP, false),
+        ("MOVE_COUNTS_ROWS", locks, none, true),
+        /* walked, not caught here:  a gateway's own calls land in the order
+         * sent, and a late write of the old gateway's names a handle no
+         * longer open ((g3));  the small model has both (OPENMOVE_*) */
+        ("MOVE_LOW_ROW_STALE", locks, OPEN_MOVE, false),
+        ("MOVE_FENCES_FOR_READER", locks, OPEN_MOVE, false),
+        /* NLM (locking design §4.5):  its lock outlives the shared open;  its
+         * unlock with nothing open grants nobody */
+        ("NLM_OUTLIVES_OPEN", locks, NLM_IDLE, true),
+        ("NLM_UNLOCK_ALONE", locks, none, true),
+        /* recovery core 1.1, S1:  the rows of a gateway only presumed dead
+         * stay, whoever could reclaim them */
+        ("LOCKF_DROP_WAITS_FOR_DECLARED", locks,
+         &[("FSIO_MODEL_ROLES", "11"), ("FSIO_MODEL_CRASHES", "0"),
+           ("FSIO_MODEL_RESENDS", "0"), ("FSIO_MODEL_LOCK_OPS", "1"),
+           ("FSIO_MODEL_EXPIRERS", "2"), ("FSIO_MODEL_RECLAIM_WINDOWS", "1"),
+           ("FSIO_MODEL_PASSES", "1"), ("FSIO_MODEL_R4", "1"),
+           ("FSIO_MODEL_LOCK_WINDOWS", "1"), ("FSIO_MODEL_LOCK_KEYLESS", "1")], true),
+        ("OPENMOVE_MARK_STAYS", OPENMOVE, none, true),
+        ("OPENMOVE_NUMBER_KEPT", OPENMOVE, none, true),
+        ("OPENMOVE_COUNTS_LOCKS", OPENMOVE, none, true),
+        ("OPENMOVE_FENCES", OPENMOVE,
+         &[("FSIO_MODEL_OPENMOVE_OWNERS", "2")], true),
+        ("OPENMOVE_LOW_ROW_STALE", OPENMOVE,
+         &[("FSIO_MODEL_OPENMOVE_OPEN", "1")], true),
+        ("OPENMOVE_ONE_CLIENT_ROW", OPENMOVE,
+         &[("FSIO_MODEL_OPENMOVE_OPEN", "2")], true),
+        /* not caught, and no ground to drop it (Matt, 2026-12-28:  a
+         * simplification needs an argument) */
+        ("OPENMOVE_IGNORES_BROUGHT", OPENMOVE,
+         &[("FSIO_MODEL_OPENMOVE_OPEN", "1"), ("FSIO_MODEL_OPENMOVE_LOSSES", "2")], false),
+        /* a fenced finalize that carries a live writer over, on the class's own
+         * calls (2026-12-29) */
+        ("FINALIZE_CARRIES_WRITERS", CARRY, none, true),
+        ("CARRIED_NOT_PUBLISHED", CARRY, none, true),
+        ("CARRIED_CLOSE_WAITS", CARRY, none, true),
+        ("CARRIED_WAITS_FOR_READY", CARRY, none, true),
+        ("RECLONE_KEEPS_CUT", CARRY, none, true),
+        ("FINALIZE_BEFORE_RECLAIM", CARRY, none, true),
+        /* what a reader sees across it:  the one NFS view */
+        ("READ_CHECKS_FENCE", CARRY, &[("FSIO_MODEL_CARRY_READER", "2")], true),
+        ("CARRIED_HOLDS_OLD", CARRY, &[("FSIO_MODEL_CARRY_READER", "1")], true),
+        ("FINALIZE_SESSION_IS_VIEW", CARRY, &[("FSIO_MODEL_CARRY_READER", "3")], true),
+        /* an NLM client's reclaims at two gateways, on the class's own calls
+         * (2026-12-29) */
+        ("NLM_DEAD_FIRST", NLM_RECLAIM, none, true),
+        ("NLM_LOOKS_AGAIN", NLM_RECLAIM, none, true),
+        ("NLM_HELD_NOT_RELEASED", NLM_RECLAIM, none, true),
+        ("LOCKF_TAKES_HELD_ONLY", NLM_RECLAIM, none, true),
+        /* one client's reclaims at two gateways (2026-12-29) */
+        ("MOVE_TAKEN_ELSEWHERE", OPENMOVE,
+         &[("FSIO_MODEL_OPENMOVE_THIRD", "2")], true),
+        ("OPENMOVE_MATCHES_OWNER", OPENMOVE,
+         &[("FSIO_MODEL_OPENMOVE_OWNERS", "2")], true),
     ]
 }
 
@@ -1720,6 +2082,63 @@ fn shut_quick() -> Vec<Run> {
             for e in *envs {
                 r.env.extend(e.iter().map(|(k, v)| (k.to_string(), v.to_string())));
             }
+            r
+        })
+        .collect()
+}
+
+/* two rules of the recovery on models of their own (DECISIONS 2026-12-28):  a
+ * reclaim that finds the shadow being built or published
+ * (fsio_model_takeover.h), and a client's locks moving with its reclaimed
+ * open (fsio_model_openmove.h).  Every search finishes */
+const TAKEOVER: Env = &[("FSIO_MODEL_TAKEOVER", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
+const CARRY: Env = &[("FSIO_MODEL_CARRY", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
+const NLM_RECLAIM: Env = &[("FSIO_MODEL_NLM_RECLAIM", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
+const OPENMOVE: Env = &[("FSIO_MODEL_OPENMOVE", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
+
+fn small_quick() -> Vec<Run> {
+    let configs: &[(&str, Env, Env)] = &[
+        ("quick-takeover", TAKEOVER, &[("FSIO_MODEL_CRASHES", "2"),
+                                       ("FSIO_MODEL_TAKEOVER_LOSSES", "2")]),
+        ("quick-takeover-v", TAKEOVER, &[("FSIO_MODEL_TAKEOVER_VERSIONED", "1"),
+                                         ("FSIO_MODEL_CRASHES", "2"),
+                                         ("FSIO_MODEL_TAKEOVER_LOSSES", "2")]),
+        ("quick-takeover-v-put", TAKEOVER, &[("FSIO_MODEL_TAKEOVER_VERSIONED", "1"),
+                                             ("FSIO_MODEL_TAKEOVER_PUTS", "1"),
+                                             ("FSIO_MODEL_TAKEOVER_ATTRS", "1")]),
+        ("quick-openmove", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_OWNERS", "2"),
+                                       ("FSIO_MODEL_OPENMOVE_LOSSES", "3")]),
+        ("quick-openmove-open", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_OPEN", "1"),
+                                            ("FSIO_MODEL_OPENMOVE_OWNERS", "2"),
+                                            ("FSIO_MODEL_OPENMOVE_LOSSES", "2")]),
+        ("quick-openmove-own", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_OPEN", "2"),
+                                           ("FSIO_MODEL_OPENMOVE_OWNERS", "2"),
+                                           ("FSIO_MODEL_OPENMOVE_LOSSES", "2")]),
+        ("quick-openmove-third", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_OPEN", "1"),
+                                             ("FSIO_MODEL_OPENMOVE_THIRD", "1"),
+                                             ("FSIO_MODEL_OPENMOVE_LOCKS", "1")]),
+        ("quick-carry", CARRY, &[]),
+        ("quick-carry-reader", CARRY, &[("FSIO_MODEL_CARRY_READER", "1"),
+                                        ("FSIO_MODEL_CARRY_CRASHES", "0")]),
+        ("quick-carry-other-reader", CARRY, &[("FSIO_MODEL_CARRY_READER", "2"),
+                                              ("FSIO_MODEL_CARRY_CRASHES", "0")]),
+        ("quick-carry-new-open", CARRY, &[("FSIO_MODEL_CARRY_READER", "3"),
+                                          ("FSIO_MODEL_CARRY_CRASHES", "0"),
+                                          ("FSIO_MODEL_CARRY_TIMEOUT", "0")]),
+        ("quick-nlm-reclaim", NLM_RECLAIM, &[("FSIO_MODEL_NLM_MOVES", "3"),
+                                             ("FSIO_MODEL_NLM_LOSSES", "2")]),
+        ("quick-openmove-and-back", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_THIRD", "3")]),
+        ("quick-openmove-elsewhere-lost", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_THIRD", "2"),
+                                                      ("FSIO_MODEL_OPENMOVE_LOSSES", "2")]),
+        ("quick-openmove-elsewhere", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_OPEN", "1"),
+                                                 ("FSIO_MODEL_OPENMOVE_THIRD", "2"),
+                                                 ("FSIO_MODEL_OPENMOVE_LOCKS", "1")]),
+    ];
+    configs
+        .iter()
+        .map(|(name, base, env)| {
+            let mut r = run(name, base);
+            r.env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
             r
         })
         .collect()

@@ -1,0 +1,18 @@
+# skip: HELD_COUNTS_AT_ITS_OWN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_PASSES=1 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ROLES=21
+# replay: walk
+# (2026-12-29):  as held-counts-for-opens, a share deny held for reclaim
+gw1 client1 open denying reads
+gw1 client1 deny reads:  fsio_lockf
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+gw2 presumed dead, still running
+gw1 rearms, watches again
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw2 rearms, watches again
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+recoverer1 passes
+gw1 holds client1's state for reclaim
+gw1 client2 open denying reads

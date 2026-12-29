@@ -1,4 +1,8 @@
 # skip: R4_DROP_AFTER_OPENS
+# disabled:  subsumed since the model's lock writes name their handle
+# (2026-12-27):  a declared-dead incarnation's late write is refused as
+# fenced (B6, P7), or by (g3) once its handle closes.  The check stands,
+# in the code.
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_LOCK_FAILS=1
 # replay: walk
 # A window's end drops a declared-dead gateway's rows only after its opens

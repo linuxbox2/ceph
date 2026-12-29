@@ -1,0 +1,26 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_OPEN_RECORDS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_ROLES=11
+# Sc-24 (C1, C4):  a client closed the file and keeps its delegation, its gateway
+# cut off:  its open reclaimed elsewhere by that, the delegation after, the old
+# gateway back or not.
+# gw2 cut off no more, a bound.
+# Searched whole from here, every step present (2026-12-29).
+gw2 presumed dead, still running
+gw2 rearms, watches again
+gw2 rearms:  increment
+gw2 rearms:  reads its node's record
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
+gw2 client1 open
+gw2 client1 close
+gw1 client1 open
+gw1 client1 open record lands
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw1 client1 closes the file, its delegation kept
+gw1 client1 open record lands
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw2 client2 reads what its open had
+gw2 client2 reclaims its open

@@ -26,6 +26,7 @@
 #include "common/async/blocked_completion.h"
 #include "common/ceph_argparse.h"
 #include "common/dout.h"
+#include "include/scope_guard.h"
 #include "rgw_lib.h"
 #include "rgw_file_int.h"
 #include "driver/rados/rgw_sal_rados.h"
@@ -50,9 +51,9 @@ bool ready = false;
 
 librados::Rados cluster;			// the sender, another incarnation
 std::optional<neorados::RADOS> sender;
-/* the sender's coordinator numbers its lock writes upward, as every
- * coordinator does:  each is a sequenced call (design §4.2) */
-uint64_t foreign_seq = 0;
+/* the sender's gateway's lock coordinator:  its lock writes as a gateway
+ * sends them;  every incarnation live, no WAKE sent (a test sends its own) */
+std::optional<rgw::fsio::LockCoordinator> sender_locks;
 neorados::IOContext control;
 
 struct {
@@ -193,15 +194,8 @@ int head_of(const std::string& name, Head* hd,
   return 0;
 }
 
-int sender_exec(const Head& hd, neorados::WriteOp op)
-{
-  boost::system::error_code ec;
-  sender->execute(neorados::Object{hd.oid}, hd.ioc, std::move(op),
-		  ceph::async::use_blocked[ec]);
-  return ceph::from_error_code(ec);
-}
-
 int foreign_join(const std::string& name, bool writer, uint64_t handle);
+int foreign_join(const Head& hd, bool writer, uint64_t handle);
 
 /* the sender's row `n`:  its incarnation's (rows numbered per
  * incarnation) */
@@ -210,16 +204,25 @@ rgw::fsio::lock_row srow(uint64_t n)
   return {sender->instance_id(), n};
 }
 
-/* the sender's write of hd's lock record, its own rows, with no version
- * condition (semantic writes) */
-int foreign_lockf(const Head& hd, cls_rgw_fsio_lockf_op in)
+/* the sender's gateway writes `d` to hd's lock record through its
+ * coordinator, `expired` the incarnations presumed dead whose rows it
+ * removes;  under its open 9, a reader, as lock state is only added under
+ * an open on the head ((g3), 2026-12-27) */
+int foreign_lockf(const Head& hd, const cls_rgw_fsio_lockf_delta& d,
+		  boost::container::flat_set<uint64_t> expired = {})
 {
-  in.incarnation = sender->instance_id();
-  in.seq = ++foreign_seq;
-  in.marker = hd.marker;
-  neorados::WriteOp op;
-  op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
-  return sender_exec(hd, std::move(op));
+  if (int r = foreign_join(hd, false, 9); r < 0) {
+    return r;
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  return sender_locks->update(
+    &dp, hd.ioc, hd.oid, hd.marker,
+    [&](const std::optional<cls_rgw_fsio_lockf>&) {
+      rgw::fsio::LockPlanned p{d};
+      p.handles = {9};
+      p.expired = expired;
+      return p;
+    });
 }
 
 /* the sender, another incarnation, joins `name` as a reader:  an open of
@@ -232,15 +235,36 @@ int foreign_reader(const std::string& name)
 /* the sender's handle `handle` joins `name`, as a writer or a reader */
 int foreign_join(const std::string& name, bool writer, uint64_t handle)
 {
-  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
   Head hd;
   if (int r = head_of(name, &hd); r < 0) {
     return r;
   }
+  return foreign_join(hd, writer, handle);
+}
+
+/* the same, on hd;  a join again is answered already applied */
+int foreign_join(const Head& hd, bool writer, uint64_t handle)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
   const auto& raw_oid = hd.oid;
   const auto& ioc = hd.ioc;
   cls_rgw_fsio_join_op in;
   in.caller = cls_rgw_fsio_handle{sender->instance_id(), handle};
+  /* versioned:  a reader names the instance the OLH names, as its gateway
+   * does */
+  {
+    ceph::buffer::list bl;
+    boost::system::error_code ec;
+    sender->execute(neorados::Object{raw_oid}, ioc,
+		    neorados::ReadOp{}.get_xattr(RGW_ATTR_OLH_INFO, &bl),
+		    nullptr, ceph::async::use_blocked[ec]);
+    if (!ec) {
+      RGWOLHInfo info;
+      auto it = bl.cbegin();
+      decode(info, it);
+      in.instance = info.target.key.instance;
+    }
+  }
   in.seq = 1;
   in.writer = writer;
   in.nonce = handle;
@@ -276,6 +300,7 @@ TEST(FsioLock, INIT) {
   ASSERT_EQ(0, cluster.init_with_context(g_ceph_context));
   ASSERT_EQ(0, cluster.connect());
   sender.emplace(neorados::RADOS::make_with_librados(cluster));
+  sender_locks.emplace(*sender, [](uint64_t) { return true; });
   const auto id = cluster.pool_lookup(control_pool.c_str());
   ASSERT_GE(id, 0) << "no control pool " << control_pool;
   control.set_pool(id);
@@ -420,18 +445,20 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* stopped before `sink` goes, past a fatal failure too */
+  auto stop_inbox = make_scope_guard([&inbox] { inbox->stop(); });
   /* the other gateway's coordinator grants its client a write delegation */
   const uint64_t other = sender->instance_id();
   {
-    cls_rgw_fsio_lockf_op in;
+    cls_rgw_fsio_lockf_delta d;
     rgw::fsio::lock_client c;
     c.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = 51;
     c.client_owner = "host51";
-    in.delta.add_clients[srow(1)] = c;
-    in.delta.add_delegs.push_back({srow(1), rgw::fsio::lock_deleg::WRITE});
-    ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
+    d.add_clients[srow(1)] = c;
+    d.add_delegs.push_back({srow(1), rgw::fsio::lock_deleg::WRITE});
+    ASSERT_EQ(0, foreign_lockf(hd, d));
   }
   rgw_open_fd fd = nullptr;
   EXPECT_EQ(-EAGAIN, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
@@ -446,9 +473,9 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
   }
   /* returned:  the open goes ahead */
   {
-    cls_rgw_fsio_lockf_op in;
-    in.delta.remove_delegs.push_back({srow(1), rgw::fsio::lock_deleg::WRITE});
-    ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
+    cls_rgw_fsio_lockf_delta d;
+    d.remove_delegs.push_back({srow(1), rgw::fsio::lock_deleg::WRITE});
+    ASSERT_EQ(0, foreign_lockf(hd, d));
   }
   ASSERT_EQ(0, rgw_open2(fs, f.fh, &fd, nullptr, O_RDONLY,
 			 RGW_OPEN_FLAG_NONE));
@@ -462,19 +489,19 @@ TEST(FsioLock, OpenRecallsAnotherGatewaysDelegation) {
 int foreign_deleg(const Head& hd, uint64_t client, uint8_t type, bool grant)
 {
   const uint64_t other = sender->instance_id();
-  cls_rgw_fsio_lockf_op in;
+  cls_rgw_fsio_lockf_delta d;
   if (grant) {
     rgw::fsio::lock_client c;
     c.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = client;
     c.client_owner = fmt::format("host{}", client);
-    in.delta.add_clients[srow(1)] = c;
-    in.delta.add_delegs.push_back({srow(1), type});
+    d.add_clients[srow(1)] = c;
+    d.add_delegs.push_back({srow(1), type});
   } else {
-    in.delta.remove_delegs.push_back({srow(1), type});
+    d.remove_delegs.push_back({srow(1), type});
   }
-  return foreign_lockf(hd, std::move(in));
+  return foreign_lockf(hd, d);
 }
 
 /* an S3 PUT of `name`, as radosgw writes it:  in a bucket with
@@ -553,6 +580,8 @@ TEST(FsioLock, S3PutPassesDelegations) {
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* stopped before `sink` goes, past a fatal failure too */
+  auto stop_inbox = make_scope_guard([&inbox] { inbox->stop(); });
   uint64_t client = 61;
   auto passes = [&](uint8_t type) {
     ++client;
@@ -625,6 +654,8 @@ TEST(FsioLock, VersionedPutPassesAReadDelegation) {
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* stopped before `sink` goes, past a fatal failure too */
+  auto stop_inbox = make_scope_guard([&inbox] { inbox->stop(); });
   ASSERT_EQ(0, foreign_deleg(hd, 72, rgw::fsio::lock_deleg::READ, true));
   ASSERT_EQ(1u, delegs_on(hd));
   const auto t0 = std::chrono::steady_clock::now();
@@ -654,6 +685,8 @@ TEST(FsioLock, RemoveAndRenameRecallDelegations) {
   ForeignInbox sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* stopped before `sink` goes, past a fatal failure too */
+  auto stop_inbox = make_scope_guard([&inbox] { inbox->stop(); });
   size_t recalls = 0;
   uint64_t client = 80;
   auto there = [](rgw_file_handle* dir, const std::string& name) {
@@ -729,18 +762,18 @@ int foreign_deny(const Head& hd, uint8_t deny, bool add)
 {
   static uint64_t n = 0;
   const uint64_t other = sender->instance_id();
-  cls_rgw_fsio_lockf_op in;
+  cls_rgw_fsio_lockf_delta d;
   if (add) {
     rgw::fsio::lock_client c;
     c.owner_type = RGW_STATE_OWNER_NFS4_CLIENT;
     c.incarnation = other;
     c.client_id = 9;
-    in.delta.add_clients[{other, ++n}] = c;
-    in.delta.add_denies.push_back({{other, n}, 9, deny});
+    d.add_clients[{other, ++n}] = c;
+    d.add_denies.push_back({{other, n}, 9, deny});
   } else {
-    in.delta.remove_denies.push_back({{other, n}, 9, deny});
+    d.remove_denies.push_back({{other, n}, 9, deny});
   }
-  return foreign_lockf(hd, std::move(in));
+  return foreign_lockf(hd, d);
 }
 
 /* an open's owner:  a v4 open owner of client 501 */
@@ -1154,6 +1187,138 @@ TEST(FsioLock, LocksOutliveTheDelegationsReturn) {
   drop_file(&f);
 }
 
+/* `name`'s size as another gateway's GETATTR finds it:  read by name, the
+ * shadow's record while there is a session, nothing of this mount's */
+int64_t recorded_size(const std::string& name)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  std::unique_ptr<rgw::sal::Bucket> b;
+  if (int r = rgw::g_rgwlib->get_driver()->load_bucket(
+	&dp, rgw_bucket("", bucket_name), &b, null_yield); r < 0) {
+    return r;
+  }
+  auto* fd = b->fsio();
+  if (!fd) {
+    return -ENOTSUP;
+  }
+  struct stat st{};
+  const int r = fd->stat_view(&dp, rgw_obj_key(name), &st, nullptr, nullptr, 0);
+  return r < 0 ? r : st.st_size;
+}
+
+/* FSIO_RADOS_DESIGN.md §4.3a, Part 2 item 2 (DECISIONS 2026-12-28,
+ * (43a-4)):  each NFS barrier records what this gateway has written before
+ * it returns, while another writer keeps the session, so no publish does
+ * it.  Before each, the record still has the last barrier's size */
+TEST(FsioLock, EveryBarrierRecordsWhatWasWritten) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string name = "barriers";
+  File f;
+  make_file(name, &f, 0);
+  rgw_open_fd w = nullptr;		// the writer that stays
+  ASSERT_EQ(0, open_fd(f.fh, &w, O_RDWR, RGW_OPEN_FLAG_NONE));
+  int64_t size = 0;
+  auto grow = [&](rgw_open_fd fd) {
+    char data[] = "0123456789";
+    struct iovec iov{data, 10};
+    uint64_t n = 0;
+    ASSERT_EQ(0, rgw_writev(fd, &iov, 1, size, &n, RGW_WRITE_FLAG_NONE));
+    ASSERT_EQ(10u, n);
+    ASSERT_EQ(size, recorded_size(name)) << "recorded before the barrier";
+    size += 10;
+  };
+  const Client c1{191, "host191"}, c2{192, "host192"};
+  const Locker o{RGW_STATE_OWNER_NFS4_LOCK, c1.id, "o", 0, "", c1.reclaim};
+
+  {
+    SCOPED_TRACE("COMMIT");
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, rgw_commit(fs, f.fh, 0, 0, RGW_COMMIT_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+  }
+  {
+    SCOPED_TRACE("a stable write's fsync");
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, rgw_fsync(fs, f.fh, RGW_FSYNC_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+  }
+  {
+    SCOPED_TRACE("a lock's downgrade, then its unlock");
+    ASSERT_EQ(0, lk(w, f.fh, o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, lk(w, f.fh, o, RGW_LOCK_OP_LOCK, RGW_LOCK_READ, 0, 10));
+    EXPECT_EQ(size, recorded_size(name));
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, lk(w, f.fh, o, RGW_LOCK_OP_UNLOCK, 0, 0, 10));
+    EXPECT_EQ(size, recorded_size(name));
+  }
+  {
+    SCOPED_TRACE("a delegation making way for another client's, its return");
+    rgw_open_fd d = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &d, O_RDONLY, RGW_OPEN_FLAG_NONE));
+    ASSERT_EQ(0, deleg(f.fh, d, c1, RGW_DELEG_READ));
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, deleg(f.fh, d, c2, RGW_DELEG_READ));
+    EXPECT_EQ(size, recorded_size(name));
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, deleg(f.fh, d, c2, RGW_DELEG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+    drop_fd(d);
+  }
+  {
+    SCOPED_TRACE("a write open's downgrade");
+    rgw_open_fd d = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &d, O_RDWR, RGW_OPEN_FLAG_NONE));
+    ASSERT_NO_FATAL_FAILURE(grow(d));
+    EXPECT_EQ(0, rgw_reopen2(d, O_RDONLY, RGW_OPEN_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+    drop_fd(d);
+  }
+  {
+    SCOPED_TRACE("a deny given up, the mode kept");
+    rgw_open_fd d = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &d, O_RDWR, RGW_OPEN_FLAG_DENY_WRITE));
+    ASSERT_NO_FATAL_FAILURE(grow(d));
+    EXPECT_EQ(0, rgw_reopen2(d, O_RDWR, RGW_OPEN_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+    drop_fd(d);
+  }
+  {
+    SCOPED_TRACE("a write open's close");
+    rgw_open_fd d = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &d, O_RDWR, RGW_OPEN_FLAG_NONE));
+    ASSERT_NO_FATAL_FAILURE(grow(d));
+    EXPECT_EQ(0, rgw_close2(d, RGW_CLOSE_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+    (void)rgw_release2(d, RGW_RELEASE_FLAG_NONE);
+  }
+  {
+    SCOPED_TRACE("the close of a read open that holds a lock");
+    rgw_open_fd d = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &d, O_RDONLY, RGW_OPEN_FLAG_NONE));
+    ASSERT_EQ(0, lk(d, f.fh, o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE, 0, 10));
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, rgw_close2(d, RGW_CLOSE_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+    (void)rgw_release2(d, RGW_RELEASE_FLAG_NONE);
+  }
+  {
+    SCOPED_TRACE("the close of a read open that holds a delegation");
+    rgw_open_fd d = nullptr;
+    ASSERT_EQ(0, open_fd(f.fh, &d, O_RDONLY, RGW_OPEN_FLAG_NONE));
+    ASSERT_EQ(0, deleg(f.fh, d, c1, RGW_DELEG_READ));
+    ASSERT_NO_FATAL_FAILURE(grow(w));
+    EXPECT_EQ(0, rgw_close2(d, RGW_CLOSE_FLAG_NONE));
+    EXPECT_EQ(size, recorded_size(name));
+    (void)rgw_release2(d, RGW_RELEASE_FLAG_NONE);
+  }
+  drop_fd(w);
+  EXPECT_EQ(size, recorded_size(name)) << "published";
+  drop_file(&f);
+}
+
 /* §7.2:  WAIT queues a conflicting request, and its GRANT, with its
  * cookie, follows the release that unblocks it;  a later request is
  * granted past a waiting one ((a));  the grant holds */
@@ -1189,23 +1354,23 @@ TEST(FsioLock, WaitedForAndGranted) {
  * [0, 10) of hd's file, an NLM owner's */
 int foreign_lock(const Head& hd, bool take)
 {
-  cls_rgw_fsio_lockf_op in;
+  cls_rgw_fsio_lockf_delta d;
   const rgw::fsio::lock_range r{0, 10};
   if (take) {
     rgw::fsio::lock_client c;
     c.owner_type = RGW_STATE_OWNER_NLM;
     c.incarnation = sender->instance_id();
     c.client = "host401";
-    in.delta.add_clients[srow(1)] = c;
-    in.delta.add_owners[srow(2)] = rgw::fsio::lock_owner{srow(1), 77, 401, "", false,
+    d.add_clients[srow(1)] = c;
+    d.add_owners[srow(2)] = rgw::fsio::lock_owner{srow(1), 77, 401, "", false,
 						    false};
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, srow(2),
+    d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, srow(2),
 				 rgw::fsio::lock_type::WRITE, r});
   } else {
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, srow(2),
+    d.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, srow(2),
 				 rgw::fsio::lock_type::READ, r});
   }
-  return foreign_lockf(hd, std::move(in));
+  return foreign_lockf(hd, d);
 }
 
 /* §4 (L5):  a request another gateway's lock blocks lists this gateway as
@@ -1301,13 +1466,12 @@ TEST(FsioLock, RowsDroppedElsewhere) {
       cls_rgw_fsio_lockf l;
       auto it = bl.cbegin();
       decode(l, it);
-      cls_rgw_fsio_lockf_op in;
+      cls_rgw_fsio_lockf_delta d;
       for (const auto& [row, c] : l.table.clients) {
-	in.delta.remove_clients.push_back(row);
+	d.remove_clients.push_back(row);
       }
-      ASSERT_EQ(1u, in.delta.remove_clients.size());
-      in.expired = {incarnation()};
-      ASSERT_EQ(0, foreign_lockf(hd, std::move(in)));
+      ASSERT_EQ(1u, d.remove_clients.size());
+      ASSERT_EQ(0, foreign_lockf(hd, d, {incarnation()}));
     }
     if (how == HELD_ELSEWHERE) {
       ASSERT_EQ(0, foreign_lock(hd, true));
@@ -1744,22 +1908,22 @@ int write_at(rgw_open_fd fd, uint64_t off, size_t len)
  * hd's file, or releases it, in the record alone */
 int foreign_mandatory(const Head& hd, bool take)
 {
-  cls_rgw_fsio_lockf_op in;
+  cls_rgw_fsio_lockf_delta d;
   const rgw::fsio::lock_range r{0, 10};
   if (take) {
     rgw::fsio::lock_client c;
     c.owner_type = RGW_STATE_OWNER_SMB;
     c.incarnation = sender->instance_id();
     c.client_id = 301;
-    in.delta.add_clients[srow(1)] = c;
-    in.delta.add_owners[srow(2)] = rgw::fsio::lock_owner{srow(1), 77, 7, "", true, true};
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, srow(2),
+    d.add_clients[srow(1)] = c;
+    d.add_owners[srow(2)] = rgw::fsio::lock_owner{srow(1), 77, 7, "", true, true};
+    d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, srow(2),
 				 rgw::fsio::lock_type::WRITE, r});
   } else {
-    in.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, srow(2),
+    d.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK, srow(2),
 				 rgw::fsio::lock_type::READ, r});
   }
-  return foreign_lockf(hd, std::move(in));
+  return foreign_lockf(hd, d);
 }
 
 /* this gateway's answer to a MANDATORY for hd's file */
@@ -1805,6 +1969,8 @@ TEST(FsioLock, MandatoryLockNeedsTheOthersToConfirm) {
   MandatorySink sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* stopped before `sink` goes, past a fatal failure too */
+  auto stop_inbox = make_scope_guard([&inbox] { inbox->stop(); });
   sink.result = -EIO;
   EXPECT_EQ(-EBUSY, lock());
   EXPECT_EQ(1, sink.got);
@@ -1853,6 +2019,8 @@ TEST(FsioLock, BenchMandatoryLock) {
   MandatorySink sink;
   auto inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
   ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  /* stopped before `sink` goes, past a fatal failure too */
+  auto stop_inbox = make_scope_guard([&inbox] { inbox->stop(); });
   const int n = 200;
   std::vector<double> lock_us, unlock_us;
   for (int i = 0; i < n; ++i) {
@@ -1945,6 +2113,7 @@ TEST(FsioLock, SHUTDOWN) {
     (void)rgw::fsio::incarnation_remove(&dp, *sender, control,
 					sender->instance_id());
   }
+  sender_locks.reset();
   sender.reset();
   cluster.shutdown();
   if (fs) {

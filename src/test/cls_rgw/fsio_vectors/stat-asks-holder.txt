@@ -1,0 +1,16 @@
+# skip: STAT_ASKS_HOLDER
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OTHERS=2 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11
+# replay: walk
+# (C8, 2026-12-28):  a GETATTR at another gateway, the holder of a write
+# delegation having changed the file and told nobody;  in force it is asked
+gw1 another client's GETATTR
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw2 client1 open
+gw1 client1 lock W[0,eof)
+gw1 client1 lock W[0,eof):  fsio_lockf
+gw1 the GETATTR reads the head
+gw1 client1 changes the file under its delegation, unsent
+gw2 another client's GETATTR
+gw2 the GETATTR reads the head

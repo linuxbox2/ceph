@@ -1,0 +1,10 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_ROLES=2 FSIO_MODEL_LOCK_KINDS=s4
+# Sc-15:  an SMB client holds a lock, an NFSv4 client of its gateway waits for
+# it, and the gateway loses its watches.
+# Searched whole from here, every step present (2026-12-28).
+gw1 client1 open
+gw1 client2 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client2 lock W[0,2) wait
+gw1 presumed dead, still running

@@ -1,0 +1,46 @@
+# skip: HELD_TAKEN_READS_LOCKS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1 FSIO_MODEL_LOCK_MANDATORY=1
+# replay: walk
+# A client whose gateway held its mandatory lock for reclaim reclaims elsewhere
+# (2026-12-29):  that gateway, finding the open taken, reads the locks again, or its
+# other client writes on the locked bytes
+gw1 client1 open
+gw1 client1 lock W[0,eof) notify
+recoverer1 passes
+gw2 presumed dead, still running
+gw1 client1 lock W[0,eof) notify:  fsio_lockf
+gw2 rearms, watches again
+gw1 client1 open record lands
+gw1 client1 lock:  its own gateway checks it
+gw1 client1 write
+gw1 client1 lock:  granted
+gw2 rearms:  increment
+gw2 rearms:  reads its node's record
+recoverer2 passes
+gw1 client1 write lands
+gw1 presumed dead, still running
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
+gw1 client1 fails over to gw2
+gw2 presumed dead, still running
+gw1 rearms, watches again
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw2 rearms, watches again
+gw2 rearms:  increment
+gw2 rearms:  reads its node's record
+gw1 takes up its opens, serves
+gw2 rearms:  swaps
+gw1 client2 open
+gw1 client2 open reads the locks
+gw1 client2 lock R[0,2)
+gw1 holds client1's state for reclaim
+gw1 client2 open record lands
+gw2 takes up its opens, serves
+gw2 client2 reads what its open had
+gw2 client2 reclaims its open
+gw1 finds client1's held open taken
+gw1 client2 write
+gw1 presumed dead, still running
+gw1 client2 write lands

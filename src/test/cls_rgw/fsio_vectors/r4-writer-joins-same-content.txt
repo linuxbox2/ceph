@@ -16,6 +16,7 @@ expirer decide-finalize S1.12
 expirer fenced-finalize S1.12
 gw21 takes up its opens
 expirer reclone S1.13
+expirer finalize-done S1.13
 expirer publish S1.13
 gw21 joins again for its write of S1.12
 gw21 construct S1.13

@@ -1,0 +1,26 @@
+# skip: HANDOFF_NAMES_ITS_SHADOW
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_HANDOFF=1
+# replay: walk
+# A failed publish is handed off after a finalize carried its writer to a new
+# shadow (2026-12-29):  that shadow's hint first, or no pass finds it
+s3 delete-read
+gw1 open-write
+gw1 construct C0
+s3 delete
+gw1 ready S1.12
+gw1 close-write S1.12
+gw2 partition
+gw1 publish-hint
+gw2 is replaced:  declared dead
+gw1 publish-fails S1.12
+gw2 open-write
+expirer grace 2
+gw1 resend fsio_leave
+gw1 handoff-hint S1.12
+expirer declares 2 dead
+expirer decide-finalize S1.12
+expirer fenced-finalize S1.12
+gc C0
+expirer reclone S1.14
+expirer finalize-done S1.14
+gw1 handoff-leave S1.12

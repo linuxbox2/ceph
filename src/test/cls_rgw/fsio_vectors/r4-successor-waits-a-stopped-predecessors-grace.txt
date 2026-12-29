@@ -17,4 +17,5 @@ gw1 presumed dead, still running
 recoverer1 passes
 gw1 restarts beside its zombie, its clients staying
 gw11 reads gw1's key
+gw1 rearms, watches again
 gw1 rearms:  increment

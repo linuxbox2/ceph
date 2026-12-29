@@ -4002,8 +4002,9 @@ int read_lockf(RadosStore* store, const std::string& oid,
 /* §9 (R3):  whether an owner held through a predecessor is the one a
  * reclaim names:  the same client -- a v4 client by its long-form
  * identity, its clientid new since the restart;  an NLM client by its
- * caller name -- and the same owner, whatever its open.  SMB has no
- * reclaim */
+ * caller name -- and the same owner, whatever its open.  An SMB client
+ * reclaims no lock by itself:  they move with its open, in their order
+ * (§9) */
 bool reclaims(const rgw::fsio::lock_client& dead,
 	      const rgw::fsio::lock_owner& dk,
 	      const rgw::fsio::lock_client& want,
@@ -4720,12 +4721,12 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
 {
   *cleared = true;
   /* recovery core 1.1:  another incarnation only presumed dead is left
-   * alone, its opens, constructions and shadows, until it is declared
-   * dead, when it is fenced to its last handle and cleared (1.6, P7);
-   * its SMB rows and waiting listing go as below */
+   * alone, its opens, constructions, shadows and lock rows, until it is
+   * declared dead, when it is fenced to its last handle and cleared (1.6,
+   * P7) */
   if (target != h.incarnation && !target_declared) {
     *cleared = false;
-    return drop_dead_locks(dpp);
+    return 0;
   }
   if (int r = judge(dpp); r < 0 && r != -ENOENT && r != -ENODATA) {
     return r;
@@ -4826,12 +4827,15 @@ int RadosFSIOObject::expire_own_head(const DoutPrefixProvider* dpp,
     return r;
   }
   /* step 10 with R (DECISIONS 2026-12-11, 2026-12-12):  another
-   * incarnation's lock state, at its takeover:  its SMB rows and its
-   * waiting listing go;  its NFS locks, denies and delegations stay, held
-   * for reclaim or a window's end.  Its own pass (a lapse) is R4's.  Every pass until its
-   * hint goes, so a zombie's late lock write is undone too */
+   * incarnation's lock state, at its takeover:  its waiting listing goes,
+   * and what no client can reclaim;  the rest stays, held for reclaim or a
+   * window's end (DECISIONS 2026-12-28, "SMB now"), and past it goes too,
+   * the head met with no hint leading there included ((43a-3),
+   * 2026-12-28).  Its own pass (a
+   * lapse) is R4's.  Every pass until its hint goes, so a zombie's late lock
+   * write is undone too */
   if (target != h.incarnation) {
-    if (int r = drop_dead_locks(dpp); r < 0) {
+    if (int r = drop_dead_locks(dpp, target_window_over); r < 0) {
       return r;
     }
   }
@@ -4981,7 +4985,7 @@ int RadosFSIOObject::reclaim_hold(const DoutPrefixProvider* dpp, bool removal)
   auto co = rados->fsio_lock_coordinator;
   bc::flat_set<uint64_t> incs;
   for (const auto& [row, c] : rec->table.clients) {
-    if (row.incarnation != h.incarnation) {
+    if (row.incarnation != h.incarnation && rgw::fsio::can_reclaim(c)) {
       incs.insert(row.incarnation);
     }
   }
@@ -5250,10 +5254,9 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
     if (!rec) {
       return p;
     }
-    using t = rgw::fsio::lock_owner_type;
     cls_rgw_fsio_lockf_delta d;
-    /* its delegations held for its clients' reclaims until its window's
-     * end (DECISIONS 2026-12-12) */
+    /* what a client can reclaim is held for it until its window's end;  a
+     * client's row takes its locks, denies and delegations with it */
     for (const auto& dg : rec->table.delegs) {
       if (all && dg.row.incarnation == dead) {
 	d.remove_delegs.push_back(dg);
@@ -5261,8 +5264,8 @@ int RadosFSIOObject::drop_dead_locks(const DoutPrefixProvider* dpp, bool all)
     }
     for (const auto& [row, c] : rec->table.clients) {
       if (row.incarnation == dead &&
-	  (all || c.owner_type == static_cast<uint32_t>(t::SMB))) {
-	d.remove_clients.push_back(row);	// SMB rows:  not held
+	  (all || !rgw::fsio::can_reclaim(c))) {
+	d.remove_clients.push_back(row);
       }
     }
     if (d.remove_delegs.empty() && d.remove_clients.empty() &&
@@ -5337,7 +5340,8 @@ int RadosFSIOObject::lock_update(
       p.handles.insert(h.handle);
       return p;
     }, releases, ret, done);
-  if (r == -CLS_RGW_ERR_FSIO_FENCED) {
+  /* fenced (B6), or its handle no longer open on the head ((g3)) */
+  if (r == -CLS_RGW_ERR_FSIO_FENCED || r == -EBADF) {
     stale = true;			// as exec()'s
     return -ESTALE;
   }

@@ -1,0 +1,12 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_ROLES=2 FSIO_MODEL_LOCK_KINDS=nn
+# Sc-18:  one NLM client holds a lock, another of its gateway waits for it, and
+# the shared open closes as idle under both:  the unlock goes alone, and the
+# waiter's lock is taken once that open is set up again.
+# Searched whole from here, every step present (2026-12-28).
+gw1 client1 open
+gw1 client2 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client2 lock W[0,2) wait
+gw1 client1's shared open closes, idle
+gw1 client2's shared open closes, idle

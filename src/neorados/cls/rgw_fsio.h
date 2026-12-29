@@ -211,6 +211,13 @@ namespace m = ::cls::rgw::method;
   return detail::call(m::fsio_fenced_finalize, in, ret, ec);
 }
 
+[[nodiscard]] inline auto finalize_done(const cls_rgw_fsio_finalize_done_op& in,
+                                        cls_rgw_fsio_finalize_done_ret* ret = nullptr,
+                                        boost::system::error_code* ec = nullptr)
+{
+  return detail::call(m::fsio_finalize_done, in, ret, ec);
+}
+
 [[nodiscard]] inline auto expire(const cls_rgw_fsio_expire_op& in,
                                  cls_rgw_fsio_expire_ret* ret = nullptr,
                                  boost::system::error_code* ec = nullptr)

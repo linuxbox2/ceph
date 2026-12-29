@@ -136,6 +136,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   LOCKF_OWN_ROWS,                      // lockf_apply:  a gateway changes only its own clients' rows
   LOCKF_REBIND_FINDS_DEAD,             // lockf_apply:  an UNLOCK of a dead owner finds it (R6)
   LOCKF_ROWS_HELD,                     // lockf_apply:  a write planned from rows gone since
+  LOCKS_END_WITH_PUBLISH,              // and so does the publish that ends a gateway's last open, a writer's (2026-12-28)
   LOCKS_END_WITH_LAST_OPEN,            // fsio_leave:  a gateway's last open on a head takes its lock rows
   DOWNGRADE_ASKED_AGAIN,               // the gateway:  a downgrade whose write failed is not answered so (model)
   MANDATORY_CONFIRM_AFTER_IO,          // the gateway:  a mandatory lock confirmed once earlier I/O is done
@@ -143,7 +144,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   MANDATORY_WAITS_FOR_FENCE,           // lockf_apply:  a mandatory grant reports a fenced finalize under way
   DELEGATED_WRITER_KEEPS_GENERATION,   // construct:  a write-delegated writer builds from its joined generation
   INCARNATIONS_LISTED,                 // the model:  an incarnation adds itself to fsio.incarnations as FSIO starts (R6)
-  R4_GRANT_UNDER_OPEN,                 // the model:  a grant applies only while its handle is open on the head (R4)
+  R4_GRANT_UNDER_OPEN,                 // fsio_lockf:  a write adding lock state applies only under a named handle open on the head ((g3), 2026-12-27)
   R4_DROP_AFTER_OPENS,                 // the model:  a dead incarnation's rows dropped only once its opens are gone (R4)
   LOCKF_WAITING_FOLLOWS_OPENS,         // lockf, settle:  a waiting entry goes with its incarnation's opens, never by name alone
   EXPIRE_NAMES_HANDLES,                // an expiry:  past the last handle its caller saw of an incarnation, nothing goes
@@ -151,8 +152,75 @@ enum class cls_rgw_fsio_check : uint8_t {
   R4_RECLAIM_ASKS_LIBRGW,              // the model:  a reclaim is answered by librgw, never from ganesha's own lock list (R4)
   R4_LOCK_ASKS_LIBRGW,                 // the model:  and so is a new lock (R4)
   R4_REARM_REJOINS,                    // the model:  a rearm takes up every open its gateway has (R4)
-  R4_UNDO_LEAVES_HELD_WRITE,           // the model:  a kept undo leaves a write lock held before its call (R4)
-  R4_UNDO_ONLY_WEAKENS,                // the model:  a kept undo only weakens a write lock still held (R4)
+  LOCKF_DECIDES_FAILED_WRITE,                  // the model:  a gateway decides whether a failed lock write applied, the requests it woke held till then (2026-12-28)
+  LOCKF_CALL_WAITS,                    // the model:  a lock call whose write's outcome is unknown waits for it, not answered (R1, 2026-12-28)
+  LOCKF_CHECK_BEFORE_TAKE_UP,          // the model:  at a rearm a failed lock write's outcome is found before its file is taken up (P4, F6, 2026-12-28)
+  LOCKF_REMOVAL_ANSWERED,              // the model:  an unlock whose write's outcome is unknown succeeds at once (R4, 2026-12-28)
+  LOCKF_DROP_WAITS_FOR_DECLARED,       // the model:  a presumed-dead gateway's rows no client can reclaim stay until it is declared dead (1.1, S1, 2026-12-28)
+  MOVE_RECHECKS_WAITERS,               // the model:  a gateway re-checks its waiting requests after a reclaim brought locks to it (the open move)
+  MOVE_WITH_OPEN,                      // fsio_join:  a reclaimed open brings its deny and its locks (the open move, 2026-12-28)
+  MOVE_LOW_ROW_STALE,                  // lockf:  a row below the next, or its client's second, a reclaiming join having come first:  ESTALE, not EINVAL (H-1)
+  MOVE_IGNORES_BROUGHT,                // the model:  a failed lock write's outcome is found without the rows a reclaimed open brought since (2026-12-28)
+  MOVE_NUMBER_KEPT,                    // a lost reclaiming join's sequence number stays until its incarnation's reclaim window ends (H-2)
+  MOVE_JOIN_DECIDES,                   // fsio_join:  a reclaim only from a gateway whose record is there and has not come back, or that holds the open for reclaim (2026-12-28)
+  MOVE_TAKEN_ELSEWHERE,                // fsio_join:  a reclaim waits where its open's locks or deny have been reclaimed at another live gateway (2026-12-29)
+  MOVE_RECORD_HOLDS_ACCESS,            // fsio_join:  a dead gateway's record kept for sequence numbers alone does not show its window open (2026-12-29)
+  LOCKF_TAKES_HELD_ONLY,               // lockf:  an NLM reclaim takes a live gateway's lock only while that gateway holds it for reclaim (2026-12-29)
+  NLM_DEAD_FIRST,                      // the model:  an NLM reclaim takes the lock at a dead gateway, though its client has another at a live one (2026-12-29)
+  NLM_LOOKS_AGAIN,                     // the model:  an NLM reclaim whose write is refused is answered by who has the lock then (2026-12-29)
+  NLM_HELD_NOT_RELEASED,               // the model:  a timed-out NLM client's locks are held for reclaim where it reclaims elsewhere, not released (2026-12-29)
+  FINALIZE_CARRIES_WRITERS,            // fsio_fenced_finalize:  a live writer's open moves to the new shadow, in the op (2026-12-29)
+  CARRIED_NOT_PUBLISHED,               // fsio_replace_head:  a finalizer does not publish a shadow a writer it carried over has open (2026-12-29)
+  CARRIED_CLOSE_WAITS,                 // fsio_leave:  a carried writer's close waits until the new shadow is ready (2026-12-29)
+  CARRIED_WAITS_FOR_READY,             // the model:  a carried writer writes the new shadow once it is ready (2026-12-29)
+  RECLONE_KEEPS_CUT,                   // the model:  a finalize's clone of a chunk keeps the number of the truncate that last cut it (2026-12-29)
+  FINALIZE_BEFORE_RECLAIM,             // the model:  a dead gateway's writes are shut out before a client reclaims from it (2026-12-29)
+  FINALIZE_SESSION_IS_VIEW,            // fsio_join, fsio_stat:  while a finalize runs the session is the view, read where it is cloned from (2026-12-29)
+  CARRIED_HOLDS_OLD,                   // fsio_fenced_finalize:  a carried writer's gateway is counted on the old shadow until it moves its reads (2026-12-29)
+  READ_CHECKS_FENCE,                   // the model:  a read of a shadow's chunk is refused by its fence, and the head read (2026-12-29)
+  MOVE_COUNTS_ROWS,                    // fsio_join:  more to move than the rows reserved, or below the next:  ESTALE, nothing done (H-1)
+  MOVE_FENCES_FOR_READER,              // fsio_join:  a reader's reclaim fences the dead handles too (C5)
+  NLM_OUTLIVES_OPEN,                   // settle, leave:  an NLM lock stays past its gateway's last open, and that gateway's record with it (N1, 2026-12-28)
+  NLM_UNLOCK_ALONE,                    // the model:  an NLM unlock sent with nothing open grants no waiting request in the same call (§4.5, 2026-12-28)
+  LOCKF_FENCE_SPARES_REMOVALS,         // lockf:  the fence is checked only for a call that adds lock state (2026-12-28)
+  VIEW_AT_GRANT,                       // the model:  a grant drops its gateway's cached attributes (L-4, 2026-12-29)
+  VIEW_BARRIER,                        // the model:  what was written under a lock is recorded before the lock goes (the write barrier)
+  VIEW_BARRIER_AT_WAKE,                // the model:  and before a waiting read lock is granted over its owner's write lock (2026-12-29)
+  VIEW_AT_OPEN,                        // the model:  and an open (L-4, 2026-12-29)
+  VIEW_READ_DISCARDED,                 // the model:  attributes read before an invalidation are not cached after it (file::inval_seq)
+  SETATTRS_DELEGATED,                  // fsio_setattrs:  refused while another gateway's delegation is recorded (C3)
+  REMOVE_DELEGATED,                    // fsio_replace_head:  and an NFS remove, a rename's hold and its write over a name (C9)
+  MANDATORY_TAKE_UP_READS_LOCKS,       // the model:  a rearmed gateway reads a file's mandatory locks before it serves it (S6)
+  RECLAIM_CONFIRMS_MANDATORY,          // the model:  a reclaimed mandatory lock is confirmed again before its client is told (§6.2, 2026-12-29)
+  REOPEN_BOTH_OR_NEITHER,              // the model:  a reopen whose deny is refused leaves the open as it was (D-13)
+  REOPEN_TRUNCATES_LAST,               // the model:  a reopen that truncates does so once its deny is set, not before (D-13)
+  DELEG_HERE_IS_AN_OPEN,               // the model:  and once the client's first reclaim has moved the delegation here, for its other opens (C1)
+  DELEG_MOVED_FREES_OPEN,              // the model:  a gateway whose client's state has all been reclaimed elsewhere drops the open it kept for it (C4)
+  NLM_TIMEOUT_ASKED_WHEN_WANTED,       // the model:  a timed-out NLM client's gateway is asked for a lock another waits for (N2)
+  RECALL_REMOVES_NOBODYS,              // the model:  a recall no mount answers removes the entry (L-1)
+  STAT_ANSWER_NOT_CACHED,              // the model:  what a GETATTR is answered under another's write delegation is not cached (C8)
+  VIEW_READ_MOVES,                     // the model:  after a grant or an open the next READ moves the open to the current content (L-4)
+  DELEG_IS_AN_OPEN,                    // the model:  a client's delegation at a gateway it may reclaim from counts as its open's record (C1)
+  DELEG_ONE_PER_CLIENT,                // the model:  a client is declined a second delegation of a file, or the other type (C7)
+  HELD_COUNTS_AT_ITS_OWN,              // what a gateway holds for reclaim counts against its own other clients too (2026-12-29)
+  HELD_TAKEN_READS_LOCKS,              // the model:  finding an open it held for reclaim taken, a gateway reads the mandatory locks again (2026-12-29)
+  HANDOFF_NAMES_ITS_SHADOW,            // a hand-off of a shadow its writer was moved off is refused:  the hint first (8j, 2026-12-29)
+  TAKE_UP_LEAVES_CLOSED_WRITER,        // the model:  a take-up leaves the open of a writer closed and not yet handed off to its pass (2026-12-29)
+  KEPT_LEAVE_SETTLES,                  // a kept leave settles the head though its count has gone:  it may have expired a dead gateway's reader (2026-12-29)
+  REARM_KEEPS_LOCKS,                   // the model:  a gateway back in contact keeps its clients' locks (invariant 17)
+  WINDOW_END_CLEARS_HELD,              // a window's end clears what its gateway held for reclaim (1.4a, step 6)
+  LOCKF_NO_DELEG_WHILE_HELD,           // lockf:  no delegation is added while a rename holds the file (C9)
+  STAT_ASKS_HOLDER,                    // the model:  a stat under another gateway's write delegation asks its holder (C8)
+  RECALL_SPARES_HELD,                  // the model:  nor one it holds for reclaim (L-1, 2026-12-29)
+  RECALL_COUNTS_GRANT,                 // the model:  a recall takes an entry for nobody's only if no grant of it is under way (L-1)
+  REMOVE_READS_DEAD_ROWS,              // the model:  a remove, rename or resize waits for what a dead gateway's client can reclaim (43a-2)
+  NLM_TIMEOUT_CHECKED_AT_RELEASE,      // the model:  the NLM client timeout is checked in the step that releases its locks (N2)
+  LOCKF_UNLOCK_ENDS_TRYING,            // the model:  an unlock of a waiting lock call's range ends its gateway's trying (F12)
+  LOCKF_IO_OWN_VIEW,                   // the model:  a gateway's own I/O is checked against its own locks as it knows them (F4)
+  LOCKF_UNLOCK_OVER_WOKEN,             // the model:  a grant of unknown outcome to a waiting request, unlocked since by its client, is not told, and waits again (2026-12-28)
+  LOCKF_REFUSED_SENDS_KEPT,            // the model:  a refused lock write's kept removals are sent at once, and it is tried again (F10)
+  LOCKF_DELEG_JUDGES_ADDED,            // a lock write is refused for a lock beside another client's write delegation only where it adds one of the two (2026-12-28)
+  LOCKF_REMOVAL_KEPT,                  // the model:  and its removal is kept until it is done (R4)
   R4_DROP_WAKES_ITS_OWN,               // the model:  a peer's drop wakes the incarnation whose rows went (R4)
   R4_DROP_WAITS_FOR_NAMED,             // the model:  a peer's drop waits only for opens its expiry can name (R4)
   RECLAIM_FINDS_OWN,                   // the model:  a reclaim tried again finds the range under its client's own row
@@ -163,6 +231,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   R6_END_RECORDS_ACT,                  // the model:  an end records its act in the key, conditional on rearms, and drops nothing if that fails (R6's T)
   R6_ENDED_ADOPTED,                    // the model:  an ENDED window whose runner died is adopted, its drops finished (R6's T)
   R6_WINDOW_IN_KEY,                    // the model:  a reclaim window is part of its incarnation's key (R6's T)
+  R6_WINDOW_DECLARES,                      // inc_open:  whoever opens a dead incarnation's reclaim window declares it dead in the same op (2026-12-29)
   R6_SUCCESSOR_DECLARES,                   // the model:  a successor records declared_by in its predecessor's key as it starts (R6's T)
   R6_OWN_EXPIRY_LAST,                  // the model:  a rearm expires its own opens once its increment found it not declared dead (R6's G)
   MULTIGW_DECLARE_CHECKS_RETURN,          // the model:  declaring a gateway dead fails if it has come back since its key was read
@@ -198,8 +267,20 @@ enum class cls_rgw_fsio_check : uint8_t {
   DROP_FENCES_KEPT_READERS,                    // a publish or a discard fences a declared-dead incarnation whose kept reader it drops (P7, 2026-12-27)
   COMPLETE_FENCES_WRITERS,                        // a completing publish fences a declared-dead incarnation whose writer open it removes (P7, 2026-12-27)
   COMPLETE_TAKES_OWN_TAKEOVER,                    // a completing publish accepts the publish its caller's expiry took over (W6, 2026-12-27)
-  TAKEOVER_WAITS_FOR_WINDOW,                      // the expirer takes over a zombie's versioned publish at its window's end, not grace (model, 2026-12-27)
+  TAG_WAITS_FOR_WINDOW,                // the model:  a dead publisher's displacement tag is cleared at its window's end (2026-12-27)
   R4_DECLARED_STOPS,                      // the model:  a gateway that finds itself declared dead at its rearm does not serve again (recovery core 1.1, P1)
+  TAKEOVER_ABORTS_CLAIM,                  // the model:  a reclaim that takes a versioned publish over aborts its claim before it publishes the data itself ((43a-1), 2026-12-28)
+  TAKEOVER_READS_AGAIN,                   // the model:  the abort refused, the version is read again, not taken for one never written ((43a-1))
+  TAKEOVER_KEEPS_HINT,                    // the model:  a publish hint goes only once its claim's end is known ((43a-1))
+  TAKEOVER_REWRITE_ID_TAG,                // the model:  a retarget's rewrite requires the ID tag its caller read ((43a-1), 1.8)
+  OPENMOVE_MARK_STAYS,                    // the model:  a lost reclaiming join's sequence number is left on the head, its gateway's record made if there is none (the open move, 2026-12-28)
+  OPENMOVE_COUNTS_LOCKS,                  // the model:  a reclaiming join refuses more locks than its caller counted (the open move)
+  OPENMOVE_FENCES,                        // the model:  a reclaiming join fences the dead gateway's handles, a reader's too ((C5))
+  OPENMOVE_MATCHES_OWNER,                 // the model:  it moves the locks of its open-owner alone (the open move)
+  OPENMOVE_LOW_ROW_STALE,                 // the model:  a lock write whose new row is below the next, a reclaim's having come first, is planned again, not failed (H-1, 2026-12-28)
+  OPENMOVE_ONE_CLIENT_ROW,                // the model:  and one that adds a row for a client that has one here since (the open move)
+  OPENMOVE_IGNORES_BROUGHT,               // the model:  a failed lock write's outcome is found without the rows a reclaim brought (the open move)
+  OPENMOVE_NUMBER_KEPT,                   // the model:  a lost reclaiming join's sequence number stays on the head while its gateway's incarnation does (H-2, 2026-12-28)
 };
 
 #ifdef CLS_RGW_FSIO_SKIP_CHECKS
@@ -417,6 +498,16 @@ struct stat_out {
   bool replaced = false;
   bool parent_record = false;
 };
+/* the client with a write delegation of the file, (C8):  the gateway asking for
+ * the attributes asks that one's, unless it is its own */
+struct deleg_holder {
+  uint64_t incarnation = 0;
+  uint64_t client_id = 0;
+  /* its gateway holds it for reclaim:  nobody there to ask, that gateway's own
+   * clients told to try again as any other's */
+  bool held = false;
+};
+std::optional<deleg_holder> write_deleg_holder(const cls_rgw_fsio_head& h);
 void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out);
 
 /* §4.4:  the view an FSIO invalidation carries:  a session that is the
@@ -459,6 +550,7 @@ struct join_in {
    * past DENY_WRITE, never DENY_WRITE_MAND */
   bool bypass_deny_write = false;
   std::string reclaim_client;       // §9 (R6):  an open reclaim's client
+  std::optional<cls_rgw_fsio_open_move> move;   // locking design §9
 };
 struct join_out {
   cls_rgw_fsio_id bound;
@@ -468,9 +560,22 @@ struct join_out {
   cls_rgw_fsio_cs_state state{};        // the bound chunk set's
   bool others = false;                  // another handle bound here (Z4)
   std::optional<cls_rgw_fsio_run> last_run;   // extent's highest run (Y23)
+  /* the open move:  what came with it, locks' owners and denies;  whether an
+   * open held for reclaim was taken */
+  uint32_t moved = 0;
+  bool took_held = false;
 };
+/* recovery core 1.4a, step 4:  `caller`'s gateway gives up its open for
+ * `client`, by its open-owner;  not `add`, its client's time is over */
+int hold_for_reclaim(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	    const std::string& client, const std::string& owner, bool add,
+	    cls_rgw_fsio_effects& fx);
 int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	 cls_rgw_fsio_effects& fx);
+/* locking design §9 (H-2):  `caller`'s reclaiming join `seq` was never
+ * answered:  `was_applied`, or it changes nothing whenever it lands */
+int keep_seq(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	     uint64_t seq, bool& was_applied);
 
 /* §4.1:  a writer's first data write builds its shadow from the
  * generation it joined, the chunk set its writer open is bound to:  the
@@ -618,7 +723,8 @@ struct leave_out {
    * publish */
   bool kept = false;
   /* R6's grace, (g-a):  an expiry holds open access of the caller's
-   * incarnation here:  its hint stays, for its reclaim window's end */
+   * incarnation here:  its hint stays, for its reclaim window's end;  or an
+   * NLM lock of its is (locking design §4.5, N1):  its hint stays with it */
   bool held = false;
 };
 int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
@@ -678,7 +784,13 @@ struct replace_in {
   std::string expected_id_tag;      // DELETE
   /* UNLINK:  a rename's, which requires the hold still to name it (P-7) */
   std::optional<cls_rgw_fsio_handle> renamer;
-  cls_rgw_fsio_handle caller;       // PUBLISH:  the publisher;  the holds:  the renamer
+  /* PUBLISH:  the publisher;  the holds:  the renamer;  UNLINK, and a SUPERSEDE
+   * with `nfs`:  the gateway asking, whose own clients' delegations are its to
+   * check */
+  cls_rgw_fsio_handle caller;
+  /* SUPERSEDE:  an NFS rename's write over the name (§6.3 of the locking
+   * design, (C9)):  a delegation refuses it, as an UNLINK.  An S3 write's not */
+  bool nfs = false;
   cls_rgw_fsio_id shadow;           // PUBLISH
   bool versioned = false;           // PUBLISH:  the standalone call on the OLH
   bool complete = false;            // versioned PUBLISH:  for a dead publisher
@@ -748,6 +860,7 @@ struct setattrs_in {
    * method, not sent */
   bool locked = false;
   std::optional<cls_rgw_fsio_handle> caller;	// cls_rgw_fsio_setattrs_op's
+  uint64_t gateway = 0;				// cls_rgw_fsio_setattrs_op's
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);
 
@@ -839,6 +952,7 @@ struct lockf_in {
   std::vector<cls_rgw_fsio_lockf_delta> earlier;
   boost::container::flat_set<uint64_t> reclaims_from;	// likewise
   boost::container::flat_set<uint64_t> handles;		// likewise
+  boost::container::flat_set<uint64_t> held_from;	// likewise
 };
 struct lockf_out {
   cls_rgw_fsio_lockf_version version;   // the record's, if present
@@ -880,7 +994,16 @@ int forget(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& cs,
 int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 		    const cls_rgw_fsio_id& from, const expired_t& expired,
 		    cls_rgw_fsio_id& to, const publish_intent* intent = nullptr,
-		    const std::string& aborted = {});
+		    const std::string& aborted = {}, bool* carried = nullptr);
+/* §3.7 (2026-12-29):  its chunks cloned:  `to` ready for the writers carried
+ * over, or, none left, `publish`;  or what waits on it told that it timed out */
+int finalize_done(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
+		  const cls_rgw_fsio_id& to, bool& publish,
+		  std::optional<cls_rgw_fsio_id>& drained,
+		  cls_rgw_fsio_effects& fx);
+int finalize_timed_out(cls_rgw_fsio_head& h,
+		       const cls_rgw_fsio_handle& finalizer,
+		       const cls_rgw_fsio_id& to);
 
 struct expire_out {
   std::vector<cls_rgw_fsio_id> drained;

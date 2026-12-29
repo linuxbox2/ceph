@@ -83,6 +83,7 @@ struct cls_rgw_fsio_join_op {
   /* §9 (R6):  an open reclaim's client (its reclaim key):  its own
    * delegation, held by an incarnation in `expired`, does not refuse it */
   std::string reclaim_client;
+  std::optional<cls_rgw_fsio_open_move> move;	// locking design §9
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -102,6 +103,7 @@ struct cls_rgw_fsio_join_op {
     encode(lineage_tag, bl);
     encode(bypass_deny_write, bl);
     encode(reclaim_client, bl);
+    encode(move, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -122,6 +124,7 @@ struct cls_rgw_fsio_join_op {
     decode(lineage_tag, bl);
     decode(bypass_deny_write, bl);
     decode(reclaim_client, bl);
+    decode(move, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -402,6 +405,9 @@ struct cls_rgw_fsio_setattrs_op {
    * part of, the conditional setid clear's;  none, a change no open makes,
    * which no fence refuses (FSIO invariant 16a) */
   std::optional<cls_rgw_fsio_handle> caller;
+  /* the incarnation asking, whose own clients' delegations are its to check;
+   * another's refuses the change (FSIO_LOCKING_DESIGN.md §6.3, (C3)) */
+  uint64_t gateway = 0;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -419,6 +425,7 @@ struct cls_rgw_fsio_setattrs_op {
     encode(current_lineage_tag, bl);
     encode(stale_tag, bl);
     encode(caller, bl);
+    encode(gateway, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -439,6 +446,7 @@ struct cls_rgw_fsio_setattrs_op {
     decode(current_lineage_tag, bl);
     decode(stale_tag, bl);
     decode(caller, bl);
+    decode(gateway, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1117,15 +1125,19 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_finalize_op)
 
 struct cls_rgw_fsio_finalize_ret {
   cls_rgw_fsio_id to;
+  bool carried = false;          // live writers were carried over to it:  an
+                                 // intent the call named is not recorded
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(to, bl);
+    encode(carried, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(to, bl);
+    decode(carried, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1215,6 +1227,110 @@ struct cls_rgw_fsio_drop_seqs_op {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_drop_seqs_op)
 
+/* fsio_hold_for_reclaim (recovery core 1.4a, step 4;  DECISIONS 2026-12-28, "A held
+ * open"):  the caller's gateway, alive, lists its open for `client`, by its
+ * open-owner, as held for reclaim, or, its client's time over, takes it off */
+struct cls_rgw_fsio_hold_for_reclaim_op {
+  cls_rgw_fsio_handle caller;
+  std::string client;
+  std::string owner;
+  bool add = true;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(caller, bl);
+    encode(client, bl);
+    encode(owner, bl);
+    encode(add, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(caller, bl);
+    decode(client, bl);
+    decode(owner, bl);
+    decode(add, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_hold_for_reclaim_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_hold_for_reclaim_op)
+
+/* fsio_finalize_done (design §3.7, §4.3a 1.6a, 2026-12-29):  every chunk of
+ * `to` is cloned, and a truncate under way finished.  With a live writer
+ * carried over, `to` is ready, and its last writer's close publishes it;
+ * none left, the finalizer is to publish it.  `timed_out`, only that what
+ * waits on the finalize is to be answered with an error */
+struct cls_rgw_fsio_finalize_done_op {
+  cls_rgw_fsio_handle finalizer;
+  cls_rgw_fsio_id to;
+  bool timed_out = false;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(finalizer, bl);
+    encode(to, bl);
+    encode(timed_out, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(finalizer, bl);
+    decode(to, bl);
+    decode(timed_out, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_finalize_done_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_finalize_done_op)
+
+struct cls_rgw_fsio_finalize_done_ret {
+  bool publish = false;
+  std::optional<cls_rgw_fsio_id> drained;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(publish, bl);
+    encode(drained, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(publish, bl);
+    decode(drained, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_finalize_done_ret> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_finalize_done_ret)
+
+/* fsio_keep_seq (locking design §9, H-2):  the caller's reclaiming join `seq`
+ * was never answered:  whether it applied, in cls_rgw_fsio_flags_ret, and if
+ * not, it changes nothing whenever it lands */
+struct cls_rgw_fsio_keep_seq_op {
+  cls_rgw_fsio_handle caller;
+  uint64_t seq = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(caller, bl);
+    encode(seq, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(caller, bl);
+    decode(seq, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_keep_seq_op> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_keep_seq_op)
+
 /* the instance head's open count:  fsio_ocnt_add, fsio_ocnt_remove,
  * fsio_ocnt_expire, fsio_ocnt_forget (§2.5) */
 struct cls_rgw_fsio_ocnt_op {
@@ -1287,7 +1403,9 @@ struct cls_rgw_fsio_replace_op {
   uint8_t mode = 0;              // cls_rgw_fsio::replace_mode
   cls_rgw_fsio_id r;             // the leaf clone's id, drawn by the caller
   std::string expected_id_tag;   // delete:  the ID tag the caller read (Z7)
-  cls_rgw_fsio_handle caller;    // publish:  the publisher;  the holds:  the renamer
+  /* publish:  the publisher;  the holds:  the renamer;  an unlink, or a
+   * supersede with `nfs`:  the gateway asking */
+  cls_rgw_fsio_handle caller;
   cls_rgw_fsio_id shadow;        // publish
   bool versioned = false;        // publish:  the standalone call on the OLH
   bool complete = false;         // versioned publish:  for a dead publisher
@@ -1309,6 +1427,7 @@ struct cls_rgw_fsio_replace_op {
   std::optional<ceph::real_time> last_write;
   /* unlink:  a rename's, whose hold it requires (P-7) */
   std::optional<cls_rgw_fsio_handle> renamer;
+  bool nfs = false;              // supersede:  an NFS rename's over the name
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1329,6 +1448,7 @@ struct cls_rgw_fsio_replace_op {
     encode(now, bl);
     encode(last_write, bl);
     encode(renamer, bl);
+    encode(nfs, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1350,6 +1470,7 @@ struct cls_rgw_fsio_replace_op {
     decode(now, bl);
     decode(last_write, bl);
     decode(renamer, bl);
+    decode(nfs, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1638,6 +1759,12 @@ struct cls_rgw_fsio_stat_ret {
    * object's own */
   std::optional<cls_rgw_fsio_id> cs;
   std::string base;
+  /* the client with a write delegation, by its gateway's incarnation (0 none)
+   * and its id there:  asked for what it has written (FSIO_LOCKING_DESIGN.md
+   * §6.3, (C8)) */
+  uint64_t deleg_incarnation = 0;
+  uint64_t deleg_client = 0;
+  bool deleg_held = false;		// for reclaim:  nobody to ask
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1651,6 +1778,9 @@ struct cls_rgw_fsio_stat_ret {
     encode(overwrite, bl);
     encode(cs, bl);
     encode(base, bl);
+    encode(deleg_incarnation, bl);
+    encode(deleg_client, bl);
+    encode(deleg_held, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1665,6 +1795,9 @@ struct cls_rgw_fsio_stat_ret {
     decode(overwrite, bl);
     decode(cs, bl);
     decode(base, bl);
+    decode(deleg_incarnation, bl);
+    decode(deleg_client, bl);
+    decode(deleg_held, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1700,8 +1833,13 @@ struct cls_rgw_fsio_lockf_op {
    * conflict with it.  Not `expired`, which any write may name */
   boost::container::flat_set<uint64_t> reclaims_from;
   /* recovery core 1.3 (B6):  the caller's handles whose requests the call
-   * carries, `delta`'s and `earlier`'s;  one fenced, the call is refused */
+   * carries, `delta`'s and `earlier`'s;  one fenced, a call that adds lock
+   * state returns FENCED, nothing applied */
   boost::container::flat_set<uint64_t> handles;
+  /* §9 (2026-12-29):  live gateways that hold for reclaim the state of the NLM
+   * client whose reclaim this is:  `delta` unlocks there what it locks here;
+   * no longer held, ESTALE */
+  boost::container::flat_set<uint64_t> held_from;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1715,6 +1853,7 @@ struct cls_rgw_fsio_lockf_op {
     encode(earlier, bl);
     encode(reclaims_from, bl);
     encode(handles, bl);
+    encode(held_from, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1729,6 +1868,7 @@ struct cls_rgw_fsio_lockf_op {
     decode(earlier, bl);
     decode(reclaims_from, bl);
     decode(handles, bl);
+    decode(held_from, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1760,6 +1900,9 @@ struct cls_rgw_fsio_lockf_ret {
   /* and a fenced finalize under way (§3.7):  the dead writers it removed
    * are not among them, and may write until their chunks are fenced */
   bool finalizing = false;
+  /* whether the caller's record remains:  an open here, or an NLM lock
+   * (§4.5, N1).  Not, and its open hint may go */
+  bool held = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -1773,6 +1916,7 @@ struct cls_rgw_fsio_lockf_ret {
     encode(opens, bl);
     encode(opens_overflow, bl);
     encode(finalizing, bl);
+    encode(held, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -1787,6 +1931,7 @@ struct cls_rgw_fsio_lockf_ret {
     decode(opens, bl);
     decode(opens_overflow, bl);
     decode(finalizing, bl);
+    decode(held, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1899,6 +2044,9 @@ constexpr auto fsio_state_index_remove =
 constexpr auto fsio_state_index_list =
   ClsMethod<RdTag, ClassId>("fsio_state_index_list");
 constexpr auto fsio_inc_add = ClsMethod<RdWrTag, ClassId>("fsio_inc_add");
+constexpr auto fsio_hold_for_reclaim = ClsMethod<RdWrTag, ClassId>("fsio_hold_for_reclaim");
+constexpr auto fsio_finalize_done = ClsMethod<RdWrTag, ClassId>("fsio_finalize_done");
+constexpr auto fsio_keep_seq = ClsMethod<RdWrTag, ClassId>("fsio_keep_seq");
 constexpr auto fsio_inc_open = ClsMethod<RdWrTag, ClassId>("fsio_inc_open");
 constexpr auto fsio_inc_succeed =
   ClsMethod<RdWrTag, ClassId>("fsio_inc_succeed");

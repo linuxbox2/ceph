@@ -1,0 +1,25 @@
+# skip: MOVE_WITH_OPEN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_ROLES=11
+# replay: walk
+# The open move (2026-12-28):  a reclaimed open brings its locks.  Skipped, they
+# stay at the gateway it left, its client told it has them.
+recoverer2 passes
+gw2 client1 open
+gw2 client1 lock W[0,2)
+gw1 client1 open
+gw1 client1 lock R[0,2) notify
+gw2 client1 lock W[0,2):  fsio_lockf
+gw2 presumed dead, still running
+recoverer1 passes
+gw2 client1 fails over to gw1
+recoverer1 opens gw2's reclaim window
+gw2 stops, its grace elapsed
+gw1 client1 lock R[0,2) notify:  fsio_lockf
+recoverer2 passes
+recoverer1 decides gw2's window ends
+gw1 client1 lock R[0,2) notify:  fsio_lockf
+gw1 client1 lock W[0,eof)
+gw1 client1 lock W[0,eof):  fsio_lockf
+gw1 re-checks its waiters
+gw1 client2 reads what its open had
+gw1 client2 reclaims its open, its locks with it

@@ -8,4 +8,4 @@ gw1 client1 open
 gw1 client1 lock W[0,2)
 gw1 client1 lock W[0,2):  fsio_lockf
 gw1 client1 lock R[0,2)
-gw1 client1 lock R[0,2):  the downgrade fails, applied
+gw1 client1 lock R[0,2):  fsio_lockf fails, applied

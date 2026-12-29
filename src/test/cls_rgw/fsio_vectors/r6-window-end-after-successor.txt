@@ -16,15 +16,10 @@ gw2 crash
 gw2 restarts
 gw1 client1 deny reads:  fsio_lockf
 gw1 crash
-recoverer2 decides gw1 taken over
-recoverer1 decides gw1 taken over
-recoverer2: gw1 taken over
 gw12's grace ends
 recoverer2 opens gw1's reclaim window
 recoverer2 decides gw1's window ends
-recoverer1: gw1 taken over
 gw1 restarts
-gw11 client1 reclaims
-gw11 client1 reclaim:  fsio_lockf
-gw11 client1 open
+gw11 client1 reads what its open had
+gw11 client1 reclaims its open, its locks with it
 recoverer2: gw1 window ends

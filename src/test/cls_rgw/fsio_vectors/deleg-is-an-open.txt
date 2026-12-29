@@ -1,0 +1,13 @@
+# skip: DELEG_IS_AN_OPEN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_PASSES=1 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_OPEN_RECORDS=1
+# replay: walk
+# (C1, 2026-12-28):  a client closed the file and kept its delegation, and its
+# gateway died:  its open reclaim finds the delegation, its open's record gone
+gw2 client1 open
+gw2 client1 write delegation
+gw2 client1 write delegation:  fsio_lockf
+gw2 crash
+gw2 client1 fails over to gw1
+gw2's watch lapses
+recoverer1 passes
+gw1 client2 open reclaim:  NO_GRACE, its delegation there

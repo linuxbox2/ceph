@@ -4,12 +4,16 @@
 # A dead gateway's takeover removes its writer's open, then fences its
 # chunks.  Skipped, a mandatory lock taken between the two is granted, and
 # the dead gateway's late write lands on it.  In force, it is taken back.
+# (2026-12-28:  taken over once its window's end has declared it dead.)
 gw1 client1 open
 gw1 client1 write
 gw1 crash
 gw2 client1 open
 gw1's watch lapses
 recoverer1 passes
+recoverer1 opens gw1's reclaim window
+recoverer1 decides gw1's window ends
+recoverer1: gw1 window ends
 recoverer1 decides gw1 taken over
 recoverer1: gw1 taken over
 gw2 client1 lock W[0,2)

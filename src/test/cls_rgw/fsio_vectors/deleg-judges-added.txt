@@ -1,0 +1,34 @@
+# skip: LOCKF_DELEG_JUDGES_ADDED
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_RESTART=1
+# replay: walk
+# (2026-12-28):  a moved open's locks stand beside the write delegation its client
+# has yet to reclaim, under the old row.  Skipped, the class takes the two for two
+# clients', and refuses every lock write on the file, a dead gateway's rows' drop too.
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw2 crash
+gw1 client1 lock W[0,eof)
+recoverer1 passes
+gw1 client1 lock W[0,eof):  fsio_lockf
+gw1 crash
+gw2's watch lapses
+gw2 restarts
+gw1's watch lapses
+gw12 crash
+gw12's watch lapses
+gw1 restarts
+gw11 client1 reads what its open had
+gw11 client1 reclaims its open, its locks with it
+gw11's grace ends:  re-lists, reads gw1's key
+gw11's grace ends:  declared_by
+gw11 client1 reclaims its delegation
+gw11 crash
+recoverer1 passes
+recoverer1 opens gw12's reclaim window
+recoverer1 adopts gw2's reclaim window
+recoverer1 decides gw12's window ends
+recoverer1: gw12 writes declared_by
+gw11's watch lapses
+recoverer1: gw12 window ends
+recoverer1: gw12 rows dropped

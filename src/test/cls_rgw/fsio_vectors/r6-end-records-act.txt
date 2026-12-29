@@ -1,6 +1,8 @@
-# skip: R6_END_RECORDS_ACT
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1
+# skip: R6_END_RECORDS_ACT,R6_WINDOW_DECLARES
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0
 # replay: walk
+# (2026-12-29:  whoever opens the window declares its gateway dead, so one back
+# after that stops, and this is reached only with that skipped too.)
 # R6's termination, T2 (inflight/fsio-r6-close.md;  DECISIONS 2026-12-17):
 # a peer's window over gw2 is decided to end;  gw2 rearms, as today, and
 # serves on with its client's lock;  the window's end drops every row of
@@ -8,24 +10,33 @@
 # record no longer has.  In force, the end records declared_by in the key,
 # conditional on the rearms its pass read, and the rearm's increment makes
 # it fail, so nothing is dropped.
-gw1 presumed dead, still running
+# (2026-12-28:  re-recorded, the shortest of six walks, with the take-up:
+# a reclaim-window record left at the end:  gw1's, state 3, runner 200.)
 gw2 client1 open
-gw2 client1 lock W[0,2) wait
-gw1 stops, its grace elapsed
-gw2 client1 lock W[0,2) wait:  fsio_lockf
+gw2 client1 lock R[0,eof)
+gw1 presumed dead, still running
 recoverer2 passes
-gw2 presumed dead, still running
 recoverer1 passes
-gw1 restarts
-gw11's grace ends
-gw11 client1 open
-gw11 client1 lock W[0,2)
+recoverer1 opens gw1's reclaim window
+recoverer1 decides gw1's window ends
+gw1 rearms, watches again
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw2 client1 lock R[0,eof):  fsio_lockf
+recoverer1: gw1 writes declared_by
+recoverer1 passes
 recoverer2 passes
-recoverer1 opens gw2's reclaim window
-gw11 client1 lock W[0,2):  fsio_lockf
-recoverer1 decides gw2's window ends
-gw11 client1 close
+gw2 client1 close
+gw1 takes up its opens, serves
+gw1 client1 open
+gw1 client1 lock W[0,2) notify
+gw2 client1 close:  fsio_lockf
+recoverer1: gw1 window ends
+gw1 client1 lock W[0,2) notify:  fsio_lockf
+gw1 client1 lock W[0,2) notify:  read after ESTALE
+recoverer1 dies, restarts
 recoverer1 passes
-gw2 rearms, as today
-recoverer1 passes
-recoverer1: gw2 window ends
+gw1 client1 lock W[0,2) notify:  fsio_lockf
+gw1 client1 close
+gw1 client1 close:  fsio_lockf

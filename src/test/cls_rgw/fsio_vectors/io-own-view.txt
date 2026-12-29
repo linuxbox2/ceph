@@ -1,0 +1,32 @@
+# skip: LOCKF_IO_OWN_VIEW
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_LOCK_FAILS=2 FSIO_MODEL_LOCK_OPS=3 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_MANDATORY=1
+# replay: walk
+# F4 (2026-12-28):  a client's unlock is answered, its removal kept, and another
+# client of the same gateway writes.  In force the write is checked against the
+# gateway's own locks as it knows them;  skipped, against the record, and it waits for
+# a lock nobody has.
+gw1 client1 open
+gw1 client1 lock W[1,3) notify
+gw2 client1 open
+gw1 client1 lock W[1,3) notify:  fsio_lockf fails, applied
+gw2 client1 lock W[1,3)
+gw1 client1 unlock [1,3) while its lock waits
+gw1 sends an empty lock write after its failed one, reply lost
+gw2 client1 lock W[1,3):  fsio_lockf fails, not applied
+gw2 client1 unlock [0,2) while its lock waits
+gw2 client1 unlock [1,3) while its lock waits
+gw2 sends an empty lock write after its failed one, in flight
+gw2's write in flight never lands
+gw2 sends an empty lock write after its failed one, reply lost
+gw1 client1 unlock [0,eof) while its lock waits
+gw1 sends an empty lock write after its failed one, reply lost
+gw2 sends an empty lock write after its failed one
+gw1 sends an empty lock write after its failed one
+gw2 client1 close
+gw2 client1 close:  fsio_lockf
+gw1 client1 lock:  its own gateway checks it
+gw1 client1 lock:  reads who has the file open
+gw1 client1 lock:  granted
+gw1 client2 open
+gw1 client2 open reads the locks
+gw1 client2 write

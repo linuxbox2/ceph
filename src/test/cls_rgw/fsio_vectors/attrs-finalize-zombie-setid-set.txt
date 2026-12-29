@@ -26,4 +26,5 @@ expirer fenced-finalize S1.12
 gw1 chmod 4755
 gw1 crash
 expirer reclone S1.13
+expirer finalize-done S1.13
 expirer publish S1.13

@@ -1,0 +1,31 @@
+# skip: MOVE_JOIN_DECIDES,R6_WINDOW_DECLARES
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# (2026-12-29:  whoever opens the window declares its gateway dead, so one back
+# after that stops, and this is reached only with that skipped too.)
+# The reclaiming join decides (2026-12-28):  the old gateway comes back between
+# what the new one read and its join.  Skipped, the join takes the open and its
+# locks from a gateway in contact.
+gw1 client1 open
+gw1 client1 lock R[0,eof)
+gw1 client1 lock R[0,eof):  fsio_lockf
+gw1 presumed dead, still running
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw2 client1 open
+gw2 client1 lock W[0,eof) wait
+gw2 client1 lock W[0,eof) wait:  fsio_lockf
+gw2 client1 close
+recoverer1 decides gw1's window ends
+gw1 client1 fails over to gw2
+gw2 client2 reads what its open had
+gw1 rearms, watches again
+gw1 rearms:  increment
+recoverer1: gw1 writes declared_by
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+recoverer1 passes
+recoverer2 passes
+gw1 takes up its opens, serves
+gw1 holds client1's state for reclaim
+gw2 client2 reclaims its open, its locks with it

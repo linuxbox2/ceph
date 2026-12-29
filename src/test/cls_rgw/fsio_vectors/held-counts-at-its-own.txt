@@ -1,0 +1,25 @@
+# skip: HELD_COUNTS_AT_ITS_OWN
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_PASSES=1 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OTHERS=2
+# replay: walk
+# (2026-12-29):  as held-counts-for-opens, a client with no open:  its change
+# through the gateway that holds the delegation for reclaim is refused
+# (2026-12-29:  re-recorded, its gateway back before a window opens:  after, it
+# is declared dead.)
+gw1 another client's GETATTR
+gw1 client1 open
+gw1 client1 read delegation
+gw1 the GETATTR reads the head
+gw1 client1 read delegation:  fsio_lockf
+gw1 another client's resize looks for dead holders
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+gw1 rearms, watches again
+gw2 client1 open
+gw2 client1 close
+recoverer1 passes
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+gw1 holds client1's state for reclaim
+gw1 the resize opens the file

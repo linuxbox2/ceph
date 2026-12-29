@@ -16,11 +16,13 @@
 #include <tuple>
 #include <vector>
 
+#include "common/async/blocked_completion.h"
 #include "common/dout.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "gtest/gtest.h"
 #include "include/neorados/RADOS.hpp"
 #include "include/rados/librados.hpp"
+#include "neorados/cls/rgw_fsio.h"
 #include "rgw/driver/rados/rgw_fsio_inbox.h"
 #include "rgw/driver/rados/rgw_fsio_incarnations.h"
 #include "rgw/driver/rados/rgw_fsio_lock.h"
@@ -28,6 +30,16 @@
 #include "test/librados/test_cxx.h"
 
 namespace {
+
+/* lock state is only added under an open on the head ((g3), 2026-12-27):
+ * a client's lock calls, and their requests, are made on its gateway's
+ * handle 1, opened by open() */
+const boost::container::flat_set<uint64_t> H{1};
+rgw::fsio::LockPlanned under(rgw::fsio::LockPlanned p)
+{
+  p.handles = H;
+  return p;
+}
 
 class FsioLock : public ::testing::Test {
 protected:
@@ -73,6 +85,22 @@ protected:
     op.setxattr("user.rgw.idtag", t);
     EXPECT_EQ(0, io.operate(head, &op));
     return head;
+  }
+  /* `r`'s incarnation opens `head` for reading, its handle 1, as its
+   * gateway's object layer would */
+  void open(const std::string& head, neorados::RADOS& r) {
+    cls_rgw_fsio_join_op in;
+    in.caller = cls_rgw_fsio_handle{r.instance_id(), 1};
+    in.seq = 1;
+    in.nonce = 1;
+    in.counter_seed = 10;
+    in.marker = "zone.4125.1";
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::join(in, nullptr));
+    boost::system::error_code ec;
+    r.execute(neorados::Object{head}, ioc, std::move(op),
+	      ceph::async::use_blocked[ec]);
+    EXPECT_FALSE(ec) << "join:  " << ec.message();
   }
   static cls_rgw_fsio_lockf_delta grant(uint64_t row, uint64_t inc) {
     cls_rgw_fsio_lockf_delta d;
@@ -152,25 +180,27 @@ TEST_F(FsioLock, EveryGatewayWritesItsOwn)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
   const auto A = na->instance_id(), B = nb->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   cls_rgw_fsio_lockf_ret ret;
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), &ret));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), H, &ret));
   EXPECT_EQ(A, ret.version.incarnation);
   const auto read_a = ca.reads();
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A), &ret));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A), H, &ret));
   EXPECT_EQ(read_a, ca.reads()) << "the fast path:  one write, no read";
 
-  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(3, B), &ret))
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(3, B), H, &ret))
     << "A alive, B writes its own";
   EXPECT_EQ(B, ret.version.incarnation);
   cls_rgw_fsio_lockf_delta theirs;
   theirs.remove_clients = {{A, 1}};
-  EXPECT_EQ(-EPERM, cb.apply(&dpp, ioc, head, "zone.4125.1", theirs))
+  EXPECT_EQ(-EPERM, cb.apply(&dpp, ioc, head, "zone.4125.1", theirs, H))
     << "another gateway's row";
 
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(4, A), &ret));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(4, A), H, &ret));
   EXPECT_EQ(read_a, ca.reads())
     << "B wrote between:  no version condition, still no read";
   EXPECT_EQ(A, ret.version.incarnation);
@@ -178,8 +208,8 @@ TEST_F(FsioLock, EveryGatewayWritesItsOwn)
   cls_rgw_fsio_lockf_delta rma, rmb;
   rma.remove_clients = {{A, 1}, {A, 2}, {A, 4}};
   rmb.remove_clients = {{B, 3}};
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", rma));
-  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", rmb, &ret));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", rma, H));
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", rmb, H, &ret));
   EXPECT_FALSE(ret.present);
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
@@ -193,11 +223,12 @@ TEST_F(FsioLock, AFailedReleaseIsRetried)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
   const auto A = na->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), H));
   ca.inject_write_error = -EIO;
-  EXPECT_EQ(-EIO, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A)));
+  EXPECT_EQ(-EIO, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A), H));
   EXPECT_EQ(0u, ca.unreleased()) << "an acquisition kept";
   cls_rgw_fsio_lockf_delta rm;
   rm.remove_clients = {{A, 1}};
@@ -225,9 +256,10 @@ TEST_F(FsioLock, AKeptReleaseGoesFirst)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
   const auto A = na->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), H));
   cls_rgw_fsio_lockf_delta rm;
   rm.remove_clients = {{A, 1}};
   ca.inject_write_error = -EIO;
@@ -236,7 +268,7 @@ TEST_F(FsioLock, AKeptReleaseGoesFirst)
 			      return rgw::fsio::LockPlanned{rm};
 			    }, true));
   ASSERT_EQ(1u, ca.unreleased());
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A)));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(2, A), H));
   EXPECT_EQ(0u, ca.unreleased()) << "carried in the next write";
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
@@ -258,10 +290,12 @@ TEST_F(FsioLock, AKeptDropKeepsItsExpired)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
   const auto A = na->instance_id(), B = nb->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
-  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(1, B)));
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(1, B), H));
   cls_rgw_fsio_lockf_delta rm;
   rm.remove_clients = {{B, 1}};
   ca.inject_write_error = -EIO;
@@ -272,7 +306,7 @@ TEST_F(FsioLock, AKeptDropKeepsItsExpired)
 			      return p;
 			    }, true));
   ASSERT_EQ(1u, ca.unreleased());
-  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
+  ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), H));
   EXPECT_EQ(0u, ca.unreleased()) << "carried in the next write";
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, ca.read(&dpp, ioc, head, &rec));
@@ -296,9 +330,10 @@ TEST_F(FsioLock, ADenyRebindEnds)
   for (const int c : {KEPT_DROP, WINDOW_ENDS, FAILS}) {
     SCOPED_TRACE(c);
     const auto head = make_head();
+    open(head, *nb);
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
     rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
-    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", held));
+    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", held, H));
     if (c == KEPT_DROP) {
       ca.inject_write_error = -EIO;
       EXPECT_EQ(-EIO, ca.update(
@@ -323,7 +358,7 @@ TEST_F(FsioLock, ADenyRebindEnds)
 	  removed = p.delta ? p.delta->remove_denies.size() : 0;
 	  if (c == WINDOW_ENDS && removed && !ended) {
 	    ended = true;		// between the plan and its write
-	    EXPECT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", drop));
+	    EXPECT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", drop, H));
 	  }
 	  return p;
 	});
@@ -354,10 +389,12 @@ TEST_F(FsioLock, AnotherGatewaysWriteCostsNothing)
   for (const bool removes : {false, true}) {
     SCOPED_TRACE(removes);
     const auto head = make_head();
+    open(head, *na);
+    open(head, *nb);
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
     rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
-    ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A)));
-    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(1, B)));
+    ASSERT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1", grant(1, A), H));
+    ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", grant(1, B), H));
     cls_rgw_fsio_lockf_delta rm;
     rm.remove_clients = {{A, 1}};
     int made = 0, ended = 0;
@@ -368,10 +405,10 @@ TEST_F(FsioLock, AnotherGatewaysWriteCostsNothing)
       [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
 	if (made++ == 0) {
 	  EXPECT_EQ(0, ca.apply(&dpp, ioc, head, "zone.4125.1",
-				removes ? rm : grant(2, A)));
+				removes ? rm : grant(2, A), H));
 	}
-	return rgw::fsio::LockPlanned{
-	  grant(rec ? rec->table.next_row(B).n : 1, B)};
+	return under(rgw::fsio::LockPlanned{
+	  grant(rec ? rec->table.next_row(B).n : 1, B)});
       }, false, &ret, [&](int r) {
 	EXPECT_EQ(0, r);
 	++ended;
@@ -395,6 +432,8 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
   const auto A = na->instance_id(), B = nb->instance_id();
   std::vector<std::tuple<std::string, uint64_t, cls_rgw_fsio_lockf_delta>> woke;
   rgw::fsio::LockCoordinator ca(
@@ -419,8 +458,8 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
     &dpp, ioc, head, "zone.4125.1",
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       pa = rgw::fsio::plan_lock(rec ? rec->table : rgw::fsio::lock_table{},
-				{}, {0, key, W, {0, 10}, {}, client(A)});
-      return rgw::fsio::planned(pa);
+				{}, {0, key, W, {0, 10}, {}, client(A), false, 1});
+      return under(rgw::fsio::planned(pa));
     }));
   ASSERT_EQ(0, pa.result);
   /* B's, queued behind it */
@@ -431,8 +470,8 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       pb = rgw::fsio::plan_lock(rec ? rec->table : rgw::fsio::lock_table{},
 				cb.waits_of(head),
-				{7, key, W, {0, 10}, {}, client(B)});
-      return rgw::fsio::planned(pb);
+				{7, key, W, {0, 10}, {}, client(B), false, 1});
+      return under(rgw::fsio::planned(pb));
     }, false, nullptr,
     [&](int e) {
       ASSERT_EQ(0, e);
@@ -451,7 +490,7 @@ TEST_F(FsioLock, WakeTellsTheWaitingGateway)
     [&](const std::optional<cls_rgw_fsio_lockf>& r) {
       pa = rgw::fsio::plan_unlock(r ? r->table : rgw::fsio::lock_table{},
 				  ca.waits_of(head), client(A), key, {0, 10});
-      return rgw::fsio::planned(pa);
+      return under(rgw::fsio::planned(pa));
     }, true));
   ASSERT_EQ(1u, woke.size());
   EXPECT_EQ(head, std::get<0>(woke[0]));
@@ -475,6 +514,7 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
   const auto A = na->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   auto add = [&](uint64_t client) {
@@ -495,7 +535,7 @@ TEST_F(FsioLock, UpdateSerializesRowChoice)
 		       /* both threads read before either applies, but for the
 			* mutex */
 		       std::this_thread::sleep_for(std::chrono::milliseconds(50));
-		       return {d};
+		       return under({d});
 		     });
   };
   int ra = -1, rb = -1;
@@ -519,6 +559,7 @@ TEST_F(FsioLock, ConfirmWaitsForTheIoBeforeIt)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *nb);
   const auto A = na->instance_id(), B = nb->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   auto m = ca.mandatory_of(ioc, head);
@@ -548,7 +589,7 @@ TEST_F(FsioLock, ConfirmWaitsForTheIoBeforeIt)
   d.add_clients[{B, 1}] = c;
   d.add_owners[{B, 2}] = rgw::fsio::lock_owner{{B, 1}, 5, 7, "", true, true};
   d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {B, 2}, W, {0, 10}});
-  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", d));
+  ASSERT_EQ(0, cb.apply(&dpp, ioc, head, "zone.4125.1", d, H));
   auto first = confirm();
   EXPECT_FALSE(answered(first, 500)) << "a write from before it remains";
   EXPECT_FALSE(m->admit(A, 1, W, 5, 1)) << "new conflicting I/O";
@@ -624,10 +665,11 @@ int bench_lock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
   const int r = co.update(
     dpp, ioc, head, "zone.4125.1",
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
-      return rgw::fsio::plan_lock_call(
+      return under(rgw::fsio::plan_lock_call(
 	rec, co.waits_of(head),
-	{wait_id, key, rgw::fsio::lock_type::WRITE, {ofs, len}, {}, client},
-	client.incarnation, &p);
+	{wait_id, key, rgw::fsio::lock_type::WRITE, {ofs, len}, {}, client, false,
+	 1},
+	client.incarnation, &p));
     }, false, nullptr,
     [&](int e) {
       if (e == 0 && p.result == -EINPROGRESS) {
@@ -652,7 +694,7 @@ int bench_unlock(rgw::fsio::LockCoordinator& co, const DoutPrefixProvider* dpp,
     [&](const std::optional<cls_rgw_fsio_lockf>& rec) {
       p = rgw::fsio::plan_unlock(rec ? rec->table : rgw::fsio::lock_table{},
 				 co.waits_of(head), client, key, {ofs, len});
-      return rgw::fsio::planned(p);
+      return under(rgw::fsio::planned(p));
     }, true, nullptr,
     [&](int e) {
       if (e == 0) {
@@ -715,6 +757,8 @@ TEST_F(FsioLock, AStaleCopyIsReadAgain)
   for (const int how : {SAME_OWNER, NEW_OWNER, HELD_ELSEWHERE}) {
     SCOPED_TRACE(how);
     const auto head = make_head();
+    open(head, *na);
+    open(head, *nb);
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
     rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
     ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
@@ -747,6 +791,7 @@ TEST_F(FsioLock, ARearmForgetsItsCopies)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
   const auto c = nlm_client(na->instance_id(), 1);
   const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
@@ -768,6 +813,7 @@ TEST_F(FsioLock, AReleaseOutlivesAStaleGrant)
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto A = na->instance_id();
   const auto head = make_head();
+  open(head, *na);
   const auto c1 = nlm_client(A, 1), c2 = nlm_client(A, 2);
   const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
@@ -788,6 +834,44 @@ TEST_F(FsioLock, AReleaseOutlivesAStaleGrant)
   EXPECT_EQ(c2.client, rec->table.clients.begin()->second.client);
 }
 
+/* a request waiting behind a client of its own gateway, whose lock a reclaim
+ * then takes to another gateway, and which is unlocked there:  its gateway is
+ * not in the record's waiting set, so nobody wakes it, and its periodic
+ * re-check grants it, not before the lock is free */
+TEST_F(FsioLock, AWaiterBehindAClientThatMovedIsGranted)
+{
+  NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
+  const auto A = na->instance_id(), B = nb->instance_id();
+  const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
+  const auto c1 = nlm_client(A, 1), c2 = nlm_client(A, 2),
+    moved = nlm_client(B, 1);
+  const rgw::fsio::lock_owner key{{}, 1, 1, "", false, false};
+  rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
+  rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
+  ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c1, key, 0, 10));
+  bool granted = false;
+  ASSERT_EQ(-EINPROGRESS, bench_lock(ca, &dpp, ioc, head, c2, key, 0, 10, 7,
+				     [&granted] { granted = true; }));
+  std::optional<cls_rgw_fsio_lockf> rec;
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  ASSERT_FALSE(rec->waiting.contains(A)) << "listed:  not the case tested";
+  ASSERT_EQ(0, drop_client_of(cb, &dpp, ioc, head, c1));
+  ASSERT_EQ(0, bench_lock(cb, &dpp, ioc, head, moved, key, 0, 10));
+  ca.recheck(&dpp);
+  EXPECT_FALSE(granted) << "granted beside the lock, now the other gateway's";
+  EXPECT_EQ(0, bench_unlock(cb, &dpp, ioc, head, moved, key, 0, 10));
+  ca.recheck(&dpp);
+  EXPECT_TRUE(granted) << "left waiting with no lock in its way";
+  ASSERT_EQ(0, cb.read(&dpp, ioc, head, &rec));
+  ASSERT_TRUE(rec);
+  ASSERT_EQ(1u, rec->table.clients.size());
+  EXPECT_EQ(A, rec->table.clients.begin()->first.incarnation);
+  EXPECT_EQ(c2.client, rec->table.clients.begin()->second.client);
+}
+
 /* why the class answers such a write ESTALE, not ENOENT, as it did:  ENOENT
  * is the head's, its state gone with it, so the release is not kept, and
  * its lock stays on a head that is there */
@@ -800,6 +884,7 @@ TEST_F(FsioLock, AReleaseAnsweredNoentIsNotKept)
   for (const int e : {-ENOENT, -ESTALE}) {
     SCOPED_TRACE(e);
     const auto head = make_head();
+    open(head, *na);
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
     ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c, key, 0, 10));
     ca.inject_write_error = e;
@@ -826,6 +911,7 @@ TEST_F(FsioLock, AStaleCallFailsNoOther)
   for (int i = 0; i < 100 && shared < 3; ++i) {
     SCOPED_TRACE(i);
     const auto head = make_head();
+    open(head, *na);
     rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
     rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
     ASSERT_EQ(0, bench_lock(ca, &dpp, ioc, head, c1, key, 0, 10));
@@ -847,9 +933,10 @@ TEST_F(FsioLock, AStaleCallFailsNoOther)
 	&dpp, ioc, head, "zone.4125.1",
 	[&](const std::optional<cls_rgw_fsio_lockf>& rec) {
 	  ++plans;
-	  return rgw::fsio::plan_lock_call(
+	  return under(rgw::fsio::plan_lock_call(
 	    rec, ca.waits_of(head),
-	    {0, key, rgw::fsio::lock_type::WRITE, {200, 10}, {}, c2}, A, &p);
+	    {0, key, rgw::fsio::lock_type::WRITE, {200, 10}, {}, c2, false, 1}, A,
+	    &p));
 	});
       stale = r < 0 ? r : p.result;
     });
@@ -882,11 +969,12 @@ TEST_F(FsioLock, AlwaysStaleIsBusy)
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto A = na->instance_id();
   const auto head = make_head();
+  open(head, *na);
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   cls_rgw_fsio_lockf_delta d;
   d.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {A, 900},
 			rgw::fsio::lock_type::WRITE, {0, 10}});
-  EXPECT_EQ(-EBUSY, ca.apply(&dpp, ioc, head, "zone.4125.1", d));
+  EXPECT_EQ(-EBUSY, ca.apply(&dpp, ioc, head, "zone.4125.1", d, H));
 }
 
 /* §8, case 1:  one gateway, uncontended:  a lock and an unlock per
@@ -899,6 +987,7 @@ TEST_F(FsioLock, BenchOneGateway)
   }
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
   const auto A = na->instance_id();
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   const auto c = nlm_client(A, 1);
@@ -942,6 +1031,8 @@ TEST_F(FsioLock, BenchTwoGatewaysDisjoint)
   }
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   const int n = bench_iterations();
@@ -1006,6 +1097,8 @@ TEST_F(FsioLock, BenchReleaseToGrant)
   }
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
   const auto A = na->instance_id(), B = nb->instance_id();
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   std::vector<uint64_t> woke;
@@ -1082,6 +1175,8 @@ TEST_F(FsioLock, BenchTwoGatewaysContended)
   }
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
+  open(head, *nb);
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   rgw::fsio::LockCoordinator cb(*nb, [](uint64_t) { return true; });
   const int n = bench_iterations();
@@ -1147,6 +1242,7 @@ TEST_F(FsioLock, ConcurrentCallsShareWrites)
 {
   NoDoutPrefix dpp(cct(), ceph_subsys_rgw);
   const auto head = make_head();
+  open(head, *na);
   rgw::fsio::LockCoordinator ca(*na, [](uint64_t) { return true; });
   constexpr int K = 8, N = 20;
   std::atomic<int> failed{0};
@@ -1190,6 +1286,7 @@ TEST_F(FsioLock, BenchOneGatewayManyClients)
     std::vector<std::string> heads;
     for (int k = 0; k < (one_file ? 1 : K); ++k) {
       heads.push_back(make_head());
+      open(heads.back(), *na);
     }
     std::vector<Lat> lat(K);
     std::atomic<int> failed{0};

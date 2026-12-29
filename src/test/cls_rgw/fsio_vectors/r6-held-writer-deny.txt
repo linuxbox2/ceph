@@ -17,4 +17,5 @@ gw2 client1 open denying reads
 recoverer1: gw1 taken over
 gw2 client1 deny reads:  fsio_lockf
 gw2 client1 close
+gw11 client1 reads what its open had
 gw11 client1 reclaims its open

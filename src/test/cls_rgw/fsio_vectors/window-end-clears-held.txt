@@ -1,0 +1,59 @@
+# skip: WINDOW_END_CLEARS_HELD
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_OPEN_RECORDS=1
+# replay: walk
+# A gateway held a client's open for reclaim, then died, and its window ended
+# (2026-12-29):  the head must not go on listing the open
+gw1 client2 open
+gw1 client2 lock R[0,eof) notify
+gw1 client2 lock R[0,eof) notify:  fsio_lockf
+gw1 presumed dead, still running
+gw1 client2 fails over to gw2
+recoverer2 passes
+gw2 client1 open
+gw2 presumed dead, still running
+gw1 rearms, watches again
+recoverer2 passes
+gw2 stops, its grace elapsed
+recoverer2 opens gw2's reclaim window
+recoverer1 passes
+recoverer1 decides gw2 taken over
+recoverer2 decides gw2 taken over
+gw1 rearms:  increment
+recoverer1: gw2 taken over
+recoverer2: gw2 taken over
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+recoverer2 decides gw2's window ends
+recoverer2 dies, restarts
+gw1 holds client2's state for reclaim
+gw1 presumed dead, still running
+recoverer1 adopts gw2's reclaim window
+recoverer1 decides gw2's window ends
+recoverer1: gw2 writes declared_by
+recoverer1: gw2 window ends
+recoverer2 passes
+gw1 rearms, watches again
+recoverer1: gw2 rows dropped
+recoverer2 opens gw1's reclaim window
+recoverer1 dies, restarts
+recoverer1 passes
+recoverer2 adopts gw2's reclaim window
+gw1 rearms:  increment
+recoverer1 passes
+recoverer2: gw2 rows dropped
+recoverer2 passes
+recoverer2: gw2 key removed
+recoverer2 decides gw1 taken over
+recoverer1 decides gw1 taken over
+recoverer1: gw1 taken over
+recoverer2: gw1 taken over
+recoverer1 passes
+recoverer2 decides gw1's window ends
+recoverer2 passes
+recoverer2: gw1 writes declared_by
+recoverer2: gw1 window ends
+recoverer2: gw1 rows dropped
+recoverer2: gw1 key removed
+recoverer1 passes
+recoverer2 passes

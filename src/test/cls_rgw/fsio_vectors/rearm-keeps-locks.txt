@@ -1,0 +1,12 @@
+# skip: REARM_KEEPS_LOCKS
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_REARM_LOCKS=1 FSIO_MODEL_S3_OPS=1 FSIO_MODEL_ROLES=f
+# replay: walk
+# A gateway back in contact takes up its opens (2026-12-29):  its clients' locks
+# are still its own (invariant 17)
+gw1 open-write
+gw1 resend fsio_join
+s3 stop
+gw1's client locks
+gw1 partition
+expirer grace 1
+gw1 rearms

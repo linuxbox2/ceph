@@ -1756,16 +1756,20 @@ TEST_F(FsioHead, OverwriteRecordsItsIdentity)
 }
 
 /* FSIO_LOCKING_DESIGN.md §3, §4 (the plan's D0):  the lock record on an
- * OSD:  the first write takes the claim, origin-checked;  a join reports
- * it;  it survives an S3 DELETE as a tracking-only head, which goes with
- * its last lock */
+ * OSD:  the first write takes the claim, origin-checked, under its
+ * gateway's open ((g3), 2026-12-27);  a join reports it;  it survives an
+ * S3 DELETE as a tracking-only head, which goes with its last lock, at
+ * its gateway's last leave (2026-12-17), once the removed content that
+ * open read is forgotten */
 TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
 {
   std::string key;
   const auto head = make_head(key);
+  const auto mine = join(head, 1, false);
   cls_rgw_fsio_lockf_op op;
   op.incarnation = GW1.incarnation;
   op.marker = MARKER;
+  op.handles = {GW1.handle};
   rgw::fsio::lock_client c;
   c.owner_type =
     static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
@@ -1806,14 +1810,20 @@ TEST_F(FsioHead, LockRecordClaimsAndKeepsATrackingOnlyHead)
   EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.idtag"));
   EXPECT_LE(0, getxattr(head, "user.rgw.fsio.lockf"))
     << "the lock record survives the DELETE";
-  /* the last lock goes, and the head with it */
-  cls_rgw_fsio_lockf_op rm;
-  rm.incarnation = GW1.incarnation;
-  rm.marker = MARKER;
-  rm.seq = 2;
-  rm.delta.remove_clients.push_back({GW1.incarnation, 1});
-  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_lockf, rm, &ret));
-  EXPECT_FALSE(ret.present);
+  /* its gateway's last leave takes its last lock and drains the removed
+   * content it read;  the head goes once that is forgotten (§2.2) */
+  cls_rgw_fsio_leave_op last;
+  last.caller = GW1;
+  last.seq = 2;
+  last.cs = mine.bound;
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_leave, last, &lret));
+  EXPECT_EQ(-ENODATA, getxattr(head, "user.rgw.fsio.lockf"));
+  ASSERT_TRUE(lret.drained);
+  cls_rgw_fsio_cs_op fop;
+  fop.caller = GW1;
+  fop.cs = *lret.drained;
+  cls_rgw_fsio_forget_ret fret;
+  ASSERT_EQ(0, call(head, cls::rgw::method::fsio_forget, fop, &fret));
   uint64_t size;
   time_t mtime;
   EXPECT_EQ(-ENOENT, ioctx.stat(head, &size, &mtime));
@@ -1829,6 +1839,7 @@ TEST_F(FsioHead, LocksEndWithTheLastOpen)
   cls_rgw_fsio_lockf_op op;
   op.incarnation = GW1.incarnation;
   op.marker = MARKER;
+  op.handles = {GW1.handle};
   op.seq = 1;
   rgw::fsio::lock_client c;
   c.owner_type =
@@ -1862,6 +1873,7 @@ TEST_F(FsioHead, LockWriteResentAfterTheRecordWent)
   cls_rgw_fsio_lockf_op op;
   op.incarnation = GW1.incarnation;
   op.marker = MARKER;
+  op.handles = {GW1.handle};
   op.seq = 1;
   rgw::fsio::lock_client c;
   c.owner_type =
@@ -1914,6 +1926,7 @@ TEST_F(FsioHead, LockReplyOverflowsToItsFlags)
     cls_rgw_fsio_lockf_op op;
     op.incarnation = GW1.incarnation;
     op.marker = MARKER;
+    op.handles = {GW1.handle};
     op.seq = seq;
     rgw::fsio::lock_client c;
     c.owner_type =
@@ -1935,6 +1948,7 @@ TEST_F(FsioHead, LockReplyOverflowsToItsFlags)
     for (uint64_t i = 1; i <= N; ++i) {
       join(head, 1, false, cls_rgw_fsio_handle{GW1.incarnation + 1000 + i, 1});
     }
+    join(head, 1, false);
     cls_rgw_fsio_lockf_ret ret;
     ASSERT_EQ(0, lockf(head, locker(1, true), &ret));
     EXPECT_TRUE(ret.opens_overflow);
@@ -1944,13 +1958,16 @@ TEST_F(FsioHead, LockReplyOverflowsToItsFlags)
   {
     std::string key;
     const auto head = make_head(key);
+    join(head, 1, false);
     cls_rgw_fsio_lockf_ret ret;
     ASSERT_EQ(0, lockf(head, locker(1, false), &ret));
     for (uint64_t i = 1; i <= N; ++i) {
       const uint64_t inc = GW1.incarnation + 1000 + i;
+      join(head, 1, false, cls_rgw_fsio_handle{inc, 1});
       cls_rgw_fsio_lockf_op w;
       w.incarnation = inc;
       w.marker = MARKER;
+      w.handles = {1};
       w.seq = 1;
       w.waiting = 1;
       cls_rgw_fsio_lockf_queue q;
@@ -1963,6 +1980,7 @@ TEST_F(FsioHead, LockReplyOverflowsToItsFlags)
     cls_rgw_fsio_lockf_op un;
     un.incarnation = GW1.incarnation;
     un.marker = MARKER;
+    un.handles = {GW1.handle};
     un.seq = 2;
     un.delta.lock_ops.push_back({rgw::fsio::lock_op::UNLOCK,
 				 {GW1.incarnation, 2},

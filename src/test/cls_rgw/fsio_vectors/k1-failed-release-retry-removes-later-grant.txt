@@ -6,11 +6,13 @@
 # re-check later retried the kept unlock as a write of its own, removing
 # the later grant.  Now the kept unlock goes first in the re-lock's exec
 # and the plan is made against the copy it leaves:  nothing is left for
-# the re-check, and the search from here finds no violation.
+# the re-check, and the search from here finds no violation.  (The
+# outcome check of the failed write added 2026-12-28, locking design §4.2.)
 gw1 client1 open
 gw1 client1 lock R[0,2)
 gw1 client1 lock R[0,2):  fsio_lockf
 gw1 client1 unlock [0,2)
 gw1 client1 unlock [0,2):  fsio_lockf fails, not applied
+gw1 sends an empty lock write after its failed one
 gw1 client1 lock R[0,2)
 gw1 client1 lock R[0,2):  fsio_lockf

@@ -419,6 +419,25 @@ int lock_table::remove_owner(const lock_row& owner)
   return 0;
 }
 
+int lock_table::move_owner(const lock_row& from, const lock_row& to,
+			   const lock_owner& key)
+{
+  auto o = owners_.find(from);
+  if (o == owners_.end()) {
+    return -ENOENT;
+  }
+  auto locks = o->second;
+  if (int r = add_owner(to, key); r < 0) {
+    return r;
+  }
+  (void)remove_owner(from);
+  locks.key = key;
+  locks.reclaimed_from = from.incarnation;
+  cover_owner(to, locks, true);
+  owners_[to] = std::move(locks);
+  return 0;
+}
+
 void lock_table::remove_client(const lock_row& row)
 {
   clients.erase(row);
@@ -464,6 +483,7 @@ void lock_table::encode(ceph::buffer::list& bl) const
       encode(w.range, bl);
       encode(static_cast<uint8_t>(w.type), bl);
     }
+    encode(o.reclaimed_from, bl);
   }
   encode(delegs, bl);
   encode(denies, bl);
@@ -520,6 +540,7 @@ void lock_table::decode(ceph::buffer::list::const_iterator& bl)
       }
       o.records.push_back(w);
     }
+    decode(o.reclaimed_from, bl);
     if (!row.valid() || row.n >= next_row(row.incarnation).n ||
 	owners_.contains(row)) {
       throw malformed_input("lock_table: an invalid owner row");
@@ -820,7 +841,7 @@ bool waits_on_others(const lock_table& t, const lock_waits& w,
 }
 
 lock_plan plan_deleg(const lock_table& t, const lock_client& client,
-		     uint8_t type)
+		     uint8_t type, bool holder)
 {
   lock_plan p;
   auto row = client_row(t, client);
@@ -829,6 +850,10 @@ lock_plan plan_deleg(const lock_table& t, const lock_client& client,
     if (row && d.row == *row) {
       held = d;
     }
+  }
+  if (type && held && (!holder || held->type != type)) {
+    p.result = -EAGAIN;			// (C7)
+    return p;
   }
   if (type == (held ? held->type : 0)) {
     return p;				// held, or returned, already
@@ -871,7 +896,8 @@ lock_plan plan_deny(const lock_table& t, const lock_client& client,
       row = t.next_row(client.incarnation);
       d.add_clients[*row] = client;
     }
-    d.add_denies.push_back({*row, open_id, deny, owner});
+    d.add_denies.push_back({*row, open_id, deny, owner,
+			    held ? held->reclaimed_from : 0});
   }
   p.changes = std::move(d);
   return p;
@@ -953,12 +979,13 @@ void lock_deny::dump(ceph::Formatter *f) const
   encode_json("open_id", open_id, f);
   encode_json("deny", static_cast<int>(deny), f);
   encode_json("owner", owner, f);
+  encode_json("reclaimed_from", reclaimed_from, f);
 }
 
 std::list<lock_deny> lock_deny::generate_test_instances()
 {
   std::list<lock_deny> o;
-  o.push_back(lock_deny{{1, 1}, 2, lock_deny::WRITE_MAND, "oo"});
+  o.push_back(lock_deny{{1, 1}, 2, lock_deny::WRITE_MAND, "oo", 3});
   o.emplace_back();
   return o;
 }
@@ -1004,6 +1031,7 @@ void lock_owner::dump(ceph::Formatter *f) const
   encode_json("owner", owner, f);
   encode_json("windows", windows, f);
   encode_json("mandatory", mandatory, f);
+  encode_json("open_owner", open_owner, f);
 }
 
 std::list<lock_owner> lock_owner::generate_test_instances()
@@ -1041,6 +1069,7 @@ void lock_table::dump(ceph::Formatter *f) const
       f->close_section();
     }
     f->close_section();
+    encode_json("reclaimed_from", o.reclaimed_from, f);
     f->close_section();
   }
   f->close_section();

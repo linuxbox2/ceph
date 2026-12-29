@@ -1,0 +1,42 @@
+# skip: KEPT_LEAVE_SETTLES
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_ROLES=fff FSIO_MODEL_S3_OPS=1 FSIO_MODEL_HANDOFF=1
+# replay: walk
+# A closed writer's kept leave, its count gone with the publish, expires a dead
+# gateway's reader of removed content (2026-12-29):  settled there, or that content is
+# drained by the pass's last call, and nobody collects it
+gw3 open-read
+s3 delete-read
+gw3 open-write
+gw3 resend fsio_join
+gw3 construct C0
+gw3 partition
+gw1 open-write
+gw3 ready S1.12
+gw3 close-write S1.12
+s3 delete
+gw3 publish-hint
+gw3 publish-fails S1.12
+gw2 open-write
+gw2 write S1.12
+gw3 handoff-hint S1.12
+gw2 close-write S1.12
+expirer grace 3
+gw3 handoff-leave S1.12
+gw1 crash
+gw2 open-read
+expirer take-uncompleted S1.12
+expirer publish S1.12
+gw3 rearms
+gw2 kept leave S1.12
+gw23 takes up its opens (reply lost)
+expirer drop-hint 3
+expirer uncompleted-drop S1.12
+gw23 takes up its opens
+expirer grace 1
+gw23 joins again for its read of C0
+gw23 resend fsio_join
+expirer declares 1 dead
+gw2 resend fsio_leave
+gc R1002
+gw23 close-read S1.12
+gw2 close-read S1.12

@@ -1,0 +1,12 @@
+# skip: VIEW_READ_MOVES
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_DATA=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_ROLES=11
+# replay: walk
+# (L-4, 2026-12-29):  a READ after a lock's grant, another gateway's client having
+# written under the lock before:  in force it moves to the current content first
+gw2 client1 open
+gw2 client1 lock W[0,eof)
+gw2 GETATTR reads the attributes
+gw2 client1 lock W[0,eof):  fsio_lockf
+gw2 client1 writes data under its lock
+gw2 client1 lock R[0,eof)
+gw1 client1 open

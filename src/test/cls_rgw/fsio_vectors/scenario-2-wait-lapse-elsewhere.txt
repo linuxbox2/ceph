@@ -1,0 +1,18 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ROLES=11
+# Sc-2:  a client waits at one gateway for a lock another's holds, whose gateway
+# loses its watches:  the wake lost while cut off, the rearm, the take-up, the
+# holder's close, the grant.  gw2 cut off no more, a bound.
+# Searched whole from here, every step present (2026-12-29).
+gw2 presumed dead, still running
+gw2 rearms, watches again
+gw2 rearms:  increment
+gw2 rearms:  reads its node's record
+gw2 rearms:  swaps
+gw2 takes up its opens, serves
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw2 client1 open
+gw2 client1 lock W[0,2) wait
+gw2 client1 lock W[0,2) wait:  fsio_lockf
+gw1 presumed dead, still running

@@ -18,4 +18,5 @@ a pass finalizes gw1's session, declared dead
 gw12 client1 open
 gw12 client1 write delegation
 gw12 client1 write delegation:  fsio_lockf
+gw11 client1 reads what its open had
 gw11 client1 reclaims its open

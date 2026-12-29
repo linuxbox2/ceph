@@ -59,9 +59,9 @@
  * An NFSv4 client's open is answered before it sends its lock, and a lock
  * in the way is an answer.  FSIO_MODEL_MULTIGW_V3=1:  an NFSv3 client's one
  * request opens and locks, and waits at its gateway for a lock in the way.
- * It has no lease:  its old gateway gives it up for its silence, and only
+ * It has no lease:  its old gateway gives it up once it has timed out, and only
  * with a note.  Not modelled, and a limit:  the note of a request held up,
- * its client back, silent and holding the lock.  It is never told.
+ * its client back, timed out and holding the lock.  It is never told.
  *
  * A gateway is replaced on its node once it has crashed, or elsewhere while
  * its process, cut off, still runs:  a gateway more, then, its clients free
@@ -2900,7 +2900,7 @@ void actions(const State& s0, const Add& add)
       /* gone from here:  one that is here keeps its lease */
       if ((g.open_c & bit(ci)) && !(g.ended & bit(ci)) &&
 	  (c.gw != pi || c.st == AWAY || c.st == LOST || c.st == DONE) &&
-	  /* an NFSv3 client has no lease:  its silence, if it asks
+	  /* an NFSv3 client has no lease:  its timeout, if it asks
 	   * elsewhere, or its reboot, some day, once it uses no lock */
 	  (!conf.v3 || (g.noted & bit(ci)) || c.st == AWAY || c.st == LOST || c.st == DONE) &&
 	  std::none_of(g.tasks.begin(), g.tasks.end(),

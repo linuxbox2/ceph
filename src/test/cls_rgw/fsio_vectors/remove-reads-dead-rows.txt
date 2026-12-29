@@ -1,0 +1,13 @@
+# skip: REMOVE_READS_DEAD_ROWS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OTHERS=2 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_PASSES=1 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1
+# replay: walk
+# (43a-2, F7b, 2026-12-28):  a remove, rename or resize of a file whose dead
+# gateway's client can still reclaim its lock;  in force it is told EBUSY
+gw2 client1 open
+gw1 another client's remove reads the record
+gw1 the remove removes the file
+gw2 client1 lock R[0,eof) notify
+gw2 client1 lock R[0,eof) notify:  fsio_lockf
+gw2 crash
+gw2's watch lapses
+gw1 another client's remove reads the record

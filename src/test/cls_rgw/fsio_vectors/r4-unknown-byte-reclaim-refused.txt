@@ -7,7 +7,8 @@
 # plain request for it would be refused, so the reclaim is, and the
 # client holds nothing there.  Expected clean.
 # replay: walk
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_SECONDS=60
+# (2026-12-28:  NLM clients, which alone reclaim a lock by itself now.)
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_SECONDS=60 FSIO_MODEL_LOCK_KINDS=nnn,nnn
 gw1 client1 open
 gw1 client1 lock W[0,eof) notify
 gw1 client1 lock W[0,eof) notify:  fsio_lockf
@@ -19,9 +20,7 @@ recoverer1 passes
 gw1 stops, its grace elapsed
 gw2 client1 open
 gw2 client1 lock R[1,3)
-recoverer1 decides gw1 taken over
 gw1's write in flight lands late
-recoverer1: gw1 taken over
 gw2 client1 lock R[1,3):  fsio_lockf
 gw2 client1 lock W[0,eof) notify
 gw2 client1 lock W[0,eof) notify:  fsio_lockf

@@ -1,0 +1,7 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=0 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_OTHERS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11
+# Sc-21 (C3, C9):  a read delegation being granted while another gateway's client
+# changes the attributes, removes or renames the file:  each refused, the recall,
+# the return, and the same once it is returned.
+# Searched whole from here, every step present (2026-12-29).
+gw1 client1 open
+gw1 client1 read delegation

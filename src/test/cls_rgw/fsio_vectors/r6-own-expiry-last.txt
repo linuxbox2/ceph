@@ -1,18 +1,24 @@
 # skip: R6_OWN_EXPIRY_LAST
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R6_REARM=1 FSIO_MODEL_CRASHES=1 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_OPEN_RECORDS=1
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=1 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_OPEN_RECORDS=1
 # replay: walk
 # R6's grace:  gw2 rearms beside its successor, and will stop.  In force it
 # expires its own opens only once its increment found no declared_by, so a peer
 # expires them and holds their access;  skipped, the rearm takes them first,
 # held for nobody, and gw1's deny is granted against gw12's client's
 # reclaim.
-gw1 client1 open denying reads
-gw2 client1 open
-gw2 client1 open record lands
-gw2 client1 lock W[0,eof)
-gw2 client1 lock W[0,eof):  fsio_lockf
-gw2 presumed dead, still running
-gw2 restarts beside its zombie
-gw2 rearms, watches again
-gw1 client1 deny reads:  fsio_lockf
-gw12 client1 reclaims its open
+# (2026-12-28:  re-recorded, the shortest of six walks, with the take-up:
+# R6's grace:  gw11 client1's open reclaim refused (-2316) by another client's state granted in its reclaim window.)
+recoverer2 passes
+gw1 client1 open
+gw1 client1 open record lands
+gw1 presumed dead, still running
+gw1 rearms, watches again
+recoverer1 passes
+gw2 client1 open denying reads
+gw2 client1 deny reads:  fsio_lockf
+gw2 client1 lock R[0,2) notify
+gw1 restarts beside its zombie
+recoverer2 passes
+recoverer1 passes
+gw11 client1 reads what its open had
+gw11 client1 reclaims its open

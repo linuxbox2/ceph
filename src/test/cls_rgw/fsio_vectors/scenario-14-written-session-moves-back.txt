@@ -1,0 +1,18 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_OPEN_RECORDS=1
+# Sc-14:  a client that has written moves away, its gateway back in contact
+# and giving it up:  the session published once, by whoever is last.
+# Searched whole from here, every step present (2026-12-28).
+gw2 client1 open
+gw2 client1 close
+gw1 client1 open for writing
+gw1 client1 open record lands
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+gw1 rearms, watches again
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+gw1 holds client1's state for reclaim

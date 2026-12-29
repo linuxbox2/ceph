@@ -1,0 +1,15 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_KINDS=s,s
+# Sc-10, the open move:  two shared [MS-FSA] locks on one range, moved whole:
+# an unlock takes one, never both.
+# Searched whole from here, every step present (2026-12-28).
+gw2 client1 open
+gw2 client1 close
+gw1 client1 open
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  fsio_lockf
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  fsio_lockf
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+recoverer1 passes
+recoverer1 opens gw1's reclaim window

@@ -1,0 +1,12 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=0 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_RECOVERER_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_OTHERS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_KINDS=n,n FSIO_MODEL_ROLES=11
+# Sc-22 (N2):  an NLM client timed out with a lock another gateway's client waits
+# for:  asked for, released if it still has, granted to the one that waits;  or
+# it sends a request first, and keeps it.
+# Searched whole from here, every step present (2026-12-29).
+gw1 client1 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client1 times out
+gw2 client1 open
+gw2 client1 lock W[0,2) wait
+gw2 client1 lock W[0,2) wait:  fsio_lockf

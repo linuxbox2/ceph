@@ -765,7 +765,8 @@ TEST(FSIOGateways, ARestartReclaimsItsLocks)
  * over to this gateway and reclaims one owner here:  -EBUSY while the dead
  * gateway is still listed and while its reclaim window is pending, then
  * rebound once the window is open.  While it is open the file is not
- * removed (M2), the reclaimed range is the client's, the other still the
+ * removed, renamed, renamed over or resized, by an open that truncates
+ * included (M2, (43a-2)), the reclaimed range is the client's, the other still the
  * dead gateway's;  after its end, the other is free */
 TEST(FSIOGateways, AFailedOverClientReclaimsHere)
 {
@@ -790,6 +791,37 @@ TEST(FSIOGateways, AFailedOverClientReclaimsHere)
   ASSERT_EQ(0, r) << "the reclaim in the open window";
   EXPECT_EQ(-EBUSY, rgw_unlink(fs, bfh, "failover", RGW_UNLINK_FLAG_NONE))
     << "removed while the dead gateway's state awaits reclaim";
+  {
+    auto* src = write_file("failover-src", "src");
+    ASSERT_NE(nullptr, src);
+    rgw_fh_rele(fs, src, RGW_FH_RELE_FLAG_NONE);
+    EXPECT_EQ(-EBUSY, rgw_rename(fs, bfh, "failover", bfh, "failover-2",
+				 RGW_RENAME_FLAG_NONE));
+    EXPECT_EQ(-EBUSY, rgw_rename(fs, bfh, "failover-src", bfh, "failover",
+				 RGW_RENAME_FLAG_NONE)) << "renamed over";
+    struct stat st{};
+    st.st_size = 1;
+    EXPECT_EQ(-EBUSY, rgw_setattr(fs, fh, &st, RGW_SETATTR_SIZE,
+				  RGW_SETATTR_FLAG_NONE));
+    EXPECT_EQ(-EBUSY, rgw_truncate(fs, fh, 1, RGW_TRUNCATE_FLAG_NONE));
+    rgw_open_fd t = nullptr;
+    EXPECT_EQ(-EBUSY, rgw_open2(fs, fh, &t, nullptr, O_RDWR | O_TRUNC,
+				RGW_OPEN_FLAG_NONE));
+    EXPECT_EQ(-EBUSY, rgw_open2(fs, fh, &t, nullptr, O_RDWR | O_TRUNC,
+				RGW_OPEN_FLAG_V3)) << "NFSv3's";
+    rgw_open_args args{};
+    args.createmode = RGW_CREATEMODE_UNCHECKED;
+    args.attr_mask = RGW_SETATTR_SIZE;
+    args.attrs = &st;
+    EXPECT_EQ(-EBUSY, rgw_open2(fs, fh, &t, &args, O_RDWR,
+				RGW_OPEN_FLAG_NONE)) << "a create's size";
+    EXPECT_EQ(-EBUSY, rgw_open(fs, fh, O_RDWR | O_TRUNC, RGW_OPEN_FLAG_V3));
+    EXPECT_EQ(-EBUSY, rgw_reopen2(fd, O_RDWR | O_TRUNC, RGW_OPEN_FLAG_NONE));
+    EXPECT_EQ("held", published("failover"));
+    /* one that does not truncate is not held off */
+    ASSERT_EQ(0, rgw_open2(fs, fh, &t, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+    close_fd(t);
+  }
   EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "o1:  reclaimed, client-A's";
   EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 20)) << "o2:  still the dead's";
   EXPECT_EQ(-RGW_ERR_NO_GRACE, reclaim_as_a(fh, fd, "o3", 40))
@@ -798,9 +830,22 @@ TEST(FSIOGateways, AFailedOverClientReclaimsHere)
   EXPECT_TRUE(eventually([&] { return parent_lock(fh, fd, 20) == 0; }, 120))
     << "o2 outlived the reclaim window";
   EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 0)) << "o1:  reclaimed, kept";
+  {
+    rgw_open_fd t = nullptr;
+    EXPECT_EQ(0, rgw_open2(fs, fh, &t, nullptr, O_RDWR | O_TRUNC,
+			   RGW_OPEN_FLAG_NONE))
+      << "a live gateway's lock holds off no truncate";
+    if (t) {
+      close_fd(t);
+    }
+  }
   rgw_close2(fd, RGW_CLOSE_FLAG_NONE);
   rgw_release2(fd, RGW_RELEASE_FLAG_NONE);
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  EXPECT_EQ("", published("failover"));
+  EXPECT_EQ(0, rgw_rename(fs, bfh, "failover-src", bfh, "failover",
+			  RGW_RENAME_FLAG_NONE))
+    << "renamed over once the window ended";
   EXPECT_EQ(0, rgw_unlink(fs, bfh, "failover", RGW_UNLINK_FLAG_NONE))
     << "removed once the window ended";
 }

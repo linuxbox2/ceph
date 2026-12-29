@@ -1,0 +1,8 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_ROLES=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_OPEN_RECORDS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1
+# Sc-13:  a write delegation held, its gateway cut off and succeeded.
+# Searched whole from here, every step present (2026-12-28).
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw1 presumed dead, still running
+gw1 restarts beside its zombie

@@ -117,8 +117,8 @@ struct LockPlanned {
    * from (cls_rgw_fsio_lockf_op's) */
   boost::container::flat_set<uint64_t> reclaims_from;
   /* recovery core 1.3 (B6):  this gateway's handles whose requests the
-   * delta carries (cls_rgw_fsio_lockf_op's);  one fenced, the write
-   * returns FENCED */
+   * delta carries (cls_rgw_fsio_lockf_op's);  one fenced, a
+   * write that adds lock state returns FENCED */
   boost::container::flat_set<uint64_t> handles;
 };
 /* a plan's:  a conflict, -EAGAIN or queued */
@@ -164,10 +164,12 @@ public:
     : LockCoordinator(rados, rados.instance_id(), std::move(live),
 		      std::move(lease), std::move(send_wake)) {}
 
-  /* update() with the one delta, whatever the record (a test's) */
+  /* update() with the one delta, whatever the record, under this
+   * gateway's `handles` (a test's) */
   int apply(const DoutPrefixProvider* dpp, const neorados::IOContext& ioc,
 	    const std::string& oid, const std::string& marker,
 	    const cls_rgw_fsio_lockf_delta& delta,
+	    const boost::container::flat_set<uint64_t>& handles,
 	    cls_rgw_fsio_lockf_ret* ret = nullptr);
 
   /* what `fn` plans from the record as kept here (none, absent) on the
@@ -296,8 +298,7 @@ private:
      * again is always safe.  In memory:  an abend leaves them to recovery,
      * whose window's end drops the rows no client reclaims */
     std::vector<cls_rgw_fsio_lockf_delta> unreleased;
-    /* each one's handles, by position (B6):  one refused as fenced is
-     * dropped, its rows the reclaim's or its window's end's */
+    /* each one's handles, by position (B6) */
     std::vector<boost::container::flat_set<uint64_t>> unreleased_handles;
     /* the incarnations presumed dead whose rows they remove (a drop's
      * `expired`), sent with every write carrying them:  a dead incarnation
@@ -309,7 +310,7 @@ private:
 			  const boost::container::flat_set<uint64_t>& expired,
 			  const boost::container::flat_set<uint64_t>& handles);
   /* B6:  a write carrying kept releases returned FENCED:  each sent alone,
-   * one refused as fenced dropped, the rest kept or applied */
+   * which no fence prevents */
   void resend_unreleased(const DoutPrefixProvider* dpp,
 			 const std::string& oid, File& f,
 			 std::unique_lock<std::mutex>& l,

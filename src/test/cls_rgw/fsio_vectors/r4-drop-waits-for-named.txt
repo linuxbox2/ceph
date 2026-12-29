@@ -1,3 +1,4 @@
+# disabled: a takeover waits for declared dead (2026-12-28), and such an incarnation never comes back
 # skip: R4_DROP_WAITS_FOR_NAMED
 # env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_LOCK_FAILOVER=1
 # replay: walk
@@ -32,15 +33,14 @@ gw2 rearms:  increment
 gw1's watch lapses
 recoverer1 passes
 gw2 rearms:  reads its node's record
-recoverer1 decides gw1 taken over
 gw2 rearms:  swaps
 gw2 takes up its opens, serves
-recoverer1: gw1 taken over
 recoverer2 passes
 recoverer1 opens gw1's reclaim window
 gw2 client2 reclaims [0]
 recoverer1 decides gw1's window ends
 recoverer1: gw1 writes declared_by
+recoverer1: gw1's opens expired first
 recoverer1: gw1 window ends
 recoverer2 opens gw1's reclaim window
 recoverer2 decides gw1's window ends
@@ -58,7 +58,6 @@ gw2's watch lapses
 recoverer1 opens gw2's reclaim window
 recoverer2 passes
 recoverer1 decides gw2's window ends
-recoverer2 decides gw2 taken over
 recoverer1: gw2 writes declared_by
 recoverer1: gw2's opens expired first
 # => a drop of gw2's rows waits for opens its actor cannot expire

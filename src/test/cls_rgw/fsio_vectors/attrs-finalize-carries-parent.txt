@@ -24,4 +24,5 @@ expirer grace 100
 expirer decide-finalize S1.12
 expirer fenced-finalize S1.12
 expirer reclone S1.13
+expirer finalize-done S1.13
 expirer publish S1.13

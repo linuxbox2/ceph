@@ -1,0 +1,13 @@
+# skip: DELEG_ONE_PER_CLIENT
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2
+# replay: walk
+# (C7, 2026-12-28):  a client with a delegation asks for one through a second
+# open, or for the other type;  in force it is declined, and keeps the one it has
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw1 client1 read delegation, through a second open
+gw2 client1 open
+gw2 client1 open
+gw2 client1 open
+gw1 client1 read delegation, through a second open:  fsio_lockf

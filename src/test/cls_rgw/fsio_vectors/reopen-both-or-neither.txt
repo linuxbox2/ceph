@@ -1,0 +1,9 @@
+# skip: REOPEN_BOTH_OR_NEITHER
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1
+# replay: walk
+# (D-13, 2026-12-29):  an open made one for writing, with a share deny another
+# gateway's open refuses;  in force the open keeps the mode it had
+gw1 client1 open denying reads
+gw2 client1 open
+gw2 client1 reopens for writing, denying reads
+gw2 client1 reopen's deny:  fsio_lockf

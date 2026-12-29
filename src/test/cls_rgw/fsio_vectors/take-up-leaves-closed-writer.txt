@@ -1,0 +1,30 @@
+# skip: TAKE_UP_LEAVES_CLOSED_WRITER
+# env: FSIO_MODEL_REARM=1 FSIO_MODEL_ROLES=fff FSIO_MODEL_S3_OPS=1 FSIO_MODEL_HANDOFF=1
+# replay: walk
+# A gateway is cut off, a client's close there not yet handed off, its publish having
+# failed (2026-12-29):  its pass publishes;  taken up, nobody closes that open again
+s3 stop
+gw1 crash
+gw2 open-read
+gw2 close-read C0
+expirer grace 1
+expirer declares 1 dead
+gw3 open-write
+gw3 open-read
+gw2 open-write
+gw2 close-write C0
+gw3 resend fsio_join
+gw3 construct C0
+gw3 ready S2.13
+gw2 resend fsio_leave
+gw3 close-write S2.13
+gw3 publish-hint
+gw3 publish-fails S2.13
+gw3 handoff-hint S2.13
+gw3 partition
+expirer grace 3
+gw3 rearms
+gw23 takes up its opens (reply lost)
+expirer drop-hint 3
+gw23 takes up its opens
+gw23 close-read C0

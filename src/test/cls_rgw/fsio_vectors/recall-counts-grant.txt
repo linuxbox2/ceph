@@ -1,0 +1,21 @@
+# skip: RECALL_COUNTS_GRANT
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OTHERS=2 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_ROLES=11
+# replay: walk
+# (L-1, 2026-12-28):  a recall arrives while its client's grant is under way;
+# not counted, the entry is taken for nobody's, and the one just granted goes
+gw2 another client's remove reads the record
+gw2 client1 open
+gw2 client1 close
+gw1 client1 open
+gw1 client1 write delegation
+gw2 the remove removes the file
+gw2 another client's rename over it reads the record
+gw1 client1 write delegation:  fsio_lockf
+gw1 client1 delegation return
+gw2 the rename removes the file
+gw1 client1 delegation return:  fsio_lockf
+gw1 client1 read delegation
+gw1 takes client1's entry for nobody's
+gw1 client1 read delegation:  fsio_lockf
+gw1 removes client1's delegation entry, nobody's
+gw1 client1 nobody's delegation goes:  fsio_lockf

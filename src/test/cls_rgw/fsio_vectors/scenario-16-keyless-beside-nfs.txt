@@ -1,0 +1,12 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LAPSES=1 FSIO_MODEL_EXPIRERS=1 FSIO_MODEL_ROLES=2 FSIO_MODEL_LOCK_KINDS=k4
+# Sc-16:  an SMB client with no reclaim key and an NFSv4 client each hold a
+# lock, and their gateway is succeeded:  the one's goes, the other's is
+# reclaimed.
+# Searched whole from here, every step present (2026-12-28).
+gw1 client1 open
+gw1 client2 open
+gw1 client1 lock W[0,2)
+gw1 client1 lock W[0,2):  fsio_lockf
+gw1 client2 lock W[0,eof) wait
+gw1 presumed dead, still running
+gw1 restarts beside its zombie

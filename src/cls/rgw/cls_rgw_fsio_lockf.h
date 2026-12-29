@@ -168,6 +168,40 @@ struct cls_rgw_fsio_lockf_delta {
 };
 WRITE_CLASS_ENCODER(cls_rgw_fsio_lockf_delta)
 
+/* §9, the open move:  what a reclaimed open brings with it, its share deny and
+ * its locks, from the incarnations its fsio_join names dead and any that has
+ * given it up:  the client as it is at the caller, the new open's id, its
+ * open-owner, and the rows reserved, `rows` from `first_row` */
+struct cls_rgw_fsio_open_move {
+  rgw::fsio::lock_client client;
+  uint64_t open_id = 0;
+  std::string open_owner;
+  uint64_t first_row = 0;
+  uint32_t rows = 0;
+
+  void encode(ceph::buffer::list& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(client, bl);
+    encode(open_id, bl);
+    encode(open_owner, bl);
+    encode(first_row, bl);
+    encode(rows, bl);
+    ENCODE_FINISH(bl);
+  }
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(client, bl);
+    decode(open_id, bl);
+    decode(open_owner, bl);
+    decode(first_row, bl);
+    decode(rows, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(ceph::Formatter *f) const;
+  static std::list<cls_rgw_fsio_open_move> generate_test_instances();
+};
+WRITE_CLASS_ENCODER(cls_rgw_fsio_open_move)
+
 /* §4.3 (semantic writes, DECISIONS 2026-12-10):  a waiting write's
  * request, the lock it waits to take:  the class lists the caller only
  * while another incarnation's lock blocks it */

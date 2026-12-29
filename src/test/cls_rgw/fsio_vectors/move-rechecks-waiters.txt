@@ -1,0 +1,24 @@
+# skip: MOVE_RECHECKS_WAITERS
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_ROLES=11
+# replay: walk
+# The open move (2026-12-28):  a request waits behind a dead gateway's lock,
+# which a reclaim then brings here as a row of this gateway's.  Skipped, the
+# request still names the old row, so the new one's release wakes nobody.
+gw1 client1 open
+gw1 client1 lock W[0,2) notify
+recoverer2 passes
+gw1 client1 lock W[0,2) notify:  fsio_lockf
+gw2 client1 open
+gw2 client1 lock W[0,eof) wait
+gw1 presumed dead, still running
+gw2 client1 lock W[0,eof) wait:  fsio_lockf
+gw1 client1 fails over to gw2
+gw2 re-checks its waiters
+recoverer2 passes
+gw2 wake arrives
+recoverer1 passes
+recoverer2 opens gw1's reclaim window
+gw2 client2 reads what its open had
+gw2 client2 reclaims its open, its locks with it
+gw2 client2 close
+gw2 client2 close:  fsio_lockf

@@ -266,6 +266,21 @@ struct lock_client {
 };
 WRITE_CLASS_ENCODER(lock_client)
 
+/* §9 (DECISIONS 2026-12-28, "SMB now"):  whether what `c` holds can be
+ * reclaimed once its gateway is declared dead:  it gave a reclaim key, or is
+ * NLM's, whose caller name serves as one */
+inline bool can_reclaim(const lock_client& c) {
+  return c.owner_type == static_cast<uint32_t>(lock_owner_type::NLM) ?
+    !c.client.empty() : !c.client_owner.empty();
+}
+
+/* the name a client's reclaim is matched by:  NLM's caller name, else the
+ * long-form identity */
+inline const std::string& reclaim_key(const lock_client& c) {
+  return c.owner_type == static_cast<uint32_t>(lock_owner_type::NLM) ?
+    c.client : c.client_owner;
+}
+
 /* §6:  a delegation, held by a client row */
 struct lock_deleg {
   static constexpr uint8_t READ = 1, WRITE = 2;   // RGW_DELEG_READ, _WRITE
@@ -301,6 +316,7 @@ struct lock_deny {
   uint64_t open_id = 0;
   uint8_t deny = 0;
   std::string owner;               // its open-owner (open_owner4)
+  uint64_t reclaimed_from = 0;     // as owner_locks'
 
   auto operator<=>(const lock_deny&) const = default;
   uint64_t incarnation() const { return row.incarnation; }
@@ -311,6 +327,7 @@ struct lock_deny {
     encode(open_id, bl);
     encode(deny, bl);
     encode(owner, bl);
+    encode(reclaimed_from, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -319,6 +336,7 @@ struct lock_deny {
     decode(open_id, bl);
     decode(deny, bl);
     decode(owner, bl);
+    decode(reclaimed_from, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -391,6 +409,9 @@ struct lock_owner {
   std::string owner;               // lock_owner4/open_owner4;  SMB opaque
   bool windows = false;            // RGW_LOCK_WINDOWS
   bool mandatory = false;          // RGW_LOCK_MANDATORY:  they block I/O too
+  /* §9, the open move:  the open-owner of the open they come under, by which
+   * a reclaimed open takes its own locks with it */
+  std::string open_owner;
 
   auto operator<=>(const lock_owner&) const = default;
 
@@ -402,6 +423,7 @@ struct lock_owner {
     encode(owner, bl);
     encode(windows, bl);
     encode(mandatory, bl);
+    encode(open_owner, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -412,6 +434,7 @@ struct lock_owner {
     decode(owner, bl);
     decode(windows, bl);
     decode(mandatory, bl);
+    decode(open_owner, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -437,6 +460,8 @@ struct owner_locks {
   posix_set read;
   posix_set write;
   std::vector<windows_record> records;
+  uint64_t reclaimed_from = 0;     // the incarnation a reclaiming open moved
+                                   // them from (§9);  0, taken here
 
   bool operator==(const owner_locks&) const = default;
   bool empty() const {
@@ -648,6 +673,11 @@ public:
   int apply(const lock_op& op);
   /* the owner and all its locks */
   int remove_owner(const lock_row& owner);
+  /* §9, the open move:  `from`'s locks, whole and in their order, under `key`
+   * at `to`, a new row of its client's incarnation;  they keep where from
+   * (reclaimed_from) */
+  int move_owner(const lock_row& from, const lock_row& to,
+                 const lock_owner& key);
   /* owners left holding no lock, gone;  then clients left with no owner,
    * no delegation and no deny */
   void drop_unused();
@@ -800,8 +830,11 @@ bool waits_on_others(const lock_table& t, const lock_waits& w,
 		     uint64_t incarnation);
 /* `client`'s delegation becomes `type`, replacing what it holds:  one per
  * client and file;  0 returns it */
+/* (C7):  one that `client` has already, asked for through another open than the
+ * one it came by (`holder` false), or of the other type, is declined, -EAGAIN:
+ * no delegation, the open valid without (FSIO_LOCKING_DESIGN.md §6.3) */
 lock_plan plan_deleg(const lock_table& t, const lock_client& client,
-		     uint8_t type);
+		     uint8_t type, bool holder = true);
 /* §7.5:  `client`'s open `open_id`, of open-owner `owner`, denies
  * `deny`, replacing what it denied;  0 denies nothing.  Under the
  * client's row, made if it has none */

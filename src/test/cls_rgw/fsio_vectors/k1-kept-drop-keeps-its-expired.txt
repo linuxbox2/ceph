@@ -17,6 +17,5 @@ gw2 client1 open
 gw2 client1 lock R[0,2)
 gw2 client1 lock R[0,2):  fsio_lockf
 gw2 crash
-gw2 taken over
 gw2 restarts
 gw12's grace ends:  drops, fsio_lockf fails, not applied

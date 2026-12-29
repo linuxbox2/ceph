@@ -313,6 +313,61 @@ TEST(cls_rgw_fsio, J8_handoff_with_another_writer_sets_nothing)
   EXPECT_EQ(1u, h.bound(s).writers);
 }
 
+/* §4.3a 1.6a, rule 4:  a hand-off waits while a finalize carries its writer
+ * over, as a close does;  then the shadow it passes is not the one its writer
+ * is on:  CONFLICT, and again with that one, its hint added (2026-12-29) */
+TEST(cls_rgw_fsio, J8_handoff_of_a_carried_writer)
+{
+  auto h = head("C0");
+  const auto s = construct(h, GW1);
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo, fx));
+  fsio::expired_t dead;
+  dead.add_declared(I2);
+  cls_rgw_fsio_id to;
+  ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, dead, to));
+  auto handoff = [&](const cls_rgw_fsio_id& cs) {
+    fsio::leave_out out;
+    return fsio::leave(h, GW1, next_seq(), cs, true, {}, out, fx, nullptr, true);
+  };
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, handoff(s));
+  bool publish = false;
+  std::optional<cls_rgw_fsio_id> drained;
+  ASSERT_EQ(0, fsio::finalize_done(h, EXPIRER, to, publish, drained, fx));
+  ASSERT_FALSE(publish);
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, handoff(s));
+  EXPECT_FALSE(h.hdr->find(to)->uncompleted_publish);
+  ASSERT_EQ(0, handoff(to));
+  EXPECT_TRUE(h.hdr->find(to)->uncompleted_publish);
+}
+
+/* §4.1, C8 (b):  a kept leave whose count went with the publish settles what
+ * its lazy expiry of a dead gateway's reader left, and reports the drain
+ * (2026-12-29) */
+TEST(cls_rgw_fsio, kept_leave_settles_what_it_expires)
+{
+  auto h = head("C0");
+  const auto old = join_reader(h, GW3);
+  const auto s = construct(h, GW1);
+  fsio::join_out jo;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW2, next_seq(), true, 1, 10, {}}, jo, fx));
+  join_reader(h, GW1);			// its record outlives the publish
+  fsio::leave_out l1;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, true, {}, l1, fx));
+  ASSERT_TRUE(l1.kept);
+  leave_writer(h, GW2, s);
+  ASSERT_EQ(0, publish(h, GW2, s));
+  ASSERT_EQ(state::RETIRED, h.hdr->find(old)->state);
+  fsio::expired_t dead;
+  dead.add_declared(I3);
+  fsio::leave_out out;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), s, false, dead, out, fx, nullptr,
+			   false, false, true));
+  EXPECT_EQ(std::optional(old), out.drained);
+}
+
 /* §3.4, §3.5 item 4, 8h:  a discard leave, a close refused by policy */
 fsio::leave_out discard(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& inc,
 			const cls_rgw_fsio_id& cs, int expect = 0,
@@ -1551,7 +1606,9 @@ TEST(cls_rgw_fsio, inc_open)
   ASSERT_EQ(0, fsio::inc_open(k, with_gen));
   ASSERT_TRUE(k->window);
   EXPECT_EQ((cls_rgw_fsio_window{win::OPEN, P, 4}), *k->window);
-  EXPECT_FALSE(k->declared_by) << "an open window ends nothing";
+  /* declared dead first, by whoever takes over (2026-12-29) */
+  ASSERT_TRUE(k->declared_by);
+  EXPECT_EQ((cls_rgw_fsio_declared_by{P, 4}), *k->declared_by);
   unchanged(0, k, [&](auto& k) { return fsio::inc_open(k, with_gen); });
   unchanged(-EEXIST, k, [&](auto& k) {
     return fsio::inc_open(k, as_read(k, Q));
@@ -1576,8 +1633,9 @@ TEST(cls_rgw_fsio, inc_succeed)
     const auto peer = as_read(k, P);
     ASSERT_EQ(0, fsio::inc_succeed(k, as_read(k, S)));
     ASSERT_TRUE(k->window && k->declared_by);
-    EXPECT_EQ(win::SUCCEEDED, k->window->state);
+    EXPECT_EQ(win::OPEN, k->window->state);
     EXPECT_EQ(S, k->window->runner);
+    EXPECT_EQ(S, k->successor);
     EXPECT_EQ((cls_rgw_fsio_declared_by{S, cls_rgw_fsio_declared_by::EVERY}),
 	      *k->declared_by);
     unchanged(0, k, [&](auto& k) {
@@ -1594,6 +1652,12 @@ TEST(cls_rgw_fsio, inc_succeed)
     ASSERT_EQ(0, fsio::inc_rearm(k));
     ASSERT_TRUE(k->declared_by) << "its successor forgotten";
     EXPECT_EQ(S, k->declared_by->writer);
+    /* a later successor leaves the window to its runner (2026-12-29) */
+    const auto w = *k->window;
+    ASSERT_EQ(0, fsio::inc_succeed(k, as_read(k, S + 10)));
+    EXPECT_EQ(w, *k->window);
+    EXPECT_EQ(S, k->successor);
+    EXPECT_EQ(S + 10, k->declared_by->writer);
   }
   auto k = inc_new();
   ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
@@ -1695,21 +1759,25 @@ TEST(cls_rgw_fsio, inc_remove)
 
 TEST(cls_rgw_fsio, inc_rearm)
 {
+  /* before a window opens, it carries on, and an opening decided before
+   * fails */
   auto k = inc_new();
+  const auto before = as_read(k, P);
+  ASSERT_EQ(0, fsio::inc_rearm(k));
+  EXPECT_EQ(1u, k->rearms);
+  EXPECT_FALSE(k->declared_by);
+  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_open(k, before); });
+  /* it lapses again, and a window opens:  it is told it was declared dead, and
+   * the window stays its runner's */
   ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
   const auto read = as_read(k, P);
   ASSERT_EQ(0, fsio::inc_rearm(k));
-  EXPECT_EQ(1u, k->rearms);
-  EXPECT_FALSE(k->window) << "a peer's window over a live gateway";
-  EXPECT_FALSE(k->declared_by);
+  EXPECT_TRUE(k->declared_by);
+  EXPECT_TRUE(k->window);
+  /* the runner reads the key again, and ends it */
   unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, read); });
-  /* it lapses again:  another window, its own length */
-  ASSERT_EQ(0, fsio::inc_open(k, as_read(k, P)));
-  unchanged(-ECANCELED, k, [&](auto& k) { return fsio::inc_end(k, read); });
-  /* ended first:  it is told, and the window stays its runner's */
   ASSERT_EQ(0, fsio::inc_end(k, as_read(k, P)));
   ASSERT_EQ(0, fsio::inc_rearm(k));
-  EXPECT_TRUE(k->declared_by);
   EXPECT_TRUE(k->window);
   fsio::inc_key none;
   unchanged(-ENOENT, none, [&](auto& k) { return fsio::inc_rearm(k); });
@@ -3484,6 +3552,10 @@ TEST(cls_rgw_fsio_construct, kept_leave_ends_what_the_publish_left)
 				 nullptr, false, false, true));
 }
 
+namespace {
+void lockf_grant_under_open();		// below, with the lock record's tests
+} // anonymous namespace
+
 TEST(cls_rgw_fsio, each_check_is_detected)
 {
   const std::pair<cls_rgw_fsio_check, void (*)()> table[] = {
@@ -3544,6 +3616,7 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::COMPLETE_TAKES_OWN_TAKEOVER,
      complete_takes_own_takeover},
     {cls_rgw_fsio_check::COMPLETE_FENCES_WRITERS, complete_fences_writers},
+    {cls_rgw_fsio_check::R4_GRANT_UNDER_OPEN, lockf_grant_under_open},
   };
   for (const auto& [check, body] : table) {
     fsio::skipped_check = check;
@@ -5975,6 +6048,21 @@ int lockf(cls_rgw_fsio_head& h, uint64_t inc,
 {
   fsio::lockf_out o;
   cls_rgw_fsio_effects f;
+  /* (g3):  every lock comes under an open:  a test naming no handle writes
+   * through its incarnation's handle 1, opened for reading if it is not */
+  if (handles.empty()) {
+    handles.insert(1);
+    if (!h.find({inc, 1})) {
+      fsio::join_out jo;
+      cls_rgw_fsio_effects jfx;
+      if (fsio::join(h, {{inc, 1}, next_seq(), false, 1, 10, {}, {}}, jo,
+		     jfx) < 0) {
+	/* a head no reader may join now (a shadow being built or
+	 * published):  the open stands in */
+	h.opens[inc].handles[1].chunk_sets[cls_rgw_fsio_id{}].readers = 1;
+      }
+    }
+  }
   return fsio::lockf_apply(h, {inc, d, waiting, std::move(queue),
 			       seq ? seq : ++lockf_seq, std::move(expired), {},
 			       std::move(reclaims_from), std::move(handles)},
@@ -6033,6 +6121,28 @@ void lockf_recheck()
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, lockf(g, I1, dr));
 }
 
+/* locking design §4.2, (g3) (proposal 2026-12-27):  a write adding lock
+ * state applies only under a named handle open on the head;  a removal
+ * needs none */
+void lockf_grant_under_open()
+{
+  auto h = head("C0");
+  const auto c0 = join_reader(h, GW1);
+  const auto add = grant(1, I1, deleg::READ);
+  EXPECT_EQ(-EBADF, lockf(h, I1, add, nullptr, nullptr, 0, {}, 0, {}, {}, {7}))
+    << "a handle not open here";
+  fsio::lockf_out out;
+  ASSERT_EQ(0, lockf(h, I1, add, &out, nullptr, 0, {}, 0, {}, {}, {1}));
+  fsio::leave_out lo;
+  cls_rgw_fsio_effects lfx;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), c0, false, {}, lo, lfx));
+  auto late = grant(2, I1, deleg::READ);
+  EXPECT_EQ(-EBADF, lockf(h, I1, late, nullptr, nullptr, 0, {}, 0, {}, {},
+			  {1})) << "a late grant after its handle's close";
+}
+
+TEST(cls_rgw_fsio, lockf_grant_under_open) { lockf_grant_under_open(); }
+
 /* §3, §4.2:  an emptied record goes;  on a
  * tracking-only head nothing else holds, the head goes with it;  while
  * present the record keeps that head (settle()) */
@@ -6046,6 +6156,7 @@ void lockf_keeps_head()
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, fsio::join(h, {GW2, next_seq(), false, 1, 10}, jo, fx));
   ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
+  h.opens.erase(I1);			// I1 dead, its opens expired (§9)
   h.id_tag.clear();
   ASSERT_TRUE(h.tracking_only());
   fsio::leave_out lo;
@@ -6053,11 +6164,12 @@ void lockf_keeps_head()
   ASSERT_EQ(0, fsio::leave(h, GW2, next_seq(), jo.bound, false, {}, lo, lfx));
   EXPECT_FALSE(lfx.remove_head) << "the lock record keeps the head";
   ASSERT_TRUE(h.lockf);
+  /* a pass's removal of the dead's rows:  not a grant, so under no open */
   cls_rgw_fsio_lockf_delta rm;
   rm.remove_clients.push_back({I1, 1});
   fsio::lockf_out out;
   cls_rgw_fsio_effects rfx;
-  ASSERT_EQ(0, lockf(h, I1, rm, &out, &rfx));
+  ASSERT_EQ(0, lockf(h, I2, rm, &out, &rfx, 0, {}, 0, {I1}, {}, {0}));
   EXPECT_FALSE(out.present);
   EXPECT_FALSE(h.lockf);
   EXPECT_TRUE(rfx.remove_head) << "the last of it takes the head";
@@ -6092,6 +6204,155 @@ void join_refuses_delegation()
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
 	    fsio::join(g, {GW3, next_seq(), true, 1, 10}, jo, fx))
     << "a writer against a read delegation";
+}
+
+/* FSIO_LOCKING_DESIGN.md §6.3 (C3, C9):  another gateway's NFS client, while a
+ * client has a delegation, read or write:  its attribute change, its remove, a
+ * rename of the file and one over it are refused, nothing changed, its gateway
+ * dead or not;  the holder's own gateway's are not, and once it is returned
+ * none is */
+void delegation_refuses_nfs_changes()
+{
+  for (const auto type : {deleg::READ, deleg::WRITE}) {
+    SCOPED_TRACE(int(type));
+    auto h = head("C0");
+    ASSERT_EQ(0, lockf(h, I1, grant(1, I1, type)));
+    auto call = [&h](fsio::replace_mode mode, const cls_rgw_fsio_handle& by) {
+      auto t = h;			// each against the same head
+      fsio::replace_in in;
+      in.mode = mode;
+      in.r = cls_rgw_fsio_id{2000, 0};
+      in.expected_id_tag = h.id_tag;
+      in.caller = by;
+      in.nfs = true;
+      fsio::replace_out out;
+      cls_rgw_fsio_effects fx;
+      return fsio::replace_head(t, in, out, fx);
+    };
+    auto change = [&h](uint64_t by) {
+      auto t = h;
+      auto in = chmod_in(h, 0600);
+      in.gateway = by;
+      return fsio::setattrs(t, in);
+    };
+    using mode = fsio::replace_mode;
+    for (const auto m : {mode::UNLINK, mode::RENAME_HOLD, mode::SUPERSEDE}) {
+      EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, call(m, GW2)) << int(m);
+      EXPECT_EQ(0, call(m, GW1)) << int(m) << ", the holder's own gateway";
+    }
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, change(GW2.incarnation));
+    EXPECT_EQ(0, change(I1)) << "the holder's own gateway";
+    cls_rgw_fsio_lockf_delta back;
+    back.remove_delegs = h.lockf->table.delegs;
+    ASSERT_EQ(0, lockf(h, I1, back));
+    for (const auto m : {mode::UNLINK, mode::RENAME_HOLD, mode::SUPERSEDE}) {
+      EXPECT_EQ(0, call(m, GW2)) << int(m) << ", the delegation returned";
+    }
+    EXPECT_EQ(0, change(GW2.incarnation));
+  }
+}
+
+/* RADOS design §1.1, "held for reclaim" (2026-12-29):  what a gateway holds for a
+ * client that left it counts against its own other clients:  a delegation against
+ * a change, a remove, a rename and a writer's open, a share deny against an open,
+ * and no delegation is granted beside an open held.  Its client's own reclaim is
+ * let through */
+void held_for_reclaim_counts_at_its_own()
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  auto d = grant(1, I1, deleg::READ);
+  d.add_clients.begin()->second.client_owner = "moved";
+  ASSERT_EQ(0, lockf(h, I1, d));
+  auto writes = [&h](const std::string& reclaims) {
+    auto t = h;
+    fsio::join_in in{{I1, GW1.handle + 1}, next_seq(), true, 1, 10};
+    in.reclaim_client = reclaims;
+    fsio::join_out out;
+    cls_rgw_fsio_effects fx;
+    return fsio::join(t, in, out, fx);
+  };
+  auto change = [&h] {
+    auto t = h;
+    auto in = chmod_in(h, 0600);
+    in.gateway = I1;
+    return fsio::setattrs(t, in);
+  };
+  auto remove = [&h](fsio::replace_mode mode) {
+    auto t = h;
+    fsio::replace_in in;
+    in.mode = mode;
+    in.r = cls_rgw_fsio_id{2000, 0};
+    in.expected_id_tag = h.id_tag;
+    in.caller = GW1;
+    fsio::replace_out out;
+    cls_rgw_fsio_effects fx;
+    return fsio::replace_head(t, in, out, fx);
+  };
+  using mode = fsio::replace_mode;
+  EXPECT_EQ(0, writes({})) << "its own, ganesha's to check";
+  EXPECT_EQ(0, change());
+  EXPECT_EQ(0, remove(mode::UNLINK));
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::hold_for_reclaim(h, GW1, "moved", "A", true, fx));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, writes({}));
+  EXPECT_EQ(0, writes("moved")) << "its client's own";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, change());
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, remove(mode::UNLINK));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, remove(mode::RENAME_HOLD));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+	    lockf(h, I1, grant(5, I1, deleg::READ)));
+  {
+    /* a rename whose hold came first finishes */
+    auto t = h;
+    t.hdr->rename_hold = GW1;
+    fsio::replace_in in;
+    in.mode = mode::UNLINK;
+    in.r = cls_rgw_fsio_id{2000, 0};
+    in.expected_id_tag = h.id_tag;
+    in.caller = GW1;
+    in.renamer = GW1;
+    fsio::replace_out out;
+    EXPECT_EQ(0, fsio::replace_head(t, in, out, fx));
+  }
+  /* its open reclaimed, or its gateway's last open closed:  the delegation is
+   * held till its own row goes */
+  ASSERT_EQ(1u, h.opens.at(I1).held_delegs.size());
+  h.opens.at(I1).held_for_reclaim.clear();
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, change());
+  fsio::leave_out lout;
+  const auto cs = h.find(GW1)->chunk_sets.begin()->first;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), cs, false, {}, lout, fx));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, change());
+  cls_rgw_fsio_lockf_delta back;
+  back.remove_delegs = h.lockf->table.delegs;
+  ASSERT_EQ(0, lockf(h, I1, back, nullptr, nullptr, 0, {}, 0, {}, {},
+		     {GW1.handle}));	// closed, and not opened again for it
+  EXPECT_EQ(0, change());
+  EXPECT_FALSE(h.opens.contains(I1)) << "its opens record is left";
+}
+
+/* (C8):  the write delegation's client, for the stat's reply;  none for a read
+ * one */
+void stat_names_the_write_delegation()
+{
+  auto h = head("C0");
+  EXPECT_FALSE(fsio::write_deleg_holder(h));
+  ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
+  EXPECT_FALSE(fsio::write_deleg_holder(h));
+  auto g = head("C0");
+  ASSERT_EQ(0, lockf(g, I1, grant(1, I1, deleg::WRITE)));
+  const auto d = fsio::write_deleg_holder(g);
+  ASSERT_TRUE(d);
+  EXPECT_EQ(I1, d->incarnation);
+  EXPECT_EQ(g.lockf->table.clients.begin()->second.client_id, d->client_id);
+  EXPECT_FALSE(d->held);
+  /* its client gone, its gateway holding it for reclaim */
+  join_reader(g, GW1);
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::hold_for_reclaim(
+    g, GW1, g.lockf->table.clients.begin()->second.client_owner, "A", true, fx));
+  EXPECT_TRUE(fsio::write_deleg_holder(g)->held);
 }
 
 /* FSIO_LOCKING_DESIGN.md §6.3 (DECISIONS 2026-12-19):  an S3 PUT's
@@ -6183,6 +6444,20 @@ cls_rgw_fsio_lockf_delta owner_ops(uint64_t row, uint64_t orow, bool windows,
   return d;
 }
 
+/* (C9):  no delegation of a file while a rename holds it;  a lock is granted */
+void no_delegation_while_held()
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  h.hdr->rename_hold = GW2;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, lockf(h, I1, grant(1, I1, deleg::READ)));
+  EXPECT_FALSE(h.lockf) << "the refused grant changed the record";
+  EXPECT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+				      {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
+  h.hdr->rename_hold.reset();
+  EXPECT_EQ(0, lockf(h, I1, grant(3, I1, deleg::READ)));
+}
+
 const rgw::fsio::owner_locks& owner_at(const cls_rgw_fsio_head& h,
 				       uint64_t row, uint64_t inc = I1)
 {
@@ -6253,7 +6528,7 @@ void lockf_earlier()
   fsio::lockf_out o;
   cls_rgw_fsio_effects fx;
   ASSERT_EQ(0, fsio::lockf_apply(h, {I1, relock, 0, {}, ++lockf_seq,
-				     {}, {unlock}}, out, fx));
+				     {}, {unlock}, {}, {1}}, out, fx));
   EXPECT_FALSE(out.refused);
   ASSERT_TRUE(h.lockf);
   ASSERT_EQ(1u, h.lockf->table.owners().size());
@@ -6267,7 +6542,7 @@ void lockf_earlier()
   cls_rgw_fsio_lockf_delta rm1;
   rm1.remove_clients = {{I1, 1}};
   ASSERT_EQ(0, fsio::lockf_apply(h, {I1, {}, 0, {}, ++lockf_seq,
-				     {}, {un3, rm1}}, out, fx))
+				     {}, {un3, rm1}, {}, {1}}, out, fx))
     << "no call of its own:  the re-check's";
   EXPECT_FALSE(h.lockf) << "both applied, the record emptied";
 
@@ -6291,13 +6566,13 @@ void lockf_earlier()
   const auto before = *h.lockf;
   const uint64_t seq = ++lockf_seq;
   ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, {}, seq, {},
-				     {unw}}, out, fx));
+				     {unw}, {}, {1}}, out, fx));
   EXPECT_TRUE(out.refused) << "over another incarnation's lock";
   ASSERT_TRUE(out.conflict);
   EXPECT_EQ((rgw::fsio::lock_row{I2, 2}), out.conflict->owner);
   EXPECT_EQ(before, *h.lockf) << "the kept unlock not applied either";
   ASSERT_EQ(0, fsio::lockf_apply(h, {I1, over, 0, {}, seq, {},
-				     {unw}}, o, fx));
+				     {unw}, {}, {1}}, o, fx));
   EXPECT_FALSE(o.already_applied)
     << "a resend judged again, not answered applied";
   EXPECT_TRUE(o.refused);
@@ -6306,7 +6581,7 @@ void lockf_earlier()
   cls_rgw_fsio_lockf_delta theirs;
   theirs.remove_clients = {{I2, 1}};
   EXPECT_EQ(-EPERM, fsio::lockf_apply(h, {I1, {}, 0, {},
-					  ++lockf_seq, {}, {theirs}}, out, fx));
+					  ++lockf_seq, {}, {theirs}, {}, {1}}, out, fx));
 }
 
 /* §4.3 (semantic writes):  a waiting write lists its caller only while
@@ -6413,6 +6688,7 @@ void lockf_removes_dead_rows()
   ASSERT_EQ(0, lockf(h, I1, {}, nullptr, nullptr, 0, {}, 1));
   ASSERT_TRUE(h.lockf->waiting.contains(I1));
   const boost::container::flat_set<uint64_t> dead{I1};
+  h.opens.erase(I1);			// expired:  its opens before its rows (§9)
   /* the rebind:  I1's lock, reclaimed into I2's own rows, in one write */
   auto rebind = owner_ops(1, 2, false, {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}},
 			  I2);
@@ -6725,7 +7001,8 @@ TEST(cls_rgw_fsio, reclaim_fences_the_dead_writer)
   const auto s = construct(h, GW1);
   const auto* e = h.hdr->find(s);
   ASSERT_TRUE(e && e->state == cls_rgw_fsio_cs_state::READY);
-  /* a reader's reclaim fences nothing */
+  /* a reader's reclaim fences too (C5, 2026-12-28), and leaves the writer's
+   * open on the shadow, for the window's end to publish */
   {
     auto r = h;
     fsio::join_in in{GW2, next_seq(), false, 1, 10, {}};
@@ -6734,8 +7011,8 @@ TEST(cls_rgw_fsio, reclaim_fences_the_dead_writer)
     fsio::join_out out;
     cls_rgw_fsio_effects fx;
     ASSERT_EQ(0, fsio::join(r, in, out, fx));
-    EXPECT_EQ(0u, r.opens.at(I1).fenced);
-    EXPECT_NE(nullptr, r.find(GW1)) << "its writer open kept";
+    EXPECT_EQ(GW1.handle, r.opens.at(I1).fenced);
+    EXPECT_NE(nullptr, r.find(GW1)) << "its writer open taken";
   }
   fsio::join_in in{GW2, next_seq(), true, 1, 10, {}};
   in.expired.last[I1] = GW1.handle;
@@ -6768,7 +7045,29 @@ TEST(cls_rgw_fsio, reclaim_fences_the_dead_writer)
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
 	    lockf(h, I1, lk, nullptr, nullptr, 0, {}, 0, {}, {},
 		  {GW1.handle, GW1.handle + 1}));
-  EXPECT_FALSE(h.lockf) << "a refused lock write applied";
+  EXPECT_FALSE(h.lockf) << "a lock write the fence prevents applied";
+  /* one that only removes is not prevented (DECISIONS 2026-12-28):  a lock
+   * taken before the fence, unlocked with the fenced handle;  a downgrade
+   * adds, and is */
+  {
+    auto r = h;
+    r.opens.at(I1).fenced = 0;
+    r.opens.at(I1).handles[GW1.handle].chunk_sets[s].readers = 1;
+    ASSERT_EQ(0, lockf(r, I1, lk, nullptr, nullptr, 0, {}, 0, {}, {},
+		       {GW1.handle}));
+    r.opens.at(I1).handles.erase(GW1.handle);
+    r.opens.at(I1).fenced = GW1.handle;
+    ASSERT_TRUE(r.lockf);
+    cls_rgw_fsio_lockf_delta down, off;
+    down.lock_ops = {{lock_op::LOCK, {I1, 2}, LR, {0, 10}}};
+    off.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LW, {0, 10}}};
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED,
+	      lockf(r, I1, down, nullptr, nullptr, 0, {}, 0, {}, {},
+		    {GW1.handle}));
+    EXPECT_EQ(0, lockf(r, I1, off, nullptr, nullptr, 0, {}, 0, {}, {},
+		       {GW1.handle}));
+    EXPECT_FALSE(r.lockf) << "the lock left with nothing to end it";
+  }
   auto sin = chmod_in(h, 0100640);
   sin.caller = GW1;
   EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED, fsio::setattrs(h, sin));
@@ -6952,7 +7251,7 @@ void lockf_owners()
 			       {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}})));
   cls_rgw_fsio_lockf_delta bad;
   bad.add_owners[{I1, 1}] = lock_owner{{I1, 1}, 1, 0, "x", false};
-  EXPECT_EQ(-EINVAL, lockf(h, I1, bad)) << "below next_row";
+  EXPECT_EQ(-ESTALE, lockf(h, I1, bad)) << "below next_row:  planned again (H-1)";
   bad.add_owners.clear();
   bad.add_owners[{I1, 9}] = lock_owner{{I1, 7}, 1, 0, "x", false};
   EXPECT_EQ(-ESTALE, lockf(h, I1, bad)) << "no such client";
@@ -6991,6 +7290,408 @@ void lockf_owners()
   rm.remove_clients.push_back({I1, 1});
   ASSERT_EQ(0, lockf(g, I1, rm));
   EXPECT_FALSE(g.lockf);
+}
+
+/* locking design §9, the open move:  a reclaimed open brings its deny and its
+ * locks, whole and in their order, from a dead gateway, or from one alive that
+ * gave it up, which is not fenced and keeps its counts;  another open-owner's
+ * stay.  More than the rows reserved, or rows below the next, ESTALE, nothing
+ * done (H-1) */
+/* one client's reclaims at two gateways (locking design §9, 2026-12-29):  the
+ * second, planned before the first landed, waits where the first took a lock or
+ * a deny, and not for what its client took there itself */
+void a_second_reclaim_waits()
+{
+  using type = rgw::fsio::lock_owner_type;
+  auto client = [](uint64_t inc) {
+    rgw::fsio::lock_client c;
+    c.owner_type = static_cast<uint32_t>(type::NFS4_OPEN);
+    c.incarnation = inc;
+    c.client_id = inc;
+    c.client_owner = "host";
+    return c;
+  };
+  for (const bool with_deny : {false, true}) {
+    SCOPED_TRACE(with_deny);
+    auto h = head("C0");
+    join_reader(h, GW1);
+    cls_rgw_fsio_lockf_delta d;
+    d.add_clients[{I1, 1}] = client(I1);
+    if (with_deny) {
+      d.add_denies.push_back({{I1, 1}, 1, deny::WRITE, "A"});
+    } else {
+      lock_owner a{{I1, 1}, 1, 5, "", false};
+      a.open_owner = "A";
+      d.add_owners[{I1, 2}] = a;
+      d.lock_ops = {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}};
+    }
+    ASSERT_EQ(0, lockf(h, I1, d, nullptr, nullptr, 0, {}, 0, {}, {},
+		       {GW1.handle}));
+    auto reclaim = [&](const cls_rgw_fsio_handle& by) {
+      fsio::join_in in{by, next_seq(), false, 1, 10, {}};
+      in.reclaim_client = "host";
+      in.move = cls_rgw_fsio_open_move{client(by.incarnation), 77, "A", 1, 2};
+      in.expired.last[I1] = GW1.handle;
+      return in;
+    };
+    const auto first = reclaim(GW2), second = reclaim(GW3);
+    fsio::join_out out;
+    cls_rgw_fsio_effects fx;
+    ASSERT_EQ(0, fsio::join(h, first, out, fx));
+    ASSERT_EQ(1u, out.moved);
+    if (with_deny) {
+      EXPECT_EQ(I1, h.lockf->table.denies.front().reclaimed_from);
+    } else {
+      EXPECT_EQ(I1, h.lockf->table.owners().begin()->second.reclaimed_from);
+    }
+    const auto had = h.lockf->table;
+    out = {};
+    EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::join(h, second, out, fx));
+    EXPECT_TRUE(had == h.lockf->table);
+    EXPECT_EQ(nullptr, h.find(GW3));
+    /* its client gone from the first, which holds its open for reclaim */
+    ASSERT_EQ(0, fsio::hold_for_reclaim(h, GW2, "host", "A", true, fx));
+    out = {};
+    ASSERT_EQ(0, fsio::join(h, second, out, fx));
+    EXPECT_EQ(1u, out.moved);
+    EXPECT_TRUE(out.took_held);
+  }
+  /* a lock its client took at a gateway itself holds off nothing */
+  auto h = head("C0");
+  join_reader(h, GW1);
+  join_reader(h, GW2);
+  cls_rgw_fsio_lockf_delta d;
+  d.add_clients[{I2, 1}] = client(I2);
+  lock_owner a{{I2, 1}, 1, 5, "", false};
+  a.open_owner = "A";
+  d.add_owners[{I2, 2}] = a;
+  d.lock_ops = {{lock_op::LOCK, {I2, 2}, LW, {0, 10}}};
+  ASSERT_EQ(0, lockf(h, I2, d, nullptr, nullptr, 0, {}, 0, {}, {},
+		     {GW2.handle}));
+  fsio::join_in in{GW3, next_seq(), false, 1, 10, {}};
+  in.reclaim_client = "host";
+  in.move = cls_rgw_fsio_open_move{client(I3), 77, "A", 1, 1};
+  in.expired.last[I1] = GW1.handle;
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(0, fsio::join(h, in, out, fx));
+}
+
+/* recovery core 1.4a, step 6:  a gateway's window over, what it held for reclaim
+ * before it died is held no more (2026-12-29) */
+TEST(cls_rgw_fsio, a_windows_end_clears_what_was_held)
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::hold_for_reclaim(h, GW1, "host", "A", true, fx));
+  fsio::expired_t dead;
+  dead.add_declared(I1);
+  fsio::expire_out out;
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, dead, std::nullopt, out, fx));
+  EXPECT_FALSE(h.opens.at(I1).held_for_reclaim.empty())
+    << "its client may reclaim until then";
+  ASSERT_EQ(0, fsio::expire(h, EXPIRER, dead, std::nullopt, out, fx, true));
+  ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx));
+  EXPECT_FALSE(h.opens.contains(I1));
+}
+
+/* a dead gateway's record left for its sequence numbers alone does not show its
+ * reclaim window open (2026-12-29) */
+void a_record_of_numbers_ends_no_wait()
+{
+  auto h = head("C0");
+  join_reader(h, GW2);
+  h.opens[I1].kept_seqs[GW1.handle] = 3;
+  fsio::join_in in{{I2, GW2.handle + 1}, next_seq(), false, 1, 10, {}};
+  in.reclaim_client = "host";
+  rgw::fsio::lock_client c;
+  c.incarnation = I2;
+  c.client_owner = "host";
+  in.move = cls_rgw_fsio_open_move{c, 77, "A", 1, 1};
+  in.expired.last[I1] = GW1.handle;
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  EXPECT_EQ(-ESRCH, fsio::join(h, in, out, fx));
+  h.opens[I1].held_readers = 1;		// before its end
+  EXPECT_EQ(0, fsio::join(h, in, out, fx));
+}
+
+void locks_move_with_the_open()
+{
+  using type = rgw::fsio::lock_owner_type;
+  for (const bool given : {false, true}) {
+    SCOPED_TRACE(given ? "given up by a gateway alive" : "its gateway dead");
+    auto h = head("C0");
+    join_reader(h, GW1);
+    auto smb = [](uint64_t inc, uint64_t id) {
+      rgw::fsio::lock_client c;
+      c.owner_type = static_cast<uint32_t>(type::SMB);
+      c.incarnation = inc;
+      c.client_id = id;
+      c.client_owner = "durable";
+      return c;
+    };
+    /* two shared locks and one not, stacked, in this order;  a deny;  another
+     * open-owner's lock */
+    cls_rgw_fsio_lockf_delta d;
+    d.add_clients[{I1, 1}] = smb(I1, 7);
+    lock_owner a{{I1, 1}, 1, 5, "", true}, b{{I1, 1}, 2, 6, "", true};
+    a.open_owner = "A";
+    b.open_owner = "B";
+    d.add_owners[{I1, 2}] = a;
+    d.add_owners[{I1, 3}] = b;
+    d.lock_ops = {{lock_op::LOCK, {I1, 2}, LR, {0, 10}},
+		  {lock_op::LOCK, {I1, 2}, LR, {0, 10}},
+		  {lock_op::LOCK, {I1, 2}, LW, {20, 5}},
+		  {lock_op::LOCK, {I1, 3}, LW, {40, 5}}};
+    d.add_denies.push_back({{I1, 1}, 1, deny::WRITE, "A"});
+    ASSERT_EQ(0, lockf(h, I1, d, nullptr, nullptr, 0, {}, 0, {}, {},
+		       {GW1.handle}));
+    const auto was = h.lockf->table.owners().at({I1, 2}).records;
+    ASSERT_EQ(3u, was.size());
+    cls_rgw_fsio_effects fx;
+    fsio::join_in in{GW2, next_seq(), true, 1, 10, {}};
+    in.reclaim_client = "durable";
+    in.move = cls_rgw_fsio_open_move{smb(I2, 9), 77, "A", 1, 2};
+    fsio::join_out out;
+    if (given) {
+      /* alive, and nothing given up:  not its to take */
+      auto r = h;
+      EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::join(r, in, out, fx));
+      ASSERT_EQ(0, fsio::hold_for_reclaim(h, GW1, "durable", "A", true, fx));
+    } else {
+      in.expired.last[I1] = GW1.handle;
+      /* the join decides (2026-12-28):  its window ended since the caller
+       * read, its record gone;  or it is back, a newer handle there */
+      auto r = h;
+      r.opens.erase(I1);
+      EXPECT_EQ(-ESRCH, fsio::join(r, in, out, fx));
+      r = h;
+      join_reader(r, {I1, GW1.handle + 1});
+      const auto had = r.lockf->table.owners();
+      EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, fsio::join(r, in, out, fx));
+      EXPECT_EQ(had, r.lockf->table.owners()) << "taken from a gateway alive";
+      EXPECT_EQ(0u, r.opens.at(I1).fenced);
+    }
+    for (const auto& [first, rows] :
+	   std::vector<std::pair<uint64_t, uint32_t>>{{1, 1}, {0, 2}}) {
+      auto r = h;
+      r.lockf->table.next_rows[I2] = 1;
+      in.move->first_row = first;
+      in.move->rows = rows;
+      out = {};
+      EXPECT_EQ(-ESTALE, fsio::join(r, in, out, fx));
+      EXPECT_EQ(h.lockf->table.owners(), r.lockf->table.owners());
+      EXPECT_EQ(nullptr, r.find(GW2));
+    }
+    in.move->first_row = 1;
+    in.move->rows = 2;
+    out = {};
+    ASSERT_EQ(0, fsio::join(h, in, out, fx));
+    EXPECT_EQ(2u, out.moved);
+    EXPECT_EQ(given, out.took_held);
+    const auto& t = h.lockf->table;
+    ASSERT_TRUE(t.owners().contains({I2, 2}));
+    const auto& o = t.owners().at({I2, 2});
+    EXPECT_EQ(was, o.records) << "not whole, or not in their order";
+    EXPECT_EQ(77u, o.key.open_id);
+    EXPECT_EQ((rgw::fsio::lock_row{I2, 1}), o.key.row);
+    EXPECT_FALSE(t.owners().contains({I1, 2}));
+    EXPECT_TRUE(t.owners().contains({I1, 3})) << "another open-owner's moved";
+    ASSERT_EQ(1u, t.denies.size());
+    EXPECT_EQ(I2, t.denies.front().incarnation());
+    EXPECT_EQ(77u, t.denies.front().open_id);
+    EXPECT_TRUE(t.consistent());
+    if (given) {
+      /* the deny now stands beside that gateway's open, as it did there:
+       * nobody's unlock fails for it, and a new deny is judged still */
+      cls_rgw_fsio_lockf_delta off, more;
+      off.lock_ops = {{lock_op::UNLOCK, {I1, 3}, LW, {40, 5}}};
+      auto r = h;
+      EXPECT_EQ(0, lockf(r, I1, off, nullptr, nullptr, 0, {}, 0, {}, {},
+			 {GW1.handle}));
+      more.add_denies.push_back({{I2, 1}, 78, deny::READ, "A"});
+      EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT,
+		lockf(r, I2, more, nullptr, nullptr, 0, {}, 0, {}, {},
+		      {GW2.handle}));
+      EXPECT_EQ(0u, h.opens.at(I1).fenced) << "a gateway alive fenced";
+      EXPECT_NE(nullptr, h.find(GW1)) << "its count taken";
+      EXPECT_TRUE(h.opens.at(I1).held_for_reclaim.empty());
+    } else {
+      EXPECT_EQ(GW1.handle, h.opens.at(I1).fenced);
+    }
+  }
+}
+
+/* the delegation a moved open left, by its own reclaim later (C1), stands
+ * beside the locks that came:  they are one client's.  A lock write is refused
+ * for a lock beside another client's write delegation only where it adds one of
+ * the two */
+void moved_locks_beside_own_delegation()
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  auto cl = [](uint64_t inc, const std::string& who) {
+    rgw::fsio::lock_client c;
+    c.incarnation = inc;
+    c.client_id = 7;
+    c.client_owner = who;
+    return c;
+  };
+  cls_rgw_fsio_lockf_delta d;
+  d.add_clients[{I1, 1}] = cl(I1, "A");
+  lock_owner a{{I1, 1}, 1, 5, ""};
+  a.open_owner = "A";
+  d.add_owners[{I1, 2}] = a;
+  d.lock_ops = {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}};
+  d.add_delegs.push_back({{I1, 1}, rgw::fsio::lock_deleg::WRITE});
+  ASSERT_EQ(0, lockf(h, I1, d, nullptr, nullptr, 0, {}, 0, {}, {},
+		     {GW1.handle}));
+  cls_rgw_fsio_effects fx;
+  fsio::join_in in{GW2, next_seq(), false, 1, 10, {}};
+  in.reclaim_client = "A";
+  in.move = cls_rgw_fsio_open_move{cl(I2, "A"), 77, "A", 1, 2};
+  in.expired.last[I1] = GW1.handle;
+  fsio::join_out out;
+  ASSERT_EQ(0, fsio::join(h, in, out, fx));
+  ASSERT_EQ(1u, h.lockf->table.delegs.size());
+  auto call = [&h](const cls_rgw_fsio_lockf_delta& d, bool& refused) {
+    auto r = h;
+    fsio::lockf_in li;
+    li.incarnation = I2;
+    li.handles = {GW2.handle};
+    li.seq = ++lockf_seq;
+    li.delta = d;
+    fsio::lockf_out lo;
+    cls_rgw_fsio_effects fx;
+    const int e = fsio::lockf_apply(r, li, lo, fx);
+    refused = lo.refused;
+    return e;
+  };
+  bool refused = false;
+  cls_rgw_fsio_lockf_delta off, more, other;
+  off.lock_ops = {{lock_op::UNLOCK, {I2, 2}, LW, {0, 5}}};
+  EXPECT_EQ(0, call(off, refused));
+  EXPECT_FALSE(refused) << "an unlock refused for the delegation left";
+  more.lock_ops = {{lock_op::LOCK, {I2, 2}, LW, {20, 5}}};
+  EXPECT_EQ(0, call(more, refused));
+  EXPECT_FALSE(refused) << "its own delegation taken for another client's";
+  other.add_clients[{I2, 3}] = cl(I2, "B");
+  other.add_owners[{I2, 4}] = lock_owner{{I2, 3}, 2, 6, ""};
+  other.lock_ops = {{lock_op::LOCK, {I2, 4}, LR, {40, 5}}};
+  EXPECT_EQ(0, call(other, refused));
+  EXPECT_TRUE(refused) << "a lock beside another client's write delegation";
+}
+
+/* locking design §4.5 (N1):  an NLM lock belongs to no open:  its gateway's
+ * last leave takes the NFSv4 lock beside it and leaves it, with the
+ * gateway's record, whose sequence number answers a resend.  Unlocked with
+ * nothing open, by a call with no handle, the record goes, and a deleted
+ * object's head */
+void nlm_outlives_open()
+{
+  auto h = head("C0");
+  const auto a = join_reader(h, GW1);
+  auto nlm = owner_ops(1, 2, false, {{lock_op::LOCK, {I1, 2}, LW, {0, 10}}});
+  auto& c = nlm.add_clients.at({I1, 1});
+  c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::NLM);
+  c.client = "caller";
+  c.client_owner.clear();
+  ASSERT_EQ(0, lockf(h, I1, nlm, nullptr, nullptr, 0, {}, 0, {}, {},
+		     {GW1.handle}));
+  ASSERT_EQ(0, lockf(h, I1, owner_ops(3, 4, false,
+				      {{lock_op::LOCK, {I1, 4}, LW, {20, 5}}}),
+		     nullptr, nullptr, 0, {}, 0, {}, {}, {GW1.handle}));
+  fsio::leave_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), a, false, {}, out, fx));
+  EXPECT_TRUE(out.held) << "its hint would go with the lock still there";
+  EXPECT_FALSE(fx.remove_head);
+  ASSERT_TRUE(h.lockf);
+  EXPECT_TRUE(h.lockf->table.clients.contains({I1, 1})) << "the NLM lock gone";
+  EXPECT_FALSE(h.lockf->table.clients.contains({I1, 3}))
+    << "the NFSv4 lock left with its last open";
+  ASSERT_TRUE(h.opens.contains(I1)) << "its record gone";
+  /* a new lock needs the open again */
+  cls_rgw_fsio_lockf_delta more, off;
+  more.lock_ops = {{lock_op::LOCK, {I1, 2}, LW, {40, 5}}};
+  EXPECT_EQ(-EBADF, lockf(h, I1, more, nullptr, nullptr, 0, {}, 0, {}, {},
+			  {GW1.handle}));
+  /* unlocked with nothing open;  a resend changes nothing */
+  h.id_tag.clear();
+  off.lock_ops = {{lock_op::UNLOCK, {I1, 2}, LW, {0, 10}}};
+  const auto seq = ++lockf_seq;
+  cls_rgw_fsio_effects last;
+  EXPECT_EQ(0, lockf(h, I1, off, nullptr, &last, seq, {}, 0, {}, {}, {0}));
+  EXPECT_FALSE(h.lockf);
+  EXPECT_FALSE(h.opens.contains(I1)) << "its record left";
+  EXPECT_TRUE(last.remove_head) << "a deleted object's head left";
+  EXPECT_EQ(0, lockf(h, I1, off, nullptr, &last, seq, {}, 0, {}, {}, {0}));
+  EXPECT_FALSE(h.lockf);
+}
+
+/* the same when that open is a writer's:  its leave starts the publish, and
+ * the publish gives it up.  A reader still open here keeps them */
+void locks_end_with_publish()
+{
+  for (const bool reads : {false, true}) {
+    SCOPED_TRACE(reads);
+    auto h = head("C0");
+    const auto cs = construct(h, GW1);
+    if (reads) {
+      join_reader(h, {I1, GW1.handle + 1});
+    }
+    ASSERT_EQ(0, lockf(h, I1, owner_ops(1, 2, false,
+					{{lock_op::LOCK, {I1, 2}, LW,
+					  {0, 10}}})));
+    leave_writer(h, GW1, cs);
+    ASSERT_TRUE(h.lockf) << "its open is here till the publish";
+    ASSERT_EQ(0, publish(h, GW1, cs));
+    EXPECT_EQ(reads, h.lockf.has_value());
+  }
+}
+
+/* locking design §9 (H-2):  a reclaiming join never answered:  not applied,
+ * it never is once its gateway has asked, whatever the handle does since, and
+ * until its incarnation's window ends;  applied, the answer says so, and
+ * nothing is kept */
+void lost_join_never_lands()
+{
+  auto h = head("C0");
+  const auto lost = next_seq();
+  bool was = true;
+  ASSERT_EQ(0, fsio::keep_seq(h, GW1, lost, was));
+  EXPECT_FALSE(was);
+  ASSERT_EQ(0, fsio::keep_seq(h, GW1, lost, was));
+  EXPECT_FALSE(was) << "a second send takes the first for the join";
+  auto lands = [&h, lost] {
+    auto r = h;
+    fsio::join_out out;
+    cls_rgw_fsio_effects fx;
+    EXPECT_EQ(0, fsio::join(r, {GW1, lost, false, 1, 10, {}}, out, fx));
+    return !out.already_applied;
+  };
+  EXPECT_FALSE(lands());
+  /* the handle opens and closes again, its record emptied by its own call;
+   * and its gateway's pass over its own state */
+  const auto cs = join_reader(h, GW1);
+  EXPECT_FALSE(lands());
+  fsio::leave_out lout;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::leave(h, GW1, next_seq(), cs, false, {}, lout, fx));
+  EXPECT_FALSE(lands()) << "dropped with the handle's record";
+  ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx, GW1.handle));
+  EXPECT_FALSE(lands()) << "dropped by its gateway's own pass";
+  ASSERT_EQ(0, fsio::drop_seqs(h, I1, fx));
+  EXPECT_FALSE(h.opens.contains(I1)) << "left past its window";
+  /* applied */
+  fsio::join_out out;
+  const auto made = next_seq();
+  ASSERT_EQ(0, fsio::join(h, {GW2, made, false, 1, 10, {}}, out, fx));
+  ASSERT_EQ(0, fsio::keep_seq(h, GW2, made, was));
+  EXPECT_TRUE(was);
+  EXPECT_TRUE(h.opens.at(I2).kept_seqs.empty());
 }
 
 /* §4:  what rows a gateway still has when its own leave gives up its last
@@ -7234,6 +7935,16 @@ TEST(cls_rgw_fsio, mandatory_grant_during_a_finalize) {
   mandatory_grant_during_a_finalize();
 }
 TEST(cls_rgw_fsio, locks_end_with_last_open) { locks_end_with_last_open(); }
+TEST(cls_rgw_fsio, locks_end_with_publish) { locks_end_with_publish(); }
+TEST(cls_rgw_fsio, lost_join_never_lands) { lost_join_never_lands(); }
+TEST(cls_rgw_fsio, nlm_outlives_open) { nlm_outlives_open(); }
+TEST(cls_rgw_fsio, locks_move_with_the_open) { locks_move_with_the_open(); }
+TEST(cls_rgw_fsio, a_second_reclaim_waits) { a_second_reclaim_waits(); }
+TEST(cls_rgw_fsio, a_record_of_numbers_ends_no_wait)
+{
+  a_record_of_numbers_ends_no_wait();
+}
+TEST(cls_rgw_fsio, moved_locks_beside_own_delegation) { moved_locks_beside_own_delegation(); }
 TEST(cls_rgw_fsio, lockf_grants_two_new_clients) {
   lockf_grants_two_new_clients();
 }
@@ -7245,6 +7956,10 @@ TEST(cls_rgw_fsio, supersede_passes_delegations) {
   supersede_passes_delegations();
 }
 TEST(cls_rgw_fsio, join_refuses_delegation) { join_refuses_delegation(); }
+TEST(cls_rgw_fsio, delegation_refuses_nfs_changes) { delegation_refuses_nfs_changes(); }
+TEST(cls_rgw_fsio, held_for_reclaim_counts_at_its_own) { held_for_reclaim_counts_at_its_own(); }
+TEST(cls_rgw_fsio, no_delegation_while_held) { no_delegation_while_held(); }
+TEST(cls_rgw_fsio, stat_names_the_write_delegation) { stat_names_the_write_delegation(); }
 TEST(cls_rgw_fsio, lockf_semantic) { lockf_semantic(); }
 TEST(cls_rgw_fsio, lockf_earlier) { lockf_earlier(); }
 TEST(cls_rgw_fsio, lockf_queue_blocked) { lockf_queue_blocked(); }
@@ -7280,8 +7995,8 @@ TEST(cls_rgw_fsio, lockf_delta_idempotent)
   ASSERT_EQ(0, lockf(h, I1, rm));
   ASSERT_FALSE(h.lockf);
   ASSERT_EQ(0, lockf(h, I1, grant(5, I1, deleg::READ)));
-  EXPECT_EQ(-EINVAL, lockf(h, I1, grant(3, I1, deleg::READ)))
-    << "below next_row";
+  EXPECT_EQ(-ESTALE, lockf(h, I1, grant(3, I1, deleg::READ)))
+    << "below next_row:  planned again (H-1)";
 }
 
 /* each named check guards something a test sees:  skipped, a test fails */
@@ -7296,6 +8011,17 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD, lockf_rebind_finds_dead},
     {cls_rgw_fsio_check::LOCKF_ROWS_HELD, lockf_rows_held},
     {cls_rgw_fsio_check::LOCKS_END_WITH_LAST_OPEN, locks_end_with_last_open},
+    {cls_rgw_fsio_check::LOCKS_END_WITH_PUBLISH, locks_end_with_publish},
+    {cls_rgw_fsio_check::MOVE_NUMBER_KEPT, lost_join_never_lands},
+    {cls_rgw_fsio_check::LOCKF_DELEG_JUDGES_ADDED,
+     moved_locks_beside_own_delegation},
+    {cls_rgw_fsio_check::NLM_OUTLIVES_OPEN, nlm_outlives_open},
+    {cls_rgw_fsio_check::MOVE_WITH_OPEN, locks_move_with_the_open},
+    {cls_rgw_fsio_check::MOVE_COUNTS_ROWS, locks_move_with_the_open},
+    {cls_rgw_fsio_check::MOVE_TAKEN_ELSEWHERE, a_second_reclaim_waits},
+    {cls_rgw_fsio_check::MOVE_RECORD_HOLDS_ACCESS,
+     a_record_of_numbers_ends_no_wait},
+    {cls_rgw_fsio_check::MOVE_JOIN_DECIDES, locks_move_with_the_open},
     {cls_rgw_fsio_check::MANDATORY_WAITS_FOR_FENCE,
      mandatory_grant_during_a_finalize},
     {cls_rgw_fsio_check::LOCKF_RECHECK, lockf_recheck},

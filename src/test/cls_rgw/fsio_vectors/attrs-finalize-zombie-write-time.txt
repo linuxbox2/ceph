@@ -25,4 +25,5 @@ gw1 write S1.12
 gw1 close-write S1.12
 gw1 crash
 expirer reclone S1.13
+expirer finalize-done S1.13
 expirer publish S1.13

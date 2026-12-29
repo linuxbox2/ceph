@@ -1,0 +1,21 @@
+# skip: VIEW_AT_GRANT
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_DATA=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_ROLES=11
+# replay: walk
+# (L-4, revised 2026-12-29):  a client writes under its lock and unlocks, or
+# closes;  its gateway's notice is still on its way when another gateway grants
+# a lock.  In force the grant drops the cached attributes, so the next GETATTR
+# reads them;  skipped, it is answered with those from before the write
+gw1 client1 open
+gw1 client1 lock W[0,eof) wait
+gw1 GETATTR reads the attributes
+gw1 caches the attributes it read
+gw2 client1 open
+gw2 client1 lock R[0,2) notify
+gw2 GETATTR reads the attributes
+gw2 caches the attributes it read
+gw1 client1 lock W[0,eof) wait:  fsio_lockf
+gw1 client1 lock R[0,2) wait
+gw1 client1 lock R[0,2) wait:  fsio_lockf
+gw1 client1 writes data under its lock
+gw1 client1 close
+gw2 client1 lock R[0,2) notify:  fsio_lockf

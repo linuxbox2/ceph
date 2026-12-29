@@ -1618,6 +1618,7 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
     c.owner_type = static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
     c.incarnation = dead;
     c.client_id = 31;
+    c.client_owner = "host31";
     in.delta.add_clients[{dead, 1}] = c;
     in.delta.add_delegs.push_back({{dead, 1}, rgw::fsio::lock_deleg::READ});
     in.delta.add_owners[{dead, 2}] =
@@ -1625,6 +1626,7 @@ TEST_F(FSIORados, ExpirerTakesOverAnotherIncarnation)
     in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {dead, 2},
 				 rgw::fsio::lock_type::WRITE, {0, 2, false}});
     in.marker = bucket->get_marker();
+    in.handles = {dh.handle};		// under its open ((g3))
     neorados::WriteOp op;
     op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
     ASSERT_EQ(0, run(std::move(op), dhead.oid, dioc));
@@ -1876,11 +1878,27 @@ TEST_F(FSIORados, LateExpiryKeepsWhatARearmedGatewayMade)
 	  const auto hint = gw.hint(rgw_obj_key(key), head.oid, before);
 	  ASSERT_EQ(0, gw.join(head, ioc, before, false));
 	  if (made == WAITING) {
-	    /* this gateway's lock, which its request waits on */
+	    /* this gateway's lock, which its request waits on, under an open
+	     * of its own ((g3)) */
+	    {
+	      cls_rgw_fsio_join_op jin;
+	      jin.caller = {self, 3};
+	      jin.seq = 1;
+	      jin.nonce = 3;
+	      jin.counter_seed = 10;
+	      jin.marker = gw.marker;
+	      neorados::WriteOp jop;
+	      jop.exec(neorados::cls::rgw_fsio::join(jin, nullptr));
+	      boost::system::error_code ec;
+	      neo().execute(neorados::Object{head.oid}, ioc, std::move(jop),
+			    ceph::async::use_blocked[ec]);
+	      ASSERT_FALSE(ec) << ec.message();
+	    }
 	    cls_rgw_fsio_lockf_op in;
 	    in.incarnation = self;
 	    in.seq = 1;
 	    in.marker = gw.marker;
+	    in.handles = {3};
 	    rgw::fsio::lock_client c;
 	    c.owner_type = static_cast<uint32_t>(t::NFS4_CLIENT);
 	    c.incarnation = self;
@@ -1941,6 +1959,7 @@ TEST_F(FSIORados, LateExpiryKeepsWhatARearmedGatewayMade)
 	      q.type = rgw::fsio::lock_type::WRITE;
 	      q.range = range;
 	    }
+	    in.handles = {after};		// under its new open ((g3))
 	    ASSERT_EQ(0, gw.lockf(head, ioc, in));
 	  }
 	  const auto was = records_of(head, gw.inc);
@@ -2261,8 +2280,9 @@ TEST_F(FSIORados, AWritersReclaimFencesTheDeadGateway)
 /* B6 (DECISIONS 2026-12-24):  a lock write names the handles it carries,
  * and the head refuses one fenced.  This gateway holds a lock on a file it
  * writes, and a release of another fails, kept for the re-check;  another
- * gateway's reclaim fences it.  Its next lock call returns ESTALE, the
- * kept release, its handle fenced too, dropped */
+ * gateway's reclaim fences it.  Its next lock call returns ESTALE;  the kept
+ * release, and an unlock with the fenced handle, only remove, so the fence
+ * does not prevent them (DECISIONS 2026-12-28) */
 TEST_F(FSIORados, AFencedHandlesLockCallReturnsEstale)
 {
   using rgw::sal::Object;
@@ -2321,12 +2341,16 @@ TEST_F(FSIORados, AFencedHandlesLockCallReturnsEstale)
   EXPECT_EQ(-ESTALE,
 	    w->lock(dpp, a, W, {40, 10, false}, 0, false, {}, nullptr))
     << "a fenced handle's lock write landed";
-  EXPECT_EQ(0u, co->unreleased()) << "the fenced release kept";
+  EXPECT_EQ(0u, co->unreleased()) << "the kept release not applied";
   std::optional<cls_rgw_fsio_lockf> rec;
   ASSERT_EQ(0, co->read(dpp, ioc, head.oid, &rec));
   ASSERT_TRUE(rec);
-  EXPECT_EQ(2u, rec->table.owners().size())
-    << "the fenced gateway's rows changed";
+  EXPECT_EQ(1u, rec->table.owners().size())
+    << "b's lock still there, or a's gone";
+  EXPECT_EQ(0, w->unlock(dpp, a, {0, 10, false}));
+  rec.reset();
+  ASSERT_EQ(0, co->read(dpp, ioc, head.oid, &rec));
+  EXPECT_FALSE(rec) << "a's lock left with nothing to end it";
   EXPECT_EQ(-ESTALE, w->close(dpp, 0));
 }
 
@@ -2660,8 +2684,7 @@ TEST_F(FSIORados, AJoinClearsALateSessionOfAGatewayWithNoKey)
   ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
   ASSERT_TRUE(rados->fsio_key_maybe_gone(gw.inc));
   EXPECT_TRUE(ready()) << "no hint, no pass there";
-  /* records of incarnations above every key read, so none is taken for
-   * gone:  each a last sequence number */
+  /* more incarnations' records, each a last sequence number */
   std::vector<std::string> others;
   for (uint64_t i = 1; i <= 16; ++i) {
     cls_rgw_fsio_opens o;
@@ -2685,6 +2708,94 @@ TEST_F(FSIORados, AJoinClearsALateSessionOfAGatewayWithNoKey)
     neorados::WriteOp xop;
     xop.rmxattr(name);
     (void)gw.run(std::move(xop), head.oid, ioc);
+  }
+}
+
+/* recovery core 1.2, DECISIONS 2026-12-28 (43a-3):  a lock, a deny and a
+ * delegation that landed, under an open, after their gateway's window ended
+ * and its key went, no hint leading a pass there:  the next join of the
+ * file drops them with the open.  The gateway one numbered below others, or
+ * the newest of all;  the file unversioned, or versioned, its state on the
+ * OLH head */
+TEST_F(FSIORados, AJoinDropsTheLateLocksOfAGatewayWithNoKey)
+{
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  ASSERT_TRUE(rados->fsio_control_ioc);
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    ~Restore() { r->fsio_lock_coordinator = std::move(co); }
+  } restore{rados, rados->fsio_lock_coordinator};
+  auto co = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(), [](uint64_t) { return true; },
+    [](const DoutPrefixProvider*) { return 0; });
+  rados->fsio_lock_coordinator = co;
+  ASSERT_EQ(0, rados->fsio_expirer_pass(dpp, true));
+  const uint64_t handle = 5;
+  for (const bool versioned : {false, true}) {
+    if (versioned) {
+      set_versioning(BUCKET_VERSIONED);
+    }
+    for (const bool newest : {false, true}) {
+      SCOPED_TRACE(fmt::format("versioned {}, newest {}", versioned, newest));
+      OtherGateway gw{*bucket};
+      if (newest) {
+	gw.inc = env_incarnation() + (1 << 20);	// past the sequence's keys
+      }
+      ASSERT_TRUE(rados->fsio_key_maybe_gone(gw.inc));
+      const auto key = fmt::format("late-lock-{}-{}", versioned, newest);
+      std::string inst;
+      ASSERT_EQ(0, put(key, "data", &inst));
+      const auto head = head_of(key);
+      const auto ioc = ioc_of(head.pool);
+      {
+	cls_rgw_fsio_join_op in;
+	in.caller = {gw.inc, handle};
+	in.seq = 1;
+	in.nonce = 1;
+	in.counter_seed = 10;
+	in.marker = gw.marker;
+	if (versioned) {
+	  in.instance = inst;
+	}
+	neorados::WriteOp op;
+	op.exec(neorados::cls::rgw_fsio::join(in, nullptr));
+	ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+      }
+      cls_rgw_fsio_lockf_op in;
+      in.seq = 1;
+      in.handles = {handle};
+      rgw::fsio::lock_client c;
+      c.owner_type = static_cast<uint32_t>(
+	rgw::fsio::lock_owner_type::NFS4_CLIENT);
+      c.incarnation = gw.inc;
+      c.client_id = 31;
+      in.delta.add_clients[{gw.inc, 1}] = c;
+      in.delta.add_delegs.push_back({{gw.inc, 1}, rgw::fsio::lock_deleg::READ});
+      in.delta.add_denies.push_back({{gw.inc, 1}, 9,
+				     rgw::fsio::lock_deny::WRITE});
+      in.delta.add_owners[{gw.inc, 2}] =
+	rgw::fsio::lock_owner{{gw.inc, 1}, 1, 0, "o", false, false};
+      in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, {gw.inc, 2},
+				   rgw::fsio::lock_type::WRITE,
+				   {0, 2, false}});
+      ASSERT_EQ(0, gw.lockf(head, ioc, in));
+      std::optional<cls_rgw_fsio_lockf> rec;
+      ASSERT_EQ(0, co->read(dpp, ioc, head.oid, &rec));
+      ASSERT_TRUE(rec && !rec->table.clients.empty());
+      ASSERT_TRUE(records_of(head, gw.inc).opens);
+
+      auto obj = bucket->get_object(rgw_obj_key(key));
+      auto [r, fh] = fsio_open(obj.get(), dpp,
+			       rgw::sal::Object::FSIOObject::OPEN_FLAG_NONE);
+      ASSERT_EQ(0, r);
+      rec.reset();
+      ASSERT_EQ(0, co->read(dpp, ioc, head.oid, &rec));
+      EXPECT_FALSE(rec) << "its lock state left";
+      EXPECT_FALSE(records_of(head, gw.inc).opens) << "its record left";
+      EXPECT_EQ(0, fh->close(dpp, 0));
+    }
   }
 }
 
@@ -2966,24 +3077,34 @@ protected:
     gw->hint(rgw_obj_key(f.key), f.head.oid, handle);
     ASSERT_EQ(0, gw->join(f.head, f.ioc, handle, false));
   }
-  /* a client of gw's is granted a write lock on a range no other has, or a
-   * read delegation:  its client row */
-  rgw::fsio::lock_row grant(const File& f, bool deleg = false) {
+  /* a client of gw's open `handle` is granted a write lock on a range no
+   * other has, or a read delegation:  its client row */
+  rgw::fsio::lock_row grant(const File& f, uint64_t handle,
+			    bool deleg = false,
+			    std::optional<rgw::fsio::lock_client> as = {}) {
     const uint64_t n = ++rows * 2;
     const rgw::fsio::lock_row client{gw->inc, n}, own{gw->inc, n + 1};
     cls_rgw_fsio_lockf_op in;
     in.seq = ++seq;
+    in.handles = {handle};
     rgw::fsio::lock_client c;
-    c.owner_type =
-      static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+    if (as) {
+      c = *as;
+    } else {
+      c.owner_type =
+	static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT);
+      c.client_owner = fmt::format("host{}", n);
+    }
     c.incarnation = gw->inc;
     c.client_id = n;
+    const bool windows = c.owner_type ==
+      static_cast<uint32_t>(rgw::fsio::lock_owner_type::SMB);
     in.delta.add_clients[client] = c;
     if (deleg) {
       in.delta.add_delegs.push_back({client, rgw::fsio::lock_deleg::READ});
     } else {
       in.delta.add_owners[own] =
-	rgw::fsio::lock_owner{client, 1, 0, "o", false, false};
+	rgw::fsio::lock_owner{client, 1, 0, "o", windows, false};
       in.delta.lock_ops.push_back({rgw::fsio::lock_op::LOCK, own,
 				   rgw::fsio::lock_type::WRITE,
 				   {n * 10, 10, false}});
@@ -3068,7 +3189,7 @@ TEST_F(FSIORadosEnds, AWindowsEndKeepsWhatARearmedGatewayHolds)
 {
   const auto f = file("obj");
   open_at(f, before);
-  const auto old = grant(f);
+  const auto old = grant(f, before);
   past_grace();
   const auto w = window();
   ASSERT_TRUE(w) << "no reclaim window opened";
@@ -3077,7 +3198,7 @@ TEST_F(FSIORadosEnds, AWindowsEndKeepsWhatARearmedGatewayHolds)
   ASSERT_TRUE(held(f, old));
   ASSERT_TRUE(rearm({&f}));
   EXPECT_FALSE(window()) << "a peer's window over a live gateway";
-  const auto made = grant(f);
+  const auto made = grant(f, after);
   ASSERT_TRUE(held(f, made));
   window_passes();
   pass();
@@ -3092,7 +3213,7 @@ TEST_F(FSIORadosEnds, AnEndedWindowWhoseRunnerDiedIsFinished)
 {
   const auto f = file("obj");
   open_at(f, before);
-  const auto row = grant(f);
+  const auto row = grant(f, before);
   ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), *control, gw->inc, *key(),
 				      dead_peer));
   auto rec = *key();
@@ -3115,7 +3236,7 @@ TEST_F(FSIORadosEnds, ASuccessorsPredecessorNeverServesAgain)
   std::vector<rgw::fsio::lock_row> rows;
   for (const auto* f : {&a, &b}) {
     open_at(*f, before);
-    rows.push_back(grant(*f));
+    rows.push_back(grant(*f, before));
   }
   rados->fsio_predecessors = {gw->inc};
   ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), *control, gw->inc,
@@ -3138,6 +3259,71 @@ TEST_F(FSIORadosEnds, ASuccessorsPredecessorNeverServesAgain)
   window_passes();
   pass();
   EXPECT_FALSE(key());
+}
+
+/* DECISIONS 2026-12-28, "SMB now":  one rule for every protocol.  A gateway
+ * only presumed dead keeps every row;  declared dead by its successor, what a
+ * client gave a key to reclaim is held to the end of the successor's grace,
+ * and the rest goes at once.  Only what can be reclaimed holds off a remove,
+ * a rename or a size change */
+TEST_F(FSIORadosEnds, OnlyWhatCanBeReclaimedIsHeld)
+{
+  using t = rgw::fsio::lock_owner_type;
+  auto client = [](t type, const std::string& name, const std::string& key) {
+    rgw::fsio::lock_client c;
+    c.owner_type = static_cast<uint32_t>(type);
+    c.client = name;
+    c.client_owner = key;
+    return c;
+  };
+  struct Case {
+    std::string name;
+    rgw::fsio::lock_client client;
+    bool reclaimable;
+    File f = {};
+    rgw::fsio::lock_row row = {};
+  };
+  std::vector<Case> cases = {
+    {"nfs4", client(t::NFS4_CLIENT, "", "host"), true},
+    {"nlm", client(t::NLM, "host", ""), true},
+    {"smb-durable", client(t::SMB, "smb", "durable"), true},
+    {"smb", client(t::SMB, "smb", ""), false}
+  };
+  auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+  auto hold = [&](const Case& c, bool removal) {
+    rgw::sal::RadosFSIOObject o(store, bucket->get_info(),
+				rgw_obj_key(c.f.key), c.f.head.oid, c.f.ioc,
+				{rados->fsio_incarnation(), 0});
+    return o.reclaim_hold(dpp, removal);
+  };
+  for (auto& c : cases) {
+    c.f = file(c.name);
+    open_at(c.f, before);
+    c.row = grant(c.f, before, false, c.client);
+  }
+  auto check = [&](std::string_view when, bool keyless_held) {
+    for (const auto& c : cases) {
+      SCOPED_TRACE(fmt::format("{}, {}", c.name, when));
+      EXPECT_EQ(c.reclaimable || keyless_held, held(c.f, c.row));
+      for (const bool removal : {false, true}) {
+	EXPECT_EQ(c.reclaimable ? -EBUSY : 0, hold(c, removal));
+      }
+    }
+  };
+  past_grace();
+  ASSERT_FALSE(key()->declared_by);
+  check("presumed dead", true);
+  rados->fsio_predecessors = {gw->inc};
+  ASSERT_EQ(0, rgw::fsio::window_succeed(dpp, neo(), *control, gw->inc,
+					 rados->fsio_incarnation()));
+  ASSERT_TRUE(key()->declared_by);
+  pass();
+  check("declared dead", false);
+  EXPECT_EQ(0, rados->fsio_grace_ended(dpp));
+  for (const auto& c : cases) {
+    EXPECT_FALSE(held(c.f, c.row)) << c.name << " held past the grace";
+    EXPECT_EQ(0, hold(c, true)) << c.name;
+  }
 }
 
 /* T5:  it rearms and lapses again between two passes:  its grace, and the
@@ -3172,7 +3358,7 @@ TEST_F(FSIORadosEnds, AWindowOpenedLateIsNotLeft)
 {
   const auto f = file("obj");
   open_at(f, before);
-  const auto row = grant(f);
+  const auto row = grant(f, before);
   const auto read = key();		// by the peer's pass
   ASSERT_TRUE(read);
   past_grace();
@@ -3187,7 +3373,7 @@ TEST_F(FSIORadosEnds, AWindowOpenedLateIsNotLeft)
   EXPECT_FALSE(key()) << "a window with no key to find it by";
   /* a late write of its own, landed after:  a pass drops it */
   open_at(f, before);
-  const auto late = grant(f);
+  const auto late = grant(f, before);
   past_grace();
   pass();
   EXPECT_FALSE(held(f, late)) << "a lock no window's end will drop";
@@ -3655,14 +3841,34 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
       ASSERT_EQ(0, put(key, "data"));
       const auto head = head_of(key);
       const auto ioc = ioc_of(head.pool);
-      /* the dead incarnation's own write of its rows */
+      /* the dead incarnation's own write of its rows, under an open of its
+       * own ((g3)), made once */
       uint64_t seq = 0;
+      bool dead_open = false;
       auto as_dead = [&](const cls_rgw_fsio_lockf_delta& d) {
+	if (!dead_open) {
+	  cls_rgw_fsio_join_op jin;
+	  jin.caller = {dead, 1};
+	  jin.seq = 1;
+	  jin.nonce = 1;
+	  jin.counter_seed = 10;
+	  jin.marker = bucket->get_marker();
+	  neorados::WriteOp jop;
+	  jop.exec(neorados::cls::rgw_fsio::join(jin, nullptr));
+	  boost::system::error_code jec;
+	  other.execute(neorados::Object{head.oid}, ioc, std::move(jop),
+			ceph::async::use_blocked[jec]);
+	  if (jec) {
+	    return ceph::from_error_code(jec);
+	  }
+	  dead_open = true;
+	}
 	cls_rgw_fsio_lockf_op in;
 	in.incarnation = dead;
 	in.seq = ++seq;
 	in.delta = d;
 	in.marker = bucket->get_marker();
+	in.handles = {1};
 	neorados::WriteOp op;
 	op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
 	boost::system::error_code ec;

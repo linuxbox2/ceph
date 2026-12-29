@@ -144,6 +144,59 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
   return s;
 }
 
+namespace {
+
+/* `row`'s client left its gateway, alive, which holds its state for reclaim
+ * (recovery core 1.4a):  that gateway's ganesha knows it no more, so it counts
+ * against that gateway's other clients as against everyone (FSIO on RADOS
+ * §1.1, "held for reclaim") */
+bool client_held(const cls_rgw_fsio_head& h, const rgw::fsio::lock_row& row)
+{
+  const auto o = h.opens.find(row.incarnation);
+  if (FSIO_SKIP_CHECK(HELD_COUNTS_AT_ITS_OWN) || !h.lockf ||
+      o == h.opens.end() || (o->second.held_for_reclaim.empty() &&
+			     o->second.held_delegs.empty())) {
+    return false;
+  }
+  const auto c = h.lockf->table.clients.find(row);
+  return c != h.lockf->table.clients.end() &&
+    (o->second.held_delegs.contains(reclaim_key(c->second)) ||
+     std::any_of(o->second.held_for_reclaim.begin(),
+		o->second.held_for_reclaim.end(), [&c](const auto& e) {
+      return e.first == reclaim_key(c->second);
+    }));
+}
+
+/* a client of a gateway other than `inc`, or one `inc` holds state for, has a
+ * delegation of the file;  one of a dead gateway's too, until its window's end
+ * removes it */
+bool others_delegation(const cls_rgw_fsio_head& h, uint64_t inc)
+{
+  return h.lockf &&
+    std::any_of(h.lockf->table.delegs.begin(), h.lockf->table.delegs.end(),
+		[&h, inc](const auto& d) {
+      return d.row.incarnation != inc || client_held(h, d.row);
+    });
+}
+
+} // anonymous namespace
+
+std::optional<deleg_holder> write_deleg_holder(const cls_rgw_fsio_head& h)
+{
+  if (!h.lockf) {
+    return std::nullopt;
+  }
+  const auto& t = h.lockf->table;
+  for (const auto& d : t.delegs) {
+    if (const auto c = t.clients.find(d.row);
+	c != t.clients.end() && d.type == rgw::fsio::lock_deleg::WRITE) {
+      return deleg_holder{c->second.incarnation, c->second.client_id,
+			  client_held(h, d.row)};
+    }
+  }
+  return std::nullopt;
+}
+
 void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
 {
   out = stat_out{};
@@ -200,8 +253,16 @@ void stat(const cls_rgw_fsio_head& h, const stat_in& in, stat_out& out)
   out.attrs.tags = h.tags;
   if (out.recorded) {
     const auto v = attr_view(h);
-    if (auto i = v.sessions.find(*out.cs); i != v.sessions.end()) {
-      const auto l = attrs_live(v, *out.cs);
+    /* a session a finalize moves is `to`'s there (attr_view()) */
+    auto as = *out.cs;
+    for (const auto& ff : hdr.fenced_finalizes) {
+      if (ff.from == as && v.sessions.contains(ff.to) &&
+	  !FSIO_SKIP_CHECK(FINALIZE_SESSION_IS_VIEW)) {
+	as = ff.to;
+      }
+    }
+    if (auto i = v.sessions.find(as); i != v.sessions.end()) {
+      const auto l = attrs_live(v, as);
       out.attrs = l.attrs;
       out.replaced = l.replaced;
       const auto& key = i->second.parent_lineage_tag;
@@ -353,6 +414,27 @@ bool holds_opens(const cls_rgw_fsio_head& h, uint64_t inc)
     });
 }
 
+/* locking design §4.5 (N1):  whether `inc` has an NLM lock in the table:  it
+ * belongs to no open, so no open's closing ends it, and its gateway's
+ * record, whose sequence number answers a resend, stays while it does */
+bool holds_nlm(const rgw::fsio::lock_table& t, uint64_t inc)
+{
+  using type = rgw::fsio::lock_owner_type;
+  return !FSIO_SKIP_CHECK(NLM_OUTLIVES_OPEN) &&
+    std::any_of(t.clients.begin(), t.clients.end(), [inc](const auto& c) {
+      return c.first.incarnation == inc &&
+	c.second.owner_type == static_cast<uint32_t>(type::NLM);
+    });
+}
+
+/* whether a gateway's record holds nothing, and may go */
+template <typename I>
+bool idle_record(const cls_rgw_fsio_head& h, const I& i)
+{
+  return i->second.idle() &&
+    !(h.lockf && holds_nlm(h.lockf->table, i->first));
+}
+
 /* removes or drains what empties (§2.2, §3.4);  the drained ids go to the
  * caller, which sends their GC entries and calls forget() */
 void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
@@ -391,7 +473,7 @@ void settle(cls_rgw_fsio_head& h, std::vector<cls_rgw_fsio_id>& drained,
 	++k;
       }
     }
-    if (i->second.idle()) {
+    if (idle_record(h, i)) {
       i = h.opens.erase(i);
     } else {
       ++i;
@@ -520,8 +602,10 @@ void fence_cleared(cls_rgw_fsio_opens& o, uint64_t last, bool whole)
  * opens on a shadow go too, held as the rest, and those handles are
  * fenced here;  the shadow stays, unpublished, for the reclaiming writer
  * to join */
+/* `fence` alone (C5, 2026-12-28), a reader's reclaim:  fenced as a writer's,
+ * but a writer open on a shadow stays, for the window's end to publish */
 void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
-		 uint64_t caller, bool fence = false)
+		 uint64_t caller, bool fence = false, bool writers = false)
 {
   if (h.hdr) {
     erase_where(h.hdr->released, [&](const cls_rgw_fsio_handle& c) {
@@ -560,7 +644,7 @@ void lazy_expire(cls_rgw_fsio_head& h, const expired_t& expired,
 	}
 	c.readers = 0;
 	const auto* e = h.hdr ? h.hdr->find(cs) : nullptr;
-	if (!e || !e->is_shadow() || (fence && inc != caller)) {
+	if (!e || !e->is_shadow() || (writers && inc != caller)) {
 	  if (c.writers > 0) {
 	    cleared = hd;
 	  }
@@ -629,6 +713,14 @@ std::optional<cls_rgw_fsio_view_token> view_token(const cls_rgw_fsio_head& h)
 
 namespace {
 
+/* H-2:  a lost reclaiming join's, or a call sent before it */
+bool kept_back(const cls_rgw_fsio_opens& o, const cls_rgw_fsio_handle& c,
+	       uint64_t seq)
+{
+  const auto k = o.kept_seqs.find(c.handle);
+  return k != o.kept_seqs.end() && seq <= k->second;
+}
+
 /* §3, Z22:  a sequenced call not newer than the handle's last applied one
  * is a resend;  with no record for the handle there is nothing to compare
  * against, and the call itself decides */
@@ -639,11 +731,15 @@ bool already_applied(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c,
     return false;
   }
   if (auto* o = h.find(c)) {
-    return seq <= o->last_seq;
+    return seq <= o->last_seq ||
+      kept_back(h.opens.at(c.incarnation), c, seq);
   }
   /* expired:  its kept last_seq answers a resend still in flight */
   auto i = h.opens.find(c.incarnation);
   if (i != h.opens.end()) {
+    if (kept_back(i->second, c, seq)) {
+      return true;
+    }
     auto s = i->second.seqs.find(c.handle);
     if (s != i->second.seqs.end()) {
       return seq <= s->second;
@@ -667,7 +763,7 @@ void applied(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& c, uint64_t seq)
     if (auto s = i->second.seqs.find(c.handle);
 	s != i->second.seqs.end() && s->second < seq) {
       i->second.seqs.erase(s);
-      if (i->second.idle()) {
+      if (idle_record(h, i)) {
 	h.opens.erase(i);
       }
     }
@@ -686,8 +782,226 @@ int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		uint32_t readers, rebind_out& out);
 int rejoin_once(cls_rgw_fsio_head& h, const rejoin_in& in, rejoin_out& out,
 		cls_rgw_fsio_effects& fx);
+int replace_once(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
+		 cls_rgw_fsio_effects& fx);
 
 } // anonymous namespace
+
+namespace {
+
+/* the open move (locking design §9):  what a reclaiming join takes with its
+ * open, found before anything is changed */
+struct moves {
+  std::vector<rgw::fsio::lock_row> owners;
+  std::vector<rgw::fsio::lock_deny> denies;
+  std::vector<uint64_t> held_at;	// incarnations that hold the open for reclaim
+  std::optional<rgw::fsio::lock_row> own;	// its client's row at the caller
+  bool elsewhere = false;		// some are at a live gateway, reclaimed there
+					// from one the join names
+
+  bool empty() const {
+    return owners.empty() && denies.empty();
+  }
+  uint32_t rows() const {
+    return empty() ? 0 : owners.size() + !own;
+  }
+};
+
+moves find_moves(const cls_rgw_fsio_head& h, const join_in& in)
+{
+  moves m;
+  if (!in.move || in.reclaim_client.empty()) {
+    return m;
+  }
+  const auto& mv = *in.move;
+  const std::pair<std::string, std::string> open{in.reclaim_client,
+						 mv.open_owner};
+  for (const auto& [inc, o] : h.opens) {
+    if (inc != in.caller.incarnation && o.held_for_reclaim.contains(open)) {
+      m.held_at.push_back(inc);
+    }
+  }
+  if (!h.lockf || FSIO_SKIP_CHECK(MOVE_WITH_OPEN)) {
+    return m;
+  }
+  const auto& t = h.lockf->table;
+  for (const auto& [row, c] : t.clients) {
+    if (c.owner_type != mv.client.owner_type ||
+	reclaim_key(c) != in.reclaim_client) {
+      continue;
+    }
+    if (row.incarnation == in.caller.incarnation) {
+      if (c == mv.client) {
+	m.own = row;
+      }
+      continue;
+    }
+    if (!in.expired.contains(row.incarnation) &&
+	std::find(m.held_at.begin(), m.held_at.end(), row.incarnation) ==
+	m.held_at.end()) {
+      m.elsewhere |= std::any_of(t.owners().begin(), t.owners().end(),
+	[&](const auto& o) {
+	  return o.second.key.row == row &&
+	    o.second.key.open_owner == mv.open_owner &&
+	    in.expired.contains(o.second.reclaimed_from);
+	}) || std::any_of(t.denies.begin(), t.denies.end(), [&](const auto& n) {
+	  return n.row == row && n.owner == mv.open_owner &&
+	    in.expired.contains(n.reclaimed_from);
+	});
+      continue;
+    }
+    /* an NLM client's locks are under no open (§4.5):  its share's deny only */
+    for (const auto& [orow, o] : t.owners()) {
+      if (c.owner_type != static_cast<uint32_t>(rgw::fsio::lock_owner_type::NLM) &&
+	  o.key.row == row && o.key.open_owner == mv.open_owner) {
+	m.owners.push_back(orow);
+      }
+    }
+    for (const auto& n : t.denies) {
+      if (n.row == row && n.owner == mv.open_owner) {
+	m.denies.push_back(n);
+      }
+    }
+  }
+  return m;
+}
+
+/* whether the reclaim may go ahead (DECISIONS 2026-12-28, "The reclaiming join
+ * decides"):  decided here, not from what its caller read before.  From a
+ * dead gateway while its record is here, which its window's end removes, else
+ * ESRCH, the time to reclaim over;  not once it has a handle past the last
+ * the caller names, back in contact, nor from one alive that has not given
+ * the open up:  BUSY, tried again.  BUSY too where another gateway, alive,
+ * has reclaimed the open's locks or deny from one the caller names:  granted
+ * here without them, nothing would bring them (2026-12-29) */
+int may_reclaim(const cls_rgw_fsio_head& h, const join_in& in, const moves& m)
+{
+  if (!in.move || in.reclaim_client.empty() ||
+      FSIO_SKIP_CHECK(MOVE_JOIN_DECIDES)) {
+    return 0;
+  }
+  if (m.elsewhere && !FSIO_SKIP_CHECK(MOVE_TAKEN_ELSEWHERE)) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  bool named = false, found = !m.held_at.empty();
+  for (const auto& [inc, last] : in.expired.last) {
+    if (inc == in.caller.incarnation) {
+      continue;
+    }
+    named = true;
+    const auto i = h.opens.find(inc);
+    if (i == h.opens.end()) {
+      continue;
+    }
+    if (!i->second.handles.empty() &&
+	i->second.handles.rbegin()->first > last) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
+    /* every open of its cleared before its window's end left held access,
+     * which the end takes;  a record may outlive both, for its numbers */
+    found |= !i->second.handles.empty() || i->second.held_readers ||
+      i->second.held_writers || FSIO_SKIP_CHECK(MOVE_RECORD_HOLDS_ACCESS);
+  }
+  return found ? 0 : named ? -ESRCH : -CLS_RGW_ERR_FSIO_BUSY;
+}
+
+/* the join made:  they come under the new open */
+void apply_moves(cls_rgw_fsio_head& h, const join_in& in, const moves& m,
+		 join_out& out)
+{
+  for (const auto inc : m.held_at) {
+    h.opens.at(inc).held_for_reclaim.erase({in.reclaim_client, in.move->open_owner});
+    out.took_held = true;
+  }
+  if (m.empty()) {
+    return;
+  }
+  auto& t = h.lockf->table;
+  const auto& mv = *in.move;
+  const uint64_t inc = in.caller.incarnation;
+  uint64_t n = mv.first_row;
+  auto crow = m.own;
+  if (!crow) {
+    crow = rgw::fsio::lock_row{inc, n++};
+    (void)t.add_client(*crow, mv.client);
+  }
+  for (const auto& row : m.owners) {
+    auto key = t.owners().at(row).key;
+    key.row = *crow;
+    key.open_id = mv.open_id;
+    (void)t.move_owner(row, {inc, n++}, key);
+    ++out.moved;
+  }
+  for (auto d : m.denies) {
+    std::erase(t.denies, d);
+    const auto from = d.row.incarnation;
+    d.row = *crow;
+    d.open_id = mv.open_id;
+    d.reclaimed_from = from;
+    t.denies.push_back(std::move(d));
+    ++out.moved;
+  }
+  t.drop_unused();
+}
+
+} // anonymous namespace
+
+int hold_for_reclaim(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	    const std::string& client, const std::string& owner, bool add,
+	    cls_rgw_fsio_effects& fx)
+{
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;
+  }
+  auto i = h.opens.find(caller.incarnation);
+  if (i == h.opens.end()) {
+    return add ? -ENOENT : 0;		// nothing of it here
+  }
+  if (add) {
+    i->second.held_for_reclaim.insert({client, owner});
+    /* its delegation, if it has one here, till its row goes */
+    if (h.lockf) {
+      const auto& t = h.lockf->table;
+      for (const auto& d : t.delegs) {
+	if (const auto c = t.clients.find(d.row);
+	    c != t.clients.end() && d.row.incarnation == caller.incarnation &&
+	    reclaim_key(c->second) == client) {
+	  i->second.held_delegs.insert(client);
+	}
+      }
+    }
+    return 0;
+  }
+  i->second.held_for_reclaim.erase({client, owner});
+  if (std::none_of(i->second.held_for_reclaim.begin(),
+		   i->second.held_for_reclaim.end(),
+		   [&client](const auto& e) { return e.first == client; })) {
+    i->second.held_delegs.erase(client);	// its client's time over
+  }
+  std::vector<cls_rgw_fsio_id> drained;
+  settle(h, drained, fx, caller);
+  return 0;
+}
+
+int keep_seq(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
+	     uint64_t seq, bool& was_applied)
+{
+  was_applied = false;
+  if (fenced(h, caller)) {
+    return -CLS_RGW_ERR_FSIO_FENCED;	// the join too, whenever it lands
+  }
+  if (already_applied(h, caller, seq)) {
+    /* a second send of this call finds the number it kept */
+    const auto i = h.opens.find(caller.incarnation);
+    was_applied = i == h.opens.end() || !kept_back(i->second, caller, seq);
+    return 0;
+  }
+  auto& o = h.opens[caller.incarnation];
+  auto& k = (FSIO_SKIP_CHECK(MOVE_NUMBER_KEPT) ? o.seqs :
+	     o.kept_seqs)[caller.handle];
+  k = std::max(k, seq);
+  return 0;
+}
 
 int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	 cls_rgw_fsio_effects& fx)
@@ -712,15 +1026,31 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * from the record (§9, DECISIONS 2026-12-11);  but an open reclaim's
    * client's own, held by an incarnation the caller names dead, is its to
    * reclaim (R6, DECISIONS 2026-12-12) */
+  const auto moved = find_moves(h, in);
+  if (int r = may_reclaim(h, in, moved); r < 0) {
+    return r;
+  }
+  /* H-1:  planned from a read that more has landed since, or beside a lock
+   * write of the caller's:  read again */
+  if (!moved.empty() && !FSIO_SKIP_CHECK(MOVE_COUNTS_ROWS) &&
+      (moved.rows() > in.move->rows ||
+       in.move->first_row <
+       h.lockf->table.next_row(in.caller.incarnation).n)) {
+    return -ESTALE;
+  }
   if (h.lockf) {
     for (const auto& d : h.lockf->table.delegs) {
       const auto c = h.lockf->table.clients.find(d.row);
       if (c == h.lockf->table.clients.end() ||
-	  c->second.incarnation == in.caller.incarnation) {
+	  (c->second.incarnation == in.caller.incarnation &&
+	   (!client_held(h, d.row) ||
+	    c->second.client_owner == in.reclaim_client))) {
 	continue;
       }
       if (!in.reclaim_client.empty() &&
-	  in.expired.contains(c->second.incarnation) &&
+	  (in.expired.contains(c->second.incarnation) ||
+	   std::find(moved.held_at.begin(), moved.held_at.end(),
+		     c->second.incarnation) != moved.held_at.end()) &&
 	  c->second.client_owner == in.reclaim_client) {
 	continue;
       }
@@ -734,7 +1064,11 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
      * open counts.  Not recalled:  refused */
     using deny = rgw::fsio::lock_deny;
     for (const auto& n : h.lockf->table.denies) {
-      if (n.incarnation() == in.caller.incarnation) {
+      if ((n.incarnation() == in.caller.incarnation &&
+	   !client_held(h, n.row)) ||
+	  /* its own, coming with it */
+	  std::find(moved.denies.begin(), moved.denies.end(), n) !=
+	  moved.denies.end()) {
 	continue;
       }
       const bool denies_write = (n.deny & deny::WRITE_MAND) ||
@@ -746,6 +1080,9 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
   }
   int r = join_once(h, in, out, fx);
   if (r == 0) {
+    if (in.move) {
+      apply_moves(h, in, moved, out);
+    }
     applied(h, in.caller, in.seq);
   }
   return r;
@@ -782,7 +1119,8 @@ namespace {
 /* FSIO_LOCKING_DESIGN.md §4:  a gateway's lock, deny and delegation rows
  * left when its own leave gives up its last open here, however they were
  * left:  a release lost has nobody else to repeat it.  Never an expiry's:
- * its incarnation's clients may yet reclaim them.  The leave names nobody
+ * its incarnation's clients may yet reclaim them.  An NLM lock belongs to
+ * no open, and stays (§4.5, N1);  an NLM share's deny does not.  The leave names nobody
  * to wake;  the waiters' periodic re-checks find what this unblocks */
 void end_locks(cls_rgw_fsio_head& h, uint64_t inc, cls_rgw_fsio_effects& fx)
 {
@@ -790,17 +1128,34 @@ void end_locks(cls_rgw_fsio_head& h, uint64_t inc, cls_rgw_fsio_effects& fx)
     return;
   }
   auto& t = h.lockf->table;
+  const auto o = h.opens.find(inc);
   std::vector<rgw::fsio::lock_row> rows;
+  using type = rgw::fsio::lock_owner_type;
   for (const auto& [row, c] : t.clients) {
-    if (row.incarnation == inc) {
+    if (row.incarnation == inc &&
+	(c.owner_type != static_cast<uint32_t>(type::NLM) ||
+	 FSIO_SKIP_CHECK(NLM_OUTLIVES_OPEN)) &&
+	/* nor what its gateway holds for reclaim, no open of which is left */
+	!(o != h.opens.end() && o->second.held_delegs.contains(c.client_owner))) {
       rows.push_back(row);
     }
   }
-  if (rows.empty()) {
+  /* an NLM share is under an open of its own (§4.5):  what a lost call left
+   * of its deny goes with the last open, unless held for reclaim */
+  const auto nlm_denies = std::erase_if(t.denies, [&](const auto& n) {
+    const auto c = t.clients.find(n.row);
+    return n.incarnation() == inc && c != t.clients.end() &&
+      c->second.owner_type == static_cast<uint32_t>(type::NLM) &&
+      !client_held(h, n.row);
+  });
+  if (rows.empty() && !nlm_denies) {
     return;
   }
   for (const auto& row : rows) {
     t.remove_client(row);
+  }
+  if (nlm_denies) {
+    t.drop_unused();
   }
   if (!h.lockf->empty()) {
     return;
@@ -825,7 +1180,9 @@ int leave(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   auto report_held = [&] {
     const auto i = h.opens.find(caller.incarnation);
-    out.held = i != h.opens.end() && i->second.holds_access();
+    out.held = i != h.opens.end() &&
+      (i->second.holds_access() ||
+       (h.lockf && holds_nlm(h.lockf->table, caller.incarnation)));
   };
   if (already_applied(h, caller, seq)) {
     out.already_applied = true;
@@ -1211,9 +1568,11 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * it its header settle() would take it for an empty tracking-only
    * head */
   if (!creating) {
+    const bool reclaims = !in.reclaim_client.empty() &&
+      !FSIO_SKIP_CHECK(RECLAIM_FENCES);
     lazy_expire(h, in.expired, in.caller.incarnation,
-		in.writer && !in.reclaim_client.empty() &&
-		!FSIO_SKIP_CHECK(RECLAIM_FENCES));
+		reclaims && (in.writer || !FSIO_SKIP_CHECK(MOVE_FENCES_FOR_READER)),
+		reclaims && in.writer);
     std::vector<cls_rgw_fsio_id> drained;
     settle(h, drained, fx, in.caller);
   }
@@ -1302,8 +1661,11 @@ int join_once(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 						   : nullptr) {
     /* D4:  a new open joins the one mutable view, the session with data
      * written;  one not ready yet, after a removal, has nothing else */
+    const auto* ff = hdr.find_finalize(ls->id);
     if (ls->state == state::READY) {
       bind = ls->id;
+    } else if (ff && !FSIO_SKIP_CHECK(FINALIZE_SESSION_IS_VIEW)) {
+      bind = ff->from;		// §3.7:  the view still, cloned from there
     } else if (h.tracking_only()) {
       return -CLS_RGW_ERR_FSIO_BUSY;
     } else {
@@ -1403,6 +1765,10 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     /* moved here by another writer's construction (S1 (a)):  usable once
      * its constructor readies it */
     if (e->state == state::CONSTRUCTING) {
+      return -CLS_RGW_ERR_FSIO_BUSY;
+    }
+    /* or carried over by a finalize, once it is done (§3.7, 2026-12-29) */
+    if (const auto* ff = hdr.find_finalize(e->id); ff && ff->to == e->id) {
       return -CLS_RGW_ERR_FSIO_BUSY;
     }
     to = e->id;
@@ -1854,7 +2220,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
     if (auto i = h.opens.find(caller.incarnation);
 	!h.find(caller) && i != h.opens.end()) {
       i->second.seqs.erase(caller.handle);
-      if (i->second.idle()) {
+      if (idle_record(h, i)) {
 	h.opens.erase(i);
       }
     }
@@ -1882,7 +2248,7 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       if (i == h.opens.end() || !i->second.seqs.erase(caller.handle)) {
 	return -EINVAL;			// nothing of it here (§3)
       }
-      if (i->second.idle()) {
+      if (idle_record(h, i)) {
 	h.opens.erase(i);
       }
       out.left = named;
@@ -1894,8 +2260,12 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       return 0;
     }
     out.left = named;
-    if (o->kept_reader == named) {
+    const bool its = o->kept_reader == named;
+    if (its) {
       drop_kept_reader(*o);
+    }
+    /* what lazy_expire() emptied too, whether its count was there or not */
+    if (its || !FSIO_SKIP_CHECK(KEPT_LEAVE_SETTLES)) {
       std::vector<cls_rgw_fsio_id> drained;
       settle(h, drained, fx, caller);
       if (!drained.empty()) {
@@ -1951,7 +2321,28 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       }
       return 0;
     }
+    /* carried over by a finalize under way (§3.7, 2026-12-29):  its close, a
+     * hand-off too, waits until the shadow is ready, and publishes then if it is
+     * the last;  timed out, its open goes, and the finalizer publishes */
+    if (const auto* ff = h.hdr->find_finalize(cs); ff && ff->to == cs &&
+	!FSIO_SKIP_CHECK(CARRIED_CLOSE_WAITS)) {
+      if (!ff->timed_out) {
+	return -CLS_RGW_ERR_FSIO_BUSY;
+      }
+      --c.writers;
+      std::vector<cls_rgw_fsio_id> drained;
+      settle(h, drained, fx, caller);
+      if (!drained.empty()) {
+	out.drained = drained.front();
+      }
+      return 0;
+    }
     if (handoff) {
+      /* its hint is by the shadow it names (§2.7):  moved to another since, by a
+       * finalize, it adds that one's first, and calls again */
+      if (cs != named && !FSIO_SKIP_CHECK(HANDOFF_NAMES_ITS_SHADOW)) {
+	return -CLS_RGW_ERR_FSIO_CONFLICT;
+      }
       /* §3.4, 8j:  a hand-off:  the writer's open goes and the publish is
        * left uncompleted, nobody holding it:  a ready shadow unfrozen, a
        * written versioned one still publishing */
@@ -2110,6 +2501,12 @@ int rebind_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
   }
   o->chunk_sets[from].readers -= readers;
   o->chunk_sets[to].readers += readers;
+  /* its reads move off a shadow a finalize replaced, to where its writer is
+   * (§3.7);  not off the content an unwritten writer joined (S1 (a)), which it
+   * reads until its writer's next call */
+  if (writes_to && f->shadow && o->moved_from == from) {
+    drop_moved(*o);
+  }
   /* §3.4, A19:  what empties is handled as fsio_leave handles it;  a
    * retired chunk set's drain goes to the caller */
   std::vector<cls_rgw_fsio_id> drained;
@@ -2220,6 +2617,11 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
     return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   const auto publisher = sh->publishing->publisher;
+  if (const auto* ff = hdr.find_finalize(in.shadow); ff && !in.complete &&
+      ff->to == in.shadow && h.bound(in.shadow).writers &&
+      !FSIO_SKIP_CHECK(CARRIED_NOT_PUBLISHED)) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
   /* complete:  a dead publisher's, one this caller's expiry took over
    * (W6, 2026-12-27), or one handed off (8j) */
   if (in.complete ? (!presumed_dead(in.expired, publisher) &&
@@ -2311,6 +2713,10 @@ int rename_hold(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer)
   if (h.tracking_only()) {
     return -ENOENT;
   }
+  if (others_delegation(h, renamer.incarnation) &&
+      !FSIO_SKIP_CHECK(REMOVE_DELEGATED)) {
+    return -CLS_RGW_ERR_FSIO_DELEGATED;
+  }
   /* V-1:  an OLH naming a delete marker:  the name has no current version
    * to rename */
   if (h.olh && h.olh_removed && !FSIO_SKIP_CHECK(V_RENAME_HOLD_NEEDS_A_VERSION)) {
@@ -2336,6 +2742,24 @@ int rename_check(const cls_rgw_fsio_head& h,
 }
 
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
+		 cls_rgw_fsio_effects& fx)
+{
+  const bool had = holds_opens(h, in.caller.incarnation);
+  int r = replace_once(h, in, out, fx);
+  /* a writer's last close here is its leave, then this publish, which gives
+   * up its open:  its gateway's lock rows go now (end_locks()) */
+  if (r == 0 && in.mode == replace_mode::PUBLISH && had &&
+      !holds_opens(h, in.caller.incarnation) &&
+      !FSIO_SKIP_CHECK(LOCKS_END_WITH_LAST_OPEN) &&
+      !FSIO_SKIP_CHECK(LOCKS_END_WITH_PUBLISH)) {
+    end_locks(h, in.caller.incarnation, fx);
+  }
+  return r;
+}
+
+namespace {
+
+int replace_once(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx)
 {
   if (in.mode == replace_mode::RENAME_HOLD) {
@@ -2378,6 +2802,16 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   if (removal && in.expected_id_tag != h.id_tag) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // §3.6, finding Z7
   }
+  /* FSIO_LOCKING_DESIGN.md §6.3 (C9):  an NFS remove, or a rename over the
+   * name, while another gateway's client has a delegation.  Not a rename's own
+   * remove:  its hold was the check, and has let none be added since;  its copy
+   * is made, so it must be able to finish */
+  if (((in.mode == replace_mode::UNLINK && !in.renamer) ||
+       (in.mode == replace_mode::SUPERSEDE && in.nfs)) &&
+      others_delegation(h, in.caller.incarnation) &&
+      !FSIO_SKIP_CHECK(REMOVE_DELEGATED)) {
+    return -CLS_RGW_ERR_FSIO_DELEGATED;
+  }
   /* FSIO_LOCKING_DESIGN.md §6.3:  an S3 PUT's head write passes locks and
    * delegations, and leaves them (2026-12-19) */
   if (in.mode == replace_mode::PUBLISH && in.versioned) {
@@ -2394,6 +2828,11 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
     const auto sh_id = sh->id;
+    /* its last writer has not closed (§3.7, 2026-12-29) */
+    if (const auto* ff = hdr.find_finalize(sh_id); ff && ff->to == sh_id &&
+	h.bound(sh_id).writers && !FSIO_SKIP_CHECK(CARRIED_NOT_PUBLISHED)) {
+      return -CLS_RGW_ERR_FSIO_CONFLICT;
+    }
     /* §3.5, C1:  the tags kept must be the tags the publisher evaluated;
      * a tag write since its read fails the publish, which reads again */
     auto keep = fsio_publish_tags(h.lineage_tag, h.tags, h.replaced,
@@ -2601,6 +3040,8 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
   return 0;
 }
 
+} // anonymous namespace
+
 int take_uncompleted(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		     const cls_rgw_fsio_id& cs, const publish_intent* intent)
 {
@@ -2726,13 +3167,16 @@ int forget(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& cs,
 int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 		    const cls_rgw_fsio_id& from, const expired_t& expired,
 		    cls_rgw_fsio_id& to, const publish_intent* intent,
-		    const std::string& aborted)
+		    const std::string& aborted, bool* carried)
 {
   if (!h.hdr) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // no entry (§3.7 step 1)
   }
   auto& hdr = *h.hdr;
   if (auto* ff = hdr.find_finalize(from)) {
+    if (carried) {
+      *carried = h.bound(ff->to).writers;
+    }
     if (FSIO_SKIP_CHECK(W3_RESUMED_FINALIZE_TAKES_OVER) || FSIO_SKIP_CHECK(W3_FINALIZE_CREATES_TO_PUBLISHING)) {
       to = ff->to;            // resumed without taking over
       return 0;
@@ -2752,8 +3196,13 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     }
     /* versioned, resumed under a fresh claim:  the caller aborted `to`'s
      * recorded one (§3.7 step 4) */
-    if (intent && !FSIO_SKIP_CHECK(RESUME_REPLACES_CLAIM)) {
-      if (t->publishing->instance.empty() ||
+    if (intent && t->publishing->instance.empty() && h.bound(ff->to).writers) {
+      /* a live writer carried over:  its close publishes, under its own claim,
+       * and the caller gives this one back (`carried`) */
+    } else if (intent && !FSIO_SKIP_CHECK(RESUME_REPLACES_CLAIM)) {
+      /* none recorded:  the writers carried over have gone since, their wait
+       * timed out, and the finalizer publishes */
+      if (!t->publishing->instance.empty() &&
 	  aborted != t->publishing->instance) {
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
@@ -2793,15 +3242,33 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   } else if (!FSIO_SKIP_CHECK(W5_FINALIZE_RECHECKS_STATE)) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // constructing (§3.8), published, retired
   }
+  /* a dead writer's outstanding writes are to be shut out, whoever else writes
+   * the session (2026-12-29):  the live ones are carried over to `to` */
+  std::vector<cls_rgw_fsio_handle> live;
+  bool dead_writer = false;
   for (const auto& [inc, o] : h.opens) {
     for (const auto& [hd, ho] : o.handles) {
       auto c = ho.chunk_sets.find(from);
-      if (c != ho.chunk_sets.end() && c->second.writers &&
-	  !presumed_dead(expired, {inc, hd})) {
-	return -CLS_RGW_ERR_FSIO_CONFLICT;
+      if (c == ho.chunk_sets.end() || !c->second.writers) {
+	continue;
+      }
+      if (presumed_dead(expired, {inc, hd})) {
+	dead_writer = true;
+      } else {
+	live.push_back({inc, hd});
       }
     }
   }
+  if (!live.empty() && (!dead_writer || f->state != state::READY)) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
+  if (carried) {
+    *carried = !live.empty();
+  }
+  auto is_live = [&live](uint64_t inc, uint64_t hd) {
+    return std::find(live.begin(), live.end(), cls_rgw_fsio_handle{inc, hd}) !=
+      live.end();
+  };
   /* §3.5, Z14:  the publishing identity, the dead writer's that joined
    * last, chosen here, in the op that removes the records it is chosen
    * from, and kept in the publishing records for any finalizer */
@@ -2820,6 +3287,12 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   boost::container::flat_map<uint64_t, uint64_t> cleared;
   for (auto& [inc, o] : h.opens) {
     for (auto& [hd, ho] : o.handles) {
+      if (is_live(inc, hd) && !FSIO_SKIP_CHECK(FINALIZE_CARRIES_WRITERS)) {
+	if (ho.kept_reader == from) {
+	  drop_kept_reader(ho);
+	}
+	continue;			// moved below
+      }
       auto c = ho.chunk_sets.find(from);
       if (c != ho.chunk_sets.end()) {
 	if (c->second.writers) {
@@ -2882,7 +3355,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     t.publishing.emplace();
     t.publishing->publisher = finalizer;
     t.publishing->identity = identity;
-    if (intent) {
+    if (intent && live.empty()) {
       /* versioned:  the claim, created first (§3.7 step 1) */
       t.publishing->instance = intent->instance;
       t.publishing->displaced = intent->displaced;
@@ -2898,6 +3371,97 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   f->publishing.emplace();
   f->publishing->publisher = finalizer;
   f->publishing->identity = identity;
+  /* the session goes on in `to`, for its live writers.  Readers stay on `from`,
+   * retired once `to` is ready or published, until they leave or follow;  one
+   * kept at a writer's close (C8 (b)) is dropped, as at a publish */
+  for (const auto& w : live) {
+    auto* ho = h.find(w);
+    if (!ho || !ho->chunk_sets.contains(from)) {
+      continue;				// FINALIZE_CARRIES_WRITERS skipped
+    }
+    auto& f_open = ho->chunk_sets[from];
+    auto t_open = f_open;
+    t_open.readers = 0;
+    f_open.writers = 0;
+    /* its gateway reads `from` until it learns of the move, by the fence:  as a
+     * moved writer's does (S1 (a)), to its fsio_rebind there */
+    if (!ho->moved_from && !FSIO_SKIP_CHECK(CARRIED_HOLDS_OLD)) {
+      ++f_open.readers;
+      ho->moved_from = from;
+    }
+    if (!f_open.readers) {
+      ho->chunk_sets.erase(from);
+    }
+    ho->chunk_sets[to] = t_open;
+  }
+  return 0;
+}
+
+namespace {
+
+/* a finalize's record, if `finalizer` is the one that runs it */
+cls_rgw_fsio_fenced_finalize* running(cls_rgw_fsio_head& h,
+				      const cls_rgw_fsio_handle& finalizer,
+				      const cls_rgw_fsio_id& to)
+{
+  if (!h.hdr) {
+    return nullptr;
+  }
+  auto* ff = h.hdr->find_finalize(to);
+  const auto* t = h.hdr->find(to);
+  return ff && ff->to == to && t && t->publishing &&
+    t->publishing->publisher == finalizer ? ff : nullptr;
+}
+
+} // anonymous namespace
+
+int finalize_done(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
+		  const cls_rgw_fsio_id& to, bool& publish,
+		  std::optional<cls_rgw_fsio_id>& drained,
+		  cls_rgw_fsio_effects& fx)
+{
+  publish = false;
+  auto* ff = running(h, finalizer, to);
+  if (!ff) {
+    /* done already, a resend, or another's now */
+    const auto* t = h.hdr ? h.hdr->find(to) : nullptr;
+    return t && t->state == state::READY ? 0 : -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
+  if (!h.bound(to).writers) {
+    publish = true;			// each has closed, the wait timed out
+    return 0;
+  }
+  attr_apply(h, attr_view(h));		// what `from` gained since, `to`'s
+  auto& hdr = *h.hdr;
+  auto* f = hdr.find(ff->from);
+  f->state = state::RETIRED;
+  f->publishing.reset();
+  auto* t = hdr.find(to);
+  t->state = state::READY;
+  t->publishing.reset();
+  if (hdr.cur_shadow == ff->from) {
+    hdr.cur_shadow = to;
+  }
+  std::erase_if(hdr.fenced_finalizes, [&to](const auto& e) {
+    return e.to == to;
+  });
+  std::vector<cls_rgw_fsio_id> d;
+  settle(h, d, fx, finalizer);
+  if (!d.empty()) {
+    drained = d.front();
+  }
+  return 0;
+}
+
+int finalize_timed_out(cls_rgw_fsio_head& h,
+		       const cls_rgw_fsio_handle& finalizer,
+		       const cls_rgw_fsio_id& to)
+{
+  auto* ff = running(h, finalizer, to);
+  if (!ff) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
+  ff->timed_out = true;
   return 0;
 }
 
@@ -3099,6 +3663,13 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
   }
   if (int r = setattrs_check(h, in.stale_tag); r < 0) {
     return r;
+  }
+  /* FSIO_LOCKING_DESIGN.md §6.3 (C3):  NFS's change only, as this call is.
+   * The conditional setid clear is a write session's, which no other gateway's
+   * delegation stands beside */
+  if (!in.clear_setid && others_delegation(h, in.gateway) &&
+      !FSIO_SKIP_CHECK(SETATTRS_DELEGATED)) {
+    return -CLS_RGW_ERR_FSIO_DELEGATED;
   }
   /* the recovery core 2.4 (DECISIONS 2026-12-20):  an NFS attribute change
    * waits while the current shadow is constructing:  else the head's time
@@ -3344,6 +3915,12 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	i->second.held_readers = 0;
 	i->second.held_writers = 0;
 	i->second.fenced = 0;
+	/* and what it held for reclaim, alive, its client's time over too
+	 * (1.4a, step 6) */
+	if (!FSIO_SKIP_CHECK(WINDOW_END_CLEARS_HELD)) {
+	  i->second.held_for_reclaim.clear();
+	  i->second.held_delegs.clear();
+	}
       }
     }
     settle(h, out.drained, fx, caller);
@@ -3468,9 +4045,18 @@ int lockf_held_conflict(const cls_rgw_fsio_head& h,
  * whole-file table against itself and the open counts;  a conflict
  * returns ERR_FSIO_CONFLICT, apart from a coordinator's EBUSY, which the
  * coordinator returns as §7.3's EAGAIN.  Never EAGAIN from the class:
- * the Objecter resends an op the OSD answers with EAGAIN */
-int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
+ * the Objecter resends an op the OSD answers with EAGAIN.  Of the
+ * delegations and denies the write adds, `d`'s (2026-12-28):  one there
+ * already was judged as it was granted, and may stand beside an open it
+ * conflicts with, a deny moved by its client's reclaim from a gateway whose
+ * other clients' opens it was granted beside;  a removal is never refused
+ * for it */
+int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l,
+		  const cls_rgw_fsio_lockf_delta& delta)
 {
+  auto added = [](const auto& v, const auto& e) {
+    return std::find(v.begin(), v.end(), e) != v.end();
+  };
   using deleg = rgw::fsio::lock_deleg;
   using deny = rgw::fsio::lock_deny;
   const auto& t = l.table;
@@ -3481,9 +4067,10 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
 				 d.type != deleg::WRITE)) {
       return -EINVAL;
     }
+    const bool adds = added(delta.add_delegs, d);
     for (size_t b = a + 1; b < t.delegs.size(); ++b) {
       const auto& e = t.delegs[b];
-      if (e.row != d.row &&
+      if (e.row != d.row && (adds || added(delta.add_delegs, e)) &&
 	  (d.type == deleg::WRITE || e.type == deleg::WRITE)) {
 	return -CLS_RGW_ERR_FSIO_CONFLICT;
       }
@@ -3491,7 +4078,7 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
     /* another incarnation's opens:  any against a write delegation, a
      * writer against a read one;  the holder's own gateway checks its
      * own clients */
-    if (others_open(h, c->second.incarnation, d.type == deleg::READ)) {
+    if (adds && others_open(h, c->second.incarnation, d.type == deleg::READ)) {
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
   }
@@ -3502,7 +4089,8 @@ int lockf_recheck(const cls_rgw_fsio_head& h, const cls_rgw_fsio_lockf& l)
     }
     const bool deny_write = n.deny & (deny::WRITE | deny::WRITE_MAND);
     /* deny read conflicts with any access, deny write with a writer */
-    if (others_open(h, n.incarnation(),
+    if (added(delta.add_denies, n) &&
+	others_open(h, n.incarnation(),
 		    !(n.deny & deny::READ) && deny_write)) {
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
@@ -3630,6 +4218,19 @@ std::optional<rgw::fsio::lock_conflict> grant_conflict(
 
 } // anonymous namespace
 
+namespace {
+/* a row, a lock, a delegation, a deny or a place in the waiting set */
+bool adds_lock_state(const lockf_in& in)
+{
+  const auto& d = in.delta;
+  return in.waiting > 0 || !d.add_clients.empty() || !d.add_owners.empty() ||
+    !d.add_delegs.empty() || !d.add_denies.empty() ||
+    std::any_of(d.lock_ops.begin(), d.lock_ops.end(), [](const auto& op) {
+      return op.op == rgw::fsio::lock_op::LOCK;
+    });
+}
+} // anonymous namespace
+
 int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
 		cls_rgw_fsio_effects& fx)
 {
@@ -3640,8 +4241,13 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       out.version = h.lockf->version;
     }
   };
-  /* recovery core 1.3 (B6):  a call carrying a fenced handle's requests */
-  if (std::any_of(in.handles.begin(), in.handles.end(), [&](uint64_t hd) {
+  /* recovery core 1.3 (B6):  a call that adds lock state, made with a fenced
+   * handle.  One that only removes takes nothing but its own rows, or a dead
+   * incarnation's, and is not prevented:  a close's would leave its locks
+   * with nothing to end them (DECISIONS 2026-12-28) */
+  const bool adds = adds_lock_state(in);
+  if ((adds || FSIO_SKIP_CHECK(LOCKF_FENCE_SPARES_REMOVALS)) &&
+      std::any_of(in.handles.begin(), in.handles.end(), [&](uint64_t hd) {
 	return fenced(h, {in.incarnation, hd});
       })) {
     return -CLS_RGW_ERR_FSIO_FENCED;
@@ -3661,8 +4267,39 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   if (in.expired.contains(in.incarnation)) {
     return -EINVAL;			// it cannot presume itself dead
   }
+  /* (C9):  between a rename's hold and its unlink, a delegation of the file it
+   * removes;  its client may ask again */
+  if (!in.delta.add_delegs.empty() && h.hdr && h.hdr->rename_hold &&
+      !FSIO_SKIP_CHECK(LOCKF_NO_DELEG_WHILE_HELD)) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  /* nor beside an open the caller holds for reclaim, which its counts have and
+   * do not tell apart (as 2026-12-28's (C6), stricter than needed);  its client's
+   * own reclaim of one is not a new one */
+  if (!in.delta.add_delegs.empty() && !in.delta.rebind &&
+      o != h.opens.end() && (!o->second.held_for_reclaim.empty() ||
+			     !o->second.held_delegs.empty()) &&
+      !FSIO_SKIP_CHECK(HELD_COUNTS_AT_ITS_OWN)) {
+    return -CLS_RGW_ERR_FSIO_CONFLICT;
+  }
+  /* locking design §4.2, (g3) (proposal 2026-12-27):  a write that adds
+   * lock state applies only under a handle it names that is open here, so
+   * a late one after that handle's close adds nothing, and every lock
+   * comes under an open (2026-12-17) */
+  if (adds && !FSIO_SKIP_CHECK(R4_GRANT_UNDER_OPEN) &&
+      std::none_of(in.handles.begin(), in.handles.end(), [&](uint64_t hd) {
+	const auto* oh = h.find({in.incarnation, hd});
+	return oh && std::any_of(oh->chunk_sets.begin(), oh->chunk_sets.end(),
+				 [](const auto& b) {
+				   return b.second.readers || b.second.writers;
+				 });
+      })) {
+    return -EBADF;
+  }
+  auto takes_from = in.expired;
+  takes_from.insert(in.held_from.begin(), in.held_from.end());
   if (!FSIO_SKIP_CHECK(LOCKF_OWN_ROWS) &&
-      (!own_rows(in.delta, in.incarnation, in.expired) ||
+      (!own_rows(in.delta, in.incarnation, takes_from) ||
        std::any_of(in.earlier.begin(), in.earlier.end(), [&](const auto& d) {
 	 return !own_rows(d, in.incarnation, in.expired);
        }))) {
@@ -3706,7 +4343,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
    * removal alone stays idempotent (the window's end, the takeover) */
   if (!FSIO_SKIP_CHECK(LOCKF_REBIND_FINDS_DEAD)) {
     auto dead = [&](uint64_t i) {
-      return i != in.incarnation && in.expired.contains(i);
+      return i != in.incarnation && takes_from.contains(i);
     };
     for (const auto& op : in.delta.lock_ops) {
       if (op.op == rgw::fsio::lock_op::UNLOCK &&
@@ -3733,12 +4370,46 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
       }
     }
   }
+  /* a live gateway's, while it holds them for reclaim:  not once its client is
+   * back there */
+  for (const auto& op : in.delta.lock_ops) {
+    if (op.op != rgw::fsio::lock_op::UNLOCK ||
+	!in.held_from.contains(op.owner.incarnation) ||
+	FSIO_SKIP_CHECK(LOCKF_TAKES_HELD_ONLY)) {
+      continue;
+    }
+    const auto own = l.table.owners().find(op.owner);
+    if (own == l.table.owners().end() || !client_held(h, own->second.key.row)) {
+      return -ESTALE;
+    }
+  }
   /* planned from a copy whose rows have gone since, its incarnation having
    * been presumed dead:  the caller reads, and plans again.  ESTALE here is
    * the class's word to the gateway, never its client's;  ENOENT is the
    * head's, on which a release is not kept */
   if (!FSIO_SKIP_CHECK(LOCKF_ROWS_HELD) && !rows_held(l.table, in.delta)) {
     return -ESTALE;
+  }
+  /* H-1 (DECISIONS 2026-12-28, "The open move"):  or a reclaiming join of the
+   * caller's landed since, its rows numbered above these, or its client's row
+   * made:  as stale */
+  if (!FSIO_SKIP_CHECK(MOVE_LOW_ROW_STALE)) {
+    const auto next = l.table.next_row(in.incarnation).n;
+    for (const auto& [row, c] : in.delta.add_clients) {
+      if (l.table.clients.contains(row)) {
+	continue;
+      }
+      if (row.n < next ||
+	  std::any_of(l.table.clients.begin(), l.table.clients.end(),
+		      [&c](const auto& o) { return o.second == c; })) {
+	return -ESTALE;
+      }
+    }
+    for (const auto& [row, o] : in.delta.add_owners) {
+      if (!l.table.owners().contains(row) && row.n < next) {
+	return -ESTALE;
+      }
+    }
   }
   l.version = {in.incarnation, in.seq};
   if (in.waiting > 0) {
@@ -3764,7 +4435,7 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
     }
   }
   if (!FSIO_SKIP_CHECK(LOCKF_RECHECK)) {
-    if (int r = lockf_recheck(h, l); r < 0) {
+    if (int r = lockf_recheck(h, l, in.delta); r < 0) {
       return r;
     }
   }
@@ -3778,12 +4449,35 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
    * applied and the call not counted, its conflict in the reply */
   if (!FSIO_SKIP_CHECK(LOCKF_RANGE_RECHECK)) {
     bool ok = t.consistent();
+    /* only what this write adds:  a client's locks come with its open, before
+     * the delegation it left (locking design §9), and stand beside it */
+    const bool whole = FSIO_SKIP_CHECK(LOCKF_DELEG_JUDGES_ADDED);
+    auto same_client = [&t](const auto& x, const auto& y) {
+      if (x == y) {
+	return true;
+      }
+      const auto a = t.clients.find(x), b = t.clients.find(y);
+      return a != t.clients.end() && b != t.clients.end() &&
+	!a->second.client_owner.empty() &&
+	a->second.client_owner == b->second.client_owner;
+    };
     for (const auto& dg : t.delegs) {
       if (dg.type != rgw::fsio::lock_deleg::WRITE) {
 	continue;
       }
+      const auto& ad = in.delta.add_delegs;
+      const bool adds = std::find(ad.begin(), ad.end(), dg) != ad.end();
       for (const auto& [row, o] : t.owners()) {
-	ok = ok && o.key.row == dg.row;
+	const auto& ops = in.delta.lock_ops;
+	const bool locks = std::any_of(ops.begin(), ops.end(),
+				       [&row](const auto& op) {
+	  return op.op == rgw::fsio::lock_op::LOCK && op.owner == row;
+	});
+	if (whole) {
+	  ok = ok && o.key.row == dg.row;
+	} else if (adds || locks) {
+	  ok = ok && same_client(o.key.row, dg.row);
+	}
       }
     }
     if (!ok) {
@@ -3813,6 +4507,56 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
   }
   if (o != h.opens.end()) {
     o->second.lockf_seq = in.seq;
+  }
+  /* §4.5 (N1):  the last NLM lock of a gateway with nothing open gone, its
+   * record goes, as at a last close */
+  auto drop_idle = [&](uint64_t inc) {
+    if (const auto i = h.opens.find(inc); i != h.opens.end() &&
+	i->second.idle() && !holds_nlm(t, inc)) {
+      h.opens.erase(i);
+    }
+  };
+  /* a delegation held for reclaim whose row has gone, reclaimed or its client's
+   * time over:  held no more */
+  if (!in.delta.remove_delegs.empty() || !in.delta.remove_clients.empty() ||
+      !in.earlier.empty()) {
+    std::vector<uint64_t> ended;
+    for (auto& [inc, op] : h.opens) {
+      if (op.held_delegs.empty()) {
+	continue;
+      }
+      boost::container::flat_set<std::string> left;
+      for (const auto& d : t.delegs) {
+	if (const auto c = t.clients.find(d.row);
+	    c != t.clients.end() && d.row.incarnation == inc &&
+	    op.held_delegs.contains(c->second.client_owner)) {
+	  left.insert(c->second.client_owner);
+	}
+      }
+      op.held_delegs = std::move(left);
+      ended.push_back(inc);
+    }
+    for (const auto inc : ended) {
+      drop_idle(inc);
+    }
+  }
+  /* and an NLM client's, its last lock there reclaimed */
+  for (const auto inc : in.held_from) {
+    if (const auto i = h.opens.find(inc); i != h.opens.end()) {
+      auto& held = i->second.held_for_reclaim;
+      for (auto e = held.begin(); e != held.end(); ) {
+	const bool left = !e->second.empty() ||
+	  std::any_of(t.clients.begin(), t.clients.end(), [&](const auto& c) {
+	    return c.first.incarnation == inc && reclaim_key(c.second) == e->first;
+	  });
+	e = left ? std::next(e) : held.erase(e);
+      }
+      drop_idle(inc);
+    }
+  }
+  drop_idle(in.incarnation);
+  for (const auto e : in.expired) {
+    drop_idle(e);
   }
   /* §4.2:  emptied, the record goes:  no lock is left to wait on */
   if (l.empty()) {
@@ -3879,6 +4623,9 @@ int drop_seqs(cls_rgw_fsio_head& h, uint64_t incarnation,
   erase_where(i->second.seqs, [&](const auto& s) {
     return presumed_dead(meant, {incarnation, s.first});
   });
+  if (last_handle == cls_rgw_fsio_expired::EVERY) {
+    i->second.kept_seqs.clear();	// H-2:  not its own pass's
+  }
   std::vector<cls_rgw_fsio_id> drained;
   settle(h, drained, fx);              // the record goes if nothing else is in it
   return 0;
@@ -4092,6 +4839,10 @@ int inc_open(inc_key& k, const inc_in& in)
     return k->window->state == win_state::OPEN &&
       k->window->runner == in.actor ? 0 : -EEXIST;
   }
+  /* declared dead first by whoever takes over (2026-12-29) */
+  if (!k->declared_by && !FSIO_SKIP_CHECK(R6_WINDOW_DECLARES)) {
+    k->declared_by = {in.actor, in.max_gen};
+  }
   set_window(*k, cls_rgw_fsio_window{win_state::OPEN, in.actor, in.max_gen});
   return 0;
 }
@@ -4105,9 +4856,11 @@ int inc_succeed(inc_key& k, const inc_in& in)
     return -ESTALE;
   }
   k->declared_by = {in.actor, cls_rgw_fsio_declared_by::EVERY};
-  if (!k->window || k->window->state != win_state::SUCCEEDED ||
-      k->window->runner != in.actor) {
-    set_window(*k, cls_rgw_fsio_window{win_state::SUCCEEDED, in.actor,
+  /* the first successor runs the window from here, its clients coming only now;
+   * a later one leaves it to its runner (2026-12-29) */
+  if (!k->successor || !k->window) {
+    k->successor = in.actor;
+    set_window(*k, cls_rgw_fsio_window{win_state::OPEN, in.actor,
 				       cls_rgw_fsio_declared_by::EVERY});
   }
   return 0;

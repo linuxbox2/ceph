@@ -7,52 +7,23 @@
 # (re-recorded 2026-12-26 by a walk, the R4 lock model rewritten to the
 # recovery core:  no revocation, no generations;  the trace first recorded
 # used steps that no longer exist.)
-recoverer2 passes
+# (2026-12-28:  re-recorded, watching again a step of its own.)
+recoverer1 passes
 gw1 client1 open
-gw1 client1 lock R[1,3) wait
-recoverer1 passes
-gw2 client1 open
-gw2 client1 lock R[0,eof) notify
-gw1 client1 lock R[1,3) wait:  fsio_lockf
+gw1 client1 lock W[0,eof) notify
 gw1 presumed dead, still running
-recoverer1 passes
-gw2 client1 lock R[0,eof) notify:  fsio_lockf
-gw2 client1 lock R[0,eof) wait
-gw1 crash
-recoverer1 decides gw1 taken over
-gw1 client1 fails over to gw2
-gw2 client1 lock R[0,eof) wait:  fsio_lockf
-gw2 client2 open
-recoverer1: gw1 taken over
-gw2 client1 close
-recoverer1 opens gw1's reclaim window
 recoverer2 passes
-recoverer1 decides gw1's window ends
-gw2 client1 close:  fsio_lockf
-gw2 client2 reclaims [1]
-gw2 presumed dead, still running
-gw2 stops, its grace elapsed
-recoverer2 passes
-recoverer1 passes
-recoverer2 opens gw2's reclaim window
-recoverer1: gw1 writes declared_by
-recoverer2 decides gw2's window ends
-recoverer2: gw2 writes declared_by
-recoverer2: gw2's opens expired first
-recoverer2: gw2 window ends
-gw2's write in flight lands late
-recoverer2: gw2 key removed
-recoverer2 passes
-recoverer1 passes
-recoverer1: gw1 window ends
 recoverer2 opens gw1's reclaim window
-recoverer1: gw1 key removed
-recoverer2 passes
 recoverer1 passes
 recoverer2 decides gw1's window ends
+gw1 stops, its grace elapsed
 recoverer2: gw1 writes declared_by
+gw2 client1 open
 recoverer2: gw1 window ends
-recoverer1 passes
-recoverer2 passes
+gw2 client1 close
+recoverer2: gw1 rows dropped
+gw1's write in flight lands late
 recoverer2: gw1 key removed
+recoverer2 passes
+recoverer1 passes
 # => the lock record left at the end:  1 clients, 1 owners, 0 delegations, waiting 0

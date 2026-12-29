@@ -2073,8 +2073,9 @@ public:
   int fsio_expirer_pass(const DoutPrefixProvider* dpp,
 			bool every_shard = false);
   /* recovery core 1.2:  `inc` neither listed nor keyed at the last
-   * expirer pass, at or below the highest key it read:  its key likely
-   * removed, for good;  none before a pass.  The key itself decides */
+   * expirer pass:  its key removed, for good, or added since;  none before a
+   * pass.  The key itself decides:  an incarnation's number and key are made
+   * in one op, so one with no key is gone */
   bool fsio_key_maybe_gone(uint64_t inc) const;
 private:
   bool fsio_rearm(uint64_t gen);	// true:  lapsed again, to start over
