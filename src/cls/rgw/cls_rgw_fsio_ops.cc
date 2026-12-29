@@ -101,6 +101,8 @@ int parse_head(cls_rgw_fsio_head& h, loaded& l)
 	decode(oi, it);
 	h.olh_removed = oi.removed;
 	h.olh_instance = oi.target.key.instance;
+      } else if (k.starts_with(OLH_PENDING)) {
+	h.olh_pending = true;
       } else if (k == TAGS) {
 	h.tags = v;
       } else if (k.starts_with(FSIO_PREFIX)) {
@@ -727,6 +729,8 @@ int setattrs_on_olh(cls_method_context_t hctx,
   oin.instance = op.instance;
   oin.instance_mtime = op.instance_mtime;
   oin.current_lineage_tag = op.current_lineage_tag;
+  oin.gateway = op.gateway;
+  oin.changer = op.caller;
   fsio::setattrs_olh_out oout;
   if ((r = fsio::setattrs_olh(h, oin, oout)) < 0) {
     return r;
@@ -1472,7 +1476,9 @@ int rgw_fsio_replace_head(cls_method_context_t hctx, ceph::buffer::list* in,
   /* §6.3:  the rename's hold and its release change FSIO's records only,
    * no head write with them */
   if (op.mode == static_cast<uint8_t>(fsio::replace_mode::RENAME_HOLD) ||
-      op.mode == static_cast<uint8_t>(fsio::replace_mode::RELEASE_HOLD)) {
+      op.mode == static_cast<uint8_t>(fsio::replace_mode::RELEASE_HOLD) ||
+      op.mode == static_cast<uint8_t>(fsio::replace_mode::ATTR_CHANGE_BEGIN) ||
+      op.mode == static_cast<uint8_t>(fsio::replace_mode::ATTR_CHANGE_END)) {
     cls_rgw_fsio_replace_ret ret;
     int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto&) {
       fsio::replace_out rout;
@@ -1998,7 +2004,8 @@ int rgw_fsio_rename_check(cls_method_context_t hctx, ceph::buffer::list* in,
   if (int r = require(h.exists); r < 0) {
     return r;
   }
-  return fsio::rename_check(h, op.renamer);
+  return op.gateway ? fsio::remove_check(h, op.gateway) :
+    fsio::rename_check(h, op.renamer);
 }
 
 int rgw_fsio_olh_clear(cls_method_context_t hctx, ceph::buffer::list* in,

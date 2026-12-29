@@ -1047,6 +1047,7 @@ std::string glabel(const Gw& g)
 #include "fsio_model_openmove.h"
 #include "fsio_model_nlm.h"
 #include "fsio_model_carry.h"
+#include "fsio_model_vchange.h"
 
 struct Config {
   int crashes = 1;
@@ -2364,6 +2365,7 @@ struct World {
   std::optional<takeover::State> takeover;	// FSIO_MODEL_TAKEOVER
   std::optional<openmove::State> openmove;	// FSIO_MODEL_OPENMOVE
   std::optional<nlmreclaim::State> nlm;	// FSIO_MODEL_NLM_RECLAIM
+  std::optional<vchange::State> vchange;	// FSIO_MODEL_VCHANGE
   std::optional<carry::State> carried;	// FSIO_MODEL_CARRY
   cls_rgw_fsio_head head;
   std::set<std::string> storage;
@@ -2509,6 +2511,10 @@ struct World {
     }
     if (nlm) {
       nlm->key(bl);
+      return bl.to_str();
+    }
+    if (vchange) {
+      vchange->key(bl);
       return bl.to_str();
     }
     if (carried) {
@@ -19244,7 +19250,7 @@ std::optional<std::string> lock_check_end(const World& w)
 
 std::optional<std::string> check_state(const World& w)
 {
-  if (w.rec || w.takeover || w.openmove || w.nlm || w.carried) {
+  if (w.rec || w.takeover || w.openmove || w.nlm || w.carried || w.vchange) {
     return std::nullopt;		// each step checks its own
   }
   if (w.multigw) {
@@ -19618,6 +19624,9 @@ std::optional<std::string> check_end(const World& w)
   if (w.nlm) {
     return nlmreclaim::check_end(*w.nlm);
   }
+  if (w.vchange) {
+    return vchange::check_end(*w.vchange);
+  }
   if (w.carried) {
     return carry::check_end(*w.carried);
   }
@@ -19830,6 +19839,15 @@ struct Explorer {
 					  nlmreclaim::Run run, bool failure) {
 	acts.push_back(Action{std::move(name), [run = std::move(run)](World& n) {
 	  return run(*n.nlm);
+	}, failure});
+      });
+      return acts;
+    }
+    if (w.vchange) {
+      vchange::actions(*w.vchange, [&acts](std::string name,
+					  vchange::Run run, bool failure) {
+	acts.push_back(Action{std::move(name), [run = std::move(run)](World& n) {
+	  return run(*n.vchange);
 	}, failure});
       });
       return acts;
@@ -20159,6 +20177,11 @@ struct Explorer {
 			       w.nlm->show());
       return;
     }
+    if (w.vchange) {
+      std::cerr << fmt::format("[fsio-model] after {}:\n  {}\n", step,
+			       w.vchange->show());
+      return;
+    }
     if (w.carried) {
       std::cerr << fmt::format("[fsio-model] after {}:\n  {}\n", step,
 			       w.carried->show());
@@ -20461,6 +20484,10 @@ World initial(const std::string& roles, int s3_ops)
   }
   if (nlmreclaim::conf.on) {
     w.nlm = nlmreclaim::initial();
+    return w;
+  }
+  if (vchange::conf.on) {
+    w.vchange = vchange::initial();
     return w;
   }
   if (carry::conf.on) {
@@ -20868,6 +20895,11 @@ TEST(FSIOModel, Explore)
       {"HANDOFF_NAMES_ITS_SHADOW", cls_rgw_fsio_check::HANDOFF_NAMES_ITS_SHADOW},
       {"TAKE_UP_LEAVES_CLOSED_WRITER", cls_rgw_fsio_check::TAKE_UP_LEAVES_CLOSED_WRITER},
       {"KEPT_LEAVE_SETTLES", cls_rgw_fsio_check::KEPT_LEAVE_SETTLES},
+      {"ATTR_CHANGE_DELEGATED", cls_rgw_fsio_check::ATTR_CHANGE_DELEGATED},
+      {"ATTR_CHANGE_NO_DELEG", cls_rgw_fsio_check::ATTR_CHANGE_NO_DELEG},
+      {"ATTR_CHANGE_EXPIRED", cls_rgw_fsio_check::ATTR_CHANGE_EXPIRED},
+      {"V_REMOVE_DELEGATED", cls_rgw_fsio_check::V_REMOVE_DELEGATED},
+      {"V_PENDING_NO_DELEG", cls_rgw_fsio_check::V_PENDING_NO_DELEG},
       {"REARM_KEEPS_LOCKS", cls_rgw_fsio_check::REARM_KEEPS_LOCKS},
       {"WINDOW_END_CLEARS_HELD", cls_rgw_fsio_check::WINDOW_END_CLEARS_HELD},
       {"LOCKF_NO_DELEG_WHILE_HELD", cls_rgw_fsio_check::LOCKF_NO_DELEG_WHILE_HELD},
@@ -21076,6 +21108,9 @@ TEST(FSIOModel, Explore)
   nlmreclaim::conf.on = env_int("FSIO_MODEL_NLM_RECLAIM", 0) != 0;
   nlmreclaim::conf.losses = env_int("FSIO_MODEL_NLM_LOSSES", 1);
   nlmreclaim::conf.moves = env_int("FSIO_MODEL_NLM_MOVES", 2);
+  vchange::conf.on = env_int("FSIO_MODEL_VCHANGE", 0) != 0;
+  vchange::conf.crashes = env_int("FSIO_MODEL_CRASHES", 1);
+  vchange::conf.removes = env_int("FSIO_MODEL_VCHANGE_REMOVES", 1) != 0;
   openmove::conf.on = env_int("FSIO_MODEL_OPENMOVE", 0) != 0;
   openmove::conf.owners = env_int("FSIO_MODEL_OPENMOVE_OWNERS", 1);
   openmove::conf.open = env_int("FSIO_MODEL_OPENMOVE_OPEN", 0);

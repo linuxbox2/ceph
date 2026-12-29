@@ -207,6 +207,11 @@ enum class cls_rgw_fsio_check : uint8_t {
   HANDOFF_NAMES_ITS_SHADOW,            // a hand-off of a shadow its writer was moved off is refused:  the hint first (8j, 2026-12-29)
   TAKE_UP_LEAVES_CLOSED_WRITER,        // the model:  a take-up leaves the open of a writer closed and not yet handed off to its pass (2026-12-29)
   KEPT_LEAVE_SETTLES,                  // a kept leave settles the head though its count has gone:  it may have expired a dead gateway's reader (2026-12-29)
+  ATTR_CHANGE_DELEGATED,               // a versioned attribute change does not begin under another gateway's delegation (C3)
+  ATTR_CHANGE_NO_DELEG,                // no delegation is granted while one is under way
+  ATTR_CHANGE_EXPIRED,                 // a dead gateway's goes with its opens
+  V_REMOVE_DELEGATED,                  // a delete marker's write is refused under another gateway's delegation (C9)
+  V_PENDING_NO_DELEG,                  // no delegation is granted while the OLH's change is pending
   REARM_KEEPS_LOCKS,                   // the model:  a gateway back in contact keeps its clients' locks (invariant 17)
   WINDOW_END_CLEARS_HELD,              // a window's end clears what its gateway held for reclaim (1.4a, step 6)
   LOCKF_NO_DELEG_WHILE_HELD,           // lockf:  no delegation is added while a rename holds the file (C9)
@@ -312,6 +317,8 @@ struct cls_rgw_fsio_head {
    * current version's instance, or a delete marker (`olh_removed`) */
   std::string olh_instance;
   bool olh_removed = false;
+  /* a change of what it names is pending (RGW_ATTR_OLH_PENDING_PREFIX) */
+  bool olh_pending = false;
   /* stage 3 (§4.2 step 3a):  a versioned publish displacing the null
    * version, whose instance head is this one, tags it here
    * (`user.rgw.fsio.displaced_by`) */
@@ -358,6 +365,7 @@ struct cls_rgw_fsio_head {
     encode(olh_removed, bl);
     encode(displaced_by, bl);
     encode(lockf, bl);
+    encode(olh_pending, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -376,6 +384,7 @@ struct cls_rgw_fsio_head {
     decode(olh_removed, bl);
     decode(displaced_by, bl);
     decode(lockf, bl);
+    decode(olh_pending, bl);
     DECODE_FINISH(bl);
   }
   /* §2.5a:  the OLH names the null version, whose instance head is this
@@ -777,7 +786,10 @@ enum class replace_mode { SUPERSEDE, DELETE, PUBLISH,
   REMOVE_NULL,                     // version removal of the null version (§2.5a)
   UNLINK,                          // an NFS client's own DELETE (§3.6, D6 amended)
   RENAME_HOLD,                     // §6.3 step 1:  the renamer's hold, `caller`
-  RELEASE_HOLD };                  // §6.3:  the hold goes, if `caller`'s
+  RELEASE_HOLD,                    // §6.3:  the hold goes, if `caller`'s
+  /* versioned (locking design §6.3, (C3)):  an NFS attribute change of the
+   * current version begins, `caller` its own handle, and ends */
+  ATTR_CHANGE_BEGIN, ATTR_CHANGE_END };
 struct replace_in {
   replace_mode mode = replace_mode::SUPERSEDE;
   cls_rgw_fsio_id r;
@@ -819,6 +831,9 @@ int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
  * renamer */
 int rename_check(const cls_rgw_fsio_head& h,
 		 const cls_rgw_fsio_handle& renamer);
+/* versioned, FSIO_LOCKING_DESIGN.md §6.3 (C9):  an NFS remove, or a rename over
+ * the name, through `gateway`, in the op that makes the OLH's change pending */
+int remove_check(const cls_rgw_fsio_head& h, uint64_t gateway);
 
 int publish_release(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 		    const cls_rgw_fsio_id& cs);
@@ -883,6 +898,8 @@ struct setattrs_olh_in {
   ceph::real_time instance_mtime;
   /* that version's lineage tag, the replaced test's (§3.5) */
   std::optional<std::string> current_lineage_tag;
+  uint64_t gateway = 0;			// cls_rgw_fsio_setattrs_op's
+  std::optional<cls_rgw_fsio_handle> changer;	// its `attr_changes` entry goes
 };
 struct setattrs_olh_out {
   /* a live session's record took it;  else the gateway resolves the

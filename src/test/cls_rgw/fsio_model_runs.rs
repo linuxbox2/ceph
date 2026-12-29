@@ -1885,6 +1885,11 @@ fn skip_table() -> Vec<Check> {
         ("FINALIZE_SESSION_IS_VIEW", CARRY, &[("FSIO_MODEL_CARRY_READER", "3")], true),
         /* an NLM client's reclaims at two gateways, on the class's own calls
          * (2026-12-29) */
+        ("ATTR_CHANGE_DELEGATED", VCHANGE, none, true),
+        ("ATTR_CHANGE_NO_DELEG", VCHANGE, none, true),
+        ("ATTR_CHANGE_EXPIRED", VCHANGE, none, true),
+        ("V_REMOVE_DELEGATED", VCHANGE, none, true),
+        ("V_PENDING_NO_DELEG", VCHANGE, none, true),
         ("NLM_DEAD_FIRST", NLM_RECLAIM, none, true),
         ("NLM_LOOKS_AGAIN", NLM_RECLAIM, none, true),
         ("NLM_HELD_NOT_RELEASED", NLM_RECLAIM, none, true),
@@ -2093,6 +2098,9 @@ fn shut_quick() -> Vec<Run> {
  * open (fsio_model_openmove.h).  Every search finishes */
 const TAKEOVER: Env = &[("FSIO_MODEL_TAKEOVER", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
 const CARRY: Env = &[("FSIO_MODEL_CARRY", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
+/* a versioned file's attribute change, and its remove, against a delegation
+ * (R-11, 2026-12-29) */
+const VCHANGE: Env = &[("FSIO_MODEL_VCHANGE", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
 const NLM_RECLAIM: Env = &[("FSIO_MODEL_NLM_RECLAIM", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
 const OPENMOVE: Env = &[("FSIO_MODEL_OPENMOVE", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
 
@@ -2125,6 +2133,7 @@ fn small_quick() -> Vec<Run> {
         ("quick-carry-new-open", CARRY, &[("FSIO_MODEL_CARRY_READER", "3"),
                                           ("FSIO_MODEL_CARRY_CRASHES", "0"),
                                           ("FSIO_MODEL_CARRY_TIMEOUT", "0")]),
+        ("quick-vchange", VCHANGE, &[("FSIO_MODEL_CRASHES", "2")]),
         ("quick-nlm-reclaim", NLM_RECLAIM, &[("FSIO_MODEL_NLM_MOVES", "3"),
                                              ("FSIO_MODEL_NLM_LOSSES", "2")]),
         ("quick-openmove-and-back", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_THIRD", "3")]),

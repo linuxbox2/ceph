@@ -232,6 +232,7 @@ void cls_rgw_fsio_hdr::dump(ceph::Formatter *f) const
   encode_json("created", created, f);
   encode_json("released", released, f);
   encode_json("identity_seq", identity_seq, f);
+  encode_json("attr_changes", attr_changes, f);
 }
 
 std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
@@ -247,6 +248,7 @@ std::list<cls_rgw_fsio_hdr> cls_rgw_fsio_hdr::generate_test_instances()
   i.rename_hold = cls_rgw_fsio_handle{7, 1};
   i.created = true;
   i.released.insert(cls_rgw_fsio_handle{8, 1});
+  i.attr_changes.insert(cls_rgw_fsio_handle{9, 3});
   o.push_back(std::move(i));
   o.emplace_back();
   return o;
@@ -1915,6 +1917,7 @@ std::list<cls_rgw_fsio_lockf_ret> cls_rgw_fsio_lockf_ret::generate_test_instance
 void cls_rgw_fsio_rename_check_op::dump(ceph::Formatter *f) const
 {
   encode_json("renamer", renamer, f);
+  encode_json("gateway", gateway, f);
 }
 
 std::list<cls_rgw_fsio_rename_check_op>
@@ -1923,6 +1926,9 @@ cls_rgw_fsio_rename_check_op::generate_test_instances()
   std::list<cls_rgw_fsio_rename_check_op> o;
   cls_rgw_fsio_rename_check_op i;
   i.renamer = cls_rgw_fsio_handle{4, 2};
+  o.push_back(i);
+  i.renamer = {};
+  i.gateway = 4;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

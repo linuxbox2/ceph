@@ -2731,6 +2731,12 @@ int rename_hold(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& renamer)
 
 } // anonymous namespace
 
+int remove_check(const cls_rgw_fsio_head& h, uint64_t gateway)
+{
+  return others_delegation(h, gateway) && !FSIO_SKIP_CHECK(V_REMOVE_DELEGATED) ?
+    -CLS_RGW_ERR_FSIO_DELEGATED : 0;
+}
+
 int rename_check(const cls_rgw_fsio_head& h,
 		 const cls_rgw_fsio_handle& renamer)
 {
@@ -2764,6 +2770,35 @@ int replace_once(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 {
   if (in.mode == replace_mode::RENAME_HOLD) {
     return rename_hold(h, in.caller);
+  }
+  /* locking design §6.3 (C3), versioned:  the attributes are on the version's
+   * object, the delegations here, so the change is recorded here first, and no
+   * delegation is granted until it ends (DECISIONS 2026-12-29).  It holds off
+   * nothing else, another attribute change neither */
+  if (in.mode == replace_mode::ATTR_CHANGE_BEGIN) {
+    if (!h.exists) {
+      return -ENOENT;
+    }
+    if (others_delegation(h, in.caller.incarnation) &&
+	!FSIO_SKIP_CHECK(ATTR_CHANGE_DELEGATED)) {
+      return -CLS_RGW_ERR_FSIO_DELEGATED;
+    }
+    if (!h.hdr) {
+      h.hdr.emplace();
+    }
+    h.hdr->attr_changes.insert(in.caller);
+    return 0;
+  }
+  if (in.mode == replace_mode::ATTR_CHANGE_END) {
+    if (h.hdr) {
+      h.hdr->attr_changes.erase(in.caller);
+    }
+    std::vector<cls_rgw_fsio_id> drained;
+    settle(h, drained, fx, in.caller);
+    if (!drained.empty()) {
+      out.drained = drained.front();
+    }
+    return 0;
   }
   /* §6.3:  only the renamer's own release removes its hold;  a resend's,
    * or one after the expirer's, finds none and succeeds */
@@ -3776,8 +3811,31 @@ int setattrs_instance(cls_rgw_fsio_instance_head& ih, const setattrs_in& in)
   return 0;
 }
 
+namespace {
+
+int setattrs_olh_once(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
+		      setattrs_olh_out& out);
+
+} // anonymous namespace
+
 int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
 		 setattrs_olh_out& out)
+{
+  const int r = setattrs_olh_once(h, in, out);
+  /* the instance written:  the change ends here, where this call is made (C3) */
+  if (r == 0 && in.changer && h.hdr) {
+    h.hdr->attr_changes.erase(*in.changer);
+    if (h.hdr->empty() && !h.holds_opens()) {
+      h.hdr.reset();
+    }
+  }
+  return r;
+}
+
+namespace {
+
+int setattrs_olh_once(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
+		      setattrs_olh_out& out)
 {
   if (!h.exists) {
     return -ENOENT;
@@ -3804,6 +3862,11 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
   if (in.instance.empty()) {
     if (!h.olh_removed) {
       return -EINVAL;			// a version is current:  the instance form's
+    }
+    /* the one write of such a change:  the delegations are looked at in it */
+    if (others_delegation(h, in.gateway) &&
+	!FSIO_SKIP_CHECK(ATTR_CHANGE_DELEGATED)) {
+      return -CLS_RGW_ERR_FSIO_DELEGATED;
     }
     const auto v = attr_view(h);
     std::set<std::string> keys;
@@ -3901,6 +3964,8 @@ int setattrs_olh(cls_rgw_fsio_head& h, const setattrs_olh_in& in,
   return 0;
 }
 
+} // anonymous namespace
+
 int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
 	   const expired_t& expired,
 	   const std::optional<cls_rgw_fsio_id>& clear, expire_out& out,
@@ -3941,6 +4006,12 @@ int expire(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       presumed_dead(expired, *h.hdr->rename_hold) &&
       !FSIO_SKIP_CHECK(EXPIRE_RELEASES_RENAME_HOLD)) {
     h.hdr->rename_hold.reset();
+  }
+  /* nor any end of a dead gateway's attribute change */
+  if (h.hdr && !FSIO_SKIP_CHECK(ATTR_CHANGE_EXPIRED)) {
+    erase_where(h.hdr->attr_changes, [&](const cls_rgw_fsio_handle& c) {
+      return presumed_dead(expired, c);
+    });
   }
   /* §3.8:  take over the dead incarnations' publishes in flight (W6) */
   if (h.hdr && !FSIO_SKIP_CHECK(W6_EXPIRE_TAKES_OVER_PUBLISH)) {
@@ -4271,6 +4342,14 @@ int lockf_apply(cls_rgw_fsio_head& h, const lockf_in& in, lockf_out& out,
    * removes;  its client may ask again */
   if (!in.delta.add_delegs.empty() && h.hdr && h.hdr->rename_hold &&
       !FSIO_SKIP_CHECK(LOCKF_NO_DELEG_WHILE_HELD)) {
+    return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  /* versioned:  nor while an NFS attribute change of the current version is under
+   * way (C3), or the OLH's change is pending, a remove's among them (C9) */
+  if (!in.delta.add_delegs.empty() &&
+      ((h.hdr && !h.hdr->attr_changes.empty() &&
+	!FSIO_SKIP_CHECK(ATTR_CHANGE_NO_DELEG)) ||
+       (h.olh_pending && !FSIO_SKIP_CHECK(V_PENDING_NO_DELEG)))) {
     return -CLS_RGW_ERR_FSIO_BUSY;
   }
   /* nor beside an open the caller holds for reclaim, which its counts have and

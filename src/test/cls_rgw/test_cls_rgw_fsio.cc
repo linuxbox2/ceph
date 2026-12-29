@@ -6332,6 +6332,74 @@ void held_for_reclaim_counts_at_its_own()
   EXPECT_FALSE(h.opens.contains(I1)) << "its opens record is left";
 }
 
+/* (C3), versioned:  an attribute change is recorded on the OLH head while it is
+ * written on the version's object:  not begun under another gateway's delegation,
+ * none granted till it ends, by itself or in the session's call, or its gateway is
+ * declared dead;  two at once hold off neither (2026-12-29) */
+TEST(cls_rgw_fsio, a_versioned_attribute_change_holds_off_delegations)
+{
+  using mode = fsio::replace_mode;
+  auto call = [](cls_rgw_fsio_head& h, mode m, const cls_rgw_fsio_handle& c) {
+    fsio::replace_in in;
+    in.mode = m;
+    in.caller = c;
+    fsio::replace_out out;
+    cls_rgw_fsio_effects fx;
+    return fsio::replace_head(h, in, out, fx);
+  };
+  auto read = [](uint64_t row) { return grant(row, I1, deleg::READ); };
+  auto h = olh();
+  h.olh_instance = "v1";
+  ASSERT_EQ(0, call(h, mode::ATTR_CHANGE_BEGIN, GW2));
+  ASSERT_EQ(0, call(h, mode::ATTR_CHANGE_BEGIN, GW3)) << "beside another's";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, lockf(h, I1, read(1)));
+  EXPECT_FALSE(h.lockf);
+  ASSERT_EQ(0, call(h, mode::ATTR_CHANGE_END, GW2));
+  ASSERT_EQ(0, call(h, mode::ATTR_CHANGE_END, GW2)) << "a resend's";
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, lockf(h, I1, read(1)));
+  {
+    /* ended in the session's call */
+    auto t = h;
+    fsio::setattrs_olh_in in;
+    in.change.mode = 0600;
+    in.instance = t.olh_instance;
+    in.gateway = I3;
+    in.changer = GW3;
+    fsio::setattrs_olh_out out;
+    ASSERT_EQ(0, fsio::setattrs_olh(t, in, out));
+    EXPECT_EQ(0, lockf(t, I1, read(1)));
+  }
+  {
+    /* its gateway dead */
+    fsio::expired_t dead;
+    dead.add_declared(I3);
+    fsio::expire_out out;
+    cls_rgw_fsio_effects fx;
+    auto t = h;
+    ASSERT_EQ(0, fsio::expire(t, EXPIRER, dead, std::nullopt, out, fx));
+    EXPECT_EQ(0, lockf(t, I1, read(1)));
+  }
+  ASSERT_EQ(0, call(h, mode::ATTR_CHANGE_END, GW3));
+  ASSERT_EQ(0, lockf(h, I1, read(1)));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, call(h, mode::ATTR_CHANGE_BEGIN, GW2));
+  EXPECT_EQ(0, call(h, mode::ATTR_CHANGE_BEGIN, GW1)) << "its own, ganesha's to check";
+}
+
+/* (C9), versioned:  a delete marker's write begins on the OLH head:  refused there
+ * under another gateway's delegation, and none is granted while it is pending
+ * (2026-12-29) */
+TEST(cls_rgw_fsio, a_pending_olh_change_holds_off_delegations)
+{
+  auto h = olh();
+  EXPECT_EQ(0, fsio::remove_check(h, I2));
+  h.olh_pending = true;
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_BUSY, lockf(h, I1, grant(1, I1, deleg::READ)));
+  h.olh_pending = false;
+  ASSERT_EQ(0, lockf(h, I1, grant(1, I1, deleg::READ)));
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_DELEGATED, fsio::remove_check(h, I2));
+  EXPECT_EQ(0, fsio::remove_check(h, I1)) << "its own, ganesha's to check";
+}
+
 /* (C8):  the write delegation's client, for the stat's reply;  none for a read
  * one */
 void stat_names_the_write_delegation()

@@ -403,7 +403,8 @@ struct cls_rgw_fsio_setattrs_op {
 
   /* recovery core 1.3 (B6):  the handle whose session the change is
    * part of, the conditional setid clear's;  none, a change no open makes,
-   * which no fence refuses (FSIO invariant 16a) */
+   * which no fence refuses (FSIO invariant 16a).  OLH_HEAD:  the change's own
+   * handle, whose `attr_changes` entry goes with it */
   std::optional<cls_rgw_fsio_handle> caller;
   /* the incarnation asking, whose own clients' delegations are its to check;
    * another's refuses the change (FSIO_LOCKING_DESIGN.md §6.3, (C3)) */
@@ -1972,15 +1973,21 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_olh_clear_op)
  * changes nothing */
 struct cls_rgw_fsio_rename_check_op {
   cls_rgw_fsio_handle renamer;
+  /* not a rename's own:  the gateway of an NFS remove, or a rename over the
+   * name, which another gateway's client's delegation refuses
+   * (FSIO_LOCKING_DESIGN.md §6.3, (C9)) */
+  uint64_t gateway = 0;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(renamer, bl);
+    encode(gateway, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(renamer, bl);
+    decode(gateway, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

@@ -446,6 +446,10 @@ struct cls_rgw_fsio_hdr {
   std::vector<cls_rgw_fsio_chunk_set> chunk_sets;
   std::vector<cls_rgw_fsio_fenced_finalize> fenced_finalizes;
   std::optional<cls_rgw_fsio_handle> rename_hold;  // the renamer (§6.3, Z4)
+  /* versioned (FSIO_LOCKING_DESIGN.md §6.3, (C3);  DECISIONS 2026-12-29):  NFS
+   * attribute changes under way to the current version, whose object is
+   * another, each by a handle of its own:  no delegation is granted meanwhile */
+  boost::container::flat_set<cls_rgw_fsio_handle> attr_changes;
   /* §3.1 step 0, Z24:  a writer's create made the head, which no publish
    * or S3 PUT has yet made an S3 object */
   bool created = false;
@@ -464,7 +468,7 @@ struct cls_rgw_fsio_hdr {
   cls_rgw_fsio_fenced_finalize* find_finalize(const cls_rgw_fsio_id& cs);
   bool empty() const {
     return chunk_sets.empty() && fenced_finalizes.empty() && !rename_hold &&
-      released.empty();
+      released.empty() && attr_changes.empty();
   }
 
   void encode(ceph::buffer::list& bl) const {
@@ -479,6 +483,7 @@ struct cls_rgw_fsio_hdr {
     encode(created, bl);
     encode(released, bl);
     encode(identity_seq, bl);
+    encode(attr_changes, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -493,6 +498,7 @@ struct cls_rgw_fsio_hdr {
     decode(created, bl);
     decode(released, bl);
     decode(identity_seq, bl);
+    decode(attr_changes, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
