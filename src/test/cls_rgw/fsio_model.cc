@@ -21403,6 +21403,7 @@ TEST(FSIOModel, Explore)
       {"MOVE_IGNORES_BROUGHT", cls_rgw_fsio_check::MOVE_IGNORES_BROUGHT},
       {"HOLD_OWNER_LOOKED_UP", cls_rgw_fsio_check::HOLD_OWNER_LOOKED_UP},
       {"COUNT_OWNERS_LOOKED_UP", cls_rgw_fsio_check::COUNT_OWNERS_LOOKED_UP},
+      {"CHANGE_OWNER_LOOKED_UP", cls_rgw_fsio_check::CHANGE_OWNER_LOOKED_UP},
       {"RECLAIM_ANSWERED_ONCE_READ", cls_rgw_fsio_check::RECLAIM_ANSWERED_ONCE_READ},
       {"REMOVAL_FINDS_RECLAIMED", cls_rgw_fsio_check::REMOVAL_FINDS_RECLAIMED},
       {"IO_CHECKS_RECLAIMED", cls_rgw_fsio_check::IO_CHECKS_RECLAIMED},
@@ -21598,6 +21599,7 @@ TEST(FSIOModel, Explore)
   nlmreclaim::conf.moves = env_int("FSIO_MODEL_NLM_MOVES", 2);
   vchange::conf.on = env_int("FSIO_MODEL_VCHANGE", 0) != 0;
   vchange::conf.crashes = env_int("FSIO_MODEL_CRASHES", 1);
+  vchange::conf.late_left = env_int("FSIO_MODEL_LATE_LEFT", 0) != 0;
   vchange::conf.removes = env_int("FSIO_MODEL_VCHANGE_REMOVES", 1) != 0;
   openmove::conf.on = env_int("FSIO_MODEL_OPENMOVE", 0) != 0;
   openmove::conf.owners = env_int("FSIO_MODEL_OPENMOVE_OWNERS", 1);

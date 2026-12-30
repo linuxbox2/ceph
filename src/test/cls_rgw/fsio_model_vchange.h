@@ -14,14 +14,17 @@
  * index, the OLH updated.  G has the file open;  its client is granted a
  * delegation, reads the attributes under it, and returns it, asked or not.  A
  * recall may be lost.  X or Y may crash anywhere (FSIO_MODEL_CRASHES), and is
- * declared dead, its state on the head expired.
+ * declared dead, its state on the head expired.  FSIO_MODEL_LATE_LEFT:  or crash
+ * with its change's start sent and not applied, which RADOS applies at any time
+ * after, its window over and its hint gone (DECISIONS 2026-12-30).
  *
  * Checked:
  *  - no attribute is changed, and no marker linked, while G's client has a
  *    delegation;
  *  - once a change is answered, G's client is not answered the value before it;
+ *  - no grant is refused by the start of a change of a gateway declared dead;
  *  - at the end, every change of a live gateway is answered, and the head lists
- *    none under way.
+ *    none under way, but a start applied late that no grant has met.
  *
  * Limits:  a crashed gateway's write already sent does not land after it is
  * declared dead:  as an attribute change's anywhere, it is not fenced (FSIO
@@ -35,7 +38,7 @@ using u8 = uint8_t;
 struct Cfg {
   bool on = false;
   int crashes = 1, grants = 2;
-  bool removes = true;
+  bool removes = true, late_left = false;
 } conf;
 
 constexpr uint64_t X = 1, Y = 2, G = 3, EXP = 9;
@@ -48,6 +51,8 @@ struct Gw {
   u8 step = IDLE;
   u8 value = 0;			// what it writes
   bool removes = false;
+  bool sent = false;		// its change's start, not applied as it crashed
+  bool late = false;		// applied since it was declared dead
 };
 
 struct State {
@@ -76,6 +81,7 @@ void State::key(ceph::buffer::list& bl) const
   encode(inst.id_tag, bl);
   for (const auto& [i, g] : gws) {
     encode(g.step, bl); encode(g.removes, bl);
+    encode(g.sent, bl); encode(g.late, bl);
   }
   encode(value, bl); encode(marker, bl); encode(has, bl); encode(recall, bl);
   encode(cache.has_value(), bl); encode(cache.value_or(0), bl);
@@ -127,6 +133,29 @@ int lockf(State& s, uint64_t by, const cls_rgw_fsio_lockf_delta& d)
     s.olh = was;
   }
   return r;
+}
+
+int expire_gw(State& s, uint64_t g)
+{
+  fsio::expired_t e;
+  e.add_declared(g);
+  fsio::expire_out out;
+  cls_rgw_fsio_effects fx;
+  return fsio::expire(s.olh, {EXP, 1}, e, std::nullopt, out, fx);
+}
+
+/* the gateways declared dead whose changes the head lists as under way */
+std::vector<uint64_t> dead_changers(const State& s)
+{
+  std::vector<uint64_t> dead;
+  if (s.olh.hdr) {
+    for (const auto& c : s.olh.hdr->attr_changes) {
+      if (s.gws.at(c.incarnation).step == EXPIRED) {
+	dead.push_back(c.incarnation);
+      }
+    }
+  }
+  return dead;
 }
 
 void actions(const State& s0, const Add& add)
@@ -236,15 +265,32 @@ void actions(const State& s0, const Add& add)
 	return std::nullopt;
       }, true);
     }
+    if (g0.step == IDLE && conf.late_left && s0.crashes < conf.crashes) {
+      add(fmt::format("{} sends its change's start and crashes", gname(g)),
+	  [g](State& s) -> Viol {
+	++s.crashes;
+	s.gws.at(g).step = DEAD;
+	s.gws.at(g).sent = true;
+	return std::nullopt;
+      }, true);
+    }
+    if (g0.sent) {
+      add(fmt::format("RADOS applies the start {} sent", gname(g)),
+	  [g](State& s) -> Viol {
+	auto& x = s.gws.at(g);
+	x.sent = false;
+	const int r = change_call(s, g, fsio::replace_mode::ATTR_CHANGE_BEGIN);
+	if (r < 0 && r != -CLS_RGW_ERR_FSIO_DELEGATED) {
+	  return fmt::format("the late start returned {}", r);
+	}
+	x.late = r == 0 && x.step == EXPIRED;
+	return std::nullopt;
+      }, false);
+    }
     if (g0.step == DEAD) {
       add(fmt::format("{} is declared dead, its state expired", gname(g)),
 	  [g](State& s) -> Viol {
-	fsio::expired_t e;
-	e.add_declared(g);
-	fsio::expire_out out;
-	cls_rgw_fsio_effects fx;
-	if (const int r = fsio::expire(s.olh, {EXP, 1}, e, std::nullopt, out, fx);
-	    r < 0) {
+	if (const int r = expire_gw(s, g); r < 0) {
 	  return fmt::format("fsio_expire returned {}", r);
 	}
 	/* RGW's own:  the next to read a pending change completes or drops it */
@@ -273,8 +319,25 @@ void actions(const State& s0, const Add& add)
 	rgw::fsio::lock_row{G, 1};
       d.add_clients[row] = c;
       d.add_delegs.push_back({row, rgw::fsio::lock_deleg::READ});
-      const int r = lockf(s, G, d);
+      int r = lockf(s, G, d);
       if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	/* as for a rename's hold:  whose change it is, looked up */
+	const auto dead = dead_changers(s);
+	if (!dead.empty() && !FSIO_SKIP_CHECK(CHANGE_OWNER_LOOKED_UP)) {
+	  for (const auto g : dead) {
+	    if (const int e = expire_gw(s, g); e < 0) {
+	      return fmt::format("fsio_expire at a refused grant returned {}", e);
+	    }
+	    s.gws.at(g).late = false;
+	  }
+	  r = lockf(s, G, d);
+	}
+      }
+      if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	if (const auto dead = dead_changers(s); !dead.empty()) {
+	  return fmt::format("a grant is refused by the change of {}, declared "
+			     "dead", gname(dead.front()));
+	}
 	return std::nullopt;		// answered as none
       }
       if (r < 0) {
@@ -329,8 +392,12 @@ Viol check_end(const State& s)
       return fmt::format("{}'s call never answered", gname(i));
     }
   }
-  if (s.olh.hdr && !s.olh.hdr->attr_changes.empty()) {
-    return std::string("the head lists an attribute change under way at the end");
+  if (s.olh.hdr) {
+    for (const auto& c : s.olh.hdr->attr_changes) {
+      if (!s.gws.at(c.incarnation).late) {
+	return std::string("the head lists an attribute change under way at the end");
+      }
+    }
   }
   return std::nullopt;
 }
