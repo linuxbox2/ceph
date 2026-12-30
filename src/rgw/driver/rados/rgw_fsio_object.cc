@@ -6726,7 +6726,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
     return r;
   }
   const auto to = ret.to;
-  if (ret.carried && placed_intent) {
+  if (ret.moved_writers && placed_intent) {
     /* live writers, moved to it:  the last one's close publishes, under its
      * own claim, and the call recorded none (§3.7 step 4) */
     unplace(dpp, *placed_intent, placed_intent->token);
@@ -6829,7 +6829,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
 		    head_oid, cpp_strerror(-mr), moves->unfinished.size(),
 		    moves->last_error);
     }
-    if (ret.carried && mr == -ETIMEDOUT) {
+    if (ret.moved_writers && mr == -ETIMEDOUT) {
       /* the writers it moved are not to wait for the pass that goes on */
       if (int r = finalize_done(true, nullptr); r < 0) {
 	ldpp_dout_fmt(dpp, 1, "FSIO:  recording that on {}:  {}", head_oid,
@@ -6838,7 +6838,7 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
     }
     return mr;
   }
-  if (ret.carried) {
+  if (ret.moved_writers) {
     /* 3a:  ready, for its live writers;  or, each let go since, this
      * finalizer's to publish */
     cls_rgw_fsio_finalize_done_ret dr;

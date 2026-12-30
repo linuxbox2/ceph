@@ -1102,7 +1102,7 @@ std::list<cls_rgw_fsio_finalize_op> cls_rgw_fsio_finalize_op::generate_test_inst
 void cls_rgw_fsio_finalize_ret::dump(ceph::Formatter *f) const
 {
   encode_json("to", to, f);
-  encode_json("carried", carried, f);
+  encode_json("moved_writers", moved_writers, f);
 }
 
 std::list<cls_rgw_fsio_finalize_ret> cls_rgw_fsio_finalize_ret::generate_test_instances()

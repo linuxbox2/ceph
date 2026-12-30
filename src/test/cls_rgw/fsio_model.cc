@@ -166,8 +166,8 @@
  * FSIO_MODEL_OPENMOVE=1 a client's locks moving with its reclaimed open:
  * fsio_model_openmove.h.
  * FSIO_MODEL_NLM_RECLAIM=1, an NLM client's reclaims at two gateways:
- * fsio_model_nlm.h.  FSIO_MODEL_CARRY=1, a fenced finalize with a live writer:
- * fsio_model_carry.h.
+ * fsio_model_nlm.h.  FSIO_MODEL_FINALIZE_MOVE=1, a fenced finalize with a live writer:
+ * fsio_model_finalize_move.h.
  * FSIO_MODEL_SKIP_CHECK names one check of the core to skip
  * (cls_rgw_fsio_check), to show the model finds its absence.
  * FSIO_MODEL_MAX_DEPTH (200) bounds a path:  one that reaches it is a
@@ -1073,7 +1073,7 @@ std::string glabel(const Gw& g)
 #include "fsio_model_takeover.h"
 #include "fsio_model_openmove.h"
 #include "fsio_model_nlm.h"
-#include "fsio_model_carry.h"
+#include "fsio_model_finalize_move.h"
 #include "fsio_model_vchange.h"
 
 struct Config {
@@ -2235,11 +2235,11 @@ enum ExPhase : uint8_t { EX_IDLE, EX_FF_PUBLISH, EX_FF_RECLONE, EX_FF_DECIDED,
   /* the fenced finalize's publish reads its tags first (§3.5, C1);
    * before VF_DECIDED, which begins the versioned phases */
   EX_FF_TAGS,
-  /* its chunks cloned:  ready for the writers it carried over, or published */
+  /* its chunks cloned:  ready for the writers it moved, or published */
   EX_FF_DONE,
   /* versioned:  the fenced finalize as §4.2's sequence for `to` */
   VF_DECIDED, VF_CALL, VF_RECLONE, VF_WRITE, VF_LINK, VF_PUBLISH, VF_PLACE,
-  /* a live writer carried over:  its claim given back;  the new shadow ready */
+  /* a live writer moved to it:  its claim given back;  the new shadow ready */
   VF_UNPLACE, VF_DONE };
 
 /* one FSIO expirer (§4.3).  Several run at once (FSIO_MODEL_EXPIRERS,
@@ -2390,7 +2390,7 @@ struct World {
   std::optional<openmove::State> openmove;	// FSIO_MODEL_OPENMOVE
   std::optional<nlmreclaim::State> nlm;	// FSIO_MODEL_NLM_RECLAIM
   std::optional<vchange::State> vchange;	// FSIO_MODEL_VCHANGE
-  std::optional<carry::State> carried;	// FSIO_MODEL_CARRY
+  std::optional<finalize_move::State> finalize_move;	// FSIO_MODEL_FINALIZE_MOVE
   cls_rgw_fsio_head head;
   std::set<std::string> storage;
   std::map<std::string, std::string> records;    // R<r> -> manifest token
@@ -2541,8 +2541,8 @@ struct World {
       vchange->key(bl);
       return bl.to_str();
     }
-    if (carried) {
-      carried->key(bl);
+    if (finalize_move) {
+      finalize_move->key(bl);
       return bl.to_str();
     }
     if (openmove) {
@@ -3349,9 +3349,9 @@ bool moving(const cls_rgw_fsio_head& h, const fid_t& id)
 
 bool continues(const World& w, std::string s, const std::string& earlier);
 
-/* a gateway's writer a finalize carries, or has carried, to another shadow that
+/* a gateway's writer a finalize moves, or has moved, to another shadow that
  * continues its own (§3.7):  that one */
-std::optional<fid_t> carried_to(const World& w, const Gw& g, const LOpen& o)
+std::optional<fid_t> finalize_moved_to(const World& w, const Gw& g, const LOpen& o)
 {
   const auto rec = w.head.opens.find(g.inc);
   if (!o.writer || rec == w.head.opens.end()) {
@@ -3379,9 +3379,9 @@ std::optional<fid_t> carried_to(const World& w, const Gw& g, const LOpen& o)
   return std::nullopt;
 }
 
-/* a close of `g`'s writer opened on `cs` is told to wait:  a finalize is carrying
+/* a close of `g`'s writer opened on `cs` is told to wait:  a finalize is moving
  * it over */
-bool carry_waits(const World& w, const Gw& g, const fid_t& cs)
+bool finalize_move_waits(const World& w, const Gw& g, const fid_t& cs)
 {
   const auto at = writer_at(w, g, cs);
   return w.head.hdr &&
@@ -3636,14 +3636,14 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
   if (const int r = counted_construct(w.head, g, in, out, fx); r < 0) {
     w.head = save;
     failed = true;
-    if (r == -CLS_RGW_ERR_FSIO_BUSY && carried_to(w, g, o)) {
+    if (r == -CLS_RGW_ERR_FSIO_BUSY && finalize_moved_to(w, g, o)) {
       g.did_io = 0;			// waits for the finalize, and is tried again
     }
     return std::nullopt;
   }
-  if (const auto to = carried_to(w, g, o); to && out.bound == *to &&
+  if (const auto to = finalize_moved_to(w, g, o); to && out.bound == *to &&
       !out.construct) {
-    /* carried over since its open (§3.7):  its flags recorded there, the write
+    /* moved by a finalize since its open (§3.7):  its flags recorded there, the write
      * waits until that shadow is ready */
     o.first = 1;
     g.did_io = 0;
@@ -3667,19 +3667,19 @@ std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
 
 /* a fenced finalize replaced the shadow an open is on (§3.7):  its gateway moves
  * the open to the new one */
-void carried_actions(const World& w0, size_t gi, size_t oi,
-		     std::vector<Action>& acts)
+void finalize_move_actions(const World& w0, size_t gi, size_t oi,
+			   std::vector<Action>& acts)
 {
   const auto& g = w0.gws[gi];
   const auto& o = g.opens[oi];
-    /* a fenced finalize carried it over:  a write refused by the fence waits for
+    /* a fenced finalize moved it:  a write refused by the fence waits for
      * the new shadow, and goes there */
-    const auto carried = carried_to(w0, g, o);
-    if (const auto* to = carried ? w0.head.hdr->find(*carried) : nullptr;
+    const auto moved_to = finalize_moved_to(w0, g, o);
+    if (const auto* to = moved_to ? w0.head.hdr->find(*moved_to) : nullptr;
 	to && to->state == state::READY) {
-      acts.push_back({fmt::format("gw{} finds its open carried to {}", glabel(g),
-				  sname(*carried)),
-	  [gi, oi, to = *carried](World& w) -> std::optional<std::string> {
+      acts.push_back({fmt::format("gw{} finds its open moved to {}", glabel(g),
+				  sname(*moved_to)),
+	  [gi, oi, to = *moved_to](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    auto& o = g.opens[oi];
 	    /* no longer counted where it read (moved_from) */
@@ -4160,7 +4160,7 @@ void discarded(World& w, const fid_t& cs)
 {
   const auto* e = w.head.hdr ? w.head.hdr->find(cs) : nullptr;
   if (!e || e->state == state::RETIRED) {
-    /* with what it was cloned from, a finalize having carried it (§3.7) */
+    /* with what it was cloned from, a finalize having moved it (§3.7) */
     for (auto& [name, n] : w.acked) {
       if (continues(w, sname(cs), name)) {
 	n = 0;
@@ -5525,10 +5525,10 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }});
     }
-    carried_actions(w0, gi, oi, acts);
-    const auto carried = carried_to(w0, g, o);
+    finalize_move_actions(w0, gi, oi, acts);
+    const auto moved_to = finalize_moved_to(w0, g, o);
     if (o.writer && !g.did_io && writes_shadow(w0, o) &&
-	!(carried && w0.fenced.count(o.storage))) {
+	!(moved_to && w0.fenced.count(o.storage))) {
       acts.push_back({fmt::format("gw{} write {}", glabel(g), o.storage),
 	  [gi, oi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
@@ -7356,8 +7356,8 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
       break;
     case V_LEAVE:
       /* §4.2 step 2:  fsio_leave records the instance, token and epoch.  Its
-       * writer carried over by a finalize under way, it waits (§3.7) */
-      if (carry_waits(w0, g, g.step_cs)) {
+       * writer moved by a finalize under way, it waits (§3.7) */
+      if (finalize_move_waits(w0, g, g.step_cs)) {
 	break;
       }
       acts.push_back({fmt::format("gw{} close-leave {}", glabel(g),
@@ -7391,7 +7391,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	      g.counted.insert(out.instance);
 	    }
 	    if (out.publishing) {
-	      g.step_cs = out.left;	// carried over since
+	      g.step_cs = out.left;	// moved by a finalize since
 	      ++w.next_epoch;
 	      g.pub_epoch = out.olh_epoch;
 	      g.step = V_PUB_READ;
@@ -7640,9 +7640,9 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }});
     }
-    carried_actions(w0, gi, oi, acts);
+    finalize_move_actions(w0, gi, oi, acts);
     if (o.writer && !g.did_io && writes_shadow(w0, o) &&
-	!(carried_to(w0, g, o) && w0.fenced.count(o.storage))) {
+	!(finalize_moved_to(w0, g, o) && w0.fenced.count(o.storage))) {
       acts.push_back({fmt::format("gw{} write {}", glabel(g), o.storage),
 	  [gi, oi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
@@ -7745,7 +7745,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	break;
       }
     }
-    if (o.writer && cfg.discard && !carry_waits(w0, g, o.cs)) {
+    if (o.writer && cfg.discard && !finalize_move_waits(w0, g, o.cs)) {
       /* §3.5 item 4, 8h:  refused before step 1:  no claim, no
        * placeholder, a discard leave */
       acts.push_back({fmt::format("gw{} close-write {} (refused)", glabel(g),
@@ -7776,7 +7776,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	  }});
     }
     if (o.writer && (w0.suspended || o.storage != sname(o.cs)) &&
-	carry_waits(w0, g, o.cs)) {
+	finalize_move_waits(w0, g, o.cs)) {
       continue;
     }
     acts.push_back({fmt::format("gw{} close-{} {}", glabel(g),
@@ -8243,7 +8243,7 @@ bool writers_declared(const World& w, const fid_t& cs)
   return true;
 }
 
-/* one of them has (2026-12-29:  the live ones are carried over) */
+/* one of them has (2026-12-29:  the live ones are moved) */
 bool writer_declared(const World& w, const fid_t& cs)
 {
   return std::any_of(w.head.opens.begin(), w.head.opens.end(),
@@ -9598,7 +9598,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	[from, dead, versioned, xi, to0 = ff.to](World& w)
 	  -> std::optional<std::string> {
 	  if (!versioned && w.head.bound(to0).writers) {
-	    fid_t to;			// carried over:  no claim to resolve
+	    fid_t to;			// writers moved to it:  no claim to resolve
 	    if (m_fenced_finalize(w.head, xh(w.xs[xi].inc), from,
 				  declared_expired(w, dead), to) == 0) {
 	      w.xs[xi].from = from;
@@ -19473,7 +19473,7 @@ std::optional<std::string> lock_check_end(const World& w)
 
 std::optional<std::string> check_state(const World& w)
 {
-  if (w.rec || w.takeover || w.openmove || w.nlm || w.carried || w.vchange) {
+  if (w.rec || w.takeover || w.openmove || w.nlm || w.finalize_move || w.vchange) {
     return std::nullopt;		// each step checks its own
   }
   if (w.multigw) {
@@ -19513,9 +19513,9 @@ std::optional<std::string> check_state(const World& w)
       if (g.step == LOST_REBIND && !o.writer && o.cs == g.step_cs) {
 	continue;                // its rebind in flight:  reads wait for it
       }
-      /* carried over, the new shadow ready and its own collected:  a read that
+      /* moved by a finalize, the new shadow ready and its own collected:  a read that
        * finds its chunk gone reads the head, and reads there (§3.7) */
-      if (const auto to = carried_to(w, g, o); to) {
+      if (const auto to = finalize_moved_to(w, g, o); to) {
 	auto at = *to;
 	for (const auto& ff : w.head.hdr->fenced_finalizes) {
 	  if (ff.to == at) {
@@ -19707,11 +19707,11 @@ std::optional<std::string> check_state(const World& w)
 	      continue;
 	    }
 	    const cls_rgw_fsio_handle h{inc, k};
-	    /* or one a finalize carries over, which waits for it (§3.7) */
-	    const bool carried = std::any_of(
+	    /* or one a finalize moves, which waits for it (§3.7) */
+	    const bool moved = std::any_of(
 	      hdr.fenced_finalizes.begin(), hdr.fenced_finalizes.end(),
 	      [&e](const auto& ff) { return ff.to == e.id; });
-	    if (h != e.publishing->publisher && !dead.count(inc) && !carried) {
+	    if (h != e.publishing->publisher && !dead.count(inc) && !moved) {
 	      return fmt::format("{}.{} writes publishing {}, not its "
 				 "publisher", inc, k, sname(e.id));
 	    }
@@ -19850,8 +19850,8 @@ std::optional<std::string> check_end(const World& w)
   if (w.vchange) {
     return vchange::check_end(*w.vchange);
   }
-  if (w.carried) {
-    return carry::check_end(*w.carried);
+  if (w.finalize_move) {
+    return finalize_move::check_end(*w.finalize_move);
   }
   if (w.multigw) {
     return multigw::check_end(*w.multigw);
@@ -20075,11 +20075,11 @@ struct Explorer {
       });
       return acts;
     }
-    if (w.carried) {
-      carry::actions(*w.carried, [&acts](std::string name,
-					  carry::Run run, bool failure) {
+    if (w.finalize_move) {
+      finalize_move::actions(*w.finalize_move, [&acts](std::string name,
+					  finalize_move::Run run, bool failure) {
 	acts.push_back(Action{std::move(name), [run = std::move(run)](World& n) {
-	  return run(*n.carried);
+	  return run(*n.finalize_move);
 	}, failure});
       });
       return acts;
@@ -20405,9 +20405,9 @@ struct Explorer {
 			       w.vchange->show());
       return;
     }
-    if (w.carried) {
+    if (w.finalize_move) {
       std::cerr << fmt::format("[fsio-model] after {}:\n  {}\n", step,
-			       w.carried->show());
+			       w.finalize_move->show());
       return;
     }
     if (w.takeover || w.openmove) {
@@ -20713,8 +20713,8 @@ World initial(const std::string& roles, int s3_ops)
     w.vchange = vchange::initial();
     return w;
   }
-  if (carry::conf.on) {
-    w.carried = carry::initial();
+  if (finalize_move::conf.on) {
+    w.finalize_move = finalize_move::initial();
     return w;
   }
   if (multigw::conf.on) {
@@ -21160,14 +21160,14 @@ TEST(FSIOModel, Explore)
       {"NLM_DEAD_FIRST", cls_rgw_fsio_check::NLM_DEAD_FIRST},
       {"NLM_LOOKS_AGAIN", cls_rgw_fsio_check::NLM_LOOKS_AGAIN},
       {"NLM_HELD_NOT_RELEASED", cls_rgw_fsio_check::NLM_HELD_NOT_RELEASED},
-      {"FINALIZE_CARRIES_WRITERS", cls_rgw_fsio_check::FINALIZE_CARRIES_WRITERS},
-      {"CARRIED_NOT_PUBLISHED", cls_rgw_fsio_check::CARRIED_NOT_PUBLISHED},
-      {"CARRIED_CLOSE_WAITS", cls_rgw_fsio_check::CARRIED_CLOSE_WAITS},
-      {"CARRIED_WAITS_FOR_READY", cls_rgw_fsio_check::CARRIED_WAITS_FOR_READY},
+      {"FINALIZE_MOVES_WRITERS", cls_rgw_fsio_check::FINALIZE_MOVES_WRITERS},
+      {"MOVED_WRITER_NOT_PUBLISHED", cls_rgw_fsio_check::MOVED_WRITER_NOT_PUBLISHED},
+      {"MOVED_WRITER_CLOSE_WAITS", cls_rgw_fsio_check::MOVED_WRITER_CLOSE_WAITS},
+      {"MOVED_WRITER_WAITS_FOR_READY", cls_rgw_fsio_check::MOVED_WRITER_WAITS_FOR_READY},
       {"RECLONE_KEEPS_CUT", cls_rgw_fsio_check::RECLONE_KEEPS_CUT},
       {"FINALIZE_BEFORE_RECLAIM", cls_rgw_fsio_check::FINALIZE_BEFORE_RECLAIM},
       {"FINALIZE_SESSION_IS_VIEW", cls_rgw_fsio_check::FINALIZE_SESSION_IS_VIEW},
-      {"CARRIED_HOLDS_OLD", cls_rgw_fsio_check::CARRIED_HOLDS_OLD},
+      {"MOVED_WRITER_HOLDS_OLD_SHADOW", cls_rgw_fsio_check::MOVED_WRITER_HOLDS_OLD_SHADOW},
       {"READ_CHECKS_FENCE", cls_rgw_fsio_check::READ_CHECKS_FENCE},
       {"MOVE_COUNTS_ROWS", cls_rgw_fsio_check::MOVE_COUNTS_ROWS},
       {"MOVE_FENCES_FOR_READER", cls_rgw_fsio_check::MOVE_FENCES_FOR_READER},
@@ -21332,10 +21332,10 @@ TEST(FSIOModel, Explore)
   ASSERT_FALSE(takeover::conf.on && (rec::conf.on || multigw::conf.on ||
 				     cl.on || cfg.locks))
     << "FSIO_MODEL_TAKEOVER runs on its own";
-  carry::conf.on = env_int("FSIO_MODEL_CARRY", 0) != 0;
-  carry::conf.crashes = env_int("FSIO_MODEL_CARRY_CRASHES", 1);
-  carry::conf.timeout = env_int("FSIO_MODEL_CARRY_TIMEOUT", 1);
-  carry::conf.reader = env_int("FSIO_MODEL_CARRY_READER", 0);
+  finalize_move::conf.on = env_int("FSIO_MODEL_FINALIZE_MOVE", 0) != 0;
+  finalize_move::conf.crashes = env_int("FSIO_MODEL_FINALIZE_MOVE_CRASHES", 1);
+  finalize_move::conf.timeout = env_int("FSIO_MODEL_FINALIZE_MOVE_TIMEOUT", 1);
+  finalize_move::conf.reader = env_int("FSIO_MODEL_FINALIZE_MOVE_READER", 0);
   nlmreclaim::conf.on = env_int("FSIO_MODEL_NLM_RECLAIM", 0) != 0;
   nlmreclaim::conf.losses = env_int("FSIO_MODEL_NLM_LOSSES", 1);
   nlmreclaim::conf.moves = env_int("FSIO_MODEL_NLM_MOVES", 2);

@@ -1766,7 +1766,7 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
     if (e->state == state::CONSTRUCTING) {
       return -CLS_RGW_ERR_FSIO_BUSY;
     }
-    /* or carried over by a finalize, once it is done (§3.7, 2026-12-29) */
+    /* or moved here by a finalize, once it is done (§3.7, 2026-12-29) */
     if (const auto* ff = hdr.find_finalize(e->id); ff && ff->to == e->id) {
       return -CLS_RGW_ERR_FSIO_BUSY;
     }
@@ -2313,11 +2313,11 @@ int leave_once(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& caller,
       }
       return 0;
     }
-    /* carried over by a finalize under way (§3.7, 2026-12-29):  its close, a
+    /* moved here by a finalize under way (§3.7, 2026-12-29):  its close, a
      * hand-off too, waits until the shadow is ready, and publishes then if it is
      * the last;  timed out, its open goes, and the finalizer publishes */
     if (const auto* ff = h.hdr->find_finalize(cs); ff && ff->to == cs &&
-	!FSIO_SKIP_CHECK(CARRIED_CLOSE_WAITS)) {
+	!FSIO_SKIP_CHECK(MOVED_WRITER_CLOSE_WAITS)) {
       if (!ff->timed_out) {
 	return -CLS_RGW_ERR_FSIO_BUSY;
       }
@@ -2611,7 +2611,7 @@ int publish_versioned(cls_rgw_fsio_head& h, const replace_in& in,
   const auto publisher = sh->publishing->publisher;
   if (const auto* ff = hdr.find_finalize(in.shadow); ff && !in.complete &&
       ff->to == in.shadow && h.bound(in.shadow).writers &&
-      !FSIO_SKIP_CHECK(CARRIED_NOT_PUBLISHED)) {
+      !FSIO_SKIP_CHECK(MOVED_WRITER_NOT_PUBLISHED)) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
   /* complete:  a dead publisher's, one this caller's expiry took over
@@ -2857,7 +2857,7 @@ int replace_once(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     const auto sh_id = sh->id;
     /* its last writer has not closed (§3.7, 2026-12-29) */
     if (const auto* ff = hdr.find_finalize(sh_id); ff && ff->to == sh_id &&
-	h.bound(sh_id).writers && !FSIO_SKIP_CHECK(CARRIED_NOT_PUBLISHED)) {
+	h.bound(sh_id).writers && !FSIO_SKIP_CHECK(MOVED_WRITER_NOT_PUBLISHED)) {
       return -CLS_RGW_ERR_FSIO_CONFLICT;
     }
     /* §3.5, C1:  the tags kept must be the tags the publisher evaluated;
@@ -3194,15 +3194,15 @@ int forget(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& cs,
 int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 		    const cls_rgw_fsio_id& from, const expired_t& expired,
 		    cls_rgw_fsio_id& to, const publish_intent* intent,
-		    const std::string& aborted, bool* carried)
+		    const std::string& aborted, bool* moved_writers)
 {
   if (!h.hdr) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // no entry (§3.7 step 1)
   }
   auto& hdr = *h.hdr;
   if (auto* ff = hdr.find_finalize(from)) {
-    if (carried) {
-      *carried = h.bound(ff->to).writers;
+    if (moved_writers) {
+      *moved_writers = h.bound(ff->to).writers;
     }
     if (FSIO_SKIP_CHECK(W3_RESUMED_FINALIZE_TAKES_OVER) || FSIO_SKIP_CHECK(W3_FINALIZE_CREATES_TO_PUBLISHING)) {
       to = ff->to;            // resumed without taking over
@@ -3224,10 +3224,10 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     /* versioned, resumed under a fresh claim:  the caller aborted `to`'s
      * recorded one (§3.7 step 4) */
     if (intent && t->publishing->instance.empty() && h.bound(ff->to).writers) {
-      /* a live writer carried over:  its close publishes, under its own claim,
-       * and the caller gives this one back (`carried`) */
+      /* a live writer moved to it:  its close publishes, under its own claim,
+       * and the caller gives this one back (`moved_writers`) */
     } else if (intent && !FSIO_SKIP_CHECK(RESUME_REPLACES_CLAIM)) {
-      /* none recorded:  the writers carried over have gone since, their wait
+      /* none recorded:  the writers moved to it have gone since, their wait
        * timed out, and the finalizer publishes */
       if (!t->publishing->instance.empty() &&
 	  aborted != t->publishing->instance) {
@@ -3270,7 +3270,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     return -CLS_RGW_ERR_FSIO_CONFLICT;   // constructing (§3.8), published, retired
   }
   /* a dead writer's outstanding writes are to be shut out, whoever else writes
-   * the session (2026-12-29):  the live ones are carried over to `to` */
+   * the session (2026-12-29):  the live ones are moved to `to` */
   std::vector<cls_rgw_fsio_handle> live;
   bool dead_writer = false;
   for (const auto& [inc, o] : h.opens) {
@@ -3289,8 +3289,8 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   if (!live.empty() && (!dead_writer || f->state != state::READY)) {
     return -CLS_RGW_ERR_FSIO_CONFLICT;
   }
-  if (carried) {
-    *carried = !live.empty();
+  if (moved_writers) {
+    *moved_writers = !live.empty();
   }
   auto is_live = [&live](uint64_t inc, uint64_t hd) {
     return std::find(live.begin(), live.end(), cls_rgw_fsio_handle{inc, hd}) !=
@@ -3314,7 +3314,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   boost::container::flat_map<uint64_t, uint64_t> cleared;
   for (auto& [inc, o] : h.opens) {
     for (auto& [hd, ho] : o.handles) {
-      if (is_live(inc, hd) && !FSIO_SKIP_CHECK(FINALIZE_CARRIES_WRITERS)) {
+      if (is_live(inc, hd) && !FSIO_SKIP_CHECK(FINALIZE_MOVES_WRITERS)) {
 	if (ho.kept_reader == from) {
 	  drop_kept_reader(ho);
 	}
@@ -3404,7 +3404,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   for (const auto& w : live) {
     auto* ho = h.find(w);
     if (!ho || !ho->chunk_sets.contains(from)) {
-      continue;				// FINALIZE_CARRIES_WRITERS skipped
+      continue;				// FINALIZE_MOVES_WRITERS skipped
     }
     auto& f_open = ho->chunk_sets[from];
     auto t_open = f_open;
@@ -3412,7 +3412,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
     f_open.writers = 0;
     /* its gateway reads `from` until it learns of the move, by the fence:  as a
      * moved writer's does (S1 (a)), to its fsio_rebind there */
-    if (!ho->moved_from && !FSIO_SKIP_CHECK(CARRIED_HOLDS_OLD)) {
+    if (!ho->moved_from && !FSIO_SKIP_CHECK(MOVED_WRITER_HOLDS_OLD_SHADOW)) {
       ++f_open.readers;
       ho->moved_from = from;
     }

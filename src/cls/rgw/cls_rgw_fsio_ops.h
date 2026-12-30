@@ -1113,19 +1113,19 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_finalize_op)
 
 struct cls_rgw_fsio_finalize_ret {
   cls_rgw_fsio_id to;
-  bool carried = false;          // live writers were carried over to it:  an
-                                 // intent the call named is not recorded
+  bool moved_writers = false;    // live writers were moved to it:  an intent
+                                 // the call named is not recorded
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(to, bl);
-    encode(carried, bl);
+    encode(moved_writers, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
     DECODE_START(1, bl);
     decode(to, bl);
-    decode(carried, bl);
+    decode(moved_writers, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;
@@ -1247,7 +1247,7 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_hold_for_reclaim_op)
 
 /* fsio_finalize_done (design §3.7, §4.3a 1.6a, 2026-12-29):  every chunk of
  * `to` is cloned, and a truncate under way finished.  With a live writer
- * carried over, `to` is ready, and its last writer's close publishes it;
+ * moved to it, `to` is ready, and its last writer's close publishes it;
  * none left, the finalizer is to publish it.  `timed_out`, only that what
  * waits on the finalize is to be answered with an error */
 struct cls_rgw_fsio_finalize_done_op {

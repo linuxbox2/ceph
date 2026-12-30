@@ -1,7 +1,7 @@
 # skip: HANDOFF_NAMES_ITS_SHADOW
 # env: FSIO_MODEL_REARM=1 FSIO_MODEL_ROLES=ww FSIO_MODEL_S3_OPS=1 FSIO_MODEL_HANDOFF=1
 # replay: walk
-# A failed publish is handed off after a finalize carried its writer to a new
+# A failed publish is handed off after a finalize moved its writer to a new
 # shadow (2026-12-29):  that shadow's hint first, or no pass finds it
 s3 delete-read
 gw1 open-write

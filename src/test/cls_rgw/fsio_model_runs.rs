@@ -1079,7 +1079,7 @@ fn dev(src: &Path, seed: u64) -> Vec<Run> {
         })
         .collect();
     /* three gateways, one's death with two others writing its session, each
-     * carried over, more than once (2026-12-29) */
+     * moved by a finalize, more than once (2026-12-29) */
     v.push(walked(run("quick-fff", &[("FSIO_MODEL_ROLES", "fff"), ("FSIO_MODEL_S3_OPS", "2")]),
                   "dev-walks-", seed + 100));
     /* round 26:  a gateway reading while it writes, under an S3 PUT */
@@ -1912,16 +1912,16 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_OPENMOVE_OPEN", "1"), ("FSIO_MODEL_OPENMOVE_LOSSES", "2")], false),
         /* a fenced finalize that carries a live writer over, on the class's own
          * calls (2026-12-29) */
-        ("FINALIZE_CARRIES_WRITERS", CARRY, none, true),
-        ("CARRIED_NOT_PUBLISHED", CARRY, none, true),
-        ("CARRIED_CLOSE_WAITS", CARRY, none, true),
-        ("CARRIED_WAITS_FOR_READY", CARRY, none, true),
-        ("RECLONE_KEEPS_CUT", CARRY, none, true),
-        ("FINALIZE_BEFORE_RECLAIM", CARRY, none, true),
+        ("FINALIZE_MOVES_WRITERS", FINALIZE_MOVE, none, true),
+        ("MOVED_WRITER_NOT_PUBLISHED", FINALIZE_MOVE, none, true),
+        ("MOVED_WRITER_CLOSE_WAITS", FINALIZE_MOVE, none, true),
+        ("MOVED_WRITER_WAITS_FOR_READY", FINALIZE_MOVE, none, true),
+        ("RECLONE_KEEPS_CUT", FINALIZE_MOVE, none, true),
+        ("FINALIZE_BEFORE_RECLAIM", FINALIZE_MOVE, none, true),
         /* what a reader sees across it:  the one NFS view */
-        ("READ_CHECKS_FENCE", CARRY, &[("FSIO_MODEL_CARRY_READER", "2")], true),
-        ("CARRIED_HOLDS_OLD", CARRY, &[("FSIO_MODEL_CARRY_READER", "1")], true),
-        ("FINALIZE_SESSION_IS_VIEW", CARRY, &[("FSIO_MODEL_CARRY_READER", "3")], true),
+        ("READ_CHECKS_FENCE", FINALIZE_MOVE, &[("FSIO_MODEL_FINALIZE_MOVE_READER", "2")], true),
+        ("MOVED_WRITER_HOLDS_OLD_SHADOW", FINALIZE_MOVE, &[("FSIO_MODEL_FINALIZE_MOVE_READER", "1")], true),
+        ("FINALIZE_SESSION_IS_VIEW", FINALIZE_MOVE, &[("FSIO_MODEL_FINALIZE_MOVE_READER", "3")], true),
         /* an NLM client's reclaims at two gateways, on the class's own calls
          * (2026-12-29) */
         ("ATTR_CHANGE_DELEGATED", VCHANGE, none, true),
@@ -2138,7 +2138,7 @@ fn shut_quick() -> Vec<Run> {
  * (fsio_model_takeover.h), and a client's locks moving with its reclaimed
  * open (fsio_model_openmove.h).  Every search finishes */
 const TAKEOVER: Env = &[("FSIO_MODEL_TAKEOVER", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
-const CARRY: Env = &[("FSIO_MODEL_CARRY", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
+const FINALIZE_MOVE: Env = &[("FSIO_MODEL_FINALIZE_MOVE", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
 /* a versioned file's attribute change, and its remove, against a delegation
  * (R-11, 2026-12-29) */
 const VCHANGE: Env = &[("FSIO_MODEL_VCHANGE", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
@@ -2166,14 +2166,17 @@ fn small_quick() -> Vec<Run> {
         ("quick-openmove-third", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_OPEN", "1"),
                                              ("FSIO_MODEL_OPENMOVE_THIRD", "1"),
                                              ("FSIO_MODEL_OPENMOVE_LOCKS", "1")]),
-        ("quick-carry", CARRY, &[]),
-        ("quick-carry-reader", CARRY, &[("FSIO_MODEL_CARRY_READER", "1"),
-                                        ("FSIO_MODEL_CARRY_CRASHES", "0")]),
-        ("quick-carry-other-reader", CARRY, &[("FSIO_MODEL_CARRY_READER", "2"),
-                                              ("FSIO_MODEL_CARRY_CRASHES", "0")]),
-        ("quick-carry-new-open", CARRY, &[("FSIO_MODEL_CARRY_READER", "3"),
-                                          ("FSIO_MODEL_CARRY_CRASHES", "0"),
-                                          ("FSIO_MODEL_CARRY_TIMEOUT", "0")]),
+        ("quick-finalize-move", FINALIZE_MOVE, &[]),
+        ("quick-finalize-move-reader", FINALIZE_MOVE,
+         &[("FSIO_MODEL_FINALIZE_MOVE_READER", "1"),
+           ("FSIO_MODEL_FINALIZE_MOVE_CRASHES", "0")]),
+        ("quick-finalize-move-other-reader", FINALIZE_MOVE,
+         &[("FSIO_MODEL_FINALIZE_MOVE_READER", "2"),
+           ("FSIO_MODEL_FINALIZE_MOVE_CRASHES", "0")]),
+        ("quick-finalize-move-new-open", FINALIZE_MOVE,
+         &[("FSIO_MODEL_FINALIZE_MOVE_READER", "3"),
+           ("FSIO_MODEL_FINALIZE_MOVE_CRASHES", "0"),
+           ("FSIO_MODEL_FINALIZE_MOVE_TIMEOUT", "0")]),
         ("quick-vchange", VCHANGE, &[("FSIO_MODEL_CRASHES", "2")]),
         ("quick-nlm-reclaim", NLM_RECLAIM, &[("FSIO_MODEL_NLM_MOVES", "3"),
                                              ("FSIO_MODEL_NLM_LOSSES", "2")]),

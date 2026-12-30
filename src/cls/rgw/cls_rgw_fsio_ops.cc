@@ -1133,7 +1133,7 @@ int rgw_fsio_fenced_finalize(cls_method_context_t hctx, ceph::buffer::list* in,
     }
     return fsio::fenced_finalize(h, op.finalizer, op.from, op.expired, ret.to,
 				 intent ? &*intent : nullptr, op.aborted,
-				 &ret.carried);
+				 &ret.moved_writers);
   });
   if (r < 0) {
     return r;

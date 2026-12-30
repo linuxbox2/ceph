@@ -1,7 +1,7 @@
 // -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
 // vim: ts=8 sw=2 smarttab
 
-/* FSIO_MODEL_CARRY=1:  a fenced finalize that runs with a live writer (FSIO on
+/* FSIO_MODEL_FINALIZE_MOVE=1:  a fenced finalize that runs with a live writer (FSIO on
  * RADOS §3.7, §4.3a 1.6a;  DECISIONS 2026-12-29, "(R-13)").  On its own, on a
  * head of the class's, by the class's own calls.
  *
@@ -10,13 +10,13 @@
  * cut of chunk 1 that RADOS has yet to apply, which it may at any time.  A
  * finalizer fences each chunk and clones it to the new shadow, C writing
  * throughout, finishing A's truncate or closing;  the finalizer may crash and
- * another carry on (FSIO_MODEL_CARRY_CRASHES, 1), and a chunk's storage may not
- * answer in time (FSIO_MODEL_CARRY_TIMEOUT, 1).  A's client reclaims at B, and
- * writes the slot A's write is for.
+ * another carry on (FSIO_MODEL_FINALIZE_MOVE_CRASHES, 1), and a chunk's op may
+ * have no reply in time (FSIO_MODEL_FINALIZE_MOVE_TIMEOUT, 1).  A's client
+ * reclaims at B, and writes the slot A's write is for.
  *
- * FSIO_MODEL_CARRY_READER adds one that reads chunk 0, twice:  1, on C's own
- * gateway;  2, on another, D, that has the file open since before;  3, on a
- * third, which opens it at any time.  A read is refused by the fence;  the head
+ * FSIO_MODEL_FINALIZE_MOVE_READER adds one that reads chunk 0, twice:  1, on
+ * C's own gateway;  2, on another, D, that has the file open since before;  3,
+ * on a third, which opens it at any time.  A read is refused by the fence;  the head
  * read then, the finalize under way, the old shadow is read, which nobody can
  * write, nor the new;  done, the gateway moves its opens to the new shadow and
  * reads there.  A shadow goes once nothing is counted on it, and a chunk not
@@ -34,7 +34,7 @@
  *
  * Limits:  C does not fail;  one write of C's to each chunk;  a file unversioned. */
 
-namespace carry {
+namespace finalize_move {
 
 using u8 = uint8_t;
 
@@ -270,7 +270,7 @@ Viol c_moves(State& s)
     return std::nullopt;
   }
   s.c_cs = 1;
-  return FSIO_SKIP_CHECK(CARRIED_HOLDS_OLD) ? std::nullopt :
+  return FSIO_SKIP_CHECK(MOVED_WRITER_HOLDS_OLD_SHADOW) ? std::nullopt :
     move_to_new(s, C, 0);
 }
 
@@ -342,7 +342,7 @@ void actions(const State& s0, const Add& add0)
   }
   /* the finalizer */
   if (!s0.over && !s0.started && (a_writes(s0) || finalizing(s0))) {
-    add(fmt::format("finalizer {} fences A, carries C", s0.fin),
+    add(fmt::format("finalizer {} fences A, moves C", s0.fin),
 	[](State& s) -> Viol {
       cls_rgw_fsio_id to;
       if (int r = fsio::fenced_finalize(s.head, {s.fin, 0}, s.cs[0], dead(s),
@@ -394,7 +394,7 @@ void actions(const State& s0, const Add& add0)
 	if (!pub) {
 	  collect(s, drained);
 	}
-	if (pub || FSIO_SKIP_CHECK(CARRIED_NOT_PUBLISHED)) {
+	if (pub || FSIO_SKIP_CHECK(MOVED_WRITER_NOT_PUBLISHED)) {
 	  if (!pub) {			// published whoever has it open
 	    auto* e = entry(s, 1);
 	    e->state = cls_rgw_fsio_cs_state::PUBLISHING;
@@ -455,11 +455,11 @@ void actions(const State& s0, const Add& add0)
 	return std::nullopt;
       });
     } else if (w == 2) {
-      if (c_may_write() || FSIO_SKIP_CHECK(CARRIED_WAITS_FOR_READY)) {
+      if (c_may_write() || FSIO_SKIP_CHECK(MOVED_WRITER_WAITS_FOR_READY)) {
 	add(fmt::format("C sends its write to chunk {} again", c),
 	    [c](State& s) -> Viol {
 	  s.c_write[c] = 1;
-	  if (FSIO_SKIP_CHECK(CARRIED_WAITS_FOR_READY) && finalizing(s)) {
+	  if (FSIO_SKIP_CHECK(MOVED_WRITER_WAITS_FOR_READY) && finalizing(s)) {
 	    s.c_cs = 1;
 	    return std::nullopt;
 	  }
@@ -697,4 +697,4 @@ State initial()
   return s;
 }
 
-} // namespace carry
+} // namespace finalize_move

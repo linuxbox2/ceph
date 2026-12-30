@@ -313,10 +313,10 @@ TEST(cls_rgw_fsio, J8_handoff_with_another_writer_sets_nothing)
   EXPECT_EQ(1u, h.bound(s).writers);
 }
 
-/* §4.3a 1.6a, rule 4:  a hand-off waits while a finalize carries its writer
- * over, as a close does;  then the shadow it passes is not the one its writer
+/* §4.3a 1.6a, rule 4:  a hand-off waits while a finalize moves its
+ * writer, as a close does;  then the shadow it passes is not the one its writer
  * is on:  CONFLICT, and again with that one, its hint added (2026-12-29) */
-TEST(cls_rgw_fsio, J8_handoff_of_a_carried_writer)
+TEST(cls_rgw_fsio, J8_handoff_of_a_writer_a_finalize_moved)
 {
   auto h = head("C0");
   const auto s = construct(h, GW1);

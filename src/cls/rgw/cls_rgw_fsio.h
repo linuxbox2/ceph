@@ -170,14 +170,14 @@ enum class cls_rgw_fsio_check : uint16_t {
   NLM_DEAD_FIRST,                      // the model:  an NLM reclaim takes the lock at a dead gateway, though its client has another at a live one (2026-12-29)
   NLM_LOOKS_AGAIN,                     // the model:  an NLM reclaim whose write is refused is answered by who has the lock then (2026-12-29)
   NLM_HELD_NOT_RELEASED,               // the model:  a timed-out NLM client's locks are held for reclaim where it reclaims elsewhere, not released (2026-12-29)
-  FINALIZE_CARRIES_WRITERS,            // fsio_fenced_finalize:  a live writer's open moves to the new shadow, in the op (2026-12-29)
-  CARRIED_NOT_PUBLISHED,               // fsio_replace_head:  a finalizer does not publish a shadow a writer it carried over has open (2026-12-29)
-  CARRIED_CLOSE_WAITS,                 // fsio_leave:  a carried writer's close waits until the new shadow is ready (2026-12-29)
-  CARRIED_WAITS_FOR_READY,             // the model:  a carried writer writes the new shadow once it is ready (2026-12-29)
+  FINALIZE_MOVES_WRITERS,              // fsio_fenced_finalize:  a live writer's open moves to the new shadow, in the op (2026-12-29)
+  MOVED_WRITER_NOT_PUBLISHED,          // fsio_replace_head:  a finalizer does not publish a shadow a writer it moved has open (2026-12-29)
+  MOVED_WRITER_CLOSE_WAITS,            // fsio_leave:  the close of a writer a finalize moved waits until the new shadow is ready (2026-12-29)
+  MOVED_WRITER_WAITS_FOR_READY,        // the model:  a writer moved by a finalize writes the new shadow once it is ready (2026-12-29)
   RECLONE_KEEPS_CUT,                   // the model:  a finalize's clone of a chunk keeps the number of the truncate that last cut it (2026-12-29)
   FINALIZE_BEFORE_RECLAIM,             // the model:  a dead gateway's writes are shut out before a client reclaims from it (2026-12-29)
   FINALIZE_SESSION_IS_VIEW,            // fsio_join, fsio_stat:  while a finalize runs the session is the view, read where it is cloned from (2026-12-29)
-  CARRIED_HOLDS_OLD,                   // fsio_fenced_finalize:  a carried writer's gateway is counted on the old shadow until it moves its reads (2026-12-29)
+  MOVED_WRITER_HOLDS_OLD_SHADOW,       // fsio_fenced_finalize:  the gateway of a writer it moves is counted on the old shadow until it moves its reads (2026-12-29)
   READ_CHECKS_FENCE,                   // the model:  a read of a shadow's chunk is refused by its fence, and the head read (2026-12-29)
   MOVE_COUNTS_ROWS,                    // fsio_join:  more to move than the rows reserved, or below the next:  ESTALE, nothing done (H-1)
   MOVE_FENCES_FOR_READER,              // fsio_join:  a reader's reclaim fences the dead handles too (C5)
@@ -1012,9 +1012,9 @@ int forget(cls_rgw_fsio_head& h, const cls_rgw_fsio_id& cs,
 int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 		    const cls_rgw_fsio_id& from, const expired_t& expired,
 		    cls_rgw_fsio_id& to, const publish_intent* intent = nullptr,
-		    const std::string& aborted = {}, bool* carried = nullptr);
-/* §3.7 (2026-12-29):  its chunks cloned:  `to` ready for the writers carried
- * over, or, none left, `publish`;  or what waits on it told that it timed out */
+		    const std::string& aborted = {}, bool* moved_writers = nullptr);
+/* §3.7 (2026-12-29):  its chunks cloned:  `to` ready for the writers moved
+ * to it, or, none left, `publish`;  or what waits on it told that it timed out */
 int finalize_done(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
 		  const cls_rgw_fsio_id& to, bool& publish,
 		  std::optional<cls_rgw_fsio_id>& drained,
