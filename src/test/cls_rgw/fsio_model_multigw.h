@@ -4,7 +4,7 @@
 /* FSIO_MODEL_MULTIGW=1:  the multi-gateway model:  gateways and their
  * NFS clients coordinating through the head over one file -- opens, locks,
  * delegations, reclaims, the record and the change value -- and fencing a
- * gateway that fails (the recovery core's design;  docs/FSIO_INVARIANTS.md).
+ * gateway that fails (the recovery core;  the RADOS design, §1 and §4.3a).
  * It runs on its own abstract head, shadow and keys, not the core.
  *
  * One file.  Each client takes a lock on all of it, writes, commits,

@@ -153,6 +153,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   R4_LOCK_ASKS_LIBRGW,                 // the model:  and so is a new lock (R4)
   R4_REARM_REJOINS,                    // the model:  a rearm takes up every open its gateway has (R4)
   LOCKF_DECIDES_FAILED_WRITE,                  // the model:  a gateway decides whether a failed lock write applied, the requests it woke held till then (2026-12-28)
+  LOCKF_EMPTY_WRITE_FIRST,             // the model:  the record is read for a failed lock write's outcome only after an empty one is answered, so that the failed one cannot land after the read (2026-12-30)
   LOCKF_CALL_WAITS,                    // the model:  a lock call whose write's outcome is unknown waits for it, not answered (R1, 2026-12-28)
   LOCKF_CHECK_BEFORE_TAKE_UP,          // the model:  at a rearm a failed lock write's outcome is found before its file is taken up (P4, F6, 2026-12-28)
   LOCKF_REMOVAL_ANSWERED,              // the model:  an unlock whose write's outcome is unknown succeeds at once (R4, 2026-12-28)

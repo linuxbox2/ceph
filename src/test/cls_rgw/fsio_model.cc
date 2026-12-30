@@ -15250,6 +15250,8 @@ std::optional<std::string> r4_late_lands(World& w, LkLate l)
       o->lk->failed->fate = 1;
     } else if ((w.head.lockf.has_value() != before.lockf.has_value() ||
 		(w.head.lockf && !(w.head.lockf->table == before.lockf->table))) &&
+	       /* skipped, what a client sees is to show it */
+	       !FSIO_SKIP_CHECK(LOCKF_EMPTY_WRITE_FIRST) &&
 	       (r4_adds(l.in) ||
 		std::any_of(l.in.delta.lock_ops.begin(),
 			    l.in.delta.lock_ops.end(), [&before](const auto& op) {
@@ -17398,6 +17400,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
     auto empty = [](World& w, Gw& g, int how) -> std::optional<std::string> {
       auto& lk = *g.lk;
       auto& k = *lk.failed;
+      if (FSIO_SKIP_CHECK(LOCKF_EMPTY_WRITE_FIRST)) {
+	return lk_empty_write_answered(w, g);	// the read alone
+      }
       if (!k.empty_seq) {
 	k.empty_seq = ++lk.seq;
       }
@@ -21436,6 +21441,7 @@ TEST(FSIOModel, Explore)
       {"LOCKF_REBIND_FINDS_DEAD", cls_rgw_fsio_check::LOCKF_REBIND_FINDS_DEAD},
       {"LOCKF_ROWS_HELD", cls_rgw_fsio_check::LOCKF_ROWS_HELD},
       {"LOCKF_RANGE_RECHECK", cls_rgw_fsio_check::LOCKF_RANGE_RECHECK},
+      {"LOCKF_RECHECK", cls_rgw_fsio_check::LOCKF_RECHECK},
       {"MANDATORY_CONFIRM_AFTER_IO",
        cls_rgw_fsio_check::MANDATORY_CONFIRM_AFTER_IO},
       {"MANDATORY_OPEN_READS_LOCKS",
@@ -21458,6 +21464,7 @@ TEST(FSIOModel, Explore)
       {"DOWNGRADE_ASKED_AGAIN", cls_rgw_fsio_check::DOWNGRADE_ASKED_AGAIN},
       {"R4_REARM_REJOINS", cls_rgw_fsio_check::R4_REARM_REJOINS},
       {"LOCKF_DECIDES_FAILED_WRITE", cls_rgw_fsio_check::LOCKF_DECIDES_FAILED_WRITE},
+      {"LOCKF_EMPTY_WRITE_FIRST", cls_rgw_fsio_check::LOCKF_EMPTY_WRITE_FIRST},
       {"LOCKF_CALL_WAITS", cls_rgw_fsio_check::LOCKF_CALL_WAITS},
       {"LOCKF_CHECK_BEFORE_TAKE_UP", cls_rgw_fsio_check::LOCKF_CHECK_BEFORE_TAKE_UP},
       {"MOVE_RECHECKS_WAITERS", cls_rgw_fsio_check::MOVE_RECHECKS_WAITERS},

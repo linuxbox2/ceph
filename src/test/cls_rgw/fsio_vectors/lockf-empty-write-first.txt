@@ -1,0 +1,12 @@
+# skip: LOCKF_EMPTY_WRITE_FIRST
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_WINDOWS=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1
+# replay: walk
+# (2026-12-30)  A lock write fails, still in flight.  Skipped, the record is read
+# alone, with no empty write before it:  the lock is not there, so it is planned
+# again, and the first one lands.  The record has a lock its client was not told of.
+gw1 client1 open
+gw1 client1 lock W[1,3)
+gw1 client1 lock W[1,3):  fsio_lockf fails, still in flight
+gw1 sends an empty lock write after its failed one
+gw1's write in flight lands late
+gw1 client1 lock W[1,3):  read after ESTALE

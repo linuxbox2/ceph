@@ -1833,6 +1833,10 @@ fn skip_table() -> Vec<Check> {
            ("FSIO_MODEL_LOCK_RESTART", "0"), ("FSIO_MODEL_LOCK_OPS", "2"),
            ("FSIO_MODEL_LOCK_FAILS", "1")], true),
         ("LOCKF_REMOVAL_ANSWERED", locks, R4_LATE_FAILS_SKIP, false),
+        ("LOCKF_DECIDES_FAILED_WRITE", locks, none, true),
+        ("LOCKF_EMPTY_WRITE_FIRST", locks, none, true),
+        /* the whole-file table against the open counts, a deny and a delegation */
+        ("LOCKF_RECHECK", locks, none, true),
         ("LOCKF_UNLOCK_OVER_WOKEN", locks, none, true),
         ("LOCKF_UNLOCK_ENDS_TRYING", locks, none, true),
         ("SETATTRS_DELEGATED", locks, none, true),
