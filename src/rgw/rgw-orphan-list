@@ -117,6 +117,10 @@ radosgw_radoslist() {
   log "Completed moving 'radosgw-admin bucket radoslist' output."
 }
 
+# an entry of `rados ls --all` for one of FSIO's objects; no bucket marker
+# has a '_'
+fsio_entry=$'^\t[^_\t]*~fsio_[^\t]*\t'
+
 rados_ls() {
   log "Starting 'rados ls' function."
   rm -f "$rados_flag" &> /dev/null
@@ -162,10 +166,12 @@ rados_ls() {
     # check for locators (w/o namespace); we identify them by skipping
     # past the empty namespace (i.e., one TAB), skipping past the oid,
     # then looking for a TAB; note we use grep -E to get the '+' character
-    # and the $ in front of the ' allows the \t to be interpreted as a TAB
+    # and the $ in front of the ' allows the \t to be interpreted as a TAB;
+    # FSIO's objects (<bucket marker>~fsio_...) have one by design, and
+    # radoslist names those in use, so they are kept
     log "Checking for locators"
-    grep -E --text $'^\t[[:graph:]]+\t' "$rados_out" >>"$rados_odd"
-    if [ "${PIPESTATUS[0]}" -eq 0 ] ;then
+    grep --text -v "$fsio_entry" "$rados_out" | grep -E --text $'^\t[[:graph:]]+\t' >>"$rados_odd"
+    if [ "${PIPESTATUS[1]}" -eq 0 ] ;then
         log "Locator found"
         locator_found=1
     fi
@@ -173,9 +179,10 @@ rados_ls() {
     # extract the entries that are just oids (i.e., no namespace or
     # locator) for further processing; only look at lines that begin with
     # a TAB and do not contain a second TAB, and then grab everything
-    # after the initial TAB
+    # after the initial TAB; and FSIO's, without the locator
     log "Generating final 'rados ls' output (without namespaces or locators)"
     grep --text $'^\t' "$rados_out" | grep --text -v $'^\t.*\t' | sed -E 's/^\t//' >"$temp_file"
+    grep --text "$fsio_entry" "$rados_out" | cut -f 2 >>"$temp_file"
     mv -f "$temp_file" "$rados_out"
 
     log "Sorting 'rados ls' output(s)."

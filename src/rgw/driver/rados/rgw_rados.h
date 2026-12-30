@@ -690,6 +690,12 @@ public:
    * head, then drops the hints;  live content is left to the purge */
   int fsio_purge(const DoutPrefixProvider *dpp, const RGWBucketInfo& info,
                  optional_yield y);
+  /* §6.5, radoslist:  `f` with each RADOS object FSIO keeps that no bucket
+   * index names:  unpublished shadows, content kept for readers, and heads of
+   * FSIO's records alone.  Of `bucket`, or of every one */
+  int fsio_list_unindexed(const DoutPrefixProvider *dpp,
+                          const std::optional<rgw_bucket>& bucket,
+                          const std::function<int(const rgw_raw_obj&)>& f);
   int fsio_collect_replaced(const DoutPrefixProvider *dpp,
                             librados::IoCtx& clone_ioctx,
                             const std::string& clone_oid, const rgw_obj& head_obj,

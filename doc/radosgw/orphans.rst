@@ -57,6 +57,19 @@ it is supported. Because the 'rgw-orphan-list' tool uses the bucket
 indices to determine what RADOS objects should exist, objects in the
 unindexed buckets will falsely be listed as orphans.
 
+Note: Objects of the FSIO Interface
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Files open through NFS have RADOS objects that no bucket index names yet.
+Their names contain ``~fsio_``. The tool takes those in use from the FSIO
+state index, and lists any others as orphans. These objects have a
+locator, which removing one needs; it is the last column of
+``rados ls --all``:
+
+.. prompt:: bash #
+
+   rados rm --pool={pool} --object-locator={locator} {object}
+
 
 RADOS List
 ----------

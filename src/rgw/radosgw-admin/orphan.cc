@@ -1391,7 +1391,7 @@ int RGWRadosList::run(const DoutPrefixProvider *dpp,
     }
   } while (truncated);
 
-  return 0;
+  return do_fsio(dpp, std::nullopt);
 } // RGWRadosList::run(DoutPrefixProvider, bool)
 
 
@@ -1498,8 +1498,30 @@ int RGWRadosList::run(const DoutPrefixProvider *dpp,
     return ret;
   }
 
-  return 0;
+  // silent_indexless:  one of all the buckets, whose run ends with FSIO's
+  return silent_indexless ? 0 : do_fsio(dpp, bucket->get_key());
 } // RGWRadosList::run(DoutPrefixProvider, string, bool)
+
+
+int RGWRadosList::do_fsio(const DoutPrefixProvider *dpp,
+			  const std::optional<rgw_bucket>& bucket)
+{
+  // with object names, the list is of what objects need (rgw-gap-list);
+  // a shadow is no object yet, and a chunk never written is no gap
+  if (include_rgw_obj_name) {
+    return 0;
+  }
+  int ret = store->getRados()->fsio_list_unindexed(
+    dpp, bucket, [](const rgw_raw_obj& o) {
+      std::cout << o.oid << std::endl;
+      return 0;
+    });
+  if (ret < 0) {
+    ldpp_dout(dpp, -1) << "RGWRadosList::" << __func__ <<
+      ": ERROR: fsio_list_unindexed returned ret=" << ret << dendl;
+  }
+  return ret;
+}
 
 
 int RGWRadosList::do_incomplete_multipart(const DoutPrefixProvider *dpp,

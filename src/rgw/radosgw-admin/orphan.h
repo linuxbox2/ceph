@@ -287,6 +287,10 @@ public:
   int do_incomplete_multipart(const DoutPrefixProvider *dpp,
 			      rgw::sal::Bucket* bucket);
 
+  // what FSIO keeps that no bucket index names, of one bucket or of all
+  int do_fsio(const DoutPrefixProvider *dpp,
+	      const std::optional<rgw_bucket>& bucket);
+
   int build_linked_oids_index();
 
   int run(const DoutPrefixProvider *dpp,

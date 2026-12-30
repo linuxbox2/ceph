@@ -14,6 +14,7 @@
 #include <atomic>
 #include <future>
 #include <thread>
+#include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
@@ -6442,6 +6443,119 @@ TEST_F(FSIORadosGC, RadosListNamesAPublishedObject)
   }
 }
 
+/* §4.3 (2026-12-30):  radoslist names every object of the bucket that FSIO
+ * keeps and no bucket index does:  a session's shadow, content kept for a
+ * reader, of an object replaced and of a version rewritten.  An object nothing
+ * names, as a dead gateway's late write leaves, is all that rgw-orphan-list
+ * reports of it */
+TEST_F(FSIORadosGC, RadosListNamesWhatFSIOKeeps)
+{
+  const auto* dpp = env->dpp.get();
+  using FO = rgw::sal::Object::FSIOObject;
+  std::vector<std::unique_ptr<FO>> held, sessions;
+  auto session = [&](const std::string& key) {	// a shadow, written to
+    auto w = open(key, true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 16 * MiB, {"far"}));
+    ASSERT_EQ(0, w->commit(dpp, 0));
+    sessions.push_back(std::move(w));
+  };
+  /* unversioned */
+  ASSERT_EQ(0, put("replaced", pattern(9 * MiB, 1)));
+  held.push_back(open("replaced", false));
+  ASSERT_TRUE(held.back());
+  ASSERT_EQ(0, put("replaced", pattern(9 * MiB, 2)));
+  ASSERT_EQ(0, put("written", pattern(9 * MiB, 3)));
+  ASSERT_NO_FATAL_FAILURE(session("written"));
+  /* versioned */
+  set_versioning(BUCKET_VERSIONED);
+  std::string inst;
+  ASSERT_EQ(0, put("v-rewritten", pattern(9 * MiB, 4), &inst));
+  held.push_back(open("v-rewritten", false));
+  ASSERT_TRUE(held.back());
+  ASSERT_EQ(0, rados()->rewrite_obj(bucket->get_info(),
+				    rgw_obj(bucket->get_key(),
+					    rgw_obj_key("v-rewritten", inst)),
+				    dpp, null_yield));
+  ASSERT_EQ(0, put("v-written", pattern(9 * MiB, 5)));
+  ASSERT_NO_FATAL_FAILURE(session("v-written"));
+  /* and one nothing names */
+  const auto pool = head_of("replaced").pool;
+  const auto stray = cls_rgw_fsio_clone_name(
+    bucket->get_marker(), 'd', cls_rgw_fsio_id{1, 2}, head_of("replaced").oid);
+  auto sioc = ioc_of(pool);
+  sioc.set_key(head_of("replaced").oid);
+  neo().execute(neorados::Object{stray}, sioc,
+		neorados::WriteOp{}.create(true), ceph::async::use_blocked);
+
+  auto lines = [](const std::string& cmd) {
+    std::set<std::string> v;
+    std::unique_ptr<FILE, decltype(&pclose)> p(popen(cmd.c_str(), "r"), pclose);
+    EXPECT_TRUE(p) << cmd;
+    char line[1024];
+    while (p && fgets(line, sizeof(line), p.get())) {
+      std::string l(line);
+      l.erase(l.find_last_not_of("\r\n") + 1);
+      v.insert(l);
+    }
+    return v;
+  };
+  /* the bucket's objects in the pool */
+  std::set<std::string> there;
+  size_t fsios = 0;
+  {
+    librados::IoCtx ioctx;
+    ASSERT_EQ(0, rgw_init_ioctx(dpp, rados()->get_rados_handle(), pool, ioctx));
+    for (auto i = ioctx.nobjects_begin(); i != ioctx.nobjects_end(); ++i) {
+      const std::string& oid = i->get_oid();
+      if (oid.starts_with(bucket->get_marker() + "_") ||
+	  oid.starts_with(bucket->get_marker() + "~")) {
+	there.insert(oid);
+	fsios += oid.find("~fsio_") != std::string::npos;
+      }
+    }
+  }
+  ASSERT_TRUE(there.contains(stray));
+  ASSERT_LT(8u, fsios) << "two shadows and two kept clones, as the test needs";
+  for (const auto& cmd : {
+	 fmt::format("bin/radosgw-admin bucket radoslist --bucket={} 2>/dev/null",
+		     bucket->get_name()),
+	 std::string("bin/radosgw-admin bucket radoslist 2>/dev/null")}) {
+    SCOPED_TRACE(cmd);
+    const auto listed = lines(cmd);
+    for (const auto& oid : there) {
+      EXPECT_EQ(oid != stray, listed.contains(oid)) << oid;
+    }
+  }
+  /* rgw-gap-list's form:  objects' own, no shadow's */
+  for (const auto& l : lines(fmt::format(
+	 "bin/radosgw-admin bucket radoslist --bucket={} --rgw-obj-fs=@@ "
+	 "2>/dev/null", bucket->get_name()))) {
+    EXPECT_NE(std::string::npos, l.find("@@")) << l;
+  }
+  /* the tool */
+  char dir[] = "/tmp/fsio-orphans.XXXXXX";
+  ASSERT_TRUE(mkdtemp(dir));
+  const auto found = lines(fmt::format(
+    "b=$PWD; s=$(readlink -f ../src/rgw/rgw-orphan-list); c=$(readlink -f "
+    "\"$CEPH_CONF\"); cd {} && PATH=$b/bin:$PATH CEPH_CONF=\"-c $c\" $s {} {} "
+    ">log 2>&1; cat orphan-list-*.out", dir, pool.name, dir));
+  std::set<std::string> of_bucket;
+  std::set_intersection(found.begin(), found.end(), there.begin(), there.end(),
+			std::inserter(of_bucket, of_bucket.end()));
+  EXPECT_EQ(std::set<std::string>{stray}, of_bucket) << "see " << dir;
+  if (!HasFailure()) {
+    std::filesystem::remove_all(dir);
+  }
+  for (auto& f : held) {
+    EXPECT_EQ(0, f->close(dpp, 0));
+  }
+  for (auto& f : sessions) {
+    EXPECT_EQ(0, f->close(dpp, FO::CLOSE_FLAG_DISCARD));
+  }
+  neo().execute(neorados::Object{stray}, sioc, neorados::WriteOp{}.remove(),
+		ceph::async::use_blocked);
+}
 
 /* §2.7:  the publish takes its size from the chunks */
 TEST_F(FSIORadosGC, TruncatedThenPublished)

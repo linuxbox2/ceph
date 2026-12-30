@@ -7137,6 +7137,205 @@ int RGWRados::fsio_purge(const DoutPrefixProvider *dpp,
   return 0;
 }
 
+int RGWRados::fsio_list_unindexed(
+  const DoutPrefixProvider *dpp, const std::optional<rgw_bucket>& bucket,
+  const std::function<int(const rgw_raw_obj&)>& f)
+{
+  if (!fsio_zone_enabled(dpp)) {
+    return 0;
+  }
+  /* each head a hint names, with the leaf clones its publishes left */
+  std::map<rgw_obj, std::set<cls_rgw_fsio_id>> heads;
+  const auto shards = static_cast<uint32_t>(
+    cct->_conf.get_val<uint64_t>("rgw_fsio_state_index_num_shards"));
+  for (uint32_t i = 0; i < shards; ++i) {
+    const auto oid = rgw::fsio::state_index_shard_oid(i);
+    cls_rgw_fsio_hint_list_op lop;
+    lop.bucket = bucket;
+    for (const bool uncompleted : {false, true}) {
+      lop.uncompleted = uncompleted;
+      lop.marker.clear();
+      for (;;) {
+        cls_rgw_fsio_hint_list_ret ret;
+        neorados::ReadOp op;
+        op.exec(neorados::cls::rgw_fsio::state_index_list(lop, &ret));
+        boost::system::error_code ec;
+        driver->get_neorados().execute(oid, log_pool_neo_ctx, std::move(op),
+                                       nullptr, ceph::async::use_blocked[ec]);
+        if (ec == boost::system::errc::no_such_file_or_directory) {
+          break;
+        }
+        if (ec) {
+          return ceph::from_error_code(ec);
+        }
+        for (const auto& h : ret.hints) {
+          auto& leaves = heads[rgw_obj(h.bucket, h.key)];
+          if (h.kind == cls_rgw_fsio_hint_kind::PUBLISH && h.r) {
+            leaves.insert(*h.r);
+          }
+        }
+        if (!ret.truncated) {
+          break;
+        }
+        lop.marker = ret.marker;
+      }
+    }
+  }
+
+  std::map<std::string, RGWBucketInfo> infos;
+  for (const auto& [obj, leaves] : heads) {
+    auto bi = infos.find(obj.bucket.get_key());
+    if (bi == infos.end()) {
+      RGWBucketInfo info;
+      const int r = get_bucket_instance_info(obj.bucket, info, nullptr, nullptr,
+                                             null_yield, dpp);
+      if (r == -ENOENT) {
+        continue;                       // removed since
+      }
+      if (r < 0) {
+        return r;
+      }
+      bi = infos.emplace(obj.bucket.get_key(), std::move(info)).first;
+    }
+    const auto& info = bi->second;
+    const auto& marker = info.bucket.marker;
+    /* `clone` of `head`, which shares its locator, and an attribute of it */
+    auto clone_of = [&](const rgw_raw_obj& head, char role,
+                        const cls_rgw_fsio_id& id) {
+      rgw_raw_obj c = head;
+      c.oid = cls_rgw_fsio_clone_name(marker, role, id, head.oid);
+      c.loc = head.loc.empty() ? head.oid : head.loc;
+      return c;
+    };
+    auto attrs_of = [&](const rgw_raw_obj& o,
+                        std::map<std::string, buffer::list>* attrs) {
+      rgw_rados_ref ref;
+      if (int r = rgw_get_rados_ref(dpp, get_rados_handle(), o, &ref); r < 0) {
+        return r;
+      }
+      librados::ObjectReadOperation op;
+      op.getxattrs(attrs, nullptr);
+      return rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op),
+                               nullptr, null_yield);
+    };
+    /* the objects of a manifest, or of the shadow `sh` built on it */
+    auto expand = [&](const buffer::list& manifest,
+                      const cls_rgw_fsio_gc_shadow* sh) {
+      if (!manifest.length()) {
+        return 0;
+      }
+      cls_rgw_gc_obj_info gi;
+      gi.manifest = manifest;
+      encode(obj, gi.head);
+      if (sh) {
+        encode(*sh, gi.fsio);
+      }
+      return expand_gc_entry(dpp, gi, f);
+    };
+
+    rgw_raw_obj head;
+    obj_to_raw(info.placement_rule, obj, &head);
+    std::map<std::string, buffer::list> attrs;
+    int r = attrs_of(head, &attrs);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
+    if (r == 0) {
+      if (r = f(head); r < 0) {
+        return r;
+      }
+    }
+    /* replaced content kept for readers:  a clone, and its manifest's tail */
+    auto kept = [&](const cls_rgw_fsio_id& id, const buffer::list* manifest) {
+      const auto clone = clone_of(head, 'G', id);
+      std::map<std::string, buffer::list> ca;
+      int r = attrs_of(clone, &ca);
+      if (r < 0) {
+        return r == -ENOENT ? 0 : r;
+      }
+      if (r = f(clone); r < 0) {
+        return r;
+      }
+      if (manifest) {
+        return expand(*manifest, nullptr);
+      }
+      const auto g = ca.find(std::string(FSIO_ATTR_GEN));
+      if (g == ca.end()) {
+        return 0;
+      }
+      cls_rgw_fsio_gen rec;
+      auto it = g->second.cbegin();
+      decode(rec, it);
+      return expand(rec.manifest, nullptr);
+    };
+    try {
+      for (const auto& id : leaves) {
+        if (r = kept(id, nullptr); r < 0) {
+          return r;
+        }
+      }
+      if (auto i = attrs.find(std::string(FSIO_ATTR_OCNT)); i != attrs.end()) {
+        cls_rgw_fsio_ocnt ocnt;
+        auto it = i->second.cbegin();
+        decode(ocnt, it);
+        for (const auto& d : ocnt.deferred) {
+          if (r = kept(d.clone, &d.manifest); r < 0) {
+            return r;
+          }
+        }
+      }
+      auto i = attrs.find(std::string(FSIO_ATTR_HDR));
+      if (i == attrs.end()) {
+        continue;
+      }
+      cls_rgw_fsio_hdr hdr;
+      auto it = i->second.cbegin();
+      decode(hdr, it);
+      for (const auto& cs : hdr.chunk_sets) {
+        if (cs.clone) {
+          if (r = kept(*cs.clone, nullptr); r < 0) {
+            return r;
+          }
+        }
+        if (!cs.shadow) {
+          continue;
+        }
+        /* its layout, on its shadow head;  none yet, its source's */
+        rgw_raw_obj base = head;
+        if (!cs.shadow->base.empty() && cs.shadow->base != "null") {
+          obj_to_raw(info.placement_rule,
+                     rgw_obj(obj.bucket, rgw_obj_key(obj.key.name,
+                                                     cs.shadow->base)), &base);
+        }
+        buffer::list pm;
+        for (const auto& [o, name] : {
+               std::pair{clone_of(base, 'a', cs.id), "user.rgw.fsio.pm"},
+               std::pair{clone_of(base, 'd', cs.id), "user.rgw.fsio.pm"},
+               std::pair{base, RGW_ATTR_MANIFEST}}) {
+          std::map<std::string, buffer::list> a;
+          r = attrs_of(o, &a);
+          if (r < 0 && r != -ENOENT) {
+            return r;
+          }
+          if (auto p = a.find(name); p != a.end()) {
+            pm = p->second;
+            break;
+          }
+        }
+        const cls_rgw_fsio_gc_shadow sh{cs.id, cs.shadow->extent};
+        if (r = expand(pm, &sh); r < 0) {
+          return r;
+        }
+      }
+    } catch (const ceph::buffer::error& e) {
+      ldpp_dout_fmt(dpp, 0, "ERROR: FSIO: listing {}:  undecodable record: {}",
+                    head.oid, e.what());
+      return -EIO;
+    }
+  }
+  return 0;
+}
+
 int RGWRados::fsio_check_no_hints(const DoutPrefixProvider *dpp,
                                   const RGWBucketInfo& info, optional_yield y)
 {
