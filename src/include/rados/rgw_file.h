@@ -783,8 +783,11 @@ struct rgw_state_owner {
  a delegation on the file of a per-open open_fd (FSIO_LOCKING_DESIGN.md
  §7.4):  RGW_DELEG_READ or _WRITE for owner, an RGW_STATE_OWNER_NFS4_CLIENT
  with its client_id and reclaim;  RGW_DELEG_NONE returns it.  Granted
- against the file's delegations and other gateways' opens in one call;
- the caller checks its own clients.  0;  -EAGAIN, no delegation;  -EBUSY,
+ against the file's delegations and other gateways' opens in one call,
+ and a write one against this mount's opens, refused beside another
+ client's or one opened with no owner (rgw_open_args.owner).  The caller
+ checks a read one against its own clients' writers.  0;  -EAGAIN, no
+ delegation;  -EBUSY,
  no coordinator to write it;  -ENOLCK, the record's cap;  -EINVAL for the
  global open_fd;  -EBADF for a closed one.  Released when the open_fd
  closes.  A recall arrives as RGW_LOCK_EVENT_RECALL, to the mount that

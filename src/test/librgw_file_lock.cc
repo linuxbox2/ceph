@@ -140,6 +140,20 @@ struct File {
   std::vector<rgw_open_fd> fds;
 };
 
+/* a per-open open of `fh` by client `id`'s open-owner, as FSAL_RGW makes one */
+int open_as(struct rgw_file_handle* fh, uint64_t id, int posix_flags,
+	    rgw_open_fd* fd)
+{
+  rgw_state_owner o{};
+  o.owner_type = RGW_STATE_OWNER_NFS4_OPEN;
+  o.client_id = id;
+  o.owner_len = 2;
+  o.owner = "oo";
+  rgw_open_args args{};
+  args.owner = &o;
+  return rgw_open2(fs, fh, fd, &args, posix_flags, RGW_OPEN_FLAG_NONE);
+}
+
 void make_file(const std::string& name, File* f, int opens = 1)
 {
   struct stat st{};
@@ -984,6 +998,53 @@ TEST(FsioLock, WriteDelegationIsAForwardProposal) {
   }
 }
 
+/* §7.4 (2026-12-30):  no write delegation while another client has the file
+ * open at this gateway, reading or not, nor beside an open whose client is not
+ * known:  ganesha looks only at its writers.  The client's own opens, the
+ * global one and a read delegation are no matter */
+TEST(FsioLock, NoWriteDelegationBesideAnotherClientsOpen) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const Client a{35, "host35"};
+  struct {
+    const char* what;
+    std::optional<uint64_t> client;	// none:  opened with no owner
+    int posix_flags;
+    uint32_t flags;
+    int expected;
+  } const cases[] = {
+    {"another's, reading", 36, O_RDONLY, RGW_OPEN_FLAG_NONE, -EAGAIN},
+    {"another's, writing", 36, O_RDWR, RGW_OPEN_FLAG_NONE, -EAGAIN},
+    {"nobody's", std::nullopt, O_RDONLY, RGW_OPEN_FLAG_NONE, -EAGAIN},
+    {"its own", 35, O_RDONLY, RGW_OPEN_FLAG_NONE, 0},
+    {"the global", std::nullopt, O_RDONLY, RGW_OPEN_FLAG_V3, 0},
+  };
+  int n = 0;
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.what);
+    File f;
+    ASSERT_NO_FATAL_FAILURE(make_file(fmt::format("beside{}", n++), &f, 0));
+    rgw_open_fd fd = nullptr, other = nullptr;
+    ASSERT_EQ(0, open_as(f.fh, a.id, O_RDONLY, &fd));
+    f.fds.push_back(fd);
+    ASSERT_EQ(0, c.client ? open_as(f.fh, *c.client, c.posix_flags, &other) :
+	      rgw_open2(fs, f.fh, &other, nullptr, c.posix_flags, c.flags));
+    EXPECT_EQ(c.expected, deleg(f.fh, fd, a, RGW_DELEG_WRITE));
+    EXPECT_EQ(0, deleg(f.fh, fd, a, RGW_DELEG_NONE));
+    if (!(c.posix_flags & O_RDWR)) {
+      EXPECT_EQ(0, deleg(f.fh, fd, a, RGW_DELEG_READ));
+      EXPECT_EQ(0, deleg(f.fh, fd, a, RGW_DELEG_NONE));
+    }
+    if (!(c.flags & RGW_OPEN_FLAG_V3)) {
+      ASSERT_EQ(0, rgw_close2(other, RGW_CLOSE_FLAG_NONE));
+      (void)rgw_release2(other, RGW_RELEASE_FLAG_NONE);
+      EXPECT_EQ(0, deleg(f.fh, fd, a, RGW_DELEG_WRITE)) << "the other closed";
+    }
+    drop_file(&f);
+  }
+}
+
 /* §7.4:  returned by RGW_DELEG_NONE, and released when its open_fd
  * closes:  after either, a RECALL of it reaches no callback */
 TEST(FsioLock, DelegationReturnedAndReleasedAtClose) {
@@ -992,7 +1053,7 @@ TEST(FsioLock, DelegationReturnedAndReleasedAtClose) {
   }
   const std::string name = "returned";
   File f;
-  make_file(name, &f, 2);
+  make_file(name, &f);
   ASSERT_EQ(0, rgw_register_lock_events(fs, on_event, &seen,
 					RGW_REG_LOCK_EVENTS_FLAG_NONE));
   const Client a{31, "host31"}, b{32, "host32"};
@@ -1002,14 +1063,24 @@ TEST(FsioLock, DelegationReturnedAndReleasedAtClose) {
   const auto n = seen_count();
   ASSERT_EQ(0, recall(name, a.id));
   EXPECT_FALSE(wait_for(n + 1, std::chrono::seconds(2))) << "returned";
-  /* another client's, on the second open, released with that open_fd */
-  ASSERT_EQ(0, deleg(f.fh, f.fds[1], b, RGW_DELEG_WRITE));
-  ASSERT_EQ(0, rgw_close2(f.fds[1], RGW_CLOSE_FLAG_NONE));
+  /* another client's, on an open of its own once the first is closed,
+   * released with that open_fd */
+  ASSERT_EQ(0, rgw_close2(f.fds[0], RGW_CLOSE_FLAG_NONE));
+  (void)rgw_release2(f.fds[0], RGW_RELEASE_FLAG_NONE);
+  f.fds.clear();
+  rgw_open_fd second = nullptr;
+  ASSERT_EQ(0, open_as(f.fh, b.id, O_RDONLY, &second));
+  ASSERT_EQ(0, deleg(f.fh, second, b, RGW_DELEG_WRITE));
+  ASSERT_EQ(0, rgw_close2(second, RGW_CLOSE_FLAG_NONE));
+  (void)rgw_release2(second, RGW_RELEASE_FLAG_NONE);
   ASSERT_EQ(0, recall(name, b.id));
   EXPECT_FALSE(wait_for(n + 1, std::chrono::seconds(2)))
     << "kept past its open_fd's close";
   /* closed:  the record has room for another client's write delegation */
-  EXPECT_EQ(0, deleg(f.fh, f.fds[0], a, RGW_DELEG_WRITE));
+  rgw_open_fd third = nullptr;
+  ASSERT_EQ(0, open_as(f.fh, a.id, O_RDONLY, &third));
+  f.fds.push_back(third);
+  EXPECT_EQ(0, deleg(f.fh, third, a, RGW_DELEG_WRITE));
   drop_file(&f);
 }
 

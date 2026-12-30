@@ -1057,6 +1057,15 @@ namespace rgw {
 	      uint32_t type);
     /* the open's delegation returned, at its close;  mtx held */
     void return_deleg(file::Open* open_hdl);
+    /* the open's owner, under mtx:  deleg() reads the other opens' */
+    void set_owner(
+      file::Open* open_hdl,
+      std::optional<rgw::sal::Object::FSIOObject::LockClient> client,
+      std::string owner) {
+      lock_guard guard(mtx);
+      open_hdl->owner_client = std::move(client);
+      open_hdl->owner = std::move(owner);
+    }
     /* §7.5:  the per-open `open_hdl`'s share deny, RGW_OPEN_FLAG_DENY_*,
      * replacing what it denied;  -ETXTBSY for another gateway's
      * conflicting open;  `reclaim`, of an open reclaimed */

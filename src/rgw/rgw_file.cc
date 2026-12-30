@@ -4652,6 +4652,21 @@ namespace rgw {
       return -ENOTSUP;
     }
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw deleg: ");
+    /* §7.4:  no write delegation while another client has the file open here,
+     * reading or not, or one whose client is not known:  the class checks
+     * other gateways' opens, and ganesha only its own clients' for writing.
+     * Not the global open:  NFSv3 i/o looks at delegations each time */
+    if (type == RGW_DELEG_WRITE) {
+      for (const auto& o : f->opens) {
+	const auto& c = o.owner_client ? o.owner_client : o.deleg_client;
+	if (&o != open && !o.global &&
+	    (!c || c->client_id != client.client_id ||
+	     (c->owner_type != RGW_STATE_OWNER_NFS4_OPEN &&
+	      c->owner_type != RGW_STATE_OWNER_NFS4_CLIENT))) {
+	  return -EAGAIN;
+	}
+      }
+    }
     /* another client's delegation on this open returned first */
     if (open->deleg_type && open->deleg_client->client_id != client.client_id) {
       if (int e = f->fsio_hdl->commit(&dp, 0); e < 0) {
@@ -6439,8 +6454,7 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
   }
   if (rc == 0) {
     open->smb = smb;
-    open->owner_client = std::move(owner_client);
-    open->owner = std::move(owner_bytes);
+    rgw_fh->set_owner(open, std::move(owner_client), std::move(owner_bytes));
   }
   if (rc == 0 && deny) {
     if (rc = rgw_fh->share(open, deny, rec ? &*rec : nullptr); rc < 0) {
