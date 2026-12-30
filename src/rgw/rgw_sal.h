@@ -2133,14 +2133,27 @@ public:
    *  denies, at a dead incarnation it may reclaim from;  its denies
    *  retired, guarded;  `from`, FSIOReclaim's, for the open's join;
    *  `recorded`, those holding its hint, for retire_client_open() once the
-   *  open is made.  -EBUSY:  one still listed or pending, reclaimed again
+   *  open is made.  With neither, the client's delegation of the file counts
+   *  as its open's record (DECISIONS 2026-12-28, (C1)), one to read for an open
+   *  not to write (`writer`) only:  `delegated`, for client_delegated() once
+   *  the open is made.  -EBUSY:  one still listed or pending, reclaimed again
    *  later;  -ESRCH:  nothing of the open-owner's to reclaim */
   virtual int reclaim_open(const DoutPrefixProvider* dpp,
 			   const rgw_obj_key& key,
 			   const Object::FSIOObject::LockClient& client,
-			   const std::string& owner,
+			   const std::string& owner, bool writer,
 			   boost::container::flat_map<uint64_t, uint64_t>* from,
-			   boost::container::flat_set<uint64_t>* recorded) {
+			   boost::container::flat_set<uint64_t>* recorded,
+			   bool* delegated) {
+    return -ESRCH;
+  }
+  /** §9 ((C1)):  an open reclaimed by its client's delegation made:  0, the
+   *  delegation recorded still, here or where it was;  gone (the window ended
+   *  meanwhile), -ESRCH */
+  virtual int client_delegated(const DoutPrefixProvider* dpp,
+			       const rgw_obj_key& key,
+			       const Object::FSIOObject::LockClient& client,
+			       bool writer) {
     return -ESRCH;
   }
   /** §9 (R6, (B′)):  a reclaimed open made:  its CLIENT_OPEN hint at

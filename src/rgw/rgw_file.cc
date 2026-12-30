@@ -2964,9 +2964,9 @@ namespace rgw {
 
   int RGWFileHandle::fsio_reclaim_open(
     const rgw::sal::Object::FSIOObject::LockClient& client,
-    const std::string& owner,
+    const std::string& owner, bool writer,
     boost::container::flat_map<uint64_t, uint64_t>* from,
-    boost::container::flat_set<uint64_t>* recorded)
+    boost::container::flat_set<uint64_t>* recorded, bool* delegated)
   {
     CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
     const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
@@ -2978,7 +2978,24 @@ namespace rgw {
     }
     auto* fd = fs->fsio_driver(b.get());
     return fd ? fd->reclaim_open(&dp, rgw_obj_key(relative_object_name()),
-				 client, owner, from, recorded) : -ESRCH;
+				 client, owner, writer, from, recorded,
+				 delegated) : -ESRCH;
+  }
+
+  int RGWFileHandle::fsio_client_delegated(
+    const rgw::sal::Object::FSIOObject::LockClient& client, bool writer)
+  {
+    CephContext* cct = static_cast<CephContext*>(fs->get_fs()->rgw);
+    const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (int r = g_rgwlib->get_driver()->load_bucket(
+	  &dp, rgw_bucket(fs->get_user()->user_id.tenant, bucket_name()), &b,
+	  null_yield); r < 0) {
+      return r == -ENOENT ? -ESTALE : r;
+    }
+    auto* fd = fs->fsio_driver(b.get());
+    return fd ? fd->client_delegated(&dp, rgw_obj_key(relative_object_name()),
+				     client, writer) : -ESRCH;
   }
 
   int RGWFileHandle::fsio_retire_client_open(
@@ -6458,10 +6475,12 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
    * joins;  none, nothing to reclaim */
   std::optional<rgw::sal::Object::FSIOReclaim> rec;
   boost::container::flat_set<uint64_t> recorded;
+  bool delegated = false;		// proved by its client's delegation
+  const bool writer = posix_flags & (O_WRONLY | O_RDWR);
   if (reclaim && owner_client) {
     boost::container::flat_map<uint64_t, uint64_t> from;
-    if (int r = rgw_fh->fsio_reclaim_open(*owner_client, owner_bytes, &from,
-					  &recorded);
+    if (int r = rgw_fh->fsio_reclaim_open(*owner_client, owner_bytes, writer,
+					  &from, &recorded, &delegated);
 	r < 0) {
       return r == -ESRCH ? -RGW_ERR_NO_GRACE : r;
     }
@@ -6490,10 +6509,13 @@ int rgw_open2(struct rgw_fs* rgw_fs, struct rgw_file_handle* fh,
     }
   }
   /* §9 (R6, (B′)):  the reclaimed open's record retired, guarded:  gone,
-   * its window ended meanwhile, and the open is not kept */
-  if (rc == 0 && !recorded.empty()) {
-    if (int r = rgw_fh->fsio_retire_client_open(*open->owner_client,
-						open->owner, recorded);
+   * its window ended meanwhile, and the open is not kept.  So one proved by
+   * its client's delegation, which stays for its own reclaim */
+  if (rc == 0 && (delegated || !recorded.empty())) {
+    if (int r = delegated ?
+	rgw_fh->fsio_client_delegated(*open->owner_client, writer) :
+	rgw_fh->fsio_retire_client_open(*open->owner_client, open->owner,
+					recorded);
 	r < 0) {
       (void)rgw_fh->close2(open, RGW_CLOSE_FLAG_NONE);
       (void)rgw_fh->release2(open, RGW_RELEASE_FLAG_NONE);

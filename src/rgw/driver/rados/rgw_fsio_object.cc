@@ -5613,12 +5613,35 @@ void RadosFSIOObject::rename_unlink(FSIORenameUnlink* u) const
   u->handle = h.handle;
 }
 
+namespace {
+
+/* the incarnations `t` has a delegation of client `want`'s at that proves an
+ * open of its:  one to read proves none to write (locking design §9, (C1)) */
+bc::flat_set<uint64_t> delegated_at(const rgw::fsio::lock_table& t,
+				    const rgw::fsio::lock_client& want,
+				    bool writer)
+{
+  bc::flat_set<uint64_t> at;
+  for (const auto& d : t.delegs) {
+    const auto c = t.clients.find(d.row);
+    if (c != t.clients.end() && reclaims(c->second, {}, want, {}) &&
+	(!writer || d.type == rgw::fsio::lock_deleg::WRITE)) {
+      at.insert(d.row.incarnation);
+    }
+  }
+  return at;
+}
+
+} // anonymous namespace
+
 int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
 				  const LockClient& client,
-				  const std::string& owner,
+				  const std::string& owner, bool writer,
 				  bc::flat_map<uint64_t, uint64_t>* from,
-				  bc::flat_set<uint64_t>* recorded)
+				  bc::flat_set<uint64_t>* recorded,
+				  bool* delegated)
 {
+  *delegated = false;
   auto* rados = store->getRados();
   auto co = rados->fsio_lock_coordinator;
   if (!co || client.client_owner.empty()) {
@@ -5725,6 +5748,25 @@ int RadosFSIOObject::reclaim_open(const DoutPrefixProvider* dpp,
 		fmt::join(auth, ","), removed, r < 0 ? r : found ? 0 : -ESRCH);
   if (r < 0) {
     return r;
+  }
+  if (!found && read) {
+    /* (C1):  the client closed the file, or opened it by itself under its
+     * delegation:  that is the record, moved here already by an earlier
+     * reclaim or not yet */
+    auto at = delegated_at(read->table, want, writer);
+    if (at.erase(h.incarnation)) {
+      *delegated = true;
+    } else if (!at.empty()) {
+      bc::flat_set<uint64_t> its_auth;
+      if (int e = reclaim_authority(dpp, at, &its_auth); e < 0) {
+	return e;
+      }
+      *delegated = !its_auth.empty();
+      auth.insert(its_auth.begin(), its_auth.end());
+    }
+    found = *delegated;
+    ldpp_dout_fmt(dpp, 16, "FSIO:  open reclaim on {}:  {} by its client's "
+		  "delegation", head_oid, found ? "proved" : "not proved");
   }
   if (!found) {
     return -ESRCH;
@@ -10396,9 +10438,10 @@ std::unique_ptr<Object::FSIOObject> RadosFSIODriver::renamer(
 int RadosFSIODriver::reclaim_open(const DoutPrefixProvider* dpp,
 				  const rgw_obj_key& key,
 				  const Object::FSIOObject::LockClient& client,
-				  const std::string& owner,
+				  const std::string& owner, bool writer,
 				  bc::flat_map<uint64_t, uint64_t>* from,
-				  bc::flat_set<uint64_t>* recorded)
+				  bc::flat_set<uint64_t>* recorded,
+				  bool* delegated)
 {
   auto* rados = store->getRados();
   const auto& info = bucket->get_info();
@@ -10413,7 +10456,30 @@ int RadosFSIODriver::reclaim_open(const DoutPrefixProvider* dpp,
   }
   RadosFSIOObject o(store, info, key, head.oid, std::move(ioc),
 		    cls_rgw_fsio_handle{rados->fsio_incarnation(), 0});
-  return o.reclaim_open(dpp, client, owner, from, recorded);
+  return o.reclaim_open(dpp, client, owner, writer, from, recorded, delegated);
+}
+
+int RadosFSIODriver::client_delegated(
+  const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+  const Object::FSIOObject::LockClient& client, bool writer)
+{
+  auto* rados = store->getRados();
+  const auto& info = bucket->get_info();
+  rgw_raw_obj head;
+  rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &head);
+  std::optional<cls_rgw_fsio_lockf> rec;
+  try {
+    if (int r = read_lockf(store, head.oid, rgw::init_iocontext(
+	  dpp, store->get_neorados(), head.pool, ceph::async::use_blocked),
+	  &rec); r < 0) {
+      return r;
+    }
+  } catch (const sys::system_error& e) {
+    return ceph::from_error_code(e.code());
+  }
+  return rec && !delegated_at(rec->table,
+			      lock_client_of(client, rados->fsio_incarnation()),
+			      writer).empty() ? 0 : -ESRCH;
 }
 
 int RadosFSIODriver::retire_client_open(

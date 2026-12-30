@@ -2218,8 +2218,11 @@ TEST_F(FSIORados, ReclaimingOpenKeepsWhatARearmedGatewayMade)
     Object::FSIOReclaim rec;
     rec.client = client.client_owner;
     boost::container::flat_set<uint64_t> recorded;
+    bool delegated = false;
     ASSERT_EQ(0, bucket->fsio()->reclaim_open(
-		dpp, rgw_obj_key(key), client, "oo", &rec.from, &recorded));
+		dpp, rgw_obj_key(key), client, "oo", false, &rec.from, &recorded,
+		&delegated));
+    EXPECT_FALSE(delegated);
     EXPECT_EQ(1u, recorded.size());
     EXPECT_TRUE(recorded.contains(gw.inc));
     if (rearms) {
@@ -2240,6 +2243,143 @@ TEST_F(FSIORados, ReclaimingOpenKeepsWhatARearmedGatewayMade)
 	<< "the dead gateway's open kept";
     }
     ASSERT_EQ(0, fh->close(dpp, 0));
+  }
+  EXPECT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
+}
+
+/* §9, DECISIONS 2026-12-28 (C1):  a client whose open is not recorded, the file
+ * closed or opened by itself under its delegation, reclaims it by the delegation:
+ * at the dead gateway, or here once its own reclaim has moved it.  One to read
+ * proves no open to write;  none, or gone since the window ended, proves
+ * nothing */
+TEST_F(FSIORados, ADelegationProvesItsClientsOpen)
+{
+  using rgw::sal::Object;
+  using t = rgw::fsio::lock_owner_type;
+  using deleg_t = rgw::fsio::lock_deleg;
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  const uint64_t self = rados->fsio_incarnation();
+  OtherGateway gw{*bucket};
+  auto control = rgw::init_iocontext(
+    dpp, neo(), env->site.get_zone_params().control_pool, rgw::create,
+    ceph::async::use_blocked);
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::optional<neorados::IOContext> control;
+    ~Restore() {
+      r->fsio_lock_coordinator = std::move(co);
+      r->fsio_control_ioc = std::move(control);
+    }
+  } restore{rados, rados->fsio_lock_coordinator, rados->fsio_control_ioc};
+  rados->fsio_control_ioc = control;
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
+					  gw.record()));
+  bool listed = true;
+  rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(),
+    [&](uint64_t inc) { return inc != gw.inc || listed; },
+    [](const DoutPrefixProvider*) { return 0; });
+  auto client_of = [](const char* name) {
+    Object::FSIOObject::LockClient c;
+    c.owner_type = static_cast<uint32_t>(t::NFS4_OPEN);
+    c.client_id = 32;
+    c.client_owner = name;
+    return c;
+  };
+  const auto client = client_of("host"), another = client_of("another");
+  int n = 0;
+  auto delegated = [&](uint8_t type) {
+    const auto key = fmt::format("closed{}", n++);
+    EXPECT_EQ(0, put(key, "data"));
+    const auto head = head_of(key);
+    gw.hint(rgw_obj_key(key), head.oid, 1);
+    EXPECT_EQ(0, gw.join(head, ioc_of(head.pool), 1, type == deleg_t::WRITE));
+    return key;
+  };
+  uint64_t seq = 0;
+  auto as_dead = [&](const std::string& key, const cls_rgw_fsio_lockf_delta& d) {
+    const auto head = head_of(key);
+    cls_rgw_fsio_lockf_op in;
+    in.incarnation = gw.inc;
+    in.seq = ++seq;
+    in.delta = d;
+    in.marker = bucket->get_marker();
+    in.handles = {1};
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::lockf(in, nullptr));
+    return gw.run(std::move(op), head.oid, ioc_of(head.pool));
+  };
+  auto grant = [&](const std::string& key, uint8_t type) {
+    cls_rgw_fsio_lockf_delta d;
+    rgw::fsio::lock_client c;
+    c.owner_type = static_cast<uint32_t>(t::NFS4_CLIENT);
+    c.incarnation = gw.inc;
+    c.client_id = 31;
+    c.client_owner = "host";
+    d.add_clients[{gw.inc, 1}] = c;
+    d.add_delegs.push_back({{gw.inc, 1}, type});
+    return as_dead(key, d);
+  };
+  Object::FSIOReclaim rec;
+  bool by_deleg = false;
+  auto reclaim = [&](const std::string& key,
+		     const Object::FSIOObject::LockClient& c, const char* owner,
+		     bool writer) {
+    rec = {c.client_owner, {}};
+    boost::container::flat_set<uint64_t> recorded;
+    const int r = bucket->fsio()->reclaim_open(
+      dpp, rgw_obj_key(key), c, owner, writer, &rec.from, &recorded, &by_deleg);
+    EXPECT_TRUE(recorded.empty());
+    return r;
+  };
+  for (const auto type : {deleg_t::READ, deleg_t::WRITE}) {
+    SCOPED_TRACE(fmt::format("type {}", int(type)));
+    const bool writes = type == deleg_t::WRITE;
+    const auto key = delegated(type);
+    ASSERT_EQ(0, grant(key, type));
+    listed = true;
+    EXPECT_EQ(-EBUSY, reclaim(key, client, "oo", writes)) << "listed still";
+    listed = false;
+    if (n == 1) {
+      EXPECT_EQ(-EBUSY, reclaim(key, client, "oo", writes))
+	<< "its window not open yet";
+      ASSERT_EQ(0, rgw::fsio::window_open(dpp, neo(), control, gw.inc, {},
+					  self));
+    }
+    EXPECT_EQ(-ESRCH, reclaim(key, another, "oo", false)) << "another client's";
+    EXPECT_EQ(writes ? 0 : -ESRCH, reclaim(key, client, "oo", true));
+    ASSERT_EQ(0, reclaim(key, client, "oo", writes));
+    EXPECT_TRUE(by_deleg);
+    EXPECT_TRUE(rec.from.contains(gw.inc));
+    auto [r, fh] = bucket->fsio()->open(
+      dpp, rgw_obj_key(key), writes ? Object::FSIOObject::OPEN_FLAG_WRITE :
+      Object::FSIOObject::OPEN_FLAG_NONE, nullptr, nullptr, &rec);
+    ASSERT_EQ(0, r) << "refused by its own delegation";
+    EXPECT_EQ(0, bucket->fsio()->client_delegated(dpp, rgw_obj_key(key), client,
+						  writes));
+    ASSERT_EQ(0, fh->deleg(dpp, client, writes ?
+			   Object::FSIOObject::DELEG_WRITE :
+			   Object::FSIOObject::DELEG_READ)) << "moved here";
+    /* its other open-owner's, the delegation here */
+    ASSERT_EQ(0, reclaim(key, client, "zz", writes));
+    EXPECT_TRUE(by_deleg);
+    EXPECT_TRUE(rec.from.empty());
+    EXPECT_EQ(0, bucket->fsio()->client_delegated(dpp, rgw_obj_key(key), client,
+						  writes));
+    ASSERT_EQ(0, fh->close(dpp, 0));
+    /* the window ended between the join and the look after it */
+    const auto late = delegated(type);
+    ASSERT_EQ(0, grant(late, type));
+    ASSERT_EQ(0, reclaim(late, client, "oo", writes));
+    cls_rgw_fsio_lockf_delta d;
+    d.remove_clients = {{gw.inc, 1}};
+    ASSERT_EQ(0, as_dead(late, d));
+    EXPECT_EQ(-ESRCH, bucket->fsio()->client_delegated(
+		dpp, rgw_obj_key(late), client, writes));
+    EXPECT_EQ(-ESRCH, reclaim(late, client, "oo", writes));
+    EXPECT_FALSE(by_deleg);
   }
   EXPECT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
 }
@@ -4147,8 +4287,10 @@ TEST_F(FSIORados, ReclaimsEndWhateverTheDeadRows)
 	}
 	boost::container::flat_map<uint64_t, uint64_t> from;
 	boost::container::flat_set<uint64_t> recorded;
+	bool delegated = false;
 	return bucket->fsio()->reclaim_open(dpp, rgw_obj_key(key), client,
-					    "oo", &from, &recorded);
+					    "oo", false, &from, &recorded,
+					    &delegated);
       };
       /* a delegation is granted afresh, and a recorded open found by its
        * hint;  a lock or a deny alone is the client's only while the dead

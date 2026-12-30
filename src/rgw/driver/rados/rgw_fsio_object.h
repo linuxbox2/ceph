@@ -43,9 +43,12 @@ public:
   void set_origin(uint64_t mount) override { origin = mount; }
   int reclaim_open(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
 		   const Object::FSIOObject::LockClient& client,
-		   const std::string& owner,
+		   const std::string& owner, bool writer,
 		   bc::flat_map<uint64_t, uint64_t>* from,
-		   bc::flat_set<uint64_t>* recorded) override;
+		   bc::flat_set<uint64_t>* recorded, bool* delegated) override;
+  int client_delegated(const DoutPrefixProvider* dpp, const rgw_obj_key& key,
+		       const Object::FSIOObject::LockClient& client,
+		       bool writer) override;
   int retire_client_open(const DoutPrefixProvider* dpp,
 			 const rgw_obj_key& key,
 			 const Object::FSIOObject::LockClient& client,
@@ -345,9 +348,9 @@ public:
   /* §9 (R3, R6, (B′)):  an open reclaim of `client`'s open-owner `owner`
    * (RadosFSIODriver::reclaim_open) */
   int reclaim_open(const DoutPrefixProvider* dpp, const LockClient& client,
-		   const std::string& owner,
+		   const std::string& owner, bool writer,
 		   bc::flat_map<uint64_t, uint64_t>* from,
-		   bc::flat_set<uint64_t>* recorded);
+		   bc::flat_set<uint64_t>* recorded, bool* delegated);
   /* R6 (M2):  -EBUSY while the head holds a row a client can reclaim, of
    * a dead incarnation whose reclaim window has not ended (none yet
    * included).  `removal`

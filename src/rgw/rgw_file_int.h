@@ -1002,9 +1002,13 @@ namespace rgw {
      * before it joins (FSIODriver::reclaim_open) */
     int fsio_reclaim_open(
       const rgw::sal::Object::FSIOObject::LockClient& client,
-      const std::string& owner,
+      const std::string& owner, bool writer,
       boost::container::flat_map<uint64_t, uint64_t>* from,
-      boost::container::flat_set<uint64_t>* recorded);
+      boost::container::flat_set<uint64_t>* recorded, bool* delegated);
+    /* §9 ((C1)):  one reclaimed by its client's delegation made:  the
+     * delegation there still (FSIODriver::client_delegated) */
+    int fsio_client_delegated(
+      const rgw::sal::Object::FSIOObject::LockClient& client, bool writer);
     /* §9 (R6, (B′)):  a reclaimed open made:  its record retired
      * (FSIODriver::retire_client_open) */
     int fsio_retire_client_open(

@@ -269,6 +269,31 @@ struct Child {
       return std::to_string(rgw_deleg(fs, fhs.at(name), fds.at("o:" + name),
 				      &o, RGW_DELEG_WRITE, RGW_DELEG_FLAG_NONE));
     }
+    /* "delegown name client_id":  as ganesha, a write delegation for client-A
+     * through an open of the delegation's own (its fd "g:name");  "writeg name
+     * data":  a write under it;  "closeo name":  the client's open closed */
+    if (cmd == "delegown") {
+      uint64_t client_id = 0;
+      in >> client_id;
+      rgw_open_fd fd = nullptr;
+      if (int r = rgw_open2(fs, fhs.at(name), &fd, nullptr, O_RDWR,
+			    RGW_OPEN_FLAG_NONE); r < 0) {
+	return std::to_string(r);
+      }
+      fds["g:" + name] = fd;
+      const auto o = owner_a(RGW_STATE_OWNER_NFS4_CLIENT, {}, client_id);
+      return std::to_string(rgw_deleg(fs, fhs.at(name), fd, &o, RGW_DELEG_WRITE,
+				      RGW_DELEG_FLAG_NONE));
+    }
+    if (cmd == "writeg") {
+      std::string data;
+      in >> data;
+      struct iovec iov{data.data(), data.size()};
+      uint64_t n = 0;
+      int r = rgw_writev(fds.at("g:" + name), &iov, 1, 0, &n,
+			 RGW_WRITE_FLAG_NONE);
+      return fmt::format("{} {}", r, n);
+    }
     if (cmd == "grace") {
       return std::to_string(rgw_grace_ended(h, RGW_GRACE_FLAG_NONE));
     }
@@ -276,8 +301,9 @@ struct Child {
     if (cmd == "crash") {
       kill(getpid(), SIGKILL);
     }
-    if (cmd == "close" || cmd == "closew") {
-      const auto k = cmd == "closew" ? "w:" + name : name;
+    if (cmd == "close" || cmd == "closew" || cmd == "closeo") {
+      const auto k = cmd == "closew" ? "w:" + name :
+	cmd == "closeo" ? "o:" + name : name;
       int r = rgw_close2(fds.at(k), RGW_CLOSE_FLAG_NONE);
       rgw_release2(fds.at(k), RGW_RELEASE_FLAG_NONE);
       fds.erase(k);
@@ -948,6 +974,53 @@ TEST(FSIOGateways, TheOthersDelegationIsHeld)
   EXPECT_EQ(0, rgw_deleg(fs, fh, fd, &c, RGW_DELEG_NONE,
 			 RGW_DELEG_FLAG_NONE));
   close_fd(fd);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §9, DECISIONS 2026-12-28 (C1):  client-A has closed the file and keeps its
+ * write delegation as the second gateway dies, some of its writes sent and some
+ * not.  It reclaims an open by the delegation, a second open-owner's too, and
+ * writes the rest:  nothing it wrote is lost.  The delegation returned, there
+ * is nothing left to reclaim by */
+TEST(FSIOGateways, AClosedFilesDelegationReclaimsItsOpens)
+{
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("closed-deleg", "before");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup closed-deleg"));
+  ASSERT_EQ("0", ask("openo closed-deleg 1"));
+  ASSERT_EQ("0", ask("delegown closed-deleg 1"));
+  ASSERT_EQ("0", ask("closeo closed-deleg"));
+  ASSERT_EQ("0 4", ask("writeg closed-deleg SENT"));
+  EXPECT_EQ("EOF", ask("crash"));
+  rgw_open_fd fd = nullptr;
+  int r = -EBUSY;
+  EXPECT_TRUE(eventually([&] {
+    r = reclaim_open_as_a(fh, "oo", &fd);
+    return r != -EBUSY && r != -EAGAIN;
+  }, 180)) << "the open reclaim never answered";
+  ASSERT_EQ(0, r) << "an open its delegation proves";
+  const auto c = owner_a(RGW_STATE_OWNER_NFS4_CLIENT, {}, 9);
+  EXPECT_EQ(0, rgw_deleg(fs, fh, fd, &c, RGW_DELEG_WRITE,
+			 RGW_DELEG_FLAG_NONE)) << "the delegation, moved here";
+  rgw_open_fd zfd = nullptr;
+  EXPECT_EQ(0, reclaim_open_as_a(fh, "zz", &zfd))
+    << "its other open-owner's, the delegation here";
+  if (zfd) {
+    close_fd(zfd);
+  }
+  char kept[] = "kept";
+  struct iovec iov{kept, 4};
+  uint64_t n = 0;
+  EXPECT_EQ(0, rgw_writev(fd, &iov, 1, 4, &n, RGW_WRITE_FLAG_NONE));
+  EXPECT_EQ(0, rgw_deleg(fs, fh, fd, &c, RGW_DELEG_NONE,
+			 RGW_DELEG_FLAG_NONE));
+  zfd = nullptr;
+  EXPECT_EQ(-RGW_ERR_NO_GRACE, reclaim_open_as_a(fh, "yy", &zfd))
+    << "nothing to reclaim by";
+  close_fd(fd);
+  EXPECT_EQ("SENTkept", published("closed-deleg"));
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
