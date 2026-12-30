@@ -6134,7 +6134,8 @@ int RadosFSIOObject::resolve_publish_hint(const DoutPrefixProvider* dpp,
 int RadosFSIOObject::bind_shadow(const DoutPrefixProvider* dpp,
 				 const cls_rgw_fsio_id& cs, std::string* aoid,
 				 neorados::IOContext* aioc,
-				 ceph::buffer::list* pm)
+				 ceph::buffer::list* pm,
+				 std::optional<ceph::mono_time> until)
 {
   wcs = cs;
   counted = false;			// the last candidate's, on this head
@@ -6157,7 +6158,7 @@ int RadosFSIOObject::bind_shadow(const DoutPrefixProvider* dpp,
     }
   }
   boost::container::flat_map<std::string, ceph::buffer::list> ax;
-  if (int r = shadow_head(dpp, aoid, aioc, &ax); r < 0) {
+  if (int r = shadow_head(dpp, aoid, aioc, &ax, until); r < 0) {
     return r;
   }
   *pm = ax["user.rgw.fsio.pm"];
@@ -6747,8 +6748,61 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   std::string aoid;
   neorados::IOContext aioc;
   ceph::buffer::list pm;
-  if (int r = bind_shadow(dpp, from, &aoid, &aioc, &pm); r < 0) {
-    return r;
+  auto finalize_done = [&](bool timed_out, cls_rgw_fsio_finalize_done_ret* dr) {
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::finalize_done(
+	      cls_rgw_fsio_finalize_done_op{h, to, timed_out}, dr));
+    return exec_head(head_oid, head_ioc, std::move(op));
+  };
+  auto record_timeout = [&] {
+    if (!ret.moved_writers) {
+      return;
+    }
+    /* the writers it moved are not to wait for the pass that goes on */
+    if (int r = finalize_done(true, nullptr); r < 0) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  recording that the finalize of {} on {} "
+		    "timed out:  {}", from.to_str(), head_oid,
+		    cpp_strerror(-r));
+    }
+  };
+  const auto limit = std::chrono::duration_cast<ceph::timespan>(
+    dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
+      "rgw_fsio_reclaim_window"));
+  /* the shadow head is one of the objects to be fenced and cloned, with a
+   * chunk's limit:  a read of it that fails is sent again until then
+   * (DECISIONS 2026-12-30) */
+  const auto until = ceph::mono_clock::now() + limit;
+  ceph::timespan backoff = std::chrono::milliseconds(50);
+  for (;;) {
+    const int r = bind_shadow(dpp, from, &aoid, &aioc, &pm, until);
+    if (r == 0) {
+      break;
+    }
+    if (const auto now = ceph::mono_clock::now();
+	r != -ETIMEDOUT && now < until) {
+      std::this_thread::sleep_for(std::min<ceph::timespan>(backoff, until - now));
+      backoff = std::min<ceph::timespan>(backoff * 2, std::chrono::seconds(5));
+      if (int l = leased(); l < 0) {
+	return l;			// another pass's
+      }
+      cls_rgw_fsio_hdr hdr;
+      if (int e = read_header(dpp, &hdr); e < 0) {
+	return e == -ENOENT || e == -ENODATA ? 0 : e;
+      }
+      if (std::none_of(hdr.fenced_finalizes.begin(), hdr.fenced_finalizes.end(),
+		       [&](const cls_rgw_fsio_fenced_finalize& ff) {
+			 return ff.from == from;
+		       })) {
+	return 0;			// done since, by another pass
+      }
+      continue;
+    }
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  finalizing {} on {}:  its shadow head "
+		  "not read within {}s:  {}", from.to_str(), head_oid,
+		  std::chrono::duration_cast<std::chrono::seconds>(limit).count(),
+		  cpp_strerror(-r));
+    record_timeout();
+    return -ETIMEDOUT;
   }
   std::vector<cls_rgw_fsio_run> extent;
   {
@@ -6770,9 +6824,6 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
    * head, inline as chunk 0 or apart (Y29), carries the old shadow's
    * pseudo-manifest, and its record as it is once fenced (the recovery core
    * 2.1) */
-  const auto limit = std::chrono::duration_cast<ceph::timespan>(
-    dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
-      "rgw_fsio_reclaim_window"));
   const auto window = dpp->get_cct()->_conf.get_val<uint64_t>(
     "rgw_fsio_io_window");
   auto* rados = store->getRados();
@@ -6815,12 +6866,6 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
   if (int r = moves->finish(); r < 0) {
     mr = r;
   }
-  auto finalize_done = [&](bool timed_out, cls_rgw_fsio_finalize_done_ret* dr) {
-    neorados::WriteOp op;
-    op.exec(neorados::cls::rgw_fsio::finalize_done(
-	      cls_rgw_fsio_finalize_done_op{h, to, timed_out}, dr));
-    return exec_head(head_oid, head_ioc, std::move(op));
-  };
   if (mr < 0) {
     {
       std::lock_guard l{moves->lock};
@@ -6829,12 +6874,8 @@ int RadosFSIOObject::finalize_own(const DoutPrefixProvider* dpp,
 		    head_oid, cpp_strerror(-mr), moves->unfinished.size(),
 		    moves->last_error);
     }
-    if (ret.moved_writers && mr == -ETIMEDOUT) {
-      /* the writers it moved are not to wait for the pass that goes on */
-      if (int r = finalize_done(true, nullptr); r < 0) {
-	ldpp_dout_fmt(dpp, 1, "FSIO:  recording that on {}:  {}", head_oid,
-		      cpp_strerror(-r));
-      }
+    if (mr == -ETIMEDOUT) {
+      record_timeout();
     }
     return mr;
   }
@@ -7403,11 +7444,54 @@ int RadosFSIOObject::make_whole(const DoutPrefixProvider* dpp,
   return 0;
 }
 
+namespace {
+
+/* an object's xattrs, waited for until `until`:  ETIMEDOUT, no reply by then.
+ * `lost`, a test's:  not sent */
+int xattrs_until(neorados::RADOS& rados, const std::string& oid,
+		 const neorados::IOContext& ioc, ceph::mono_time until,
+		 bool lost, bc::flat_map<std::string, ceph::buffer::list>* out)
+{
+  /* the read's, which may have its reply after the caller has gone */
+  struct Read {
+    ceph::mutex lock = ceph::make_mutex("rgw fsio xattrs_until");
+    ceph::condition_variable cond;
+    bool done = false;
+    sys::error_code ec;
+    bc::flat_map<std::string, ceph::buffer::list> xattrs;
+  };
+  auto rd = std::make_shared<Read>();
+  if (!lost) {
+    rados.execute(neorados::Object{oid}, ioc,
+		  neorados::ReadOp{}.get_xattrs(&rd->xattrs), nullptr,
+		  [rd] (sys::error_code ec) {
+		    std::lock_guard l{rd->lock};
+		    rd->ec = ec;
+		    rd->done = true;
+		    rd->cond.notify_all();
+		  });
+  }
+  std::unique_lock l{rd->lock};
+  while (!rd->done) {
+    const auto now = ceph::mono_clock::now();
+    if (now >= until) {
+      return -ETIMEDOUT;
+    }
+    rd->cond.wait_for(l, until - now);
+  }
+  *out = std::move(rd->xattrs);
+  return ceph::from_error_code(rd->ec);
+}
+
+} // anonymous namespace
+
 int RadosFSIOObject::shadow_head(
   const DoutPrefixProvider* dpp, std::string* oid, neorados::IOContext* ioc,
-  boost::container::flat_map<std::string, ceph::buffer::list>* xattrs)
+  boost::container::flat_map<std::string, ceph::buffer::list>* xattrs,
+  std::optional<ceph::mono_time> until)
 {
-  if (std::exchange(fail_attrs, false)) {
+  if (fail_attrs > 0) {
+    --fail_attrs;
     return -EIO;		// test:  fail_attr_read()
   }
   const auto& marker = info.bucket.marker;
@@ -7423,10 +7507,20 @@ int RadosFSIOObject::shadow_head(
     const auto name = cls_rgw_fsio_clone_name(marker, role, wcs, base);
     sys::error_code ec;
     ++n_clone_reads;
-    store->get_neorados().execute(neorados::Object{name}, aioc,
-				  neorados::ReadOp{}.get_xattrs(&x), nullptr,
-				  ceph::async::use_blocked[ec]);
-    if (!ec && x.count("user.rgw.fsio.pm")) {
+    int r;
+    if (until) {
+      r = xattrs_until(store->get_neorados(), name, aioc, *until, lose_attrs,
+		       &x);
+      if (r == -ETIMEDOUT) {
+	return r;
+      }
+    } else {
+      store->get_neorados().execute(neorados::Object{name}, aioc,
+				    neorados::ReadOp{}.get_xattrs(&x), nullptr,
+				    ceph::async::use_blocked[ec]);
+      r = ceph::from_error_code(ec);
+    }
+    if (r == 0 && x.count("user.rgw.fsio.pm")) {
       shadow_head_role = role;
       if (oid) {
 	*oid = name;

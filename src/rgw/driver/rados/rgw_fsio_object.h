@@ -265,9 +265,11 @@ public:
    * applied, 2 without sending it;  the publish decides from the
    * instance head (§4.2) */
   void lose_instance_reply(int how) { lose_instance = how; }
-  /* test only:  the next read of its shadow head returns -EIO, as
-   * if unreadable, so a publish fails before its instance write (W10) */
-  void fail_attr_read() { fail_attrs = true; }
+  /* test only:  the next n reads of its shadow head return -EIO, as if
+   * unreadable, so a publish fails before its instance write (W10) */
+  void fail_attr_read(int n = 1) { fail_attrs = n; }
+  /* test only:  a fenced finalize's reads of the shadow head get no reply */
+  void lose_attr_reads() { lose_attrs = true; }
   /* test only:  called between the instance write and the link (Z34) */
   void after_instance_write(fu2::unique_function<void()> f) {
     instance_written = std::move(f);
@@ -392,7 +394,8 @@ public:
    * manifest) and its geometry made from it */
   int bind_shadow(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& cs,
 		  std::string* aoid, neorados::IOContext* aioc,
-		  ceph::buffer::list* pm);
+		  ceph::buffer::list* pm,
+		  std::optional<ceph::mono_time> until = std::nullopt);
   /* §4.3 (increment 3b):  this incarnation's publish hint, after the pass:
    * on an instance head, W9's cases;  on a head, the leaf clone's (W21,
    * Z2).  `drop`:  the hint may go */
@@ -824,7 +827,8 @@ private:
     boost::container::flat_map<std::string, ceph::buffer::list>* x);
   int shadow_head(const DoutPrefixProvider* dpp, std::string* oid,
 		 neorados::IOContext* ioc,
-		 boost::container::flat_map<std::string, ceph::buffer::list>* xattrs);
+		 boost::container::flat_map<std::string, ceph::buffer::list>* xattrs,
+		 std::optional<ceph::mono_time> until = std::nullopt);
   int exec(const std::string& oid, const neorados::IOContext& ioc,
 	   neorados::WriteOp op);
   /* §4.3, the lease, before each of its writes on either client:  EAGAIN
@@ -1101,7 +1105,8 @@ private:
   bool lose_reply = false;	// test only:  lose_publish_reply()
   fu2::unique_function<void(const ceph::buffer::list&)> tags_read;	// test only
   int lose_instance = 0;	// test only:  lose_instance_reply()
-  bool fail_attrs = false;	// test only:  fail_attr_read()
+  int fail_attrs = 0;		// test only:  fail_attr_read()
+  bool lose_attrs = false;	// test only:  lose_attr_reads()
   int busy_calls = 0;		// test only:  busy_publish_calls()
   int retargets = 0;		// test only:  retarget_count()
   /* a versioned publish written and not yet linked:  its intent, epoch

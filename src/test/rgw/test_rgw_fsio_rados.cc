@@ -11848,7 +11848,8 @@ protected:
   /* the other gateway declared dead:  the pass over the file's head.  `then`,
    * after the call that moves the writer, before a chunk is fenced */
   int pass(const std::string& key, fu2::unique_function<void()> then = {},
-	   int fail_ops = 0) {
+	   int fail_ops = 0,
+	   fu2::unique_function<void(rgw::sal::RadosFSIOObject&)> setup = {}) {
     auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
     const auto head = head_of(key);
     rgw::sal::RadosFSIOObject o(store, bucket->get_info(), rgw_obj_key(key),
@@ -11857,6 +11858,9 @@ protected:
     o.set_window_over();
     o.set_declared();
     o.fail_finalize_ops(fail_ops);
+    if (setup) {
+      setup(o);
+    }
     bool ran = false;
     o.on_finalizing([&] {
       ran = true;
@@ -12062,6 +12066,62 @@ TEST_F(FSIORadosFinalizeMove, AChunkFailingPastTheWindowTimesOut)
   EXPECT_NE(from, rados_fsio(w)->writing_to());
   ASSERT_EQ(0, w->close(dpp, 0));
   ASSERT_NO_FATAL_FAILURE(published("fails"));
+}
+
+/* the same of the old shadow's shadow head, which the finalize reads first:  a
+ * read that fails is sent again;  one that fails, or has no reply, until the
+ * window has passed times the finalize out, and a later pass goes on */
+TEST_F(FSIORadosFinalizeMove, TheShadowHeadsReadHasTheSameLimit)
+{
+  const auto* dpp = env->dpp.get();
+  using O = rgw::sal::RadosFSIOObject;
+  int n = 0;
+  for (const bool versioned : {false, true}) {
+    for (const auto how : {"fails, then does not", "fails", "no reply"}) {
+      SCOPED_TRACE(fmt::format("{} {}", versioned ? "versioned" : "unversioned",
+			       how));
+      const std::string_view h{how};
+      const bool passes = h == "fails, then does not";
+      const auto key = fmt::format("shadow-head{}", n++);
+      ASSERT_NO_FATAL_FAILURE(begin(key, versioned));
+      g_conf().set_val_or_die("rgw_fsio_reclaim_window", passes ? "90" : "2");
+      std::future<int> far;
+      ceph::timespan waited{};
+      EXPECT_EQ(passes ? 0 : -ETIMEDOUT, pass(key, [&] {
+	far = std::async(std::launch::async, [&] {
+	  const auto began = ceph::mono_clock::now();
+	  const int r = write(w, 1000 * 4 * MiB, {"z"});
+	  waited = ceph::mono_clock::now() - began;
+	  return r;
+	});
+      }, 0, [&](O& o) {
+	if (h == "no reply") {
+	  o.lose_attr_reads();
+	} else {
+	  o.fail_attr_read(passes ? 3 : std::numeric_limits<int>::max());
+	}
+      }));
+      ASSERT_TRUE(far.valid());
+      if (passes) {
+	EXPECT_EQ(0, far.get());
+	EXPECT_NE(from, rados_fsio(w)->writing_to());
+	EXPECT_EQ("first", read(w, 10, 5));
+	ASSERT_EQ(0, w->close(dpp, FO::CLOSE_FLAG_DISCARD));
+	continue;
+      }
+      EXPECT_EQ(-EIO, far.get());
+      EXPECT_LE(std::chrono::milliseconds(1500), waited)
+	<< "failed before the window ended";
+      EXPECT_EQ(0, pass(key));
+      EXPECT_EQ(0, put_in(w, 8 * MiB, "after"));
+      EXPECT_NE(from, rados_fsio(w)->writing_to());
+      ASSERT_EQ(0, w->close(dpp, 0));
+      ASSERT_NO_FATAL_FAILURE(published(key));
+      if (versioned) {
+	EXPECT_EQ(2u, versions(key).size()) << "not one new version";
+      }
+    }
+  }
 }
 
 /* D-1:  a GETATTR once the finalize is done, the writer's next call still to
