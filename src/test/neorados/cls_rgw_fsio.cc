@@ -738,33 +738,44 @@ CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
   op.incarnation = dead;
   op.actor = peer;
   cls_rgw_fsio_inc_ret ret;
-  co_await execute(oid, WriteOp{}.exec(f::inc_open(op, &ret)));
-  EXPECT_EQ(1u, ret.window_ver);
-  auto k = co_await read();
-  EXPECT_TRUE(k && k->window);
-  if (!k || !k->window) {
-    co_return;
-  }
-  EXPECT_EQ("node1", k->node);
-  EXPECT_EQ(cls_rgw_fsio_window_state::OPEN, k->window->state);
-  EXPECT_EQ(peer, k->window->runner);
-
+  /* it rearms with no window:  a peer's end or window decided before that
+   * changes nothing */
   co_await execute(oid, WriteOp{}.exec(f::inc_rearm(op, &ret)));
   EXPECT_EQ(1u, ret.rearms);
   EXPECT_FALSE(ret.declared_by);
   const auto rearmed = co_await read();
-  EXPECT_TRUE(rearmed && !rearmed->window);
-  /* decided before it rearmed */
-  op.window_ver = 1;
+  EXPECT_TRUE(rearmed && !rearmed->window && !rearmed->declared_by);
   co_await expect_error_code(execute(oid, WriteOp{}.exec(f::inc_end(op))),
                              sys::errc::operation_canceled);
   co_await expect_error_code(execute(oid, WriteOp{}.exec(f::inc_open(op))),
                              sys::errc::operation_canceled);
   EXPECT_TRUE(rearmed == co_await read());
 
+  /* its window opened, which declares it dead (R-13, 2026-12-29):  a rearm
+   * after is told so, and the window stays */
   op.rearms = 1;
   co_await execute(oid, WriteOp{}.exec(f::inc_open(op, &ret)));
-  op.window_ver = ret.window_ver;
+  EXPECT_EQ(1u, ret.window_ver);
+  auto k = co_await read();
+  EXPECT_TRUE(k && k->window && k->declared_by);
+  if (!k || !k->window || !k->declared_by) {
+    co_return;
+  }
+  EXPECT_EQ("node1", k->node);
+  EXPECT_EQ(cls_rgw_fsio_window_state::OPEN, k->window->state);
+  EXPECT_EQ(peer, k->window->runner);
+  EXPECT_EQ(peer, k->declared_by->writer);
+  co_await execute(oid, WriteOp{}.exec(f::inc_rearm(op, &ret)));
+  EXPECT_EQ(2u, ret.rearms);
+  EXPECT_TRUE(ret.declared_by && ret.declared_by->writer == peer);
+  k = co_await read();
+  EXPECT_TRUE(k && k->window) << "its clients' window gone";
+  if (!k || !k->window) {
+    co_return;
+  }
+
+  op.rearms = 2;
+  op.window_ver = k->window_ver;
   co_await execute(oid, WriteOp{}.exec(f::inc_adopt(op, &ret)));
   op.window_ver = ret.window_ver;
   co_await execute(oid, WriteOp{}.exec(f::inc_end(op, &ret)));
