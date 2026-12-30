@@ -64,8 +64,8 @@
  * unversioned.
  * FSIO_MODEL_ATTRS=1 runs the attribute core (cls_rgw_fsio_attrs.h)
  * beside the head protocol, with the attribute oracle's State as ghost
- * state (src/test/fsio/fsio_attr_oracle.h):  writer joins, data writes
- * (privileged, or not), publishes, the fenced finalize, S3 PUT, DELETE,
+ * state (src/test/fsio/fsio_attr_oracle.h):  writer joins, data writes,
+ * publishes, the fenced finalize, S3 PUT, DELETE,
  * tagging and the copy onto itself apply to both, each gateway may make
  * one rgw_file change (a chmod setting S_ISUID, or a chown), and the
  * head's attributes and every publish's must agree (§3.5, §4.6);  NFS
@@ -426,14 +426,13 @@ struct Resend {
   std::optional<fsio::publish_intent> intent;   // leave
   bool kept = false;             // leave:  a closed writer's kept count
   uint32_t readers = 0;          // rejoin:  its readers on `to`
-  bool privileged = true;        // construct
   std::optional<std::string> parent_lineage;   // construct, versioned
   void encode(ceph::buffer::list& bl) const {
     using ceph::encode;
     encode(static_cast<uint8_t>(kind), bl); encode(writer, bl);   // seq:  the handle's
     encode(nonce, bl); encode(expired, bl); encode(instance, bl);
     encode(cs, bl); encode(to, bl); encode(size, bl); encode(kept, bl);
-    encode(readers, bl); encode(privileged, bl); encode(parent_lineage, bl);
+    encode(readers, bl); encode(parent_lineage, bl);
     encode(intent.has_value(), bl);
     if (intent) {
       encode(intent->instance, bl); encode(intent->token, bl);
@@ -1358,7 +1357,6 @@ int m_setattrs(cls_rgw_fsio_head& h, const fsio::setattrs_in& in)
   op.creation = in.creation;
   op.mtime = in.now;
   op.now = in.now;
-  op.clear_setid = in.clear_setid;
   if (!cl.on) {
     return fsio::setattrs(h, in);
   }
@@ -1389,7 +1387,6 @@ int m_setattrs_instance(const std::string& inst,
   op.creation = in.creation;
   op.mtime = in.now;
   op.now = in.now;
-  op.clear_setid = in.clear_setid;
   op.xattr_flags = in.xattr_flags;
   op.stale_tag = in.stale_tag;
   if (!cl.on) {
@@ -1492,7 +1489,6 @@ int m_construct(cls_rgw_fsio_head& h, const fsio::construct_in& in,
   op.cs = in.cs;
   op.expired = in.expired;
   op.marker = cl.marker;
-  op.privileged = in.privileged;
   op.parent_lineage_tag = in.parent_lineage_tag;
   op.offset = in.offset;
   op.parent_size = in.parent_size;
@@ -2202,7 +2198,6 @@ int counted_construct(cls_rgw_fsio_head& h, Gw& g, fsio::construct_in& in,
     Resend rs{Counted::CONSTRUCT, in.seq};
     rs.cs = in.cs;
     rs.expired = in.expired;
-    rs.privileged = in.privileged;
     rs.parent_lineage = in.parent_lineage_tag;
     g.resend = rs;
   }
@@ -2693,7 +2688,7 @@ struct World {
       for (const auto& [id, se] : oattrs.sessions) {
 	encode(id, bl); encode(se.replaced, bl);
 	encode(fsio_attr::to_core(se.view), bl);
-	encode(se.unpriv_written, bl); encode(se.last_write, bl);
+	encode(se.last_write, bl);
 	encode(se.built, bl);
       }
       encode(osession, bl); encode(next_osession, bl); encode(clock, bl);
@@ -3048,8 +3043,7 @@ void attr_join(World& w, const Gw& g, const fid_t& cs)
   oa::apply(w.oattrs, oa::Join{osid(w, cs), static_cast<oa::HandleId>(g.inc), true});
 }
 
-std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
-				      bool privileged)
+std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs)
 {
   if (!cfg.attrs) {
     return std::nullopt;
@@ -3066,23 +3060,8 @@ std::optional<std::string> attr_write(World& w, const Gw& g, const fid_t& cs,
     auto& t = w.rec_time[sname(cs)];
     t = std::max(t, now);
   }
-  /* §4.6, A.8:  an unprivileged one's conditional clear, a call of its
-   * own, sent whatever the gateway's cache shows */
-  if (!privileged) {
-    fsio::setattrs_in in;
-    in.expected_id_tag = w.head.id_tag;
-    in.id_tag = w.head.id_tag.empty() ? "" :
-      fmt::format("t{}", w.next_tag++);
-    in.now = fsio_attr::rt(now);
-    in.head_mtime = fsio_attr::rt(now - 1);	// the op's must exceed it
-    in.clear_setid = cs;
-    if (int r = m_setattrs(w.head, in); r < 0) {
-      return fmt::format("the conditional setid clear for {}:  {}", sname(cs),
-			 r);
-    }
-  }
   oa::apply(w.oattrs, oa::DataWrite{osid(w, cs), static_cast<oa::HandleId>(g.inc),
-				    privileged, now, now - 1, reported});
+				    now, reported});
   return attr_check(w, fmt::format("a write to {}", sname(cs)));
 }
 
@@ -3612,14 +3591,13 @@ size_t gw_index(const World& w, const Gw& g)
 }
 
 std::optional<std::string> first_write(World& w, Gw& g, LOpen& o,
-				       bool privileged, bool& failed)
+				       bool& failed)
 {
   failed = false;
   if (o.first || FSIO_SKIP_CHECK(FIRST_WRITE_RECORDS_FLAGS)) {
     return std::nullopt;
   }
   fsio::construct_in in{hd(g), 0, o.cs, w.expired_for(g)};
-  in.privileged = privileged;
   in.delegated = o.delegated;
   in.parent_lineage_tag = joined_lineage(w, o);
   in.offset = overwrite_offset(gw_index(w, g));
@@ -5450,9 +5428,8 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}});
     }
   }
-  /* FSIO_MODEL_ATTRS:  one rgw_file change, privileged:  a chmod setting
-   * S_ISUID (the deliberate set, §3.5 unpriv_written), or a chown (its
-   * clear, §4.6) */
+  /* FSIO_MODEL_ATTRS:  one rgw_file change:  a chmod setting S_ISUID, or a
+   * chown (its clear, §4.6) */
   for (int k = 0; cfg.attrs && !g.did_setattr && w0.head.exists && k < 2;
        ++k) {
     acts.push_back({fmt::format("gw{} {}", glabel(g),
@@ -5461,7 +5438,6 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  const World before = w;
 	  w.gws[gi].did_setattr = 1;
 	  oa::RgwFileChange c;
-	  c.privileged = true;
 	  c.now = tick(w);
 	  if (k) {
 	    c.uid = 0;
@@ -5522,20 +5498,17 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    return std::nullopt;
 	  }});
     }
-    /* FSIO_MODEL_ATTRS:  the write by a caller without privilege, too */
     carried_actions(w0, gi, oi, acts);
     const auto carried = carried_to(w0, g, o);
-    for (int up = 0; o.writer && !g.did_io && writes_shadow(w0, o) &&
-	   !(carried && w0.fenced.count(o.storage)) &&
-	   up < (cfg.attrs ? 2 : 1); ++up) {
-      acts.push_back({fmt::format("gw{} write {}{}", glabel(g), o.storage,
-				  up ? " (unprivileged)" : ""),
-	  [gi, oi, up](World& w) -> std::optional<std::string> {
+    if (o.writer && !g.did_io && writes_shadow(w0, o) &&
+	!(carried && w0.fenced.count(o.storage))) {
+      acts.push_back({fmt::format("gw{} write {}", glabel(g), o.storage),
+	  [gi, oi](World& w) -> std::optional<std::string> {
 	    auto& g = w.gws[gi];
 	    g.did_io = 1;
 	    auto& o = g.opens[oi];
 	    bool failed;
-	    if (auto v = first_write(w, g, o, !up, failed)) {
+	    if (auto v = first_write(w, g, o, failed)) {
 	      return v;
 	    }
 	    if (failed) {
@@ -5564,7 +5537,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      }
 	      g.wrote = o.storage;
 	    }
-	    return attr_write(w, g, o.cs, !up);
+	    return attr_write(w, g, o.cs);
 	  }});
     }
     for (int lost = 0; lost < 2 && cfg.sizes && o.writer && !g.did_trunc &&
@@ -5598,8 +5571,7 @@ void gw_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    overwrite_note(w, o.cs, size, o.instance);
 	    if (cfg.attrs && w.oattrs.sessions.count(osid(w, o.cs))) {
 	      oa::apply(w.oattrs, oa::DataWrite{osid(w, o.cs),
-				  static_cast<oa::HandleId>(g.inc), true, now,
-				  now - 1, true});
+				  static_cast<oa::HandleId>(g.inc), now, true});
 	      auto& t = w.rec_time[sname(o.cs)];
 	      t = std::max(t, now);
 	    }
@@ -6248,7 +6220,6 @@ void attr_publish_attrs_v(World& w, const fid_t& cs,
 oa::RgwFileChange oracle_change(const cls_rgw_fsio_change& c, oa::Time now)
 {
   oa::RgwFileChange o;
-  o.privileged = true;
   if (c.uid) o.uid = *c.uid;
   if (c.gid) o.gid = *c.gid;
   if (c.mode) o.mode = *c.mode & 07777;
@@ -6295,7 +6266,7 @@ std::vector<std::string> change_names(const cls_rgw_fsio_change& c)
   return n;
 }
 
-/* one rgw_file change per gateway, privileged:  a chmod setting S_ISUID,
+/* one rgw_file change per gateway:  a chmod setting S_ISUID,
  * its bits the gateway's own so two chmods' order shows, or a chown, its
  * clear.  On a real version current:  the instance call,
  * then the OLH call;  with a delete marker current:  the OLH call alone,
@@ -7646,7 +7617,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.did_io = 1;
 	    auto& o = g.opens[oi];
 	    bool failed;
-	    if (auto v = first_write(w, g, o, true, failed)) {
+	    if (auto v = first_write(w, g, o, failed)) {
 	      return v;
 	    }
 	    if (failed) {
@@ -9913,7 +9884,6 @@ void resend_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	case Counted::CONSTRUCT: {
 	  name_olh(w);
 	  fsio::construct_in in{hd(g), r.seq, r.cs, r.expired};
-	  in.privileged = r.privileged;
 	  in.parent_lineage_tag = r.parent_lineage;
 	  fsio::construct_out out;
 	  const auto tok = w.head_tok();
@@ -20253,9 +20223,9 @@ struct Explorer {
       for (const auto& e : w.head.hdr->chunk_sets) {
 	s += fmt::format(" {}={}", sname(e.id), static_cast<int>(e.state));
 	if (cfg.attrs && e.shadow) {
-	  s += fmt::format("[p {} d{:d} u{:d}]",
+	  s += fmt::format("[p {} d{:d}]",
 			   e.shadow->parent_lineage_tag.value_or("-"),
-			   e.shadow->data_written, e.shadow->unpriv_written);
+			   e.shadow->data_written);
 	}
 	if (e.drained) {
 	  s += "d";
@@ -20616,8 +20586,7 @@ World initial(const std::string& roles, int s3_ops)
     w.head.lineage_tag = "l0";
     w.head.manifest = tok_bl("C0");
     if (cfg.attrs) {
-      /* C0 an S3 PUT's, setuid, so an unprivileged write has a bit to
-       * clear */
+      /* C0 an S3 PUT's, setuid, which a write keeps and a chown clears */
       oa::apply(w.oattrs, oa::S3Put{"s3", s3_request(w, 1000, 04755), 0});
       w.head.attrs = fsio_attr::to_core(w.oattrs.head);
     }

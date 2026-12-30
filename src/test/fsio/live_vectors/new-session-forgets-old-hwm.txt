@@ -12,7 +12,7 @@ write B 0 1 7 QR
 truncate A 0 2
 s3copyself 0
 open B 0 2 r
-write B 0 1 9 PQR unpriv
+write B 0 1 9 PQR
 write B 0 1 7 DEFG
 close B 0 1
 open A 0 3 r

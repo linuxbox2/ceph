@@ -241,10 +241,6 @@ public:
 		struct stat* st_out, uint64_t* change_out,
 		uint32_t flags) override;
 
-  /* §4.6:  re-arm the conditional setid clear (the handle's own setattr
-   * set a setid bit, or it was invalidated) */
-  void arm_setid_clear() override { should_clear_setid = true; }
-
   const cls_rgw_fsio_handle& handle() const { return h; }
   const cls_rgw_fsio_id& bound() const { return cs; }
   const cls_rgw_fsio_id& writing_to() const { return wcs; }
@@ -253,7 +249,6 @@ public:
    * fsio_ready;  the handle's reader then follows its shadow.  Public for
    * the harness, which builds a shadow without a write */
   int ensure_constructed(const DoutPrefixProvider* dpp,
-			 bool privileged = true,
 			 std::optional<uint64_t> offset = std::nullopt);
   /* the version it counts itself on;  empty when unversioned, or the null
    * version */
@@ -615,10 +610,8 @@ private:
     std::map<std::string, ceph::buffer::list> attrs;
     ceph::buffer::list clone_tags;
     std::optional<std::string> parent_lineage_tag;	// the shadow's (§3.5)
-    /* stage 3 (§4.2 step 3a):  the publishing identity, and the shadow's
-     * flags the publish's attributes take */
+    /* stage 3 (§4.2 step 3a):  the publishing identity */
     std::string publisher;
-    bool unpriv_written = false;
     std::optional<ceph::real_time> last_write;
     /* the session's record named this handle its only recorder (A.5;
      * DECISIONS 2026-12-22, W4 row 3) */
@@ -1094,12 +1087,12 @@ private:
   /* §4.1:  its writer is bound to a shadow;  until then to the generation
    * it joined, read as its content */
   std::atomic<bool> constructed{false};
-  /* §3.5:  this writer's first data write recorded (data_written, an
-   * unprivileged one's unpriv_written), its fsio_construct sent:  a writer
+  /* §3.5:  this writer's first data write recorded (data_written), its
+   * fsio_construct sent:  a writer
    * a creating join or a built session bound has its shadow already, and
-   * sends the call for the flags alone (first_write()) */
+   * sends the call for the flag alone (first_write()) */
   std::atomic<bool> first_written{false};
-  int first_write(const DoutPrefixProvider* dpp, bool privileged,
+  int first_write(const DoutPrefixProvider* dpp,
 		  std::optional<uint64_t> offset);
   /* stage 4 (§4.6):  the session's parent size, and whether the head
    * records it overwriting;  a later write below the size sends
@@ -1109,10 +1102,6 @@ private:
   bool overwriting = false;
   int overwrite_first(const DoutPrefixProvider* dpp, uint64_t offset);
   void notify_session(const cls_rgw_fsio_id& session);
-  /* §4.6:  the conditional setid clear is due at the next unprivileged
-   * write:  the first write found a bit, or the handle was re-armed */
-  std::atomic<bool> should_clear_setid{false};
-  int clear_setid(const DoutPrefixProvider* dpp);
   int head_change(const DoutPrefixProvider* dpp, const FSIOAttrSet& set,
 		  const std::set<std::string>& remove);
   ceph::mutex construct_lock = ceph::make_mutex("RadosFSIOObject::construct");

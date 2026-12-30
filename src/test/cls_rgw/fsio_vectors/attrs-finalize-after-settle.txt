@@ -10,6 +10,8 @@
 # (2026-12-24, invariant 18:  a ready shadow waits for its writers to be
 # declared dead:  `expirer declares 2 dead` added after its grace.)
 # (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
+# (2026-12-29:  a write clears no setid bit (§4.6), so its write is a plain one
+# and nothing masks the mode;  kept for the sequence.)
 gw1 chown 0
 gw1 open-read
 gw2 chmod 4755
@@ -25,7 +27,7 @@ gw1 ready S2.13
 gw2 follow S2.13
 gw2 close-read S2.13
 gw2 crash
-gw1 write S2.13 (unprivileged)
+gw1 write S2.13
 expirer grace 2
 expirer declares 2 dead
 expirer expire

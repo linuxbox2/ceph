@@ -211,10 +211,9 @@ struct cls_rgw_fsio_shadow {
    * drew it:  its death alone justifies an abandon */
   cls_rgw_fsio_handle constructor;
   /* §2.7, §4.6:  the session's attribute flags:  a writer wrote data (none,
-   * no publish), and an unprivileged one did (the publish's setid mask);
+   * no publish);
    * its size and last data write are its record's (the recovery core 2.1) */
   bool data_written = false;
-  bool unpriv_written = false;
   /* §4.6, stage 4 (the overwrite access check):  the published object's size when the
    * session was built from it, which fsio_construct's guarded source read
    * gives;  and once a write or truncate of the session started below it,
@@ -240,7 +239,6 @@ struct cls_rgw_fsio_shadow {
     encode(parent_lineage_tag, bl);
     encode(constructor, bl);
     encode(data_written, bl);
-    encode(unpriv_written, bl);
     encode(parent_size, bl);
     encode(overwrite_identity, bl);
     encode(tracked_identity, bl);
@@ -255,7 +253,6 @@ struct cls_rgw_fsio_shadow {
     decode(parent_lineage_tag, bl);
     decode(constructor, bl);
     decode(data_written, bl);
-    decode(unpriv_written, bl);
     decode(parent_size, bl);
     decode(overwrite_identity, bl);
     decode(tracked_identity, bl);

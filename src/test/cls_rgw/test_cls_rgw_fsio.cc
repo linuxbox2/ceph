@@ -1511,7 +1511,7 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
   EXPECT_LE(size(l), cap);
   cls_rgw_fsio_construct_ret c{big, true, true, big, 0xff, true,
 			       cls_rgw_fsio_run{UINT64_MAX, UINT64_MAX}, big};
-  c.setid = c.view_switched = c.overwriting = true;
+  c.view_switched = c.overwriting = true;
   c.parent_size = UINT64_MAX;
   EXPECT_LE(size(c), cap);
   cls_rgw_fsio_rejoin_ret rj{big, true, 0xff, true,
@@ -4401,39 +4401,17 @@ TEST(cls_rgw_fsio, setattrs_reaches_a_replaced_session)
   EXPECT_EQ(0100600u, h.attrs.identity.mode);
 }
 
-/* §4.6, A.8:  an unprivileged first write's construct sets the session's
- * flags and reports the setid bit, the mode untouched (a zero-mtime
- * call);  the conditional clear, a call of its own, clears it against the
- * stored mode with a new ID tag;  the publish then keeps it clear */
-TEST(cls_rgw_fsio, conditional_setid_clear_is_its_own_call)
+/* §4.6:  a write clears no setid bit:  the first write's construct leaves the
+ * head's mode, and the publish keeps it */
+TEST(cls_rgw_fsio, a_write_keeps_setid_bits)
 {
   auto h = head("C0");
-  h.attrs.identity = cls_rgw_fsio_identity{0, 0, 0104755};
-  fsio::join_out jo;
-  cls_rgw_fsio_effects fx;
-  ASSERT_EQ(0, fsio::join(h, {GW1, next_seq(), true, 1, 10, {}}, jo, fx));
-  fsio::construct_in ci{GW1, next_seq(), jo.bound, {}};
-  ci.privileged = false;
-  fsio::construct_out co;
-  ASSERT_EQ(0, fsio::construct(h, ci, co, fx));
-  EXPECT_TRUE(co.setid);
-  EXPECT_EQ(0104755u, h.attrs.identity.mode) << "construct clears nothing";
-  ASSERT_TRUE(h.hdr->find(co.bound)->shadow->unpriv_written);
-  ASSERT_EQ(0, fsio::ready(h, GW1, co.bound, {{0, 0}}));
-  fsio::setattrs_in in;
-  in.expected_id_tag = h.id_tag;
-  in.id_tag = "t9";
-  in.now = secs(100);
-  in.head_mtime = secs(50);
-  in.clear_setid = co.bound;
-  ASSERT_EQ(0, fsio::setattrs(h, in));
-  EXPECT_EQ(0100755u, h.attrs.identity.mode);
-  EXPECT_EQ("t9", h.id_tag);
-  in.expected_id_tag = h.id_tag;
-  in.id_tag = "t10";
-  in.clear_setid = cls_rgw_fsio_id{999, 9};
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, fsio::setattrs(h, in))
-    << "no such session";
+  h.attrs.identity = cls_rgw_fsio_identity{0, 0, 0106755};
+  const auto s = construct(h, GW1);
+  EXPECT_EQ(0106755u, h.attrs.identity.mode);
+  leave_writer(h, GW1, s);
+  ASSERT_EQ(0, publish(h, GW1, s));
+  EXPECT_EQ(0106755u, h.attrs.identity.mode);
 }
 
 namespace {
@@ -5014,10 +4992,6 @@ TEST(cls_rgw_fsio, setattrs_instance_refuses_before_any_change)
   in = ichmod_in(ih, 0600);
   in.id_tag.clear();
   EXPECT_EQ(-EINVAL, fsio::setattrs_instance(ih, in));
-  in = ichmod_in(ih, 0600);
-  in.clear_setid = cls_rgw_fsio_id{};
-  EXPECT_EQ(-EINVAL, fsio::setattrs_instance(ih, in));
-  EXPECT_TRUE(same(before, ih));
 
   cls_rgw_fsio_instance_head none;
   EXPECT_EQ(-ENOENT, fsio::setattrs_instance(none, ichmod_in(none, 0600)));
@@ -7136,9 +7110,6 @@ TEST(cls_rgw_fsio, reclaim_fences_the_dead_writer)
 		       {GW1.handle}));
     EXPECT_FALSE(r.lockf) << "the lock left with nothing to end it";
   }
-  auto sin = chmod_in(h, 0100640);
-  sin.caller = GW1;
-  EXPECT_EQ(-CLS_RGW_ERR_FSIO_FENCED, fsio::setattrs(h, sin));
   /* a handle of its after the fence, as after a rearm */
   EXPECT_EQ(0, fsio::join(h, {{I1, GW1.handle + 1}, next_seq(), false, 1, 10,
 			      {}}, jout, fx));

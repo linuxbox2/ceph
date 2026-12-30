@@ -111,8 +111,7 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
   }
   /* §3.7:  a fenced finalize's `to` continues the session of `from`:
    * while the record links them they are one session, `to`'s, so a
-   * zombie's unprivileged write to `from`, which the reclone publishes,
-   * still masks the publish's mode */
+   * zombie's write to `from`, which the reclone publishes, counts */
   /* from -> to */
   boost::container::flat_map<cls_rgw_fsio_id, cls_rgw_fsio_id> continued;
   for (const auto& ff : h.hdr->fenced_finalizes) {
@@ -129,7 +128,6 @@ attr_state attr_view(const cls_rgw_fsio_head& h)
       }
       /* combined, `from` and `to` in either order */
       sa.data_written |= e.shadow->data_written;
-      sa.unpriv_written |= e.shadow->unpriv_written;
     } else if (h.bound(e.id).writers) {
       /* a retired entry's content is its lineage_tag's;  the published
        * one's the head's, or versioned the version's its join recorded */
@@ -285,7 +283,6 @@ void attr_apply(cls_rgw_fsio_head& h, const attr_state& s)
     if (e && e->shadow) {
       e->shadow->parent_lineage_tag = sa.parent_lineage_tag;
       e->shadow->data_written = sa.data_written;
-      e->shadow->unpriv_written = sa.unpriv_written;
     }
   };
   for (const auto& [id, sa] : s.sessions) {
@@ -1882,10 +1879,7 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
       overwrote(h, *t->shadow, *in.offset);
     }
   }
-  /* §3.5, §4.6:  the writer's first data write:  data_written, and an
-   * unprivileged one's unpriv_written;  its setid clear is a call of its
-   * own (A.8), sent when the reply's setid has a bit (versioned:
-   * stage 3) */
+  /* §3.5, §4.6:  the writer's first data write:  data_written */
   if (!versioned) {
     auto v = attr_view(h);
     if (rekey && from_tag && h.lineage_tag && *from_tag != *h.lineage_tag) {
@@ -1895,12 +1889,8 @@ int construct_once(cls_rgw_fsio_head& h, const construct_in& in,
 	v.replaced.erase(r);
       }
     }
-    attrs_first_write(v, to, in.privileged, ceph::real_time{});
+    attrs_data_write(v, to, ceph::real_time{});
     attr_apply(h, v);
-    {
-      auto w = attr_view(h);
-      out.setid = attrs_clear_setid(w, to);	// a trial on a copy
-    }
   }
   /* versioned:  data_written, which the attribute core sets above */
   if (auto* t = hdr.find(to); t && t->shadow) {
@@ -3382,7 +3372,6 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   if (f->shadow) {
     t.shadow->parent_lineage_tag = f->shadow->parent_lineage_tag;
     t.shadow->data_written = f->shadow->data_written;
-    t.shadow->unpriv_written = f->shadow->unpriv_written;
   }
   if (FSIO_SKIP_CHECK(W3_FINALIZE_CREATES_TO_PUBLISHING)) {
     t.state = state::CONSTRUCTING;
@@ -3687,9 +3676,6 @@ int apply_change(attr_state& v, const setattrs_in& in)
 
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
 {
-  if (in.caller && fenced(h, *in.caller)) {
-    return -CLS_RGW_ERR_FSIO_FENCED;
-  }
   /* step 1:  a rename holds the name (§6.3);  NFS's change only, an S3
    * one waiting for no NFS state (invariant 14, inflight/fsio-rename.md
    * P-5) */
@@ -3699,10 +3685,8 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
   if (int r = setattrs_check(h, in.stale_tag); r < 0) {
     return r;
   }
-  /* FSIO_LOCKING_DESIGN.md §6.3 (C3):  NFS's change only, as this call is.
-   * The conditional setid clear is a write session's, which no other gateway's
-   * delegation stands beside */
-  if (!in.clear_setid && others_delegation(h, in.gateway) &&
+  /* FSIO_LOCKING_DESIGN.md §6.3 (C3):  NFS's change only, as this call is */
+  if (others_delegation(h, in.gateway) &&
       !FSIO_SKIP_CHECK(SETATTRS_DELEGATED)) {
     return -CLS_RGW_ERR_FSIO_DELEGATED;
   }
@@ -3736,30 +3720,6 @@ int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in)
     return -EINVAL;
   }
   auto v = attr_view(h);
-  /* §4.6, A.8:  the conditional clear:  against the stored mode, nothing
-   * else changed;  the session's flag set either way, the fields only
-   * when it clears a bit */
-  if (in.clear_setid) {
-    if (!h.hdr || !h.hdr->find(*in.clear_setid) ||
-	!h.hdr->find(*in.clear_setid)->is_shadow()) {
-      return -CLS_RGW_ERR_FSIO_CONFLICT;
-    }
-    /* §3.7:  a session a fenced finalize continued is `to`'s */
-    auto cs = *in.clear_setid;
-    for (const auto& ff : h.hdr->fenced_finalizes) {
-      if (ff.from == cs && v.sessions.count(ff.to)) {
-	cs = ff.to;
-      }
-    }
-    if (attrs_clear_setid(v, cs)) {
-      first_fields(v.head, in);
-    }
-    attr_apply(h, v);
-    if (!h.id_tag.empty()) {
-      h.id_tag = in.id_tag;
-    }
-    return 0;
-  }
   if (int r = apply_change(v, in); r < 0) {
     return r;
   }
@@ -3792,11 +3752,6 @@ int setattrs_instance(cls_rgw_fsio_instance_head& ih, const setattrs_in& in)
     return -ECANCELED;
   }
   if (in.id_tag.empty()) {
-    return -EINVAL;
-  }
-  /* the conditional setid clear is a session's, and a versioned
-   * session's flags are on the OLH head */
-  if (in.clear_setid) {
     return -EINVAL;
   }
   attr_state v;

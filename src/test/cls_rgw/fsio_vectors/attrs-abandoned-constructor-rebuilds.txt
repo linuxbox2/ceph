@@ -11,6 +11,8 @@
 # replay: walk
 # env: FSIO_MODEL_ROLES=ff FSIO_MODEL_S3_OPS=3 FSIO_MODEL_ATTRS=1
 # (2026-12-25, recovery core 1.1:  a presumed-dead gateway's state is left alone until it is declared dead;  its grace and "expirer declares N dead" placed before the first expirer step that takes it.)
+# (2026-12-29:  a write clears no setid bit (§4.6), so its write is a plain one
+# and nothing masks the mode;  kept for the sequence.)
 gw2 chmod 4755
 s3 put
 gw1 chmod 4755
@@ -32,7 +34,7 @@ s3 put
 gw2 construct C1
 gw2 ready S1.14
 expirer drop-hint 1
-gw2 write S1.14 (unprivileged)
+gw2 write S1.14
 gw2 close-read C1
 gw2 resend fsio_leave
 gc C0

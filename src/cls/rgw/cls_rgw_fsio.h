@@ -599,9 +599,6 @@ struct construct_in {
   cls_rgw_fsio_id cs;               // the chunk set its writer open is bound to
   expired_t expired;
   bool head_data = false;           // as join_in's
-  /* §4.6:  the data write's caller (rgw_call_ctx):  an unprivileged one
-   * sets unpriv_written and clears the head mode's setid bits */
-  bool privileged = true;
   /* stage 3 (§3.5):  versioned, the joined instance's lineage tag, the
    * session's parent lineage tag */
   std::optional<std::string> parent_lineage_tag;
@@ -632,9 +629,6 @@ struct construct_out {
   /* a chunk set the move left with nothing bound:  a tail-keeping
    * supersede's retired one (§3.6) */
   std::optional<cls_rgw_fsio_id> drained;
-  /* §4.6:  the head's mode has a bit the conditional clear clears, so
-   * an unprivileged writer sends it only then */
-  bool setid = false;
   /* §4.4 (2026-12-04):  the construct made its session the name's view
    * in place of another, the gateway's to send */
   bool view_switched = false;
@@ -857,9 +851,6 @@ struct setattrs_in {
   /* an object that predates the fields:  UNIX1's ctime, its converted
    * mtime_set (§4.6) */
   std::optional<ceph::real_time> unix1_ctime;
-  /* §4.6, A.8:  the conditional setid clear for the session of this
-   * shadow, in place of `change` */
-  std::optional<cls_rgw_fsio_id> clear_setid;
   /* §7, RFC 8276:  cls_rgw_fsio_setattrs_op's XATTR_CREATE (a name it
    * sets must be absent) and XATTR_REPLACE (present);  a name it removes
    * must be present */
@@ -874,7 +865,6 @@ struct setattrs_in {
    * change to its user metadata or identity returns -EPERM.  Read by the
    * method, not sent */
   bool locked = false;
-  std::optional<cls_rgw_fsio_handle> caller;	// cls_rgw_fsio_setattrs_op's
   uint64_t gateway = 0;				// cls_rgw_fsio_setattrs_op's
 };
 int setattrs(cls_rgw_fsio_head& h, const setattrs_in& in);

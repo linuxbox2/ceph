@@ -17,8 +17,7 @@ Acl put_default_acl(const std::string& owner)
 
 namespace {
 
-/* §4.6:  the setuid mask, and the conditional clear:  S_ISUID, and
- * S_ISGID when S_IXGRP is set */
+/* §4.6:  a chown's clear:  S_ISUID, and S_ISGID when S_IXGRP is set */
 uint32_t clear_setid(uint32_t mode)
 {
   mode &= ~uint32_t(S_ISUID);
@@ -26,11 +25,6 @@ uint32_t clear_setid(uint32_t mode)
     mode &= ~uint32_t(S_ISGID);
   }
   return mode;
-}
-
-bool has_setid(uint32_t mode)
-{
-  return mode & (S_ISUID | S_ISGID);
 }
 
 Time later_than(const std::optional<Time>& prev, Time now)
@@ -150,10 +144,6 @@ void publish_rules(Attrs& a, bool replaced, const Session& se,
   a.wtime = se.last_write;
   a.publish_time = p.now;
   a.ctime = later_than(head.ctime, p.now);
-  /* the setuid mask on the published mode whenever unpriv_written */
-  if (a.identity.has(Identity::MODE) && se.unpriv_written) {
-    a.identity.mode = clear_setid(a.identity.mode);
-  }
 }
 
 /* a copy's attributes ("What the other writers do", CopyObject) */
@@ -337,18 +327,6 @@ void apply_versioned(State& s, const Event& e, Published* published)
     if (w->reported) {
       se.last_write = w->now;
     }
-    if (!w->privileged) {
-      se.unpriv_written = true;
-      if (s.exists && s.head.identity.has(Identity::MODE) &&
-	  clear_setid(s.head.identity.mode) != s.head.identity.mode) {
-	first_change(s.head, w->head_time);
-	s.head.identity.mode = clear_setid(s.head.identity.mode);
-	if (!s.own) {
-	  s.own = w->now;
-	}
-	writeback(s);
-      }
-    }
   } else if (const auto* c = std::get_if<RgwFileChange>(&e)) {
     /* §3.9:  the current version at once, and each live session's
      * changes while its content is replaced, which sets it sticky;  a
@@ -369,12 +347,6 @@ void apply_versioned(State& s, const Event& e, Published* published)
 	s.own = c->now;
       }
       writeback(s);
-      if (c->mode && s.head.identity.has(Identity::MODE) &&
-	  has_setid(s.head.identity.mode)) {
-	for (auto& [id, se] : s.sessions) {
-	  se.unpriv_written = false;
-	}
-      }
     }
   } else if (const auto* p = std::get_if<S3Put>(&e)) {
     Version v;
@@ -598,19 +570,6 @@ void apply(State& s, const Event& e, Published* published)
     if (w->reported) {
       se.last_write = w->now;
     }
-    if (!w->privileged) {
-      se.unpriv_written = true;
-      /* §4.6:  an unprivileged data write's conditional clear, a change
-       * only when it clears a bit */
-      if (s.head.identity.has(Identity::MODE) &&
-	  clear_setid(s.head.identity.mode) != s.head.identity.mode) {
-	first_change(s.head, w->head_time);
-	s.head.identity.mode = clear_setid(s.head.identity.mode);
-	if (!s.own) {
-	  s.own = w->now;		// an fsio_setattrs:  + 1 ns (§2.2)
-	}
-      }
-    }
   } else if (const auto* c = std::get_if<RgwFileChange>(&e)) {
     first_change(s.head, c->head_time);
     apply_change(s.head, *c);
@@ -619,16 +578,9 @@ void apply(State& s, const Event& e, Published* published)
     if (!c->creation && !s.own) {
       s.own = c->now;
     }
-    /* a mode set leaving a setid bit:  the publish's mask no longer
-     * applies (§3.5 unpriv_written) */
-    const bool setid = c->mode && s.head.identity.has(Identity::MODE) &&
-      has_setid(s.head.identity.mode);
     for (auto& [id, se] : s.sessions) {
       if (se.replaced) {
 	apply_change(se.view, *c);
-      }
-      if (setid) {
-	se.unpriv_written = false;
       }
     }
   } else if (const auto* p = std::get_if<S3Put>(&e)) {
@@ -759,9 +711,6 @@ Attrs live(const State& s, SessionId session)
     a = session_attrs(s, se, &replaced);
   } else {
     a = se.replaced ? se.view : s.head;
-  }
-  if (a.identity.has(Identity::MODE) && se.unpriv_written) {
-    a.identity.mode = clear_setid(a.identity.mode);
   }
   return a;
 }

@@ -1,5 +1,5 @@
-# a session's first unprivileged write clears S_ISUID when its first
-# write, which constructed the shadow, was privileged (§4.6, T10)
+# a write clears no setuid bit, a session's first or a later one (§4.6;  until
+# 2026-12-29 an unprivileged one cleared it)
 # found by live-1k-2m, 2026-12-03
 # replay: walk
 # env: FSIO_LIVE_KEYS=1
@@ -15,4 +15,4 @@ close B 0 1
 open A 0 3 w
 open A 0 4 w
 write A 0 4 10 u
-write A 0 4 1 jklmn unpriv
+write A 0 4 1 jklmn

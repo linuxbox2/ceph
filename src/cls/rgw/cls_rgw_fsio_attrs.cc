@@ -17,8 +17,7 @@ namespace cls_rgw_fsio {
 
 namespace {
 
-/* the setuid mask and the conditional clear:  S_ISUID, and S_ISGID when
- * S_IXGRP is set */
+/* a chown's clear:  S_ISUID, and S_ISGID when S_IXGRP is set */
 uint32_t clear_setid(uint32_t mode)
 {
   mode &= ~uint32_t(S_ISUID);
@@ -121,36 +120,12 @@ bool needed(const attr_state& s, const std::string& key)
 
 } // anonymous namespace
 
-void attrs_first_write(attr_state& s, const cls_rgw_fsio_id& cs,
-		       bool privileged, ceph::real_time now)
+void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
+		      ceph::real_time now)
 {
   auto& sa = s.sessions[cs];
   sa.data_written = true;
   sa.last_write = now;
-  if (!privileged) {
-    sa.unpriv_written = true;
-  }
-}
-
-bool attrs_clear_setid(attr_state& s, const cls_rgw_fsio_id& cs)
-{
-  s.sessions[cs].unpriv_written = true;
-  auto& id = s.head.identity;
-  if (!id.has(cls_rgw_fsio_identity::MODE) ||
-      clear_setid(id.mode) == id.mode) {
-    return false;
-  }
-  id.mode = clear_setid(id.mode);
-  return true;
-}
-
-void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
-		      bool privileged, ceph::real_time now)
-{
-  attrs_first_write(s, cs, privileged, now);
-  if (!privileged) {
-    attrs_clear_setid(s, cs);
-  }
 }
 
 void attrs_setattrs(attr_state& s, const cls_rgw_fsio_change& c,
@@ -158,13 +133,6 @@ void attrs_setattrs(attr_state& s, const cls_rgw_fsio_change& c,
 {
   apply(s.head, c, creation);
   s.head.ctime = later_than(s.head.ctime, now);
-  /* a deliberate setid set:  the publish's mask no longer applies */
-  if (c.mode && s.head.identity.has(cls_rgw_fsio_identity::MODE) &&
-      (s.head.identity.mode & (S_ISUID | S_ISGID))) {
-    for (auto& [cs, sa] : s.sessions) {
-      sa.unpriv_written = false;
-    }
-  }
   for (auto& [key, ra] : s.replaced) {
     if (key != s.lineage_tag || ra.replaced) {
       merge(ra.changes, c, creation);
@@ -211,9 +179,6 @@ attrs_published attrs_live(const attr_state& s, const cls_rgw_fsio_id& cs)
     apply(a, effective_changes(ra->second), true);
   }
   a.tags = fsio_publish_tags(s.lineage_tag, s.head.tags, s.replaced, key);
-  if (a.identity.has(cls_rgw_fsio_identity::MODE) && sa.unpriv_written) {
-    a.identity.mode = clear_setid(a.identity.mode);
-  }
   return out;
 }
 

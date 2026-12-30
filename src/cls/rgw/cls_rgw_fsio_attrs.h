@@ -255,20 +255,18 @@ struct cls_rgw_fsio_replaced_attrs {
 WRITE_CLASS_ENCODER(cls_rgw_fsio_replaced_attrs)
 
 /* a write session's attribute flags:  its parent lineage tag (none when
- * it joined a head that carries none), `data_written`, `unpriv_written`
+ * it joined a head that carries none), `data_written`
  * and its last data write's time;  kept in the shadow's chunk-set entry,
  * from which the op layer builds them (attr_view()) */
 struct cls_rgw_fsio_session_attrs {
   std::optional<std::string> parent_lineage_tag;
   bool data_written = false;
-  bool unpriv_written = false;
   std::optional<ceph::real_time> last_write;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(parent_lineage_tag, bl);
     encode(data_written, bl);
-    encode(unpriv_written, bl);
     encode(last_write, bl);
     ENCODE_FINISH(bl);
   }
@@ -276,7 +274,6 @@ struct cls_rgw_fsio_session_attrs {
     DECODE_START(1, bl);
     decode(parent_lineage_tag, bl);
     decode(data_written, bl);
-    decode(unpriv_written, bl);
     decode(last_write, bl);
     DECODE_FINISH(bl);
   }
@@ -345,25 +342,14 @@ struct attr_state {
   std::set<std::string> bound;
 };
 
-/* a session's first data write (fsio_construct's, a zero-mtime call):
- * `data_written`, and an unprivileged one's `unpriv_written` */
-void attrs_first_write(attr_state& s, const cls_rgw_fsio_id& cs,
-		       bool privileged, ceph::real_time now);
-
-/* §4.6, A.8:  the conditional setid clear, an fsio_setattrs of its own
- * against the stored mode:  the session's `unpriv_written`, and S_ISUID,
- * S_ISGID if S_IXGRP, cleared;  whether the mode changed */
-bool attrs_clear_setid(attr_state& s, const cls_rgw_fsio_id& cs);
-
-/* a data write of the session as the oracle states it:  the first write's
- * flags and, unprivileged, the conditional clear */
+/* a session's data write (fsio_construct's, a zero-mtime call, for its
+ * first):  `data_written`, and its time.  It clears no setid bit (§4.6) */
 void attrs_data_write(attr_state& s, const cls_rgw_fsio_id& cs,
-		      bool privileged, ceph::real_time now);
+		      ceph::real_time now);
 
 /* an rgw_file attribute change (§3.9 with rgw_file set):  to the head at
  * once, the chown clear on the mode it leaves (creations exempt), ctime
- * advanced;  a mode it leaves with a setid bit clears every session's
- * `unpriv_written`;  added to the `changes` of every replaced-content
+ * advanced;  added to the `changes` of every replaced-content
  * record whose key is not the head's lineage tag or whose `replaced` is
  * set, which the tag test sets */
 void attrs_setattrs(attr_state& s, const cls_rgw_fsio_change& c,

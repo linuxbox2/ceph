@@ -1388,8 +1388,6 @@ class Object {
       /* FSIO_LOCKING_DESIGN.md §7.5:  begin_write() for the global open:
        * past another gateway's DENY_WRITE, never DENY_WRITE_MAND */
       static constexpr uint32_t WRITE_FLAG_BYPASS_DENY_WRITE = 0x0002;
-      /* pwritev:  the writer is not privileged (§4.6's setid rules) */
-      static constexpr uint32_t PWRITE_FLAG_UNPRIVILEGED = 0x80000000;
 
       /* close flags */
       static constexpr uint32_t CLOSE_FLAG_NONE =     0x0000;
@@ -1413,10 +1411,6 @@ class Object {
 			    uint32_t flags) {
 	return -ENOTSUP;
       }
-      /* §4.6:  the next unprivileged write sends the conditional setid
-       * clear again:  the handle's own setattr set a setid bit, or the
-       * handle was invalidated */
-      virtual void arm_setid_clear() {}
       virtual int commit(const DoutPrefixProvider* dpp, uint32_t flags) = 0;
       /* this handle's first write open on the file:  the driver joins as a
        * writer, and makes the shadow its writes go to, recloning if the

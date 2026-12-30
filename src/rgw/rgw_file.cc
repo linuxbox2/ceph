@@ -1641,9 +1641,6 @@ namespace rgw {
       }
       if (mask & RGW_SETATTR_MODE) {
 	change.mode = st->st_mode | S_IFREG;	// as create_stat() ORs it
-	if ((st->st_mode & (S_ISUID | S_ISGID)) && f->fsio_hdl) {
-	  f->fsio_hdl->arm_setid_clear();	// §4.6:  re-armed
-	}
       }
       if (mask & RGW_SETATTR_MTIME) {
 	change.mtime = real_clock::from_timespec(st->st_mtim);
@@ -4197,9 +4194,7 @@ namespace rgw {
       if (! io) {
         return -RGW_ERR_LOCKED;	// §6.2
       }
-      const uint32_t wflags = flags | ((ctx && ! ctx->privileged) ?
-        sal::Object::FSIOObject::PWRITE_FLAG_UNPRIVILEGED : 0);
-      int rc = hdl->pwritev(iov, iov_cnt, offset, bytes_written, wflags);
+      int rc = hdl->pwritev(iov, iov_cnt, offset, bytes_written, flags);
       if ((rc == -EBADF) && open->global) {
         lock_guard guard(mtx);
         if (open->gen != gen) {

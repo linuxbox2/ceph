@@ -611,7 +611,6 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
   cls_rgw_fsio_construct_ret ret;
   int r = on_head(hctx, op.marker, [&](auto& h, auto& fx, const auto& l) {
     fsio::construct_in cin{op.caller, op.seq, op.cs, op.expired};
-    cin.privileged = op.privileged;
     cin.parent_lineage_tag = op.parent_lineage_tag;
     cin.offset = op.offset;
     cin.parent_size = op.parent_size;
@@ -630,7 +629,6 @@ int rgw_fsio_construct(cls_method_context_t hctx, ceph::buffer::list* in,
     ret.others = cout.others;
     ret.last_run = cout.last_run;
     ret.drained = cout.drained;
-    ret.setid = cout.setid;
     ret.view_switched = cout.view_switched;
     ret.parent_size = cout.parent_size;
     ret.overwriting = cout.overwriting;
@@ -666,7 +664,6 @@ int setattrs_on_instance(cls_method_context_t hctx,
   sin.id_tag = op.id_tag;
   sin.change = op.change;
   sin.creation = op.creation;
-  sin.clear_setid = op.clear_setid;
   sin.xattr_flags = op.xattr_flags;
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
@@ -777,12 +774,10 @@ int rgw_fsio_setattrs(cls_method_context_t hctx, ceph::buffer::list* in,
   sin.id_tag = op.id_tag;
   sin.change = op.change;
   sin.creation = op.creation;
-  sin.clear_setid = op.clear_setid;
   sin.xattr_flags = op.xattr_flags;
   sin.now = op.now;			// gateway time (§4.6, A.4)
   sin.head_mtime = cur;
   sin.stale_tag = op.stale_tag;
-  sin.caller = op.caller;
   sin.gateway = op.gateway;
   sin.locked = l.all.count("user.rgw.object-retention") ||	// RGW_ATTR_OBJECT_RETENTION
     l.all.count("user.rgw.object-legal-hold");		// RGW_ATTR_OBJECT_LEGAL_HOLD

@@ -250,8 +250,6 @@ struct cls_rgw_fsio_construct_op {
   cls_rgw_fsio_id cs;            // the chunk set its writer open is bound to
   cls_rgw_fsio_expired expired;
   std::string marker;            // the bucket's, to name a head clone (§2.7)
-  /* §4.6:  the data write's caller;  an older caller's is privileged */
-  bool privileged = true;
   /* stage 3 (§3.5):  versioned, the lineage tag of the instance the
    * writer joined, which the gateway read with it:  the session's parent
    * lineage tag, which the OLH head cannot read */
@@ -278,7 +276,6 @@ struct cls_rgw_fsio_construct_op {
     encode(cs, bl);
     encode(expired, bl);
     encode(marker, bl);
-    encode(privileged, bl);
     encode(parent_lineage_tag, bl);
     encode(offset, bl);
     encode(parent_size, bl);
@@ -295,7 +292,6 @@ struct cls_rgw_fsio_construct_op {
     decode(cs, bl);
     decode(expired, bl);
     decode(marker, bl);
-    decode(privileged, bl);
     decode(parent_lineage_tag, bl);
     decode(offset, bl);
     decode(parent_size, bl);
@@ -321,7 +317,6 @@ struct cls_rgw_fsio_construct_ret {
   bool others = false;
   std::optional<cls_rgw_fsio_run> last_run;
   std::optional<cls_rgw_fsio_id> drained;   // for the caller to send (§3.4)
-  bool setid = false;            // the conditional clear has a bit (§4.6)
   bool view_switched = false;    // its session became the view (§4.4)
   /* stage 4:  the session's parent size, and whether it overwrites */
   uint64_t parent_size = 0;
@@ -337,7 +332,6 @@ struct cls_rgw_fsio_construct_ret {
     encode(others, bl);
     encode(last_run, bl);
     encode(drained, bl);
-    encode(setid, bl);
     encode(view_switched, bl);
     encode(parent_size, bl);
     encode(overwriting, bl);
@@ -353,7 +347,6 @@ struct cls_rgw_fsio_construct_ret {
     decode(others, bl);
     decode(last_run, bl);
     decode(drained, bl);
-    decode(setid, bl);
     decode(view_switched, bl);
     decode(parent_size, bl);
     decode(overwriting, bl);
@@ -384,9 +377,6 @@ struct cls_rgw_fsio_setattrs_op {
   /* the gateway's clock, for the time fields it sets (ctime, §4.6, A.4);
    * the head's RADOS mtime is `mtime`, an in-place change's + 1 ns (§2.2) */
   ceph::real_time now;
-  /* §4.6, A.8:  the conditional setid clear for the session of this
-   * shadow, in place of `change` */
-  std::optional<cls_rgw_fsio_id> clear_setid;
   /* RFC 8276, for every user-metadata name the change sets (§7) */
   static constexpr uint8_t XATTR_CREATE = 1, XATTR_REPLACE = 2;
   uint8_t xattr_flags = 0;
@@ -401,10 +391,8 @@ struct cls_rgw_fsio_setattrs_op {
    * change instead of waited on (DECISIONS 2026-12-06) */
   std::optional<std::string> stale_tag;
 
-  /* recovery core 1.3 (B6):  the handle whose session the change is
-   * part of, the conditional setid clear's;  none, a change no open makes,
-   * which no fence refuses (FSIO invariant 16a).  OLH_HEAD:  the change's own
-   * handle, whose `attr_changes` entry goes with it */
+  /* OLH_HEAD:  the change's own handle, whose `attr_changes` entry goes
+   * with it.  Not fenced:  no open makes the change (FSIO invariant 16a) */
   std::optional<cls_rgw_fsio_handle> caller;
   /* the incarnation asking, whose own clients' delegations are its to check;
    * another's refuses the change (FSIO_LOCKING_DESIGN.md §6.3, (C3)) */
@@ -417,7 +405,6 @@ struct cls_rgw_fsio_setattrs_op {
     encode(change, bl);
     encode(creation, bl);
     encode(mtime, bl);
-    encode(clear_setid, bl);
     encode(xattr_flags, bl);
     encode(now, bl);
     encode(static_cast<uint8_t>(target), bl);
@@ -436,7 +423,6 @@ struct cls_rgw_fsio_setattrs_op {
     decode(change, bl);
     decode(creation, bl);
     decode(mtime, bl);
-    decode(clear_setid, bl);
     decode(xattr_flags, bl);
     decode(now, bl);
     uint8_t t;

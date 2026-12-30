@@ -105,12 +105,9 @@ using HandleId = uint32_t;
 /* a gateway's handle joins a write session, or reads */
 struct Join { SessionId session;  HandleId handle;  bool writer; };
 
-/* a data write in a session:  `privileged` as FSAL_RGW reports it */
+/* a data write in a session:  it changes no mode (§4.6) */
 struct DataWrite {
-  SessionId session;  HandleId handle;  bool privileged;  Time now = 0;
-  /* the head's own time, when stated:  the first change's wtime (§4.6,
-   * A.4), here for an unprivileged write's clear when it clears a bit */
-  std::optional<Time> head_time;
+  SessionId session;  HandleId handle;  Time now = 0;
   /* its time reached the head:  the report of a writer a fenced finalize
    * removed is refused, and the session's last write stays as it was --
    * the hint may lag the last acknowledged write (§3.7 step 3, C7) */
@@ -121,7 +118,6 @@ struct DataWrite {
  * (an absent optional leaves a field alone;  a user_meta value of
  * nullopt removes the name) */
 struct RgwFileChange {
-  bool privileged = false;
   bool creation = false;		// a create's attributes (§4.6)
   std::optional<uint32_t> uid, gid, mode;
   std::optional<Time> mtime_set;	// with `server_time`
@@ -279,7 +275,6 @@ using Log = std::vector<Event>;
 struct Session {
   bool replaced = false;
   Attrs view;
-  bool unpriv_written = false;
   bool built = false;
   std::optional<Time> last_write;	// its last data write's
   /* versioned (§3.5):  the version its content came from -- the one its
@@ -356,8 +351,8 @@ struct Published { Attrs attrs;  bool replaced = false; };
 void apply(State& s, const Event& e, Published* published = nullptr);
 
 /* Z3 (2026-12-04):  an open session's attributes, what its publish would
- * keep now:  the head's on unreplaced content, else the session's view;
- * the setuid mask whenever unpriv_written.  Not what only the publish
+ * keep now:  the head's on unreplaced content, else the session's view.
+ * Not what only the publish
  * sets:  the ACL it rewrites, its times */
 Attrs live(const State& s, SessionId session);
 

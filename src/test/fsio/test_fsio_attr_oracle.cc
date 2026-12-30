@@ -52,12 +52,11 @@ Published publish_last(Log& log, const std::string& by = "alice", Time now = 900
   return publish(log, log.size() - 1);
 }
 
-RgwFileChange chmod(uint32_t mode, Time now, bool privileged = false)
+RgwFileChange chmod(uint32_t mode, Time now)
 {
   RgwFileChange c;
   c.mode = mode;
   c.now = now;
-  c.privileged = privileged;
   return c;
 }
 
@@ -70,7 +69,7 @@ RgwFileChange chmod(uint32_t mode, Time now, bool privileged = false)
 TEST(FSIOAttrOracle, UnreplacedIdentityIsTheHeads)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(chmod(0600, 30));
   auto p = publish_last(log);
   EXPECT_FALSE(p.replaced);
@@ -100,7 +99,7 @@ TEST(FSIOAttrOracle, UnreplacedUserMetadataIsTheHeads)
 TEST(FSIOAttrOracle, UnreplacedAclIsTheHeads)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   auto p = publish_last(log, "alice");
   EXPECT_EQ("alice", p.attrs.acl.owner);
   EXPECT_EQ("READ", p.attrs.acl.grants.at("carol"));
@@ -111,7 +110,7 @@ TEST(FSIOAttrOracle, UnreplacedAclIsTheHeads)
 TEST(FSIOAttrOracle, UnreplacedAclOnAnOwnerChange)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   auto p = publish_last(log, "bob");
   EXPECT_EQ("bob", p.attrs.acl.owner);
   EXPECT_EQ("FULL_CONTROL", p.attrs.acl.grants.at("bob"));
@@ -152,9 +151,9 @@ TEST(FSIOAttrOracle, UnreplacedTemporaryRestoreExpiryDropped)
 TEST(FSIOAttrOracle, UnreplacedTimes)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(chmod(0640, 950));	// a ctime ahead of the publish's now
-  log.push_back(DataWrite{1, 1, true, 40});
+  log.push_back(DataWrite{1, 1, 40});
   auto p = publish_last(log, "alice", 900);
   EXPECT_EQ(std::optional<Time>(40), p.attrs.wtime);
   EXPECT_EQ(std::optional<Time>(900), p.attrs.publish_time);
@@ -169,7 +168,7 @@ TEST(FSIOAttrOracle, UnreplacedTimes)
 TEST(FSIOAttrOracle, ReplacedTakesTheParentAndChanges)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(S3Tagging{"t-before"});
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(S3Tagging{"t-after"});
@@ -187,7 +186,7 @@ TEST(FSIOAttrOracle, ReplacedTakesTheParentAndChanges)
 TEST(FSIOAttrOracle, ReplacedExpiryIsTheParents)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(SwiftPost{{{"color", "red"}}, {}, Time{5000}});
   Attrs d = obj(2000, 2000, 0600, "t-dave", "dave");
   d.delete_at = 9000;
@@ -200,7 +199,7 @@ TEST(FSIOAttrOracle, ReplacedExpiryIsTheParents)
 TEST(FSIOAttrOracle, DeleteCountsAsReplaced)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(S3Delete{30});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
@@ -211,45 +210,23 @@ TEST(FSIOAttrOracle, DeleteCountsAsReplaced)
 TEST(FSIOAttrOracle, ReplacedIsSticky)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(S3Copy{true, false, false, "dave", {}, {}, 35});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
 }
 
-/* --- the setuid mask, §4.6 --- */
+/* --- setuid and setgid, §4.6 --- */
 
-/* on the published mode whenever unpriv_written, a mode from the head
- * included */
-TEST(FSIOAttrOracle, SetuidMaskedAfterAnUnprivilegedWrite)
+/* a write clears neither, on the head or in what is published */
+TEST(FSIOAttrOracle, WriteKeepsSetid)
 {
-  Log log{S3Put{"alice", obj(0, 0, 04755, "t0", "alice"), 10},
-	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
+  Log log{S3Put{"alice", obj(0, 0, 06755, "t0", "alice"), 10},
+	  Join{1, 1, true}, DataWrite{1, 1, 20}};
+  EXPECT_EQ(06755u, object(log, log.size())->identity.mode);
   auto p = publish_last(log);
-  EXPECT_EQ(0755u, p.attrs.identity.mode);
-}
-
-/* a deliberate setid set after the last unprivileged write is kept */
-TEST(FSIOAttrOracle, DeliberateSetidAfterTheWriteKept)
-{
-  Log log{S3Put{"alice", obj(0, 0, 0755, "t0", "alice"), 10},
-	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
-  log.push_back(chmod(04755, 30, true));
-  auto p = publish_last(log);
-  EXPECT_EQ(04755u, p.attrs.identity.mode);
-}
-
-/* ... and masked again by a later unprivileged write, whose conditional
- * clear also strips the head */
-TEST(FSIOAttrOracle, LaterUnprivilegedWriteMasksAgain)
-{
-  Log log{S3Put{"alice", obj(0, 0, 0755, "t0", "alice"), 10},
-	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
-  log.push_back(chmod(04755, 30, true));
-  log.push_back(DataWrite{1, 1, false, 40});
-  auto p = publish_last(log);
-  EXPECT_EQ(0755u, p.attrs.identity.mode);
+  EXPECT_EQ(06755u, p.attrs.identity.mode);
 }
 
 /* the chown clear:  on the mode the request leaves, creations exempt */
@@ -258,7 +235,6 @@ TEST(FSIOAttrOracle, ChownClearsSetid)
   Log log{S3Put{"alice", obj(1000, 1000, 04755, "t0", "alice"), 10}};
   RgwFileChange c;
   c.uid = 0;
-  c.privileged = true;
   c.now = 20;
   log.push_back(c);
   auto o = object(log, log.size());
@@ -275,7 +251,6 @@ TEST(FSIOAttrOracle, CreationKeepsSetid)
   c.gid = 0;
   c.mode = 04755;
   c.creation = true;
-  c.privileged = true;
   c.now = 20;
   log.push_back(c);
   auto p = publish_last(log, "root");
@@ -342,11 +317,11 @@ TEST(FSIOAttrOracle, SelfCopyKeepsTheLineage)
 TEST(FSIOAttrOracle, AnotherPublishReplaces)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 15});
+  log.push_back(DataWrite{1, 1, 15});
   log.push_back(Join{2, 2, true});
-  log.push_back(DataWrite{2, 2, true, 20});
+  log.push_back(DataWrite{2, 2, 20});
   log.push_back(Publish{2, "alice", 30});
-  log.push_back(DataWrite{1, 1, true, 40});
+  log.push_back(DataWrite{1, 1, 40});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
 }
@@ -358,7 +333,7 @@ TEST(FSIOAttrOracle, UnwrittenSessionIsRebased)
 {
   auto log = begin();
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
-  log.push_back(DataWrite{1, 1, true, 40});
+  log.push_back(DataWrite{1, 1, 40});
   auto p = publish_last(log, "dave");
   EXPECT_FALSE(p.replaced);
   EXPECT_EQ(2000u, p.attrs.identity.uid) << "the new content's owner";
@@ -369,7 +344,7 @@ TEST(FSIOAttrOracle, UnwrittenSessionAfterARemovalIsReplaced)
 {
   auto log = begin();
   log.push_back(S3Delete{30});
-  log.push_back(DataWrite{1, 1, true, 40});
+  log.push_back(DataWrite{1, 1, 40});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
   EXPECT_EQ(1000u, p.attrs.identity.uid) << "the removed content's owner";
@@ -385,7 +360,7 @@ TEST(FSIOAttrOracle, AbandonedSessionMovesToTheCurrentContent)
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(Abandon{1, true});
   log.push_back(S3Delete{40});
-  log.push_back(DataWrite{1, 1, true, 50});
+  log.push_back(DataWrite{1, 1, 50});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
   EXPECT_EQ(2000u, p.attrs.identity.uid) << "the content it was sent to";
@@ -400,7 +375,7 @@ TEST(FSIOAttrOracle, AbandonedSessionNotSentKeepsItsView)
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(Abandon{1, false});
   log.push_back(S3Delete{40});
-  log.push_back(DataWrite{1, 1, true, 50});
+  log.push_back(DataWrite{1, 1, 50});
   auto p = publish_last(log);
   EXPECT_TRUE(p.replaced);
   EXPECT_EQ(1000u, p.attrs.identity.uid) << "the content it joined";
@@ -422,7 +397,6 @@ RgwFileChange set_mtime(Time value, Time now)
   RgwFileChange c;
   c.mtime_set = value;
   c.now = now;
-  c.privileged = true;
   return c;
 }
 
@@ -450,7 +424,7 @@ TEST(FSIOAttrOracle, FirstChangeKeepsTheShownMtime)
 TEST(FSIOAttrOracle, WriteShowsAtLeastThePublishTime)
 {
   Log log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(Publish{1, "alice", 30});
   EXPECT_EQ(shown(fold(log)).mtime, 30);
 }
@@ -459,7 +433,7 @@ TEST(FSIOAttrOracle, WriteShowsAtLeastThePublishTime)
 TEST(FSIOAttrOracle, ExplicitSetAfterTheWriteShows)
 {
   Log log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(Publish{1, "alice", 30});
   log.push_back(set_mtime(5, 40));
   const Shown sh = shown(fold(log));
@@ -472,7 +446,7 @@ TEST(FSIOAttrOracle, WriteAfterTheSetShows)
 {
   Log log = begin();
   log.push_back(set_mtime(5, 20));
-  log.push_back(DataWrite{1, 1, true, 30});
+  log.push_back(DataWrite{1, 1, 30});
   log.push_back(Publish{1, "alice", 40});
   EXPECT_EQ(shown(fold(log)).mtime, 40);
 }
@@ -481,7 +455,7 @@ TEST(FSIOAttrOracle, WriteAfterTheSetShows)
 TEST(FSIOAttrOracle, TieGoesToTheExplicitTime)
 {
   Log log = begin();
-  log.push_back(DataWrite{1, 1, true, 30});
+  log.push_back(DataWrite{1, 1, 30});
   log.push_back(Publish{1, "alice", 30});
   RgwFileChange c = set_mtime(5, 30);
   log.push_back(c);
@@ -537,7 +511,7 @@ TEST(FSIOAttrOracle, CreatedHeadHasNoOwnTime)
 TEST(FSIOAttrOracle, LiveAfterAPutIsThePublishs)
 {
   auto log = begin();
-  log.push_back(DataWrite{1, 1, true, 20});
+  log.push_back(DataWrite{1, 1, 20});
   log.push_back(S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   State s;
   for (const auto& e : log) {
@@ -551,18 +525,17 @@ TEST(FSIOAttrOracle, LiveAfterAPutIsThePublishs)
   EXPECT_EQ(p.attrs.user_meta, l.user_meta);
 }
 
-/* unreplaced:  the head's, with the setid mask after an unprivileged
- * write */
-TEST(FSIOAttrOracle, LiveUnreplacedIsTheHeadsMasked)
+/* unreplaced:  the head's */
+TEST(FSIOAttrOracle, LiveUnreplacedIsTheHeads)
 {
   Log log{S3Put{"alice", obj(1000, 1000, 04755, "t0", "alice"), 10},
-	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
+	  Join{1, 1, true}, DataWrite{1, 1, 20}};
   State s;
   for (const auto& e : log) {
     apply(s, e);
   }
   const Attrs l = live(s, 1);
-  EXPECT_EQ(0755u, l.identity.mode & 07777);
+  EXPECT_EQ(04755u, l.identity.mode & 07777);
   auto p = publish_last(log);
   EXPECT_EQ(p.attrs.identity.mode, l.identity.mode);
 }
@@ -575,7 +548,7 @@ namespace {
 Log vbegin()
 {
   return Log{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
-	     Join{1, 1, true}, DataWrite{1, 1, true, 20}};
+	     Join{1, 1, true}, DataWrite{1, 1, 20}};
 }
 
 /* bob's PUT of new content, linked as the next version */
@@ -724,7 +697,7 @@ TEST(FSIOAttrOracleVersioned, RemovedParentAsItWas)
 TEST(FSIOAttrOracleVersioned, NullVersionIsTheParent)
 {
   Log log{S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
-	  Join{1, 1, true}, Versioning{}, DataWrite{1, 1, true, 20},
+	  Join{1, 1, true}, Versioning{}, DataWrite{1, 1, 20},
 	  chmod(0600, 30)};
   {
     const auto s = fold(log);
@@ -744,14 +717,14 @@ TEST(FSIOAttrOracleVersioned, NullVersionIsTheParent)
 TEST(FSIOAttrOracleVersioned, UnwrittenSessionBuildsOnItsJoinedVersion)
 {
   Log log{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
-	  Join{1, 1, true}, bob_put(20), DataWrite{1, 1, true, 30}};
+	  Join{1, 1, true}, bob_put(20), DataWrite{1, 1, 30}};
   auto p = publish_last(log, "bob");
   EXPECT_TRUE(p.replaced);
   EXPECT_EQ(1000u, p.attrs.identity.uid);
   EXPECT_EQ("red", p.attrs.user_meta.at("color"));
   Log rj{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
 	 Join{1, 1, true}, bob_put(20), Join{2, 1, true},
-	 DataWrite{2, 1, true, 30}};
+	 DataWrite{2, 1, 30}};
   rj.push_back(Publish{2, "bob", 900});
   auto q = publish(rj, rj.size() - 1);
   EXPECT_FALSE(q.replaced);
@@ -759,7 +732,7 @@ TEST(FSIOAttrOracleVersioned, UnwrittenSessionBuildsOnItsJoinedVersion)
   /* the same writer, its gateway having learned of bob's version before
    * its first write (a GETATTR):  rule 6's rejoin */
   Log rl{Versioning{}, S3Put{"alice", obj(1000, 1000, 0644, "t0", "alice"), 10},
-	 Join{1, 1, true}, bob_put(20), Rejoin{1}, DataWrite{1, 1, true, 30}};
+	 Join{1, 1, true}, bob_put(20), Rejoin{1}, DataWrite{1, 1, 30}};
   auto r = publish_last(rl, "bob");
   EXPECT_FALSE(r.replaced);
   EXPECT_EQ(2000u, r.attrs.identity.uid);
@@ -771,7 +744,7 @@ TEST(FSIOAttrOracleVersioned, AnotherPublishReplaces)
 {
   auto log = vbegin();
   log.push_back(Join{2, 2, true});
-  log.push_back(DataWrite{2, 2, true, 25});
+  log.push_back(DataWrite{2, 2, 25});
   log.push_back(Publish{2, "alice", 30});
   log.push_back(chmod(0600, 40));
   auto p = publish_last(log);
@@ -788,7 +761,7 @@ TEST(FSIOAttrOracleVersioned, AnotherPublishRemovedLeavesUnreplaced)
 {
   auto log = vbegin();
   log.push_back(Join{2, 2, true});
-  log.push_back(DataWrite{2, 2, true, 25});
+  log.push_back(DataWrite{2, 2, 25});
   log.push_back(Publish{2, "alice", 30});
   log.push_back(RemoveVersion{"v2"});
   auto p = publish_last(log);
@@ -857,7 +830,7 @@ TEST(FSIOAttrOracleVersioned, LinkCurrentOverAnotherComputesAgain)
   auto log = vbegin();				// v1, alice's
   log.push_back(bob_put(20));			// v2, bob's:  current
   log.push_back(Join{2, 2, true});		// joins v2
-  log.push_back(DataWrite{2, 2, true, 25});
+  log.push_back(DataWrite{2, 2, 25});
   PublishAttrs pa{2, "alice", 30};
   pa.named = true;
   pa.displaced = "v2";
@@ -879,9 +852,8 @@ TEST(FSIOAttrOracleVersioned, SessionChangesInInstanceOrder)
   RgwFileChange chown;
   chown.uid = 0;
   chown.now = 40;
-  chown.privileged = true;
   chown.apart = true;
-  RgwFileChange m = chmod(04711, 42, true);
+  RgwFileChange m = chmod(04711, 42);
   m.apart = true;
   log.push_back(chown);
   log.push_back(m);
@@ -910,7 +882,7 @@ TEST(FSIOAttrOracleVersioned, LiveView)
  * the publish the changes on nothing, the PUT default ACL */
 TEST(FSIOAttrOracleVersioned, CreationWithNoVersion)
 {
-  Log log{Versioning{}, Join{1, 1, true}, DataWrite{1, 1, true, 10}};
+  Log log{Versioning{}, Join{1, 1, true}, DataWrite{1, 1, 10}};
   RgwFileChange c = chmod(0600, 20);
   c.uid = 1000;
   c.gid = 1000;
@@ -922,13 +894,12 @@ TEST(FSIOAttrOracleVersioned, CreationWithNoVersion)
   EXPECT_EQ(put_default_acl("alice"), p.attrs.acl);
 }
 
-/* the setuid mask on a versioned publish, as unversioned */
-TEST(FSIOAttrOracleVersioned, SetuidMasked)
+/* a write clears no setuid bit, as unversioned */
+TEST(FSIOAttrOracleVersioned, WriteKeepsSetid)
 {
   Log log{Versioning{}, S3Put{"alice", obj(1000, 1000, 04755, "t0", "alice"), 10},
-	  Join{1, 1, true}, DataWrite{1, 1, false, 20}};
-  EXPECT_EQ(0755u, object(log, log.size())->identity.mode)
-    << "the unprivileged write's clear not on the current version";
+	  Join{1, 1, true}, DataWrite{1, 1, 20}};
+  EXPECT_EQ(04755u, object(log, log.size())->identity.mode);
   auto p = publish_last(log);
-  EXPECT_EQ(0755u, p.attrs.identity.mode);
+  EXPECT_EQ(04755u, p.attrs.identity.mode);
 }

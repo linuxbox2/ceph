@@ -4875,7 +4875,7 @@ static void global_rename_case(const char* key, uint64_t tag_a,
   rgw_open_fd fd{nullptr};
   ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR,
 		      RGW_OPEN_FLAG_V3|RGW_OPEN_FLAG_CREATE), 0);
-  const struct rgw_call_ctx a{tag_a, 1}, b{tag_b, 1};
+  const struct rgw_call_ctx a{tag_a}, b{tag_b};
   ASSERT_EQ(v3_write(fd, "AAAA", 0, &a), 0);
   ASSERT_EQ(v3_write(fd, "BBBB", 4, &b), 0);
 
@@ -4903,7 +4903,7 @@ TEST(OPEN2, GLOBAL_RENAME_SOLE_WRITER_PUBLISHES)
   if (! fsio_inspectable()) {
     GTEST_SKIP() << "no fsio-inspect driver hint";
   }
-  const struct rgw_call_ctx r{7, 1};
+  const struct rgw_call_ctx r{7};
   global_rename_case("gren1", 7, 7, &r, 0);
 }
 
@@ -4921,7 +4921,7 @@ TEST(OPEN2, GLOBAL_RENAME_OTHER_RENAMER_FAILS)
   if (! fsio_inspectable()) {
     GTEST_SKIP() << "no fsio-inspect driver hint";
   }
-  const struct rgw_call_ctx r{9, 1};
+  const struct rgw_call_ctx r{9};
   global_rename_case("gren3", 7, 7, &r, -EPERM);
 }
 
@@ -4931,7 +4931,7 @@ TEST(OPEN2, GLOBAL_RENAME_MIXED_WRITERS_FAIL)
     GTEST_SKIP() << "no fsio-inspect driver hint";
   }
   /* two writers:  not the renamer's alone to publish, even its own */
-  const struct rgw_call_ctx r{7, 1};
+  const struct rgw_call_ctx r{7};
   global_rename_case("gren4", 7, 9, &r, -EPERM);
 }
 
@@ -7345,7 +7345,7 @@ static void ver_unlink_case(const char* key, uint64_t tag_a, uint64_t tag_b,
 		       RGW_LOOKUP_FLAG_NONE), 0);
   rgw_open_fd fd{nullptr};
   ASSERT_EQ(rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_V3), 0);
-  const struct rgw_call_ctx a{tag_a, 1}, b{tag_b, 1}, r{remover, 1};
+  const struct rgw_call_ctx a{tag_a}, b{tag_b}, r{remover};
   ASSERT_EQ(v3_write(fd, "NEW1", 0, &a), 0);
   ASSERT_EQ(v3_write(fd, "NEW2", 4, &b), 0);
   ASSERT_EQ(rgw_unlink2(fs, ver_bucket_fh, key, &r, RGW_UNLINK_FLAG_NONE), 0);

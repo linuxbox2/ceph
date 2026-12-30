@@ -14,6 +14,6 @@ close A 0 3
 setxattr B 0 color v5
 open B 0 4 r
 s3delete 0
-write B 0 1 4 TUV unpriv
+write B 0 1 4 TUV
 close B 0 4
 close B 0 1

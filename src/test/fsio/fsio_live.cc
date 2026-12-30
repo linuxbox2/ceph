@@ -18,8 +18,7 @@
  * Increment 2a:  the attributes.  The attribute oracle follows the
  * content oracle's sessions (a shadow built is a Join, one ended a
  * Publish or a Discard, a write or truncate between them a DataWrite);
- * setattr (uid, gid, mode), setxattr and rmxattr are steps, and about a
- * third of writes are unprivileged.  After every step, on A, B and the
+ * setattr (uid, gid, mode), setxattr and rmxattr are steps.  After every step, on A, B and the
  * observer:  the identity GETATTR shows where the head has a key (an
  * absent key is the export's default, which the handle keeps from its
  * own state, unchecked), and the xattrs, exactly;  and S3 HEAD's user
@@ -51,9 +50,7 @@
  * PUT and a self-copy link a version, a publish links its own.  S3
  * DELETE is not a step:  the content oracle's DELETE is unversioned (a
  * delete marker, and a version removal reviving an older one, are the
- * model's and the harness's).  Writes are privileged:  a versioned
- * session's unprivileged clear is not built (the CLS instance form
- * returns EINVAL for it).
+ * model's and the harness's).
  *
  * Configuration, in the environment:
  *   FSIO_LIVE_WALKS    walks (20)          FSIO_LIVE_SEED    seed (1)
@@ -144,7 +141,6 @@ struct Step {
   int k = 0;				// key
   int o = 0;				// open id
   bool writer = false, create = false, excl = false, trunc = false;
-  bool unpriv = false;			// a write without CAP_FSETID
   uint64_t off = 0, size = 0;
   std::string bytes;
   std::optional<uint32_t> uid, gid, mode;	// setattr
@@ -158,8 +154,8 @@ struct Step {
 			 excl ? " excl" : "", trunc ? " trunc" : "");
     }
     if (op == "write") {
-      return fmt::format("write {} {} {} {} {}{}", mount_name(m), k, o, off,
-			 bytes, unpriv ? " unpriv" : "");
+      return fmt::format("write {} {} {} {} {}", mount_name(m), k, o, off,
+			 bytes);
     }
     if (op == "setattr") {
       std::string a = fmt::format("setattr {} {}", mount_name(m), k);
@@ -225,8 +221,6 @@ struct Step {
       if (!mount() || !(in >> s.k >> s.o >> s.off >> s.bytes)) {
 	return std::nullopt;
       }
-      std::string flag;
-      s.unpriv = (in >> flag) && flag == "unpriv";
       return s;
     }
     if (s.op == "setattr") {
@@ -647,7 +641,7 @@ public:
     }
 
     void follow(int k, const co::State& before,
-		std::optional<bool> data = std::nullopt) {
+		bool data = false) {
       const co::State& after = st[k];
       ao::State& a = at[k];
       const auto gw = after.handles.find(GW);
@@ -681,7 +675,6 @@ public:
 	     * identity in its creating join (A.1):  a new file handle's,
 	     * owner 0, group 0, RGW_RWMODE */
 	    ao::RgwFileChange c;
-	    c.privileged = true;
 	    c.creation = true;
 	    c.uid = 0;
 	    c.gid = 0;
@@ -715,7 +708,7 @@ public:
 	}
 	if (sid) {
 	  const ao::Time t = tick();
-	  ao::apply(a, ao::DataWrite{*sid, GW, *data, t, a.own});
+	  ao::apply(a, ao::DataWrite{*sid, GW, t});
 	}
       }
       for (const auto& [id, sh] : after.shadows) {
@@ -817,7 +810,7 @@ public:
 	slot.opens[s.o] = Opened{fd, s.writer};
 	const co::State before = std::move(st[s.k]);
 	st[s.k] = std::move(next);
-	follow(s.k, before, s.trunc ? std::optional<bool>(true) : std::nullopt);
+	follow(s.k, before, s.trunc);
       }
     }
 
@@ -825,7 +818,7 @@ public:
       auto& slot = slots[s.k][s.m];
       struct iovec iov{const_cast<char*>(s.bytes.data()), s.bytes.size()};
       uint64_t n = 0;
-      const rgw_call_ctx ctx{uint64_t(s.m + 1), s.unpriv ? 0u : 1u};
+      const rgw_call_ctx ctx{uint64_t(s.m + 1)};
       const int r = rgw_writev2(slot.opens.at(s.o).fd, &iov, 1, s.off, &n,
 				&ctx, RGW_WRITE_FLAG_NONE);
       expect_rc(s, r, 0);
@@ -836,7 +829,7 @@ public:
       slot.wrote = true;
       const co::State before = st[s.k];
       co::apply(st[s.k], co::Write{GW, s.off, s.bytes});
-      follow(s.k, before, !s.unpriv);
+      follow(s.k, before, true);
     }
 
     void close(const Step& s) {
@@ -886,7 +879,6 @@ public:
       struct stat sb{};
       uint32_t mask = 0;
       ao::RgwFileChange c;
-      c.privileged = true;
       if (s.uid) {
 	sb.st_uid = *s.uid;
 	mask |= RGW_SETATTR_UID;
@@ -929,7 +921,6 @@ public:
 		  {const_cast<char*>(s.value.data()), uint32_t(s.value.size())}};
       rgw_xattrlist xl{&x, 1};
       ao::RgwFileChange c;
-      c.privileged = true;
       if (s.op == "setxattr") {
 	expect_rc(s, rgw_setxattrs(L.mounts[s.m].fs, slot.fh, &xl,
 				   RGW_SETXATTR_FLAG_NONE), 0);
@@ -1417,8 +1408,6 @@ public:
 		w.bytes.push_back(char(base + i > (m == 0 ? 'z' : 'Z') ?
 				       base : base + i));
 	      }
-	      /* about a third without CAP_FSETID (Q4);  versioned, none */
-	      w.unpriv = !L.versioned && coin(1.0 / 3);
 	      c.push_back({2.0, w});
 	    }
 	    Step cl = s;

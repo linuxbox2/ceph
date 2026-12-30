@@ -77,7 +77,6 @@ void cls_rgw_fsio_shadow::dump(ceph::Formatter *f) const
   encode_json("parent_lineage_tag", parent_lineage_tag, f);
   encode_json("constructor", constructor, f);
   encode_json("data_written", data_written, f);
-  encode_json("unpriv_written", unpriv_written, f);
   encode_json("parent_size", parent_size, f);
   if (overwrite_identity) {
     f->open_object_section("overwrite_identity");
@@ -108,7 +107,6 @@ std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
   i.parent_lineage_tag = "lt9";
   i.constructor = cls_rgw_fsio_handle{10, 1};
   i.data_written = true;
-  i.unpriv_written = true;
   i.parent_size = 11;
   i.overwrite_identity = cls_rgw_fsio_identity{12, 13, 0644};
   i.tracked_identity = cls_rgw_fsio_identity{14, 15, 0600};
@@ -523,7 +521,6 @@ void cls_rgw_fsio_construct_op::dump(ceph::Formatter *f) const
   encode_json("cs", cs, f);
   encode_json("expired", expired, f);
   encode_json("marker", marker, f);
-  encode_json("privileged", privileged, f);
   encode_json("offset", offset, f);
   encode_json("parent_size", parent_size, f);
   encode_json("identity_seq", identity_seq, f);
@@ -538,7 +535,6 @@ std::list<cls_rgw_fsio_construct_op> cls_rgw_fsio_construct_op::generate_test_in
   i.cs = cls_rgw_fsio_id{3, 7};
   i.expired.add(4, 12);
   i.marker = "v5";
-  i.privileged = false;
   i.offset = 6;
   i.parent_size = 8;
   o.push_back(std::move(i));
@@ -553,7 +549,6 @@ void cls_rgw_fsio_construct_ret::dump(ceph::Formatter *f) const
   encode_json("already_applied", already_applied, f);
   encode_json("clone_from", clone_from, f);
   encode_json("drained", drained, f);
-  encode_json("setid", setid, f);
   encode_json("state", static_cast<int>(state), f);
   encode_json("others", others, f);
   encode_json("last_run", last_run, f);
@@ -574,7 +569,6 @@ std::list<cls_rgw_fsio_construct_ret> cls_rgw_fsio_construct_ret::generate_test_
   i.others = true;
   i.last_run = cls_rgw_fsio_run{7, 9};
   i.parent_size = 8;
-  i.setid = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

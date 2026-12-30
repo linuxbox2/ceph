@@ -2110,37 +2110,6 @@ void RadosFSIOObject::chunk_done(uint64_t index, const rgw_raw_obj& raw,
   }
 }
 
-int RadosFSIOObject::clear_setid(const DoutPrefixProvider* dpp)
-{
-  /* against the stored mode:  computed from nothing cached, so its guard
-   * is the ID tag as read now (§4.6, A.8) */
-  ceph::buffer::list tag;
-  uint64_t size = 0;
-  ceph::real_time head_mtime;
-  sys::error_code ec;
-  store->get_neorados().execute(
-    neorados::Object{head_oid}, head_ioc,
-    neorados::ReadOp{}.stat(&size, &head_mtime)
-      .get_xattr(RGW_ATTR_ID_TAG, &tag), nullptr,
-    ceph::async::use_blocked[ec]);
-  if (ec && ec != sys::errc::no_message_available) {
-    return ceph::from_error_code(ec);
-  }
-  std::string id_tag = tag.to_str();
-  cls_rgw_fsio_setattrs_op in;
-  in.clear_setid = wcs;
-  in.caller = h;
-  int r = fsio_setattrs_on_head(dpp, store, info, key.name, std::move(in),
-				&id_tag, &head_mtime, origin);
-  if (r == -CLS_RGW_ERR_FSIO_FENCED) {
-    stale = true;			// as exec()'s
-    r = -ESTALE;
-  }
-  ldpp_dout_fmt(dpp, 10, "FSIO:  the conditional setid clear on {}:  {}",
-		head_oid, r);
-  return r;
-}
-
 int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
 			     uint64_t ofs, uint64_t* bytes_written,
 			     uint32_t flags)
@@ -2150,23 +2119,14 @@ int RadosFSIOObject::pwritev(const struct iovec* iov, int iovcnt,
     return -EBADF;
   }
   const DoutPrefixProvider* dpp = &*ndp;
-  /* §4.1:  the first data write builds the shadow;  §4.6:  an
-   * unprivileged one's setid clear */
-  const bool privileged = !(flags & PWRITE_FLAG_UNPRIVILEGED);
-  if (int r = ensure_constructed(dpp, privileged, ofs); r < 0) {
+  /* §4.1:  the first data write builds the shadow */
+  if (int r = ensure_constructed(dpp, ofs); r < 0) {
     return r;
   }
   /* stage 4:  a later write below the parent's size, durable on the head
    * before this write replies */
   if (int r = overwrite_first(dpp, ofs); r < 0) {
     return r;
-  }
-  /* §4.6:  before the write replies, as POSIX requires */
-  if (!privileged && should_clear_setid.exchange(false)) {
-    if (int r = clear_setid(dpp); r < 0) {
-      should_clear_setid = true;
-      return r;
-    }
   }
   io_begin();
   struct End { RadosFSIOObject* o; ~End() { o->io_end(); } } end_io{this};
@@ -2771,12 +2731,11 @@ int RadosFSIOObject::construct_deferred(const DoutPrefixProvider* dpp,
 }
 
 int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
-				  bool privileged,
 				  std::optional<uint64_t> offset)
 {
   /* §3.5:  fsio_construct on the shadow the writer is bound to builds
-   * nothing:  it records the first write's flags, durable before the
-   * write is acknowledged, and returns the setid trial */
+   * nothing:  it records the first write, durable before the write is
+   * acknowledged */
   const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_join_wait");
   const auto until = ceph::mono_clock::now() + wait;
@@ -2788,7 +2747,6 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     in.seq = seq + 1;
     in.cs = wcs;
     in.marker = info.bucket.marker;
-    in.privileged = privileged;
     in.delegated = write_delegated.load();
     in.offset = offset;
     ret = cls_rgw_fsio_construct_ret{};
@@ -2823,9 +2781,6 @@ int RadosFSIOObject::first_write(const DoutPrefixProvider* dpp,
     if (int d = drain(dpp, *ret.drained); d < 0) {
       return d;
     }
-  }
-  if (ret.setid) {
-    should_clear_setid = true;
   }
   /* the view switched, or the write began overwriting what another
    * gateway may show */
@@ -2885,7 +2840,6 @@ void RadosFSIOObject::notify_session(const cls_rgw_fsio_id& session)
 }
 
 int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
-					bool privileged,
 					std::optional<uint64_t> offset)
 {
   if (constructed && first_written) {
@@ -2900,7 +2854,7 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     return 0;			// another write of this handle's built it
   }
   if (constructed) {
-    return first_write(dpp, privileged, offset);
+    return first_write(dpp, offset);
   }
   /* §4.1, W13:  a construction under way is waited for, as a join waits */
   const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
@@ -2948,7 +2902,6 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
     in.seq = seq + 1;		// taken only if the call applies
     in.cs = wcs;
     in.marker = info.bucket.marker;
-    in.privileged = privileged;
     in.delegated = write_delegated.load();
     /* stage 3 (§3.5):  versioned, the instance it joined is the session's
      * parent, whose lineage tag the OLH head cannot read */
@@ -3005,12 +2958,6 @@ int RadosFSIOObject::ensure_constructed(const DoutPrefixProvider* dpp,
   overwriting = ret.overwriting;
   parent_size = ret.construct ? src.size		// versioned too (increment 6)
 			       : ret.parent_size;
-  /* §4.6:  the session's first unprivileged write sends the conditional
-   * clear when the head's mode has a bit for it -- this write, or a later
-   * one when this one is privileged (pwritev()) */
-  if (ret.setid) {
-    should_clear_setid = true;
-  }
   if (ret.view_switched || began_overwrite) {
     notify_session(ret.bound);
   }
@@ -7211,7 +7158,6 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
       }
       if (e.id == wcs && e.shadow) {
 	p->parent_lineage_tag = e.shadow->parent_lineage_tag;
-	p->unpriv_written = e.shadow->unpriv_written;
 	written = e.shadow->data_written;
       }
     }
@@ -8114,7 +8060,6 @@ int RadosFSIOObject::versioned_publish_attrs(const DoutPrefixProvider* dpp,
   }
   auto& sa = s.sessions[wcs];
   sa.parent_lineage_tag = parent;
-  sa.unpriv_written = p->unpriv_written;
   sa.last_write = p->last_write;
   cls_rgw_fsio::attrs_versioned_no_target(s, wcs);
   const auto displaced_lineage = s.lineage_tag;

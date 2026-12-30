@@ -9,7 +9,7 @@
 # env: FSIO_LIVE_KEYS=1 FSIO_LIVE_CREATE=1 FSIO_LIVE_S3=1
 open B 0 1 w
 open A 0 2 w create
-write A 0 2 3 defg unpriv
+write A 0 2 3 defg
 write A 0 2 1 j
 close A 0 2
 setxattr A 0 shape v5

@@ -71,7 +71,7 @@ std::vector<attrs_published> run(const o::Log& log)
 	s.sessions.at(sid(w->session)).parent_lineage_tag = s.lineage_tag;
 	attrs_prune(s);
       }
-      attrs_data_write(s, sid(w->session), w->privileged, rt(w->now));
+      attrs_data_write(s, sid(w->session), rt(w->now));
     } else if (const auto* c = std::get_if<o::RgwFileChange>(&e)) {
       attrs_setattrs(s, to_core(*c), c->creation, rt(c->now));
     } else if (const auto* p = std::get_if<o::Publish>(&e)) {
@@ -130,12 +130,11 @@ o::Attrs obj(uint32_t uid, uint32_t gid, uint32_t mode, const std::string& tags,
   return a;
 }
 
-o::RgwFileChange chmod(uint32_t mode, o::Time now, bool privileged = false)
+o::RgwFileChange chmod(uint32_t mode, o::Time now)
 {
   o::RgwFileChange c;
   c.mode = mode;
   c.now = now;
-  c.privileged = privileged;
   return c;
 }
 
@@ -144,7 +143,6 @@ o::RgwFileChange chown(uint32_t uid, o::Time now)
   o::RgwFileChange c;
   c.uid = uid;
   c.now = now;
-  c.privileged = true;
   return c;
 }
 
@@ -161,14 +159,14 @@ o::Log begin(uint32_t mode = 0644)
 TEST(FSIOAttrCore, Unreplaced)
 {
   auto log = begin();
-  log.push_back(o::DataWrite{1, 1, true, 20});
+  log.push_back(o::DataWrite{1, 1, 20});
   log.push_back(chmod(0600, 30));
   o::RgwFileChange x;
   x.user_meta = {{"color", std::string("blue")}, {"shape", std::nullopt}};
   x.now = 35;
   log.push_back(x);
   log.push_back(o::S3Tagging{"t1"});
-  log.push_back(o::DataWrite{1, 1, true, 40});
+  log.push_back(o::DataWrite{1, 1, 40});
   log.push_back(o::Publish{1, "alice", 900});
   ASSERT_EQ(1u, run(log).size());
 }
@@ -176,7 +174,7 @@ TEST(FSIOAttrCore, Unreplaced)
 TEST(FSIOAttrCore, UnreplacedOwnerChange)
 {
   auto log = begin();
-  log.push_back(o::DataWrite{1, 1, true, 20});
+  log.push_back(o::DataWrite{1, 1, 20});
   log.push_back(o::Publish{1, "bob", 900});
   run(log);
 }
@@ -201,7 +199,7 @@ TEST(FSIOAttrCore, CtimeAheadOfThePublish)
 TEST(FSIOAttrCore, ReplacedByAPut)
 {
   auto log = begin();
-  log.push_back(o::DataWrite{1, 1, true, 20});
+  log.push_back(o::DataWrite{1, 1, 20});
   log.push_back(o::S3Tagging{"t-before"});
   log.push_back(o::S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(o::S3Tagging{"t-after"});
@@ -229,7 +227,7 @@ TEST(FSIOAttrCore, ChmodAfterAChownAfterTheReplacement)
   auto log = begin(04755);
   log.push_back(o::S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(chown(0, 40));
-  log.push_back(chmod(02755, 50, true));
+  log.push_back(chmod(02755, 50));
   log.push_back(o::Publish{1, "alice", 900});
   run(log);
 }
@@ -248,7 +246,7 @@ TEST(FSIOAttrCore, ReplacedExpiryIsTheParents)
 TEST(FSIOAttrCore, ReplacedByADelete)
 {
   auto log = begin();
-  log.push_back(o::DataWrite{1, 1, true, 20});
+  log.push_back(o::DataWrite{1, 1, 20});
   log.push_back(o::S3Delete{30});
   log.push_back(chmod(0600, 40));
   log.push_back(o::Publish{1, "alice", 900});
@@ -289,7 +287,7 @@ TEST(FSIOAttrCore, SelfCopyAlone)
 TEST(FSIOAttrCore, SetuidMask)
 {
   auto log = begin(04755);
-  log.push_back(o::DataWrite{1, 1, false, 20});
+  log.push_back(o::DataWrite{1, 1, 20});
   log.push_back(o::Publish{1, "alice", 900});
   run(log);
 }
@@ -297,11 +295,11 @@ TEST(FSIOAttrCore, SetuidMask)
 TEST(FSIOAttrCore, DeliberateSetidKeptThenMaskedAgain)
 {
   auto log = begin(0755);
-  log.push_back(o::DataWrite{1, 1, false, 20});
-  log.push_back(chmod(04755, 30, true));
+  log.push_back(o::DataWrite{1, 1, 20});
+  log.push_back(chmod(04755, 30));
   log.push_back(o::Publish{1, "alice", 900});
   log.push_back(o::Join{2, 2, true});
-  log.push_back(o::DataWrite{2, 2, false, 950});
+  log.push_back(o::DataWrite{2, 2, 950});
   log.push_back(o::Publish{2, "alice", 960});
   run(log);
 }
@@ -314,7 +312,6 @@ TEST(FSIOAttrCore, ChownAndCreation)
   c.gid = 0;
   c.mode = 04755;
   c.creation = true;
-  c.privileged = true;
   c.now = 20;
   log.push_back(c);
   log.push_back(o::Publish{1, "root", 30});
@@ -333,10 +330,9 @@ TEST(FSIOAttrCore, CreatedThenPutThenDelete)
   c.gid = 0;
   c.mode = 04755;
   c.creation = true;
-  c.privileged = true;
   c.now = 10;
   log.push_back(c);
-  log.push_back(o::DataWrite{1, 1, true, 20});
+  log.push_back(o::DataWrite{1, 1, 20});
   log.push_back(o::S3Put{"dave", obj(2000, 2000, 0600, "t-dave", "dave"), 30});
   log.push_back(o::S3Delete{40});
   log.push_back(o::Publish{1, "nfs", 900});
@@ -354,13 +350,13 @@ TEST(FSIOAttrCore, CreatedThenPutThenDelete)
 TEST(FSIOAttrCore, AnotherPublishReplaces)
 {
   auto log = begin();
-  log.push_back(o::DataWrite{1, 1, true, 12});
+  log.push_back(o::DataWrite{1, 1, 12});
   log.push_back(o::Join{2, 2, true});
   log.push_back(chmod(0600, 15));
-  log.push_back(o::DataWrite{2, 2, true, 20});
+  log.push_back(o::DataWrite{2, 2, 20});
   log.push_back(o::Publish{2, "alice", 30});
   log.push_back(chmod(0640, 35));
-  log.push_back(o::DataWrite{1, 1, true, 40});
+  log.push_back(o::DataWrite{1, 1, 40});
   log.push_back(o::Publish{1, "alice", 900});
   auto p = run(log);
   ASSERT_EQ(2u, p.size());
@@ -375,10 +371,10 @@ TEST(FSIOAttrCore, UnwrittenSessionMovesToAnotherPublish)
   auto log = begin();
   log.push_back(o::Join{2, 2, true});
   log.push_back(chmod(0600, 15));
-  log.push_back(o::DataWrite{2, 2, true, 20});
+  log.push_back(o::DataWrite{2, 2, 20});
   log.push_back(o::Publish{2, "alice", 30});
   log.push_back(chmod(0640, 35));
-  log.push_back(o::DataWrite{1, 1, true, 40});
+  log.push_back(o::DataWrite{1, 1, 40});
   log.push_back(o::Publish{1, "alice", 900});
   auto p = run(log);
   ASSERT_EQ(2u, p.size());
@@ -399,7 +395,7 @@ TEST(FSIOAttrCore, DiscardThenPublish)
 /* --- the core alone --- */
 
 /* a fenced finalize's `to` continues the session of `from`:  its
- * unpriv_written and last write carry to the publish */
+ * last write carries to the publish, and its mode is the head's */
 TEST(FSIOAttrCore, FinalizeCarriesTheSession)
 {
   attr_state s;
@@ -408,12 +404,12 @@ TEST(FSIOAttrCore, FinalizeCarriesTheSession)
   s.lineage_tag = "lt0";
   const cls_rgw_fsio_id from{1, 0}, to{2, 0};
   begin_session(s, from);
-  attrs_data_write(s, from, false, rt(20));
+  attrs_data_write(s, from, rt(20));
   attrs_finalize(s, from, to);
   EXPECT_FALSE(s.sessions.count(from));
   auto p = attrs_publish(s, to, "nfs", rt(30), "lt1");
   EXPECT_FALSE(p.replaced);
-  EXPECT_EQ(0755u, p.attrs.identity.mode);
+  EXPECT_EQ(04755u, p.attrs.identity.mode);
   EXPECT_EQ(rt(20), *p.attrs.wtime);
 }
 
