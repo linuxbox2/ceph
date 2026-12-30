@@ -208,6 +208,19 @@ int RadosFSIOObject::leased()
   return r;
 }
 
+namespace {
+
+/* recovery core 1.2 (DECISIONS 2026-12-30):  a call on `name`'s head was refused
+ * BUSY:  a rename's hold there whose gateway is declared dead, or has no key,
+ * cleared, by the pass over the head for it.  Whether one was:  the call is then
+ * tried again */
+bool clear_dead_hold(const DoutPrefixProvider* dpp, RadosStore* store,
+		     const RGWBucketInfo& info, const std::string& name,
+		     const std::string& head_oid,
+		     const neorados::IOContext& head_ioc);
+
+} // anonymous namespace
+
 int RadosFSIOObject::exec(const std::string& oid,
 			  const neorados::IOContext& ioc, neorados::WriteOp op)
 {
@@ -578,6 +591,7 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
   const auto until = ceph::mono_clock::now() + wait;
   auto backoff = std::chrono::milliseconds(50);
   static constexpr int tries = 10;	// of S3 writes landing in between
+  bool looked = false;			// at whose rename hold refuses it
   /* (a), 2026-12-07:  a reader joining while the handle's write session
    * is built leaves the count on the version that session joined, which
    * its clone and its publish read;  the reader then reads what its
@@ -744,6 +758,10 @@ int RadosFSIOObject::join(const DoutPrefixProvider* dpp, bool writer,
        * EAGAIN (NFS4ERR_DELAY) */
       recall_conflicting(dpp, writer);
       return -EAGAIN;
+    }
+    if (r == -CLS_RGW_ERR_FSIO_BUSY && !std::exchange(looked, true) &&
+	clear_dead_hold(dpp, store, info, key.name, head_oid, head_ioc)) {
+      continue;
     }
     if (r == -CLS_RGW_ERR_FSIO_BUSY) {
       /* the shadow is being constructed or published:  the whole wait,
@@ -4562,7 +4580,12 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
       return r;
     }
   }
-  return grant(false);
+  int r = grant(false);
+  if (r == -CLS_RGW_ERR_FSIO_BUSY &&
+      clear_dead_hold(dpp, store, info, key.name, head_oid, head_ioc)) {
+    r = grant(false);
+  }
+  return r;
 }
 
 int RadosFSIOObject::share(const DoutPrefixProvider* dpp,
@@ -5503,6 +5526,7 @@ int RadosFSIOObject::rename_hold(const DoutPrefixProvider* dpp)
   const auto wait = dpp->get_cct()->_conf.get_val<std::chrono::seconds>(
     "rgw_fsio_join_wait");
   const auto until = ceph::mono_clock::now() + wait;
+  bool looked = false;			// at whose hold refuses this one
   auto backoff = std::chrono::milliseconds(50);
   for (;;) {
     cls_rgw_fsio_replace_ret ret;
@@ -5511,6 +5535,10 @@ int RadosFSIOObject::rename_hold(const DoutPrefixProvider* dpp)
       hold_op(cls_rgw_fsio::replace_mode::RENAME_HOLD, h, info.bucket.marker),
       &ret));
     int r = exec_head(head_oid, head_ioc, std::move(op));
+    if (r == -CLS_RGW_ERR_FSIO_BUSY && !std::exchange(looked, true) &&
+	clear_dead_hold(dpp, store, info, key.name, head_oid, head_ioc)) {
+      continue;
+    }
     const auto now = ceph::mono_clock::now();
     if (r == -CLS_RGW_ERR_FSIO_BUSY && now < until) {
       std::this_thread::sleep_for(std::min<ceph::timespan>(backoff,
@@ -6537,6 +6565,72 @@ int add_if_declared(const DoutPrefixProvider* dpp, RadosStore* store,
   return r;
 }
 
+/* the pass over `name`'s head for a dead gateway, as its open hint led there
+ * would run:  its opens fenced and removed, a shadow it alone writes published,
+ * its rename hold released;  its window over, its locks and held access gone
+ * with its record */
+int expire_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
+		   const RGWBucketInfo& info, const std::string& name,
+		   const std::string& head_oid, uint64_t inc, bool window_over)
+{
+  auto* rados = store->getRados();
+  const auto shards = static_cast<uint32_t>(dpp->get_cct()->_conf.get_val<
+    uint64_t>("rgw_fsio_state_index_num_shards"));
+  cls_rgw_fsio_hint hint;
+  hint.bucket = info.bucket;
+  hint.key = rgw_obj_key(name);
+  hint.incarnation = inc;
+  return rados->fsio_expire_hint(
+    dpp, rgw::fsio::state_index_shard_oid(
+      rgw::fsio::state_index_shard(head_oid, shards)), hint,
+    {rados->fsio_incarnation(), 0}, cls_rgw_fsio_expired::EVERY, false, true,
+    window_over, true);
+}
+
+bool clear_dead_hold(const DoutPrefixProvider* dpp, RadosStore* store,
+		     const RGWBucketInfo& info, const std::string& name,
+		     const std::string& head_oid,
+		     const neorados::IOContext& head_ioc)
+{
+  auto* rados = store->getRados();
+  if (!rados->fsio_control_ioc) {
+    return false;
+  }
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{head_oid}, head_ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.hdr", &bl), nullptr,
+    ceph::async::use_blocked[ec]);
+  cls_rgw_fsio_hdr hdr;
+  try {
+    auto it = bl.cbegin();
+    if (!ec) {
+      decode(hdr, it);
+    }
+  } catch (const ceph::buffer::error&) {
+    return false;
+  }
+  if (!hdr.rename_hold ||
+      hdr.rename_hold->incarnation == rados->fsio_incarnation()) {
+    return false;
+  }
+  const auto owner = hdr.rename_hold->incarnation;
+  rgw::fsio::incarnation_record k;
+  const int e = rgw::fsio::incarnation_read(dpp, store->get_neorados(),
+					    *rados->fsio_control_ioc, owner, &k);
+  if (e != -ENOENT && (e < 0 || !k.declared_by)) {
+    return false;
+  }
+  const int r = expire_on_head(dpp, store, info, name, head_oid, owner,
+			       e == -ENOENT);
+  ldpp_dout_fmt(dpp, 1, "FSIO:  the rename hold of incarnation {} on {}, {}:  "
+		"cleared{}", owner, head_oid,
+		e == -ENOENT ? "its key gone" : "declared dead",
+		r < 0 ? fmt::format(":  {}", cpp_strerror(-r)) : "");
+  return r == 0;
+}
+
 } // anonymous namespace
 
 int RadosFSIOObject::add_declared_writers(const DoutPrefixProvider* dpp,
@@ -6617,10 +6711,6 @@ void RadosFSIOObject::clear_dead_records(const DoutPrefixProvider* dpp,
   if (!rados->fsio_control_ioc) {
     return;
   }
-  const auto shards = static_cast<uint32_t>(dpp->get_cct()->_conf.get_val<
-    uint64_t>("rgw_fsio_state_index_num_shards"));
-  const auto shard = rgw::fsio::state_index_shard_oid(
-    rgw::fsio::state_index_shard(head_oid, shards));
   for (const auto inc : incarnations) {
     if (!rados->fsio_key_maybe_gone(inc)) {
       continue;
@@ -6633,18 +6723,8 @@ void RadosFSIOObject::clear_dead_records(const DoutPrefixProvider* dpp,
 	-ENOENT) {
       continue;
     }
-    /* as declared dead, its window over (1.2):  the pass over this head
-     * for it, as one its open hint led there would run:  its opens
-     * fenced and removed, a shadow it alone writes published, its locks
-     * and held access gone with its record */
-    cls_rgw_fsio_hint hint;
-    hint.bucket = info.bucket;
-    hint.key = rgw_obj_key(key.name);
-    hint.incarnation = inc;
-    const int r = rados->fsio_expire_hint(dpp, shard, hint,
-					  {h.incarnation, 0},
-					  cls_rgw_fsio_expired::EVERY, false,
-					  true, true, true);
+    /* as declared dead, its window over (1.2) */
+    const int r = expire_on_head(dpp, store, info, key.name, head_oid, inc, true);
     ldpp_dout_fmt(dpp, 1, "FSIO:  incarnation {} on {}, its key gone:  its "
 		  "record cleared{}", inc, head_oid,
 		  r < 0 ? fmt::format(":  {}", cpp_strerror(-r)) : "");
@@ -10578,6 +10658,7 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
   uint64_t ver = 0;
   int r;
   std::optional<cls_rgw_fsio_view_token> token;
+  bool looked = false;			// at whose rename hold refuses it
   for (;;) {
     /* §4.3, the lease, before each write */
     if (r = store->getRados()->fsio_lease(dpp); r < 0) {
@@ -10593,6 +10674,11 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
     r = ceph::from_error_code(ec);
     if (r == -CLS_RGW_ERR_FSIO_MTIME && ceph::mono_clock::now() < until) {
       in.mtime = ret.mtime + std::chrono::nanoseconds(1);
+      continue;
+    }
+    if (r == -CLS_RGW_ERR_FSIO_BUSY && key.instance.empty() &&
+	!std::exchange(looked, true) &&
+	clear_dead_hold(dpp, store, info, name, raw.oid, ioc)) {
       continue;
     }
     token = std::move(ret.token);

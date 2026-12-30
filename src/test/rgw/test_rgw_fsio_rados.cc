@@ -27,6 +27,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "cls/rgw/cls_rgw_fsio.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "cls/rgw/cls_rgw_fsio_head_attrs.h"
 #include "cls/rgw/cls_rgw_types.h"
@@ -2797,6 +2798,136 @@ TEST_F(FSIORados, AJoinDropsTheLateLocksOfAGatewayWithNoKey)
       EXPECT_FALSE(rec) << "its lock state left";
       EXPECT_FALSE(records_of(head, gw.inc).opens) << "its record left";
       EXPECT_EQ(0, fh->close(dpp, 0));
+    }
+  }
+}
+
+/* recovery core 1.2 (DECISIONS 2026-12-30):  a rename's hold that a gateway sent,
+ * landed after its window ended and its key went, no hint leading a pass there:
+ * the first call it refuses clears it, an open to read or write, another rename's
+ * hold, an attribute change or a delegation.  So with a gateway declared
+ * dead whose key is there.  One not declared dead:  its hold stands */
+TEST_F(FSIORados, ACallADeadGatewaysHoldRefusesClearsIt)
+{
+  using Object = rgw::sal::Object;
+  auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+  const auto* dpp = env->dpp.get();
+  ASSERT_TRUE(rados->fsio_control_ioc);
+  const auto& control = *rados->fsio_control_ioc;
+  OtherGateway gw{*bucket};
+  struct Restore {
+    RGWRados* r;
+    std::shared_ptr<rgw::fsio::LockCoordinator> co;
+    std::string wait;
+    neorados::RADOS* n;
+    uint64_t inc;
+    ~Restore() {
+      (void)rgw::fsio::incarnation_remove(env->dpp.get(), *n,
+					  *r->fsio_control_ioc, inc);
+      g_conf().set_val_or_die("rgw_fsio_join_wait", wait);
+      r->fsio_lock_coordinator = std::move(co);
+    }
+  } restore{rados, rados->fsio_lock_coordinator,
+	    std::to_string(g_conf().get_val<std::chrono::seconds>(
+	      "rgw_fsio_join_wait").count()), &neo(), gw.inc};
+  g_conf().set_val_or_die("rgw_fsio_join_wait", "1");
+  rados->fsio_lock_coordinator = std::make_shared<rgw::fsio::LockCoordinator>(
+    neo(), env_incarnation(), [](uint64_t) { return true; },
+    [](const DoutPrefixProvider*) { return 0; });
+  const Object::FSIOObject::LockClient client{
+    static_cast<uint32_t>(rgw::fsio::lock_owner_type::NFS4_CLIENT), 41};
+
+  enum { NO_KEY, DECLARED, NOT_DECLARED };
+  enum { OPEN, WRITE, RENAME, SETATTR, DELEG };
+  for (const auto& [owner, versioned] : {
+	 std::pair{NO_KEY, false}, {DECLARED, false}, {NOT_DECLARED, false},
+	 {NOT_DECLARED, true}, {DECLARED, true}, {NO_KEY, true}}) {
+    if (versioned) {
+      set_versioning(BUCKET_VERSIONED);
+    }
+    (void)rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc);
+    if (owner == DECLARED) {
+      auto rec = gw.record();
+      rec.declared_by.emplace();
+      rec.declared_by->writer = env_incarnation();
+      ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc, rec));
+    } else if (owner == NOT_DECLARED) {
+      ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
+					      gw.record()));
+    }
+    for (const auto call : {OPEN, WRITE, RENAME, SETATTR, DELEG}) {
+      if (versioned && call == SETATTR) {
+	continue;			// on the version's object:  no hold there
+      }
+      const auto key = fmt::format("held-{}-{}-{}", versioned,
+				   static_cast<int>(owner), static_cast<int>(call));
+      SCOPED_TRACE(key);
+      ASSERT_EQ(0, put(key, "data"));
+      const auto head = head_of(key);
+      const auto ioc = ioc_of(head.pool);
+      std::unique_ptr<Object::FSIOObject> fh;
+      if (call == DELEG) {
+	fh = open(key, false);		// a reader, which a hold allows
+	ASSERT_TRUE(fh);
+      }
+      rgw::sal::FSIOView view;
+      struct stat st{};
+      ASSERT_EQ(0, bucket->fsio()->stat_view(dpp, rgw_obj_key(key), &st, nullptr,
+					     &view, 0));
+      {
+	cls_rgw_fsio_replace_op in;
+	in.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::RENAME_HOLD);
+	in.caller = {gw.inc, 5};
+	in.marker = gw.marker;
+	neorados::WriteOp op;
+	op.exec(neorados::cls::rgw_fsio::replace_head(in, nullptr));
+	ASSERT_EQ(0, gw.run(std::move(op), head.oid, ioc));
+      }
+      auto hold = [&] {
+	const auto r = records_of(head, gw.inc);
+	return r.hdr ? r.hdr->rename_hold : std::nullopt;
+      };
+      ASSERT_TRUE(hold());
+      auto obj = bucket->get_object(rgw_obj_key(key));
+      int r = 0;
+      switch (call) {
+      case OPEN:
+      case WRITE:
+	std::tie(r, fh) = fsio_open(
+	  obj.get(), dpp, call == WRITE ? Object::FSIOObject::OPEN_FLAG_WRITE :
+	  Object::FSIOObject::OPEN_FLAG_NONE);
+	break;
+      case RENAME:
+	fh = bucket->fsio()->renamer(dpp, rgw_obj_key(key));
+	ASSERT_TRUE(fh);
+	r = fh->rename_hold(dpp);
+	break;
+      case SETATTR:
+	{
+	  rgw::sal::FSIOAttrSet set;
+	  set.mode = 0640;
+	  r = bucket->fsio()->setattrs(dpp, rgw_obj_key(key), set, {}, nullptr,
+				       view, nullptr, nullptr, 0);
+	}
+	break;
+      case DELEG:
+	r = fh->deleg(dpp, client, Object::FSIOObject::DELEG_READ);
+	break;
+      }
+      const auto h = hold();
+      if (owner == NOT_DECLARED) {
+	EXPECT_NE(0, r);
+	EXPECT_TRUE(h && h->incarnation == gw.inc) << "a hold taken from it";
+      } else {
+	EXPECT_EQ(0, r);
+	EXPECT_FALSE(h && h->incarnation == gw.inc) << "its hold left";
+	EXPECT_EQ(call == RENAME, h.has_value());
+      }
+      if (fh && call == RENAME) {
+	EXPECT_EQ(0, fh->rename_release(dpp));
+      } else if (fh) {
+	EXPECT_EQ(0, fh->close(dpp, 0));
+      }
     }
   }
 }
