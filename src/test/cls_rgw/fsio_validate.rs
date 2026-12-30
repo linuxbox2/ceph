@@ -122,7 +122,8 @@ edition = "2021"
 //! Which steps a change needs is the caller's to say:  the driver runs
 //! what it is told and decides nothing about what changed.
 //!
-//! `--filter PATTERN` runs only the gtest tests matching `*PATTERN*`, with
+//! `--filter PATTERN` runs only the gtest tests matching `*PATTERN*`, or with
+//! `A:B`, `*A*` or `*B*`;  one of them that no test matched fails the run.  With
 //! each suite's INIT and SHUTDOWN, in the steps whose tests are gtest
 //! binaries taking a filter:  cls, librgw-rados, harness;  for s3-rados
 //! it selects the s3-tests-rs tests whose names match (a regex, with
@@ -313,8 +314,32 @@ fn step_timeout(o: &Opts, step: &str) -> u64 {
 /// The gtest filter for `--filter`, as an argument to append, or nothing
 fn gtest_filter(o: &Opts) -> String {
     o.filter.as_ref().map_or(String::new(), |f| {
-        format!(" --gtest_filter='*.INIT:*{f}*:*.SHUTDOWN'")
+        let names: Vec<_> = f.split(':').map(|n| format!("*{n}*")).collect();
+        format!(" --gtest_filter='*.INIT:{}:*.SHUTDOWN'", names.join(":"))
     })
+}
+
+/// The names in `--filter` that no gtest step ran a test of
+fn unmatched(o: &Opts, run_dir: &Path) -> Vec<String> {
+    const GTEST: &[&str] = &["cls", "librgw-rados", "harness"];
+    let Some(f) = o.filter.as_ref().filter(|_| o.steps.iter().any(|s| GTEST.contains(s))) else {
+        return vec![];
+    };
+    let mut ran = String::new();
+    for dir in o.pools.iter().map(|p| run_dir.join(p.sub())) {
+        for s in GTEST {
+            if let Ok(b) = std::fs::read(dir.join(format!("{s}.log"))) {
+                ran.extend(String::from_utf8_lossy(&b).lines()
+                           .filter(|l| l.starts_with("[ RUN ")).map(|l| format!("{l}\n")));
+            }
+        }
+    }
+    /* a name's own wildcards:  its parts, in order, on one line */
+    let matches = |n: &str, l: &str| {
+        let mut rest = l;
+        n.split('*').all(|p| rest.find(p).map(|i| rest = &rest[i + p.len()..]).is_some())
+    };
+    f.split(':').filter(|n| !ran.lines().any(|l| matches(n, l))).map(|n| n.to_string()).collect()
 }
 
 /// One command of the run:  what it is, how it is run, where its output goes.
@@ -413,6 +438,12 @@ fn main() {
             tag: String::new(),
         };
         failed |= !exec(&o, &c, &run_dir, &mut summary, expected_count);
+    }
+    if !o.dry_run {
+        for n in unmatched(&o, &run_dir) {
+            summary.push(format!("--filter       FAILED  no test matches {n}"));
+            failed = true;
+        }
     }
     finish(&o, &run_dir, &summary, failed);
 }
