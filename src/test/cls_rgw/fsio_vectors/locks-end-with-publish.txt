@@ -1,15 +1,12 @@
 # skip: LOCKS_END_WITH_PUBLISH
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_ZOMBIES=0
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ROLES=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_LOCK_LOST=1 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_CRASHES=0
 # replay: walk
-# (2026-12-28):  a gateway's last open is a writer's, closed while its unlock is kept.
-# Its leave starts the publish, and the publish ends the open:  the lock rows go with
-# it.  Skipped, they stay under no open.
+# (2026-12-30, in place of one that the comparison of all a gateway's rows caught:)
+# a gateway's last open is a writer's, and the release of its lock at the close is
+# lost, by whatever fault.  Its leave starts the publish, and the publish ends the
+# open:  the lock goes with it.  Skipped, it stays, nobody left to release it.
 gw1 client1 open for writing
-gw1 client1 lock R[1,3) wait
-gw2 crash
-gw1 client1 lock R[1,3) wait:  fsio_lockf
-gw1 client1 unlock [0,2)
-gw1 client1 unlock [0,2):  fsio_lockf fails, not applied
-gw1 sends an empty lock write after its failed one, reply lost
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  fsio_lockf
 gw1 client1 close
-gw1 sends an empty lock write after its failed one
+gw1 client1 close:  lost, not kept

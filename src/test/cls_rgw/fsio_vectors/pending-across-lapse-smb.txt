@@ -1,0 +1,45 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_LOCK_OPS=3 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_KINDS=s,s FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_OPS=5 FSIO_MODEL_LOCK_FAILS=2
+# replay: walks
+# Locking design §4.2, section 8 (2026-12-30):  a lock write under way as its gateway
+# loses contact, carrying an [MS-FSA] unlock, two locks of its range there.
+# Sampled from there, all in force.
+gw2 client1 open
+gw1 client1 open
+gw1 presumed dead, still running
+gw1 rearms, watches again
+gw2 client1 lock R[0,2) notify
+gw1 rearms:  increment
+gw2 client1 lock R[0,2) notify:  fsio_lockf fails, not applied
+gw2 sends an empty lock write after its failed one
+gw2 client1 lock R[0,2) notify:  read after ESTALE
+gw1 rearms:  reads its node's record
+gw2 client1 lock R[0,2) notify:  fsio_lockf
+gw2 presumed dead, still running
+gw1 rearms:  swaps
+recoverer2 passes
+gw1 takes up its opens, serves
+gw1 client1 lock R[0,2) notify
+gw1 client1 lock R[0,2) notify:  fsio_lockf
+gw1 client1 unlock [0,2)
+gw2 client1 fails over to gw1
+gw1 client1 unlock [0,2):  fsio_lockf fails, still in flight
+recoverer2 opens gw2's reclaim window
+gw1 sends an empty lock write after its failed one, in flight
+gw1's write in flight lands late
+gw1's write in flight never lands
+gw1 client2 reads what its open had
+gw1 client2 reclaims its open, its locks with it
+gw1 client1 lock W[0,2)
+gw1 sends an empty lock write after its failed one
+gw1 client1 lock W[0,2):  read after ESTALE
+gw1 client1 lock R[0,2)
+gw1 client1 lock R[0,2):  fsio_lockf
+gw1 client1 close
+gw1 client1 close:  fsio_lockf
+gw1 client2's reclaim answered, the record read
+gw1 client2 lock R[0,2)
+gw1 client2 lock R[0,2):  fsio_lockf fails, applied
+gw1 client2 unlock [0,2) while its lock waits
+gw1 sends an empty lock write after its failed one
+gw1 client2 lock W[1,3) notify
+gw1 presumed dead, still running

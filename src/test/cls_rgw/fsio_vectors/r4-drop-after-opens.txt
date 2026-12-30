@@ -1,42 +1,47 @@
 # skip: R4_DROP_AFTER_OPENS
-# disabled:  subsumed since the model's lock writes name their handle
-# (2026-12-27):  a declared-dead incarnation's late write is refused as
-# fenced (B6, P7), or by (g3) once its handle closes.  The check stands,
-# in the code.
-# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_LOCK_FAILS=1
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=2 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_R4_NLM=1 FSIO_MODEL_LOCK_FAILS=1
 # replay: walk
-# A window's end drops a declared-dead gateway's rows only after its opens
-# on the head are expired.  Skipped, a row is left with no open, hint or key
-# to end it.
-# (re-recorded 2026-12-26 by a walk, the R4 lock model rewritten to the
-# recovery core:  no revocation, no generations;  the trace first recorded
-# used steps that no longer exist.)
-gw2 client1 open
-gw2 client1 lock R[1,3)
+# A window's end drops a declared-dead gateway's rows only after its opens go.
+# (2026-12-30, in place of one disabled 2026-12-27:  a lock write under way as its
+# gateway loses contact names its handle now, as every one does.)  An NLM client's
+# lock write is under way as its gateway stops.  Skipped, the rows are dropped first,
+# the write lands under the open still there, and nobody is left to remove its lock.
 gw2 presumed dead, still running
-recoverer2 passes
 gw2 stops, its grace elapsed
-recoverer2 opens gw2's reclaim window
-recoverer2 decides gw2's window ends
 gw1 client1 open
+gw1 client1's shared open closes, idle
 recoverer1 passes
-recoverer2: gw2 writes declared_by
-recoverer1 decides gw2 taken over
-recoverer2: gw2 window ends
+recoverer1 opens gw2's reclaim window
+recoverer1 decides gw2's window ends
+gw1 client1 open
+gw1 client1 lock R[0,eof)
 gw1 presumed dead, still running
-gw2's write in flight lands late
-recoverer1: gw2 taken over
-a pass ends gw2's held access
-gw1 rearms:  increment
-recoverer2: gw2 key removed
-recoverer1 passes
-gw1 rearms:  reads its node's record
 recoverer2 passes
-gw1 rearms:  swaps
-gw1 takes up its opens, serves
-gw1 client1 lock W[1,3) wait
-gw1 client1 lock W[1,3) wait:  fsio_lockf
-gw1 client1 lock W[0,eof)
-gw1 client1 lock W[0,eof):  fsio_lockf
-gw1 client1 close
-# => the lock record left at the end:  1 clients, 1 owners, 0 delegations, waiting 0
+recoverer1: gw2 writes declared_by
+recoverer1 passes
+gw1 stops, its grace elapsed
+recoverer1 dies, restarts
+recoverer2 adopts gw2's reclaim window
+recoverer1 passes
+recoverer2 opens gw1's reclaim window
+recoverer2 decides gw1's window ends
+recoverer1 decides gw1 taken over
+recoverer2: gw1 writes declared_by
+recoverer2: gw1 window ends
+recoverer2: gw1 rows dropped
+gw1's write in flight lands late
+recoverer2: gw1 key removed
+recoverer1: gw1 taken over
+recoverer2 decides gw2's window ends
+recoverer2: gw2 writes declared_by
+recoverer2 passes
+recoverer2: gw2 window ends
+recoverer1 passes
+recoverer2 dies, restarts
+recoverer1 adopts gw2's reclaim window
+a pass ends gw1's held access
+recoverer2 passes
+recoverer1: gw2 rows dropped
+recoverer1: gw2 key removed
+recoverer1 passes
+recoverer2 passes

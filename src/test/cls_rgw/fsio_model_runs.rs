@@ -1669,12 +1669,9 @@ fn skip_table() -> Vec<Check> {
          * incarnation declared dead never comes back, so none of its opens
          * is past what an expiry names;  walked, its vector disabled */
         ("R4_DROP_WAITS_FOR_NAMED", locks, R4_LATE_FAILOVER_SKIP, false),
-        /* subsumed in the model since its lock writes name their handle
-         * (2026-12-27):  a declared-dead incarnation's late write is
-         * refused as fenced (B6, P7) before a drop's order matters, and
-         * once its handle closes by (g3);  walked, the check in the code.
-         * Its vector disabled */
-        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_NLM_FAILS_SKIP, false),
+        /* shown again since a lock write under way as its gateway loses contact
+         * names its handle, as every one does (2026-12-30) */
+        ("R4_DROP_AFTER_OPENS", locks, R4_LATE_NLM_FAILS_SKIP, true),
         ("R4_REARM_REJOINS", locks, R4_LATE_NLM_SKIP, true),
         /* since R1 (2026-12-28) a reclaim waits for its write's outcome, so
          * none is asked twice for a failed write:  not caught, walked;  the
@@ -1875,6 +1872,7 @@ fn skip_table() -> Vec<Check> {
         ("VIEW_READ_DISCARDED", locks, none, true),
         ("LOCKF_IO_OWN_VIEW", locks, none, true),
         ("MOVE_IGNORES_BROUGHT", locks, none, true),
+        ("LOCKF_PENDING_ACROSS_LAPSE", locks, none, true),
         ("HOLD_OWNER_LOOKED_UP", locks, none, true),
         ("COUNT_OWNERS_LOOKED_UP", ver, none, true),
         ("RECLAIM_ANSWERED_ONCE_READ", locks, none, true),

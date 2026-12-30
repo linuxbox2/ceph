@@ -156,6 +156,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   LOCKF_CALL_WAITS,                    // the model:  a lock call whose write's outcome is unknown waits for it, not answered (R1, 2026-12-28)
   LOCKF_CHECK_BEFORE_TAKE_UP,          // the model:  at a rearm a failed lock write's outcome is found before its file is taken up (P4, F6, 2026-12-28)
   LOCKF_REMOVAL_ANSWERED,              // the model:  an unlock whose write's outcome is unknown succeeds at once (R4, 2026-12-28)
+  LOCKF_PENDING_ACROSS_LAPSE,          // the model:  a lock write under way as its gateway loses contact is pending, its outcome found before the file is taken up (2026-12-30)
   LOCKF_DROP_WAITS_FOR_DECLARED,       // the model:  a presumed-dead gateway's rows no client can reclaim stay until it is declared dead (1.1, S1, 2026-12-28)
   MOVE_RECHECKS_WAITERS,               // the model:  a gateway re-checks its waiting requests after a reclaim brought locks to it (the open move)
   MOVE_WITH_OPEN,                      // fsio_join:  a reclaimed open brings its deny and its locks (the open move, 2026-12-28)

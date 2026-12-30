@@ -14544,6 +14544,170 @@ void r4_leave_in_flight(Gw& g)
   lk.write.reset();
 }
 
+/* §4.2:  a lock write of the gateway's with no reply, its outcome unknown until
+ * an empty lock write after it (Lk::failed):  `fate` 1, it applied;  0, it did
+ * not;  2, in flight, landing later or never.  `downgrade`:  DOWNGRADE_ASKED_AGAIN's */
+std::optional<std::string> lk_write_fails(World& w, Gw& g, int fate,
+					  bool downgrade)
+{
+  auto& lk = *g.lk;
+  auto& wr = *lk.write;
+  const auto in = lk_in_of(g, wr);
+  auto shrinks = [&in] {
+    return in.delta.shrinks() ||
+      std::any_of(in.earlier.begin(), in.earlier.end(),
+		  [](const auto& d) { return d.shrinks(); });
+  };
+  bool landed = wr.applied;	// an earlier send's, its reply lost
+  const auto before_fail = w.head;
+  if (fate == 1) {
+    fsio::lockf_out out;
+    cls_rgw_fsio_effects fx;
+    const auto before = w.head;
+    if (lockf_exec(w.head, in, out, fx) < 0 || out.refused ||
+	out.already_applied) {
+      w.head = before;
+    } else {
+      landed = true;
+      apply_remove_head(w, fx);
+    }
+  } else if (fate == 2) {
+    LkLate l;
+    l.handle = g.handle;
+    l.in = in;
+    l.failed_write = true;
+    lk.late.push_back(std::move(l));
+  }
+  /* no WAKE on a failure:  the periodic re-checks owe it, its own
+   * waiters' too */
+  if ((landed || fate == 2) && shrinks()) {
+    for (auto& o : w.gws) {
+      o.lk->wake_lost = 1;
+    }
+  }
+  lk.cached = false;
+  Lk::FailedWrite k;
+  k.seq = in.seq;
+  k.brought = lk.brought;
+  k.came = lk.came;
+  k.carried = in.earlier.size();
+  if (auto o = before_fail.opens.find(g.inc);
+      o != before_fail.opens.end()) {
+    k.stored = o->second.lockf_seq;
+  }
+  k.matters = r4_adds(in) || !wr.plan.woken.empty() ||
+    (lk.clients[wr.client].smb() &&
+     std::any_of(in.delta.lock_ops.begin(), in.delta.lock_ops.end(),
+		 [](const auto& op) {
+		   return op.op == rgw::fsio::lock_op::UNLOCK;
+		 }));
+  k.fate = landed ? 1 : fate == 2 ? 2 : 0;
+  {
+    auto t = lk.rec ? lk.rec->table : rgw::fsio::lock_table{};
+    k.without = lk_own_rows(t, g.inc);
+    bool ok = true;
+    for (const auto& d : in.earlier) {
+      ok = ok && d.apply_to(t) == 0;
+    }
+    if (ok && in.delta.apply_to(t) == 0) {
+      k.with = lk_own_rows(t, g.inc);
+    } else {
+      k.with = k.without;		// the class refuses it either way
+    }
+  }
+  if (!FSIO_SKIP_CHECK(LOCKF_DECIDES_FAILED_WRITE)) {
+    for (const auto& q : lk.waits.requests()) {
+      if (std::find(wr.plan.woken.begin(), wr.plan.woken.end(), q.id) !=
+	  wr.plan.woken.end()) {
+	k.woken.push_back(q);
+      }
+    }
+  }
+  /* a release's removals and unlocks, carried first in the next
+   * write;  an acquisition's own none (a reclaim's removals go with
+   * its rebind, or not at all) */
+  const bool releases = (!wr.reclaims || wr.releases) && !wr.wakes &&
+    !wr.share && (!wr.type || wr.closes || wr.deleg == 0);
+  if (releases && wr.plan.changes) {
+    auto rel = lk_unreleased_of(cls_rgw_fsio_lockf_delta{*wr.plan.changes});
+    if (lk.clients[wr.client].smb() &&
+	!FSIO_SKIP_CHECK(LOCKF_DECIDES_FAILED_WRITE) &&
+	!rel.lock_ops.empty()) {
+      cls_rgw_fsio_lockf_delta u;
+      u.lock_ops = std::move(rel.lock_ops);
+      rel.lock_ops.clear();
+      k.unlock = std::move(u);
+    }
+    if (lk_any(rel) && !FSIO_SKIP_CHECK(LOCKF_REMOVAL_KEPT)) {
+      lk.unreleased.push_back(std::move(rel));
+      lk.unreleased_expired.insert(wr.expired.begin(), wr.expired.end());
+    }
+  }
+  lk.failed = std::move(k);
+  /* the requests it woke, out of the queue once the step marking
+   * their outcome unknown to their clients has run */
+  auto hold = [&lk] {
+    for (const auto& q : lk.failed->woken) {
+      lk.waits.cancel(q.id);
+    }
+  };
+  /* a downgrade answered as failed (the defect 2026-12-16 fixed):  its
+   * client holds the write lock it gave up */
+  if (downgrade && FSIO_SKIP_CHECK(DOWNGRADE_ASKED_AGAIN)) {
+    hold();
+    lk.write.reset();
+    return std::nullopt;
+  }
+  lk_unknown(w, g, wr);
+  hold();
+  /* R4:  an unlock succeeds whatever became of its write, its removal
+   * kept (above) until it is done */
+  if (lk_removes(wr) && !FSIO_SKIP_CHECK(LOCKF_REMOVAL_ANSWERED)) {
+    return lk_removed(w, g, false);
+  }
+  /* F15:  a new delegation is not granted, its return kept;  one that
+   * replaces another its client has waits, as the rest */
+  if (wr.deleg && *wr.deleg && !wr.reclaims &&
+      !lk.clients[wr.client].deleg &&
+      !FSIO_SKIP_CHECK(LOCKF_REMOVAL_ANSWERED)) {
+    cls_rgw_fsio_lockf_delta back;
+    if (wr.plan.changes) {
+      back.remove_delegs = wr.plan.changes->add_delegs;
+    }
+    if (lk_any(back)) {
+      lk.unreleased.push_back(std::move(back));
+    }
+    lk.clients[wr.client].deleg_unknown = 0;
+    lk.clients[wr.client].gave_deleg = 1;
+    lk.write.reset();
+    return std::nullopt;
+  }
+  /* R1:  a lock, a deny or a reclaim waits for the outcome;  a removal
+   * is kept, a wake is nobody's call, a new delegation is not granted */
+  if (!releases && !wr.wakes && !wr.undoes &&
+      !FSIO_SKIP_CHECK(LOCKF_CALL_WAITS)) {
+    lk.failed->waits = true;
+    wr.phase = LkPhase::REREAD;	// after the empty lock write
+    return std::nullopt;
+  }
+  if (wr.reclaims && !wr.releases) {
+    lk.write.reset();		// DELAY:  its client reclaims again
+    return std::nullopt;
+  }
+  /* a close does not leave before its
+   * gateway decides whether its write applied (its leave would take
+   * the number the class keeps with its opens, and its rows):  after
+   * the empty lock write, planned again from the read, then it
+   * leaves */
+  if (wr.closes) {
+    wr.tries = 0;
+    wr.applied = 0;
+    wr.phase = LkPhase::REREAD;
+    return std::nullopt;
+  }
+  return lk_done(w, g, -EBUSY);
+}
+
 /* the opens of `dead` still on the head, which its rows' drop waits for:
  * those a peer's expiry can name, up to `last`, the last handle its pass
  * knew (round 16, H3);  skipped, any, a rearmed gateway's too, which is
@@ -16953,15 +17117,26 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		   !lk0.take_up && lk0.lapses < cfg.lapses))) {
     add(fmt::format("gw{} presumed dead, still running", g0.inc),
 	[](World& w, Gw& g) {
-	  g.zombie = 1;
-	  g.lk->lapses += cfg.r4 ? 1 : 0;
-	  g.lk->rearmed = 0;
-	  w.watches.erase(g.inc);	// its watch lapsed:  unlisted
-	  if (cfg.r4 && g.lk->write) {	// FSIO_MODEL_R4_LATE
-	    lk_unknown(w, g, *g.lk->write);
-	    r4_leave_in_flight(g);
+	  auto& lk = *g.lk;
+	  std::optional<std::string> v;
+	  if (cfg.r4 && lk.write) {	// FSIO_MODEL_R4_LATE
+	    /* one under way is as one with no reply:  pending, its outcome found
+	     * before the file is taken up (locking design §4.2, section 8) */
+	    const auto& wr = *lk.write;
+	    if (wr.phase == LkPhase::SEND && !lk.failed && !wr.undoes &&
+		(wr.plan.changes || wr.waiting || !wr.earlier.empty()) &&
+		!FSIO_SKIP_CHECK(LOCKF_PENDING_ACROSS_LAPSE)) {
+	      v = lk_write_fails(w, g, 2, false);
+	    } else {
+	      lk_unknown(w, g, *lk.write);
+	      r4_leave_in_flight(g);
+	    }
 	  }
-	  return std::nullopt;
+	  g.zombie = 1;
+	  lk.lapses += cfg.r4 ? 1 : 0;
+	  lk.rearmed = 0;
+	  w.watches.erase(g.inc);	// its watch lapsed:  unlisted
+	  return v;
 	}, true);
   }
   /* FSIO_MODEL_R4 stage 2:  its node starts a successor while it runs on,
@@ -18031,7 +18206,8 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
      * which goes only once it is known not to have applied.  Nothing is
      * taken back.  A mandatory lock's undo is not a client's call */
     if (lk0.fails < cfg.lock_fails && !lk0.failed && !lk0.write->undoes &&
-	(lk0.write->plan.changes || lk0.write->waiting)) {
+	(lk0.write->plan.changes || lk0.write->waiting ||
+	 !lk0.write->earlier.empty())) {
       const auto& c = lk0.clients[lk0.write->client];
       bool downgrade = false;
       for (size_t b = 0; b < LOCK_BYTES; ++b) {
@@ -18051,164 +18227,9 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	add(who + (fate == 1 ? ":  fsio_lockf fails, applied" :
 		   fate == 0 ? ":  fsio_lockf fails, not applied" :
 		   ":  fsio_lockf fails, still in flight"),
-	    [fate, downgrade](World& w, Gw& g) -> std::optional<std::string> {
-	  auto& lk = *g.lk;
-	  auto& wr = *lk.write;
-	  const auto in = lk_in_of(g, wr);
-	  auto shrinks = [&in] {
-	    return in.delta.shrinks() ||
-	      std::any_of(in.earlier.begin(), in.earlier.end(),
-			  [](const auto& d) { return d.shrinks(); });
-	  };
-	  bool landed = wr.applied;	// an earlier send's, its reply lost
-	  const auto before_fail = w.head;
-	  if (fate == 1) {
-	    fsio::lockf_out out;
-	    cls_rgw_fsio_effects fx;
-	    const auto before = w.head;
-	    if (lockf_exec(w.head, in, out, fx) < 0 || out.refused ||
-		out.already_applied) {
-	      w.head = before;
-	    } else {
-	      landed = true;
-	      apply_remove_head(w, fx);
-	    }
-	  } else if (fate == 2) {
-	    LkLate l;
-	    l.handle = g.handle;
-	    l.in = in;
-	    l.failed_write = true;
-	    lk.late.push_back(std::move(l));
-	  }
-	  /* no WAKE on a failure:  the periodic re-checks owe it, its own
-	   * waiters' too */
-	  if ((landed || fate == 2) && shrinks()) {
-	    for (auto& o : w.gws) {
-	      o.lk->wake_lost = 1;
-	    }
-	  }
-	  ++lk.fails;
-	  lk.cached = false;
-	  Lk::FailedWrite k;
-	  k.seq = in.seq;
-	  k.brought = lk.brought;
-	  k.came = lk.came;
-	  k.carried = in.earlier.size();
-	  if (auto o = before_fail.opens.find(g.inc);
-	      o != before_fail.opens.end()) {
-	    k.stored = o->second.lockf_seq;
-	  }
-	  k.matters = r4_adds(in) || !wr.plan.woken.empty() ||
-	    (lk.clients[wr.client].smb() &&
-	     std::any_of(in.delta.lock_ops.begin(), in.delta.lock_ops.end(),
-			 [](const auto& op) {
-			   return op.op == rgw::fsio::lock_op::UNLOCK;
-			 }));
-	  k.fate = landed ? 1 : fate == 2 ? 2 : 0;
-	  {
-	    auto t = lk.rec ? lk.rec->table : rgw::fsio::lock_table{};
-	    k.without = lk_own_rows(t, g.inc);
-	    bool ok = true;
-	    for (const auto& d : in.earlier) {
-	      ok = ok && d.apply_to(t) == 0;
-	    }
-	    if (ok && in.delta.apply_to(t) == 0) {
-	      k.with = lk_own_rows(t, g.inc);
-	    } else {
-	      k.with = k.without;		// the class refuses it either way
-	    }
-	  }
-	  if (!FSIO_SKIP_CHECK(LOCKF_DECIDES_FAILED_WRITE)) {
-	    for (const auto& q : lk.waits.requests()) {
-	      if (std::find(wr.plan.woken.begin(), wr.plan.woken.end(), q.id) !=
-		  wr.plan.woken.end()) {
-		k.woken.push_back(q);
-	      }
-	    }
-	  }
-	  /* a release's removals and unlocks, carried first in the next
-	   * write;  an acquisition's own none (a reclaim's removals go with
-	   * its rebind, or not at all) */
-	  const bool releases = (!wr.reclaims || wr.releases) && !wr.wakes &&
-	    !wr.share && (!wr.type || wr.closes || wr.deleg == 0);
-	  if (releases && wr.plan.changes) {
-	    auto rel = lk_unreleased_of(cls_rgw_fsio_lockf_delta{*wr.plan.changes});
-	    if (lk.clients[wr.client].smb() &&
-		!FSIO_SKIP_CHECK(LOCKF_DECIDES_FAILED_WRITE) &&
-		!rel.lock_ops.empty()) {
-	      cls_rgw_fsio_lockf_delta u;
-	      u.lock_ops = std::move(rel.lock_ops);
-	      rel.lock_ops.clear();
-	      k.unlock = std::move(u);
-	    }
-	    if (lk_any(rel) && !FSIO_SKIP_CHECK(LOCKF_REMOVAL_KEPT)) {
-	      lk.unreleased.push_back(std::move(rel));
-	      lk.unreleased_expired.insert(wr.expired.begin(), wr.expired.end());
-	    }
-	  }
-	  lk.failed = std::move(k);
-	  /* the requests it woke, out of the queue once the step marking
-	   * their outcome unknown to their clients has run */
-	  auto hold = [&lk] {
-	    for (const auto& q : lk.failed->woken) {
-	      lk.waits.cancel(q.id);
-	    }
-	  };
-	  /* a downgrade answered as failed (the defect 2026-12-16 fixed):  its
-	   * client holds the write lock it gave up */
-	  if (downgrade && FSIO_SKIP_CHECK(DOWNGRADE_ASKED_AGAIN)) {
-	    hold();
-	    lk.write.reset();
-	    return std::nullopt;
-	  }
-	  lk_unknown(w, g, wr);
-	  hold();
-	  /* R4:  an unlock succeeds whatever became of its write, its removal
-	   * kept (above) until it is done */
-	  if (lk_removes(wr) && !FSIO_SKIP_CHECK(LOCKF_REMOVAL_ANSWERED)) {
-	    return lk_removed(w, g, false);
-	  }
-	  /* F15:  a new delegation is not granted, its return kept;  one that
-	   * replaces another its client has waits, as the rest */
-	  if (wr.deleg && *wr.deleg && !wr.reclaims &&
-	      !lk.clients[wr.client].deleg &&
-	      !FSIO_SKIP_CHECK(LOCKF_REMOVAL_ANSWERED)) {
-	    cls_rgw_fsio_lockf_delta back;
-	    if (wr.plan.changes) {
-	      back.remove_delegs = wr.plan.changes->add_delegs;
-	    }
-	    if (lk_any(back)) {
-	      lk.unreleased.push_back(std::move(back));
-	    }
-	    lk.clients[wr.client].deleg_unknown = 0;
-	    lk.clients[wr.client].gave_deleg = 1;
-	    lk.write.reset();
-	    return std::nullopt;
-	  }
-	  /* R1:  a lock, a deny or a reclaim waits for the outcome;  a removal
-	   * is kept, a wake is nobody's call, a new delegation is not granted */
-	  if (!releases && !wr.wakes && !wr.undoes &&
-	      !FSIO_SKIP_CHECK(LOCKF_CALL_WAITS)) {
-	    lk.failed->waits = true;
-	    wr.phase = LkPhase::REREAD;	// after the empty lock write
-	    return std::nullopt;
-	  }
-	  if (wr.reclaims && !wr.releases) {
-	    lk.write.reset();		// DELAY:  its client reclaims again
-	    return std::nullopt;
-	  }
-	  /* a close does not leave before its
-	   * gateway decides whether its write applied (its leave would take
-	   * the number the class keeps with its opens, and its rows):  after
-	   * the empty lock write, planned again from the read, then it
-	   * leaves */
-	  if (wr.closes) {
-	    wr.tries = 0;
-	    wr.applied = 0;
-	    wr.phase = LkPhase::REREAD;
-	    return std::nullopt;
-	  }
-	  return lk_done(w, g, -EBUSY);
+	    [fate, downgrade](World& w, Gw& g) {
+	  ++g.lk->fails;
+	  return lk_write_fails(w, g, fate, downgrade);
 	}, true);
       }
     }
@@ -21460,6 +21481,7 @@ TEST(FSIOModel, Explore)
       {"LOCKF_DELEG_JUDGES_ADDED", cls_rgw_fsio_check::LOCKF_DELEG_JUDGES_ADDED},
       {"LOCKF_REFUSED_SENDS_KEPT", cls_rgw_fsio_check::LOCKF_REFUSED_SENDS_KEPT},
       {"MOVE_IGNORES_BROUGHT", cls_rgw_fsio_check::MOVE_IGNORES_BROUGHT},
+      {"LOCKF_PENDING_ACROSS_LAPSE", cls_rgw_fsio_check::LOCKF_PENDING_ACROSS_LAPSE},
       {"HOLD_OWNER_LOOKED_UP", cls_rgw_fsio_check::HOLD_OWNER_LOOKED_UP},
       {"COUNT_OWNERS_LOOKED_UP", cls_rgw_fsio_check::COUNT_OWNERS_LOOKED_UP},
       {"CHANGE_OWNER_LOOKED_UP", cls_rgw_fsio_check::CHANGE_OWNER_LOOKED_UP},
