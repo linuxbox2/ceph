@@ -218,6 +218,13 @@ bool clear_dead_hold(const DoutPrefixProvider* dpp, RadosStore* store,
 		     const RGWBucketInfo& info, const std::string& name,
 		     const std::string& head_oid,
 		     const neorados::IOContext& head_ioc);
+/* FSIO_LOCKING_DESIGN.md §6.3 (C3):  an NFS attribute change of `name`, refused by
+ * another gateway's client's delegation:  recalled, and the client that made the
+ * change told to try again, -EAGAIN */
+int recall_refusing(const DoutPrefixProvider* dpp, RadosStore* store,
+		    const RGWBucketInfo& info, const std::string& name,
+		    const std::string& head_oid,
+		    const neorados::IOContext& head_ioc);
 
 } // anonymous namespace
 
@@ -5550,6 +5557,9 @@ int RadosFSIOObject::rename_hold(const DoutPrefixProvider* dpp)
     }
     if (r == -CLS_RGW_ERR_FSIO_BUSY) {
       r = -EPERM;
+    } else if (r == -CLS_RGW_ERR_FSIO_DELEGATED) {
+      recall_conflicting(dpp, true);	// granted since reclaim_hold() looked
+      r = -EAGAIN;
     }
     if (r < 0) {
       drop_hint();
@@ -6587,6 +6597,17 @@ int expire_on_head(const DoutPrefixProvider* dpp, RadosStore* store,
       rgw::fsio::state_index_shard(head_oid, shards)), hint,
     {rados->fsio_incarnation(), 0}, cls_rgw_fsio_expired::EVERY, false, true,
     window_over, true);
+}
+
+int recall_refusing(const DoutPrefixProvider* dpp, RadosStore* store,
+		    const RGWBucketInfo& info, const std::string& name,
+		    const std::string& head_oid,
+		    const neorados::IOContext& head_ioc)
+{
+  RadosFSIOObject o(store, info, rgw_obj_key(name), head_oid, head_ioc,
+		    {store->getRados()->fsio_incarnation(), 0});
+  o.recall_conflicting(dpp, true);
+  return -EAGAIN;
 }
 
 bool clear_dead_hold(const DoutPrefixProvider* dpp, RadosStore* store,
@@ -10713,6 +10734,7 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
   const bool tracking_only = id_tag->empty();
   rgwrados::index::Update index(store, info, obj);
   in.expected_id_tag = *id_tag;
+  in.gateway = rados->fsio_incarnation();
   if (!tracking_only) {
     if (int r = index.prepare(dpp, CLS_RGW_OP_ADD); r < 0) {
       return r;
@@ -10764,6 +10786,9 @@ int fsio_setattrs_on(const DoutPrefixProvider* dpp, RadosStore* store,
 		  cpp_strerror(-r));
     if (!tracking_only) {
       index.cancel(dpp, true);
+    }
+    if (r == -CLS_RGW_ERR_FSIO_DELEGATED) {
+      return recall_refusing(dpp, store, info, name, raw.oid, ioc);
     }
     /* still racing after the wait:  the caller's retryable delay */
     return r == -CLS_RGW_ERR_FSIO_MTIME ? -CLS_RGW_ERR_FSIO_BUSY : r;
@@ -10822,6 +10847,7 @@ int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
     return ceph::from_error_code(e.code());
   }
   in.target = cls_rgw_fsio_setattrs_target::OLH_HEAD;
+  in.gateway = rados->fsio_incarnation();
   in.now = ceph::real_clock::now();
   in.mtime = in.now;
   /* step 3:  the OLH head's mtime strictly increases, as a tracking-only
@@ -10854,6 +10880,9 @@ int fsio_setattrs_olh(const DoutPrefixProvider* dpp, RadosStore* store,
 		in.instance, r, *found);
   if (r == -CLS_RGW_ERR_FSIO_MTIME) {
     return -CLS_RGW_ERR_FSIO_BUSY;
+  }
+  if (r == -CLS_RGW_ERR_FSIO_DELEGATED) {
+    return recall_refusing(dpp, store, info, name, raw.oid, ioc);
   }
   if (r == 0) {
     rados->fsio_notify_change(info.bucket, name, std::nullopt, origin);

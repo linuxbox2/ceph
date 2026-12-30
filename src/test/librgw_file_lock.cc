@@ -27,6 +27,7 @@
 #include "common/ceph_argparse.h"
 #include "common/dout.h"
 #include "include/scope_guard.h"
+#include "rgw_acl.h"
 #include "rgw_lib.h"
 #include "rgw_file_int.h"
 #include "driver/rados/rgw_sal_rados.h"
@@ -767,6 +768,283 @@ TEST(FsioLock, RemoveAndRenameRecallDelegations) {
   }
   (void)rgw_fh_rele(fs, vfh, RGW_FH_RELE_FLAG_NONE);
   inbox->stop();
+}
+
+/* the sender's gateway live, its inbox read:  what a delegation of its client's
+ * is recalled by */
+struct RecallsSeen {
+  ForeignLive live;
+  ForeignInbox sink;
+  std::shared_ptr<rgw::fsio::Inbox> inbox;
+  size_t recalls = 0;
+
+  void start() {
+    const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+    ASSERT_EQ(0, live.start()) << "the sender's liveness watch";
+    inbox = std::make_shared<rgw::fsio::Inbox>(*sender);
+    ASSERT_EQ(0, inbox->start(&dp, rgw_pool(control_pool), &sink));
+  }
+  /* stopped before `sink` goes, past a fatal failure too */
+  ~RecallsSeen() {
+    if (inbox) {
+      inbox->stop();
+    }
+  }
+  /* one more, of `client`'s on `name` */
+  void one(const std::string& name, uint64_t client) {
+    ASSERT_TRUE(sink.wait(++recalls)) << "no RECALL reached the holder's inbox";
+    std::lock_guard l{sink.mtx};
+    EXPECT_EQ(rgw_fsio_lock_msg::RECALL, sink.got.back().type);
+    EXPECT_EQ(name, sink.got.back().key);
+    EXPECT_EQ(client, sink.got.back().client_id);
+  }
+};
+
+/* a new object of S3's, and its handle */
+void put_file(const std::string& name, File* f,
+	      rgw_file_handle* dir = bucket_fh,
+	      const std::string& bkt = bucket_name)
+{
+  ASSERT_EQ(0, s3_put(name, "a", bkt));
+  ASSERT_EQ(0, rgw_lookup(fs, dir, name.c_str(), &f->fh, nullptr, 0,
+			  RGW_LOOKUP_FLAG_NONE));
+}
+
+bool name_there(rgw_file_handle* dir, const std::string& name)
+{
+  rgw_file_handle* fh = nullptr;
+  const int r = rgw_lookup(fs, dir, name.c_str(), &fh, nullptr, 0,
+			   RGW_LOOKUP_FLAG_NONE);
+  if (r == 0) {
+    (void)rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  }
+  return r == 0;
+}
+
+int chmod_of(struct rgw_file_handle* fh, mode_t mode)
+{
+  struct stat st{};
+  st.st_mode = mode;
+  return rgw_setattr(fs, fh, &st, RGW_SETATTR_MODE, RGW_SETATTR_FLAG_NONE);
+}
+
+mode_t mode_of(struct rgw_file_handle* fh)
+{
+  struct stat st{};
+  EXPECT_EQ(0, rgw_getattr(fs, fh, &st, RGW_GETATTR_FLAG_NONE));
+  return st.st_mode & 07777;
+}
+
+rgw::RGWLibFS* lib_fs() {
+  return static_cast<rgw::RGWLibFS*>(fs->fs_private);
+}
+
+/* §6.3 (C3):  an NFS attribute change of a file while another gateway's client
+ * has a delegation of it, read or write, changes nothing:  the delegation is
+ * recalled, and the client told to try again */
+TEST(FsioLock, AttrChangeRecallsDelegations) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  RecallsSeen seen;
+  ASSERT_NO_FATAL_FAILURE(seen.start());
+  uint64_t client = 90;
+  for (const auto type : {rgw::fsio::lock_deleg::READ,
+			  rgw::fsio::lock_deleg::WRITE}) {
+    SCOPED_TRACE(fmt::format("type {}", int(type)));
+    const auto name = fmt::format("chmod-{}", int(type));
+    File f;
+    ASSERT_NO_FATAL_FAILURE(put_file(name, &f));
+    ASSERT_EQ(0, chmod_of(f.fh, 0640));
+    Head hd;
+    ASSERT_EQ(0, head_of(name, &hd));
+    ++client;
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, true));
+    EXPECT_EQ(-EAGAIN, chmod_of(f.fh, 0600));
+    EXPECT_EQ(0640u, mode_of(f.fh));
+    ASSERT_NO_FATAL_FAILURE(seen.one(name, client));
+    EXPECT_EQ(1u, delegs_on(hd));
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, false));
+    EXPECT_EQ(0, chmod_of(f.fh, 0600));
+    EXPECT_EQ(0600u, mode_of(f.fh));
+    drop_file(&f);
+  }
+}
+
+/* the same, versioned, a delete marker current:  the change is one call on the
+ * OLH head, which looks at the delegations itself.  By the driver, librgw's
+ * handle being of a name S3 has removed */
+TEST(FsioLock, AttrChangeOverAMarkerRecallsDelegations) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  RecallsSeen seen;
+  ASSERT_NO_FATAL_FAILURE(seen.start());
+  const std::string vb = bucket_name + "-v";
+  rgw_file_handle* vfh = nullptr;
+  ASSERT_NO_FATAL_FAILURE(versioned_bucket(vb, &vfh));
+  (void)rgw_fh_rele(fs, vfh, RGW_FH_RELE_FLAG_NONE);
+  std::unique_ptr<rgw::sal::Bucket> b;
+  ASSERT_EQ(0, rgw::g_rgwlib->get_driver()->load_bucket(
+	      &dp, rgw_bucket("", vb), &b, null_yield));
+  auto* fd = lib_fs()->fsio_driver(b.get());
+  ASSERT_NE(nullptr, fd);
+  uint64_t client = 100;
+  for (const auto type : {rgw::fsio::lock_deleg::READ,
+			  rgw::fsio::lock_deleg::WRITE}) {
+    SCOPED_TRACE(fmt::format("type {}", int(type)));
+    const auto name = fmt::format("chmod-marker-{}", int(type));
+    ASSERT_EQ(0, s3_put(name, "a", vb));
+    Head hd;
+    ASSERT_EQ(0, head_of(name, &hd, vb));
+    ++client;
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, true));
+    {
+      auto obj = b->get_object(rgw_obj_key(name));
+      auto del = obj->get_delete_op();
+      del->params.bucket_owner = b->get_owner();
+      del->params.versioning_status = b->get_info().versioning_status();
+      ASSERT_EQ(0, del->delete_obj(&dp, null_yield, 0));
+    }
+    ASSERT_EQ(1u, delegs_on(hd)) << "S3's delete does not end it";
+    auto change = [&] {
+      rgw::sal::FSIOAttrSet set;
+      set.mode = 0600;
+      rgw::sal::FSIOView view;
+      return fd->setattrs(&dp, rgw_obj_key(name), set, {}, nullptr, view,
+			  nullptr, nullptr, 0);
+    };
+    EXPECT_EQ(-EAGAIN, change());
+    ASSERT_NO_FATAL_FAILURE(seen.one(name, client));
+    EXPECT_EQ(1u, delegs_on(hd));
+    ASSERT_EQ(0, foreign_deleg(hd, client, type, false));
+    /* the holder's open is there still:  a success, applied nowhere (RADOS
+     * design §3.9, step 5a) */
+    EXPECT_EQ(0, change());
+  }
+}
+
+/* a directory's attributes are its object's, stored by an ordinary RGW request:
+ * one that fails, here for the object's owner, leaves the handle's as they were */
+TEST(FsioLock, AFailedChangeOfADirectoryIsNotReported) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const std::string name = "chmod-dir";
+  struct stat st{};
+  st.st_mode = 0755;
+  struct rgw_file_handle* fh = nullptr;
+  ASSERT_EQ(0, rgw_mkdir(fs, bucket_fh, name.c_str(), &st, RGW_SETATTR_MODE,
+			 &fh, RGW_MKDIR_FLAG_NONE));
+  ASSERT_EQ(0, chmod_of(fh, 0750));
+  std::unique_ptr<rgw::sal::Bucket> b;
+  ASSERT_EQ(0, rgw::g_rgwlib->get_driver()->load_bucket(
+	      &dp, rgw_bucket("", bucket_name), &b, null_yield));
+  auto owned_by = [&](const rgw_owner& owner) {
+    RGWAccessControlPolicy acl;
+    acl.create_default(owner, "");
+    ceph::buffer::list bl;
+    encode(acl, bl);
+    return b->get_object(rgw_obj_key(name + "/"))->modify_obj_attrs(
+      RGW_ATTR_ACL, bl, null_yield, &dp, 0);
+  };
+  ASSERT_EQ(0, owned_by(rgw_user("", "someone-else")));
+  EXPECT_EQ(-EIO, chmod_of(fh, 0700));
+  EXPECT_EQ(0750u, mode_of(fh));
+  ASSERT_EQ(0, owned_by(b->get_owner()));
+  EXPECT_EQ(0, chmod_of(fh, 0700));
+  EXPECT_EQ(0700u, mode_of(fh));
+  (void)rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  EXPECT_EQ(0, rgw_unlink(fs, bucket_fh, name.c_str(), RGW_UNLINK_FLAG_NONE));
+}
+
+/* §6.3 (C9):  a delegation granted to another gateway's client after the look
+ * that rgw_unlink() and rgw_rename() take first:  the change itself is refused,
+ * the delegation recalled and the client told to try again, a rename's hold not
+ * left.  Here that look is passed by */
+TEST(FsioLock, AGrantThatCrossesARemoveOrRenameIsRecalled) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  RecallsSeen seen;
+  ASSERT_NO_FATAL_FAILURE(seen.start());
+  auto* dir = rgw::get_rgwfh(bucket_fh);
+  uint64_t client = 110;
+  for (const auto type : {rgw::fsio::lock_deleg::READ,
+			  rgw::fsio::lock_deleg::WRITE}) {
+    for (const bool rename : {false, true}) {
+      SCOPED_TRACE(fmt::format("{}, type {}", rename ? "a rename" : "a remove",
+			       int(type)));
+      const auto name = fmt::format("crossed-{}-{}", rename ? "mv" : "rm",
+				    int(type));
+      const auto to = name + "-new";
+      auto change = [&] {
+	return rename ?
+	  lib_fs()->rename(dir, dir, name.c_str(), to.c_str(),
+			   RGW_RENAME_FLAG_NONE) :
+	  lib_fs()->unlink(dir, name.c_str());
+      };
+      File f;
+      ASSERT_NO_FATAL_FAILURE(put_file(name, &f));
+      Head hd;
+      ASSERT_EQ(0, head_of(name, &hd));
+      ++client;
+      ASSERT_EQ(0, foreign_deleg(hd, client, type, true));
+      EXPECT_EQ(-EAGAIN, change());
+      ASSERT_NO_FATAL_FAILURE(seen.one(name, client));
+      EXPECT_TRUE(name_there(bucket_fh, name));
+      EXPECT_FALSE(name_there(bucket_fh, to));
+      EXPECT_EQ(1u, delegs_on(hd));
+      ASSERT_EQ(0, foreign_deleg(hd, client, type, false));
+      EXPECT_EQ(0, change());
+      EXPECT_FALSE(name_there(bucket_fh, name));
+      EXPECT_EQ(rename, name_there(bucket_fh, to));
+      drop_file(&f);
+    }
+  }
+}
+
+/* §6.3:  a delegation of the gateway's own client's is ganesha's to check:  the
+ * driver and the class refuse no attribute change, remove or rename for it */
+TEST(FsioLock, ItsOwnClientsDelegationRefusesNoChange) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const Client own{120, "host120"};
+  for (const uint32_t type : {RGW_DELEG_READ, RGW_DELEG_WRITE}) {
+    for (const bool rename : {false, true}) {
+      if (rename && type == RGW_DELEG_WRITE) {
+	continue;		// open for writing:  a rename is refused (EPERM)
+      }
+      SCOPED_TRACE(fmt::format("type {}{}", type, rename ? ", a rename" : ""));
+      auto name = fmt::format("own-{}-{}", type, rename ? "mv" : "rm");
+      File f;
+      ASSERT_NO_FATAL_FAILURE(put_file(name, &f));
+      rgw_open_fd fd = nullptr;
+      ASSERT_EQ(0, open_as(f.fh, own.id,
+			   type == RGW_DELEG_WRITE ? O_RDWR : O_RDONLY, &fd));
+      f.fds.push_back(fd);
+      ASSERT_EQ(0, deleg(f.fh, fd, own, type));
+      Head hd;
+      ASSERT_EQ(0, head_of(name, &hd));
+      ASSERT_EQ(1u, delegs_on(hd));
+      EXPECT_EQ(0, chmod_of(f.fh, 0600));
+      EXPECT_EQ(0600u, mode_of(f.fh));
+      EXPECT_EQ(1u, delegs_on(hd));
+      if (rename) {
+	EXPECT_EQ(0, rgw_rename(fs, bucket_fh, name.c_str(), bucket_fh,
+				(name + "-new").c_str(), RGW_RENAME_FLAG_NONE));
+	EXPECT_TRUE(name_there(bucket_fh, name + "-new"));
+      } else {
+	EXPECT_EQ(0, rgw_unlink(fs, bucket_fh, name.c_str(),
+				RGW_UNLINK_FLAG_NONE));
+      }
+      EXPECT_FALSE(name_there(bucket_fh, name));
+      drop_file(&f);
+    }
+  }
 }
 
 /* the sender's gateway writes (`add`) or removes its open 9's share

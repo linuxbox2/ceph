@@ -8229,6 +8229,10 @@ void RGWRados::Object::replace_head(const DoutPrefixProvider *dpp,
 				     cls_rgw_fsio::replace_mode::DELETE);
     call.expected_id_tag = delete_id_tag ? *delete_id_tag : std::string{};
     call.renamer = fsio_renamer;
+    if (fsio_unlink) {
+      /* its own clients' delegations do not refuse it */
+      call.caller.incarnation = store->fsio_incarnation();
+    }
     break;
   case head_op::REMOVE_NULL:
     call.mode = static_cast<uint8_t>(cls_rgw_fsio::replace_mode::REMOVE_NULL);

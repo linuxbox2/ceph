@@ -707,6 +707,12 @@ namespace rgw {
     }
     unref(rgw_fh);
 
+    /* another gateway's client was granted a delegation since the caller's
+     * fsio_reclaim_hold():  recalled, and the remove tried again */
+    if (rc == -CLS_RGW_ERR_FSIO_DELEGATED) {
+      (void) parent->fsio_reclaim_hold(name);
+      rc = -EAGAIN;
+    }
     return rc;
   } /* RGWLibFS::unlink */
 
@@ -1717,10 +1723,10 @@ namespace rgw {
       break;
     };
 
-    rgw_fh->create_stat(st, mask);
-
     /* §3.9:  an FSIO-served file's change goes to the object in place,
-     * open or not;  a size alone is the truncate's, done above */
+     * open or not;  a size alone is the truncate's, done above.  The
+     * handle's attributes change once it is made:  refused, a GETATTR would
+     * report it */
     auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type);
     const uint32_t attr_mask = mask & ~(RGW_SETATTR_SIZE | RGW_SETATTR_CTIME);
     if (f && rgw_fh->is_file() && attr_mask) {
@@ -1742,6 +1748,9 @@ namespace rgw {
       }
       rc = fsio_change(rgw_fh, change, {}, 0, guard);
       if (rc != -ENOTSUP) {
+	if (rc == 0 && ! f->fsio_view.valid) {
+	  rgw_fh->create_stat(st, mask);	// no stat of it came back
+	}
 	return rc;
       }
     } else if (f && rgw_fh->is_file()) {
@@ -1749,9 +1758,23 @@ namespace rgw {
        * path (-ENOTSUP) takes it below */
       rc = fsio_change(rgw_fh, {}, {}, 0, guard);
       if (rc != -ENOTSUP) {
+	if (rc == 0) {
+	  rgw_fh->create_stat(st, mask);
+	}
 	return rc;
       }
     }
+
+    /* a directory's, or a driver's that has no change in place:  stored as
+     * encoded from the handle's attributes, put back if that fails */
+    const auto was = rgw_fh->state;
+    bool stored = false;
+    auto put_back = make_scope_guard([&] {
+      if (! stored) {
+	rgw_fh->state = was;
+      }
+    });
+    rgw_fh->create_stat(st, mask);
 
     /* if FSIO handle is active, write attrs to the shadow */
     if (f && f->fsio_hdl) {
@@ -1768,6 +1791,7 @@ namespace rgw {
       const DoutPrefix adp(cct, dout_subsys, "rgw setattr: ");
       rc = f->fsio_hdl->fsetattrs(&adp, attrs, 0);
       if (rc == 0) {
+	stored = true;
 	rgw_fh->set_ctime(real_clock::to_timespec(real_clock::now()));
       }
       return rc;
@@ -1820,6 +1844,7 @@ namespace rgw {
       return -EIO;
     }
 
+    stored = true;
     rgw_fh->set_ctime(real_clock::to_timespec(real_clock::now()));
 
     return 0;
