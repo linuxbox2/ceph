@@ -166,6 +166,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   REMOVAL_FINDS_RECLAIMED,             // the model:  a removal under an open reclaimed beside a pending lock write is planned from what came with it (2026-12-30)
   IO_CHECKS_RECLAIMED,                 // the model:  and the gateway's own I/O is checked against that too (2026-12-30)
   HOLD_OWNER_LOOKED_UP,                // the model:  a call refused by a rename's hold clears one whose gateway is declared dead or has no key (2026-12-30)
+  LOCK_CALL_LOOKS_UP,                  // the model:  a lock, a deny or a delegation that conflicts with what another gateway recorded looks up that gateway, and clears one whose window is over (2026-12-30)
   COUNT_OWNERS_LOOKED_UP,              // the model:  whoever leaves a version's old content to its readers, by a removal, a rewrite or a close, takes such a gateway's out of the count (2026-12-30)
   CHANGE_OWNER_LOOKED_UP,              // the model:  a delegation refused by a versioned attribute change's start clears one whose gateway is declared dead or has no key (2026-12-30)
   MOVE_NUMBER_KEPT,                    // a lost reclaiming join's sequence number stays until its incarnation's reclaim window ends (H-2)

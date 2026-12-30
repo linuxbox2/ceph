@@ -1943,6 +1943,7 @@ fn skip_table() -> Vec<Check> {
         ("ATTR_CHANGE_NO_DELEG", VCHANGE, none, true),
         ("ATTR_CHANGE_EXPIRED", VCHANGE, none, true),
         ("CHANGE_OWNER_LOOKED_UP", VCHANGE, &[("FSIO_MODEL_LATE_LEFT", "1")], true),
+        ("LOCK_CALL_LOOKS_UP", LATE_OPEN, none, true),
         ("V_REMOVE_DELEGATED", VCHANGE, none, true),
         ("V_PENDING_NO_DELEG", VCHANGE, none, true),
         ("NLM_DEAD_FIRST", NLM_RECLAIM, none, true),
@@ -2158,6 +2159,8 @@ const FINALIZE_MOVE: Env = &[("FSIO_MODEL_FINALIZE_MOVE", "1"), ("FSIO_MODEL_MAX
 /* a versioned file's attribute change, and its remove, against a delegation
  * (R-11, 2026-12-29) */
 const VCHANGE: Env = &[("FSIO_MODEL_VCHANGE", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
+/* a lock call that meets a dead gateway's late open (2026-12-30) */
+const LATE_OPEN: Env = &[("FSIO_MODEL_LATE_OPEN", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
 const NLM_RECLAIM: Env = &[("FSIO_MODEL_NLM_RECLAIM", "1"), ("FSIO_MODEL_MAX_DEPTH", "300")];
 const OPENMOVE: Env = &[("FSIO_MODEL_OPENMOVE", "1"), ("FSIO_MODEL_MAX_DEPTH", "600")];
 
@@ -2196,6 +2199,11 @@ fn small_quick() -> Vec<Run> {
         ("quick-vchange", VCHANGE, &[("FSIO_MODEL_CRASHES", "2")]),
         ("quick-vchange-late-left", VCHANGE, &[("FSIO_MODEL_CRASHES", "2"),
                                                ("FSIO_MODEL_LATE_LEFT", "1")]),
+        ("quick-late-open", LATE_OPEN, &[]),
+        ("quick-late-open-writer", LATE_OPEN, &[("FSIO_MODEL_LATE_OPEN_WRITER", "1")]),
+        ("quick-late-open-moves", LATE_OPEN, &[("FSIO_MODEL_LATE_OPEN_MOVES", "1")]),
+        ("quick-late-open-moves-writer", LATE_OPEN, &[("FSIO_MODEL_LATE_OPEN_MOVES", "1"),
+                                                      ("FSIO_MODEL_LATE_OPEN_WRITER", "1")]),
         ("quick-nlm-reclaim", NLM_RECLAIM, &[("FSIO_MODEL_NLM_MOVES", "3"),
                                              ("FSIO_MODEL_NLM_LOSSES", "2")]),
         ("quick-openmove-and-back", OPENMOVE, &[("FSIO_MODEL_OPENMOVE_THIRD", "3")]),

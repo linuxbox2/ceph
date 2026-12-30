@@ -1,0 +1,13 @@
+# skip: LOCK_CALL_LOOKS_UP
+# env: FSIO_MODEL_LATE_OPEN=1 FSIO_MODEL_LATE_OPEN_MOVES=1
+# replay: walk
+# (2026-12-30)  A gateway's open, a client's reclaim with its lock, is applied after
+# the gateway's window ended.  Skipped, the lock stays there and conflicts with
+# another client's, though nobody is left to release it:  a client with the file open
+# already opens it no more, and only an open looked.
+A is declared dead
+D is declared dead
+D's window ends
+RADOS applies the open D sent
+A's window ends
+G's client asks for a write lock

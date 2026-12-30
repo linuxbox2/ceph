@@ -1081,6 +1081,7 @@ std::string glabel(const Gw& g)
 #include "fsio_model_nlm.h"
 #include "fsio_model_finalize_move.h"
 #include "fsio_model_vchange.h"
+#include "fsio_model_lateopen.h"
 
 struct Config {
   int crashes = 1;
@@ -2405,6 +2406,7 @@ struct World {
   std::optional<openmove::State> openmove;	// FSIO_MODEL_OPENMOVE
   std::optional<nlmreclaim::State> nlm;	// FSIO_MODEL_NLM_RECLAIM
   std::optional<vchange::State> vchange;	// FSIO_MODEL_VCHANGE
+  std::optional<lateopen::State> lateopen;	// FSIO_MODEL_LATE_OPEN
   std::optional<finalize_move::State> finalize_move;	// FSIO_MODEL_FINALIZE_MOVE
   cls_rgw_fsio_head head;
   std::set<std::string> storage;
@@ -2554,6 +2556,10 @@ struct World {
     }
     if (vchange) {
       vchange->key(bl);
+      return bl.to_str();
+    }
+    if (lateopen) {
+      lateopen->key(bl);
       return bl.to_str();
     }
     if (finalize_move) {
@@ -19759,7 +19765,8 @@ std::optional<std::string> lock_check_end(const World& w)
 
 std::optional<std::string> check_state(const World& w)
 {
-  if (w.rec || w.takeover || w.openmove || w.nlm || w.finalize_move || w.vchange) {
+  if (w.rec || w.takeover || w.openmove || w.nlm || w.finalize_move || w.vchange ||
+      w.lateopen) {
     return std::nullopt;		// each step checks its own
   }
   if (w.multigw) {
@@ -20160,6 +20167,9 @@ std::optional<std::string> check_end(const World& w)
   if (w.vchange) {
     return vchange::check_end(*w.vchange);
   }
+  if (w.lateopen) {
+    return lateopen::check_end(*w.lateopen);
+  }
   if (w.finalize_move) {
     return finalize_move::check_end(*w.finalize_move);
   }
@@ -20389,6 +20399,15 @@ struct Explorer {
 					  vchange::Run run, bool failure) {
 	acts.push_back(Action{std::move(name), [run = std::move(run)](World& n) {
 	  return run(*n.vchange);
+	}, failure});
+      });
+      return acts;
+    }
+    if (w.lateopen) {
+      lateopen::actions(*w.lateopen, [&acts](std::string name,
+					  lateopen::Run run, bool failure) {
+	acts.push_back(Action{std::move(name), [run = std::move(run)](World& n) {
+	  return run(*n.lateopen);
 	}, failure});
       });
       return acts;
@@ -20735,6 +20754,11 @@ struct Explorer {
 			       w.vchange->show());
       return;
     }
+    if (w.lateopen) {
+      std::cerr << fmt::format("[fsio-model] after {}:\n  {}\n", step,
+			       w.lateopen->show());
+      return;
+    }
     if (w.finalize_move) {
       std::cerr << fmt::format("[fsio-model] after {}:\n  {}\n", step,
 			       w.finalize_move->show());
@@ -21041,6 +21065,10 @@ World initial(const std::string& roles, int s3_ops)
   }
   if (vchange::conf.on) {
     w.vchange = vchange::initial();
+    return w;
+  }
+  if (lateopen::conf.on) {
+    w.lateopen = lateopen::initial();
     return w;
   }
   if (finalize_move::conf.on) {
@@ -21483,6 +21511,7 @@ TEST(FSIOModel, Explore)
       {"MOVE_IGNORES_BROUGHT", cls_rgw_fsio_check::MOVE_IGNORES_BROUGHT},
       {"LOCKF_PENDING_ACROSS_LAPSE", cls_rgw_fsio_check::LOCKF_PENDING_ACROSS_LAPSE},
       {"HOLD_OWNER_LOOKED_UP", cls_rgw_fsio_check::HOLD_OWNER_LOOKED_UP},
+      {"LOCK_CALL_LOOKS_UP", cls_rgw_fsio_check::LOCK_CALL_LOOKS_UP},
       {"COUNT_OWNERS_LOOKED_UP", cls_rgw_fsio_check::COUNT_OWNERS_LOOKED_UP},
       {"CHANGE_OWNER_LOOKED_UP", cls_rgw_fsio_check::CHANGE_OWNER_LOOKED_UP},
       {"RECLAIM_ANSWERED_ONCE_READ", cls_rgw_fsio_check::RECLAIM_ANSWERED_ONCE_READ},
@@ -21682,6 +21711,10 @@ TEST(FSIOModel, Explore)
   vchange::conf.crashes = env_int("FSIO_MODEL_CRASHES", 1);
   vchange::conf.late_left = env_int("FSIO_MODEL_LATE_LEFT", 0) != 0;
   vchange::conf.removes = env_int("FSIO_MODEL_VCHANGE_REMOVES", 1) != 0;
+  lateopen::conf.on = env_int("FSIO_MODEL_LATE_OPEN", 0) != 0;
+  lateopen::conf.writer = env_int("FSIO_MODEL_LATE_OPEN_WRITER", 0) != 0;
+  lateopen::conf.moves = env_int("FSIO_MODEL_LATE_OPEN_MOVES", 0) != 0;
+  lateopen::conf.asks = env_int("FSIO_MODEL_LATE_OPEN_ASKS", 3);
   openmove::conf.on = env_int("FSIO_MODEL_OPENMOVE", 0) != 0;
   openmove::conf.owners = env_int("FSIO_MODEL_OPENMOVE_OWNERS", 1);
   openmove::conf.open = env_int("FSIO_MODEL_OPENMOVE_OPEN", 0);
