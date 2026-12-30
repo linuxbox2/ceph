@@ -7209,7 +7209,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
   /* the publishing identity:  the publishing record's, which the freeze
    * copied from the freezing handle's write open (§3.5, Z14, Y16) */
   std::string who;
-  bool written = false;
+  bool written = false, finalized = false;
   {
     cls_rgw_fsio_hdr hdr;
     if (int e = read_header(dpp, &hdr); e < 0) {
@@ -7222,6 +7222,7 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
       if (e.id == wcs && e.shadow) {
 	p->parent_lineage_tag = e.shadow->parent_lineage_tag;
 	written = e.shadow->data_written;
+	finalized = e.shadow->finalized;
       }
     }
     p->publisher = who;
@@ -7295,7 +7296,9 @@ int RadosFSIOObject::prepare_publish(const DoutPrefixProvider* dpp,
       auto it = i->second.cbegin();
       decode(rec, it);
       recorded = rec.mtime;
-      p->sole_recorder = rec.recorded_only_by(h);
+      /* a finalize's shadow has a dead writer's writes too, which its record
+       * may not (D-13) */
+      p->sole_recorder = rec.recorded_only_by(h) && !finalized;
     } catch (const ceph::buffer::error&) {
       return -EIO;
     }

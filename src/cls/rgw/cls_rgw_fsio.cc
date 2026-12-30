@@ -3367,6 +3367,7 @@ int fenced_finalize(cls_rgw_fsio_head& h, const cls_rgw_fsio_handle& finalizer,
   t.manifest_at = at::SHADOW;
   t.shadow.emplace();
   t.shadow->extent = f_extent;
+  t.shadow->finalized = true;		// §4.6, D-13:  no alias at its publish
   /* §3.7:  `to` continues the session of `from`:  its parent lineage
    * tag and flags (C7);  its record the gateway's copy;  while the
    * finalize record links them, attr_view() combines what `from` gains

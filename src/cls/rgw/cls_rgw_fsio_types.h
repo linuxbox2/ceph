@@ -230,6 +230,10 @@ struct cls_rgw_fsio_shadow {
    * change applied to it, the read's at construct:  OLH calls may land out
    * of their instance calls' order, which these keep (as stage 3's keys) */
   std::map<std::string, ceph::real_time> tracked_mtimes;
+  /* §4.6, D-13 (DECISIONS 2026-12-29):  a fenced finalize made it:  a dead
+   * writer's last writes are in it and may be in nobody's record, so its
+   * publish has no alias */
+  bool finalized = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
@@ -243,6 +247,7 @@ struct cls_rgw_fsio_shadow {
     encode(overwrite_identity, bl);
     encode(tracked_identity, bl);
     encode(tracked_mtimes, bl);
+    encode(finalized, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -257,6 +262,7 @@ struct cls_rgw_fsio_shadow {
     decode(overwrite_identity, bl);
     decode(tracked_identity, bl);
     decode(tracked_mtimes, bl);
+    decode(finalized, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

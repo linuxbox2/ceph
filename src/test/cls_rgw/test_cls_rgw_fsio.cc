@@ -1450,6 +1450,27 @@ TEST(cls_rgw_fsio, Z11_extent_caps_runs)
   z11_extent_caps_runs();
 }
 
+/* §4.6, D-13:  a shadow a fenced finalize made says so, whoever resumes the
+ * finalize:  its publish has no alias.  A writer's own does not */
+TEST(cls_rgw_fsio, a_finalizes_shadow_says_so)
+{
+  auto h = head("C0");
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+  const auto s = out.bound;
+  ASSERT_EQ(0, fsio::ready(h, GW1, s, runs{{0, 3}}));
+  EXPECT_FALSE(h.hdr->find(s)->shadow->finalized);
+  const cls_rgw_fsio_handle another{IX + 1, 1};
+  cls_rgw_fsio_id to, again;
+  ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
+  EXPECT_TRUE(h.hdr->find(to)->shadow->finalized);
+  EXPECT_FALSE(h.hdr->find(s)->shadow->finalized);
+  ASSERT_EQ(0, fsio::fenced_finalize(h, another, s, {I1, IX}, again));
+  EXPECT_EQ(to, again);
+  EXPECT_TRUE(h.hdr->find(to)->shadow->finalized);
+}
+
 /* Z11:  fsio_ready records the constructor's runs, fsio_extend adds
  * one, and a fenced finalize carries them to `to` (design §2.7, §3.7) */
 TEST(cls_rgw_fsio, Z11_runs_carried_to_the_finalize)

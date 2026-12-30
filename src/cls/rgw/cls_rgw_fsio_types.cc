@@ -78,6 +78,7 @@ void cls_rgw_fsio_shadow::dump(ceph::Formatter *f) const
   encode_json("constructor", constructor, f);
   encode_json("data_written", data_written, f);
   encode_json("parent_size", parent_size, f);
+  encode_json("finalized", finalized, f);
   if (overwrite_identity) {
     f->open_object_section("overwrite_identity");
     encode_json("present", static_cast<int>(overwrite_identity->present), f);
@@ -110,6 +111,7 @@ std::list<cls_rgw_fsio_shadow> cls_rgw_fsio_shadow::generate_test_instances()
   i.parent_size = 11;
   i.overwrite_identity = cls_rgw_fsio_identity{12, 13, 0644};
   i.tracked_identity = cls_rgw_fsio_identity{14, 15, 0600};
+  i.finalized = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

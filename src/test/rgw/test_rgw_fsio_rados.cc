@@ -6987,6 +6987,36 @@ TEST_F(FSIORadosAttrs, PublishRecordsTheAliasInputs)
     EXPECT_TRUE(p->sole_recorder) << "its own close's barrier counted";
   }
   {
+    /* D-13:  its session's shadow a finalize's, as the class marks one:  a dead
+     * writer's writes are in it, whoever the record names */
+    auto w = open("obj", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 0, {"A"}));
+    const auto head = head_of("obj");
+    auto rec = records_of(head, 0);
+    ASSERT_TRUE(rec.hdr && rec.hdr->cur_shadow);
+    bool marked = false;
+    for (auto& e : rec.hdr->chunk_sets) {
+      if (e.id == *rec.hdr->cur_shadow && e.shadow) {
+	EXPECT_FALSE(e.shadow->finalized) << "a writer's own";
+	marked = e.shadow->finalized = true;
+      }
+    }
+    ASSERT_TRUE(marked);
+    ceph::buffer::list bl;
+    encode(*rec.hdr, bl);
+    neorados::WriteOp op;
+    op.setxattr("user.rgw.fsio.hdr", std::move(bl));
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool), std::move(op),
+		  ceph::async::use_blocked[ec]);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+    auto p = w->last_publish();
+    ASSERT_TRUE(p);
+    EXPECT_FALSE(p->sole_recorder) << "an alias over a dead writer's writes";
+  }
+  {
     auto w1 = open("obj", true);
     auto w2 = open("obj", true);
     ASSERT_TRUE(w1 && w2);
