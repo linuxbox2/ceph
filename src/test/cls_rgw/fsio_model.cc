@@ -18534,6 +18534,10 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
      * is held for reclaim */
     bool other_open = false, other_write_deleg = false, other_deleg_listed = false;
     bool other_denies = false, other_has_open = false;
+    /* one that has moved, its gateway not knowing:  its open is there still.
+     * Ganesha grants no read delegation beside a writer
+     * (should_we_grant_deleg()), nor librgw a write one beside any open */
+    bool moved_has_open = false, moved_writes = false;
     for (size_t oi = 0; oi < lk0.clients.size(); ++oi) {
       if (oi != ci) {
 	other_open |= lk0.clients[oi].open == 1;
@@ -18543,6 +18547,11 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       }
       other_deleg_listed |= cfg.lock_delegs && oi != ci &&
 	lk_ganesha_lists(w0, g0, oi);
+      if (const auto& o = lk0.clients[oi]; oi != ci && o.moved &&
+	  !w0.held_for_reclaim.contains({g0.inc, static_cast<uint8_t>(oi)})) {
+	moved_has_open |= o.kept_open || o.writes;
+	moved_writes |= o.writes;
+      }
       if (cfg.lock_denies && oi != ci) {
 	const auto& o = lk0.clients[oi];
 	const bool here = o.open == 1 || o.open == 3;
@@ -18811,12 +18820,13 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	!lk0.pred && !c0.file_closed &&
 	/* its ganesha's own resize or create has the file open to write */
 	!(w0.other && w0.other->inc == g0.inc && w0.other->open)) {
-      if (c0.deleg != lock_deleg::READ &&
+      if (c0.deleg != lock_deleg::READ && !moved_writes &&
 	  std::none_of(lk0.clients.begin(), lk0.clients.end(),
 		       [](const auto& c) { return c.open == 1 && c.writes; })) {
 	deleg(lock_deleg::READ, "read delegation");
       }
-      if (c0.deleg != lock_deleg::WRITE && !other_open && !other_deleg_listed) {
+      if (c0.deleg != lock_deleg::WRITE && !other_open && !moved_has_open &&
+	  !other_deleg_listed) {
 	deleg(lock_deleg::WRITE, "write delegation");
       }
     }

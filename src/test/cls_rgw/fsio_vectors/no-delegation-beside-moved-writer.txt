@@ -1,0 +1,42 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=21 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_OTHERS=3 FSIO_MODEL_LOCK_REMOVES=1 FSIO_MODEL_LOCK_WRITERS=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_OPEN_RECORDS=1 FSIO_MODEL_MAX_DEPTH=400
+# replay: walks
+# A client with the file open for writing moves to another gateway, the one it left
+# not knowing, which has its open still:  that one grants no delegation beside it
+# (ganesha counts it), and the client's reclaim is not refused.  Sampled from there
+# (2026-12-30).
+gw1 presumed dead, still running
+gw2 another client's rename reads the record
+recoverer2 passes
+gw2 the rename takes its hold
+gw2 client1 open for writing
+gw1 rearms, watches again
+recoverer2 passes
+recoverer1 passes
+gw2 the rename removes the file
+gw2 another client creates the file
+gw1 rearms:  increment
+gw2 the create opens the file
+gw2 the create closes the file
+gw1 rearms:  reads its node's record
+gw2 another client creates the file
+gw2 the create opens the file
+gw2 the create closes the file
+recoverer2 passes
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
+gw1 client1 open for writing
+gw1 client1 open record lands
+gw1 client2 open
+gw1 client1 lock R[1,3) wait
+gw2 client1 open
+gw2 client1 open record lands
+gw2 client1 close
+gw1 client1 lock R[1,3) wait:  fsio_lockf
+gw1 presumed dead, still running
+gw1 client1 fails over to gw2
+gw1 rearms, watches again
+gw2 client1 open record lands
+gw1 rearms:  increment
+gw1 rearms:  reads its node's record
+gw1 rearms:  swaps
+gw1 takes up its opens, serves
