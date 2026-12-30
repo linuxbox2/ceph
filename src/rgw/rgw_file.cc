@@ -3739,19 +3739,8 @@ namespace rgw {
 
     bool want_write = ((posix_flags & O_WRONLY) || (posix_flags & O_RDWR));
 
-    std::optional<Admitted> resize{Admitted{}};
-    if (want_write && (posix_flags & O_TRUNC) &&
-        ! (resize = admit_size(f, open, 0))) {
-      return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
-    }
     if (want_write == open->is_write_open()) {
-      /* same access class;  O_TRUNC is still honoured for a writer */
-      if (want_write && (posix_flags & O_TRUNC) && f->fsio_hdl) {
-        int rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
-        local_change();
-        return rc;
-      }
-      return 0;
+      return 0;			// same access class
     }
 
     if (want_write) {
@@ -3764,15 +3753,6 @@ namespace rgw {
 	  rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE, &writer);
         if (!! rc) {
           ldpp_dout_fmt(&dp, 0, "{} {} failed to establish shadow for write upgrade",
-			__func__, object_name());
-          return rc;
-        }
-      }
-      if ((posix_flags & O_TRUNC) && f->fsio_hdl) {
-        int rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
-        local_change();
-        if (!! rc) {
-          ldpp_dout_fmt(&dp, 0, "{} {} failed to truncate shadow on write upgrade",
 			__func__, object_name());
           return rc;
         }
@@ -3816,7 +3796,12 @@ namespace rgw {
     return 0;
   } /* RGWFileHandle::change_open_mode */
 
-  int RGWFileHandle::reopen2(file::Open* open, uint32_t posix_flags)
+  /* §7.5 (D-13):  the mode and the deny both change, or neither.  First what
+   * can be refused and undone, write access and then the deny;  last what
+   * cannot, a truncate, or write access given up, whose last writer
+   * publishes */
+  int RGWFileHandle::reopen2(file::Open* open, uint32_t posix_flags,
+			     uint32_t rgw_deny)
   {
     if (! open) {
       return -EBADF;
@@ -3826,27 +3811,59 @@ namespace rgw {
     if (! open->global && ! open->established) {
       return -EBADF;	/* closed, not yet released */
     }
+    auto* f = get_if<file>(&variant_type);
+    if (! f) {
+      return -EISDIR;
+    }
+    const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw reopen2: ");
+    const bool writes = posix_flags & (O_WRONLY | O_RDWR);
+    const bool wrote = open->is_write_open();
+    const bool truncs = writes && (posix_flags & O_TRUNC);
+
+    std::optional<Admitted> resize{Admitted{}};
+    if (truncs && ! (resize = admit_size(f, open, 0))) {
+      return -RGW_ERR_LOCKED;	// §6.2, before a write session begins
+    }
 
     /* the recovery core 2.2:  a downgrade is a barrier, of the mode or of
      * a deny, before anything changes.  The last writer's publishes, which
      * records */
-    if (auto f = get_if<file>(&variant_type);
-	f && f->fsio_hdl && ! deleted() &&
-	(open->deny ||
-	 (open->is_write_open() && ! (posix_flags & (O_WRONLY | O_RDWR)) &&
-	  f->write_opens > 1))) {
-      const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw reopen2: ");
+    if (f->fsio_hdl && ! deleted() &&
+	(open->deny || (wrote && ! writes && f->write_opens > 1))) {
       if (int r = f->fsio_hdl->commit(&dp, 0); r < 0) {
 	return r;
       }
     }
 
-    int rc = change_open_mode(open, posix_flags);
-    if (! rc) {
-      auto f = get_if<file>(&variant_type);
-      if (f && (f->global_open == open)) {
-        arm_stateless_timer();
+    const uint8_t denied = open->deny;
+    int rc = 0;
+    if (writes && ! wrote) {
+      rc = change_open_mode(open, posix_flags);
+    }
+    if (rc == 0) {
+      rc = set_deny(open, deny_of(rgw_deny), nullptr);
+    }
+    if (rc == 0 && truncs && f->fsio_hdl) {
+      rc = f->fsio_hdl->ftruncate(&dp, 0, 0);
+      local_change();
+      if (rc != 0) {
+	ldpp_dout_fmt(&dp, 0, "{} {} failed to truncate on reopen:  {}", __func__,
+		      object_name(), rc);
+	(void) set_deny(open, denied, nullptr);
       }
+    }
+    if (rc != 0 && ! wrote && open->is_write_open()) {
+      /* nothing was written under it, the caller having had no reply */
+      if (int r = change_open_mode(open, O_RDONLY); r != 0) {
+	ldpp_dout_fmt(&dp, 0, "{} {} failed to give up a refused reopen's write "
+		      "access:  {}", __func__, object_name(), r);
+      }
+    }
+    if (rc == 0 && ! writes && wrote) {
+      rc = change_open_mode(open, posix_flags);
+    }
+    if (rc == 0 && f->global_open == open) {
+      arm_stateless_timer();
     }
     return rc;
   } /* RGWFileHandle::reopen2 */
@@ -4746,10 +4763,17 @@ namespace rgw {
     return 0;
   }
 
+  uint8_t RGWFileHandle::deny_of(uint32_t rgw_deny)
+  {
+    using deny_t = rgw::fsio::lock_deny;
+    return ((rgw_deny & RGW_OPEN_FLAG_DENY_READ) ? deny_t::READ : 0) |
+      ((rgw_deny & RGW_OPEN_FLAG_DENY_WRITE) ? deny_t::WRITE : 0) |
+      ((rgw_deny & RGW_OPEN_FLAG_DENY_WRITE_MAND) ? deny_t::WRITE_MAND : 0);
+  }
+
   int RGWFileHandle::share(file::Open* open, uint32_t rgw_deny,
 			     const rgw::sal::Object::FSIOReclaim* reclaim)
   {
-    using deny_t = rgw::fsio::lock_deny;
     if (open->global) {
       return rgw_deny ? -EINVAL : 0;
     }
@@ -4757,13 +4781,16 @@ namespace rgw {
     if (!open->established) {
       return -EBADF;
     }
+    return set_deny(open, deny_of(rgw_deny), reclaim);
+  }
+
+  int RGWFileHandle::set_deny(file::Open* open, uint8_t d,
+			      const rgw::sal::Object::FSIOReclaim* reclaim)
+  {
     auto* f = std::get_if<file>(&variant_type);
     if (!f || !f->fsio_hdl) {
       return 0;			// without FSIO the caller's alone
     }
-    const uint8_t d = ((rgw_deny & RGW_OPEN_FLAG_DENY_READ) ? deny_t::READ : 0) |
-      ((rgw_deny & RGW_OPEN_FLAG_DENY_WRITE) ? deny_t::WRITE : 0) |
-      ((rgw_deny & RGW_OPEN_FLAG_DENY_WRITE_MAND) ? deny_t::WRITE_MAND : 0);
     if (d == open->deny) {
       return 0;
     }
@@ -6606,10 +6633,8 @@ int rgw_reopen2(rgw_open_fd open_fd, uint32_t posix_flags, uint32_t flags)
   if (int r = open_resize_hold(&open->fh, posix_flags); r < 0) {
     return r;
   }
-  int rc = open->fh.reopen2(open, posix_flags);
-  if (rc == 0) {
-    rc = open->fh.share(open, flags & RGW_OPEN_FLAG_DENY_MASK);
-  }
+  const int rc = open->fh.reopen2(open, posix_flags,
+				  flags & RGW_OPEN_FLAG_DENY_MASK);
   return rc == -ETXTBSY ? -RGW_ERR_SHARE_DENIED : rc;
 }
 

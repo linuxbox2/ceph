@@ -975,8 +975,9 @@ namespace rgw {
      * client_tag is that client's or zero */
     bool global_sole_writer_is(uint64_t client_tag);
 
-    /* change the access mode of an existing open (NFSv4 reopen) */
-    int reopen2(file::Open* open_hdl, uint32_t posix_flags);
+    /* change the access mode and the share deny of an existing open (NFSv4
+     * reopen, downgrade), or neither */
+    int reopen2(file::Open* open_hdl, uint32_t posix_flags, uint32_t rgw_deny);
     /* mtx must be held */
     int change_open_mode(file::Open* open_hdl, uint32_t posix_flags);
 
@@ -1075,6 +1076,10 @@ namespace rgw {
      * conflicting open;  `reclaim`, of an open reclaimed */
     int share(file::Open* open_hdl, uint32_t rgw_deny,
 	      const rgw::sal::Object::FSIOReclaim* reclaim = nullptr);
+    static uint8_t deny_of(uint32_t rgw_deny);
+    /* share()'s, `d` in lock_deny's bits;  mtx must be held */
+    int set_deny(file::Open* open_hdl, uint8_t d,
+		 const rgw::sal::Object::FSIOReclaim* reclaim);
     /* §7.2:  a byte-range lock op (RGW_LOCK_OP_LOCK, _TEST, _UNLOCK;
      * CANCEL is rgw_lock()'s) for `o` under `open_hdl`;  `cookie` with
      * RGW_LOCK_WAIT */

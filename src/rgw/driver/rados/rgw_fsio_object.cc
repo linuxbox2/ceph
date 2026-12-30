@@ -4586,7 +4586,7 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
 		  "incarnation {}:  {}", client.client_id, head_oid,
 		  moved->row.incarnation, r);
     if (r != -ESTALE) {
-      return r;
+      return r == -CLS_RGW_ERR_FSIO_BUSY ? -EBUSY : r;	// its client asks again
     }
   }
   int r = grant(false);
@@ -4594,7 +4594,9 @@ int RadosFSIOObject::deleg(const DoutPrefixProvider* dpp,
       clear_dead_hold(dpp, store, info, key.name, head_oid, head_ioc)) {
     r = grant(false);
   }
-  return r;
+  /* §6.3:  a rename holds the file, or its current version is changing:  none
+   * is granted now */
+  return r == -CLS_RGW_ERR_FSIO_BUSY ? -EAGAIN : r;
 }
 
 int RadosFSIOObject::share(const DoutPrefixProvider* dpp,

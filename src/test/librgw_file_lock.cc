@@ -34,6 +34,7 @@
 #include "driver/rados/rgw_fsio_inbox.h"
 #include "driver/rados/rgw_fsio_incarnations.h"
 #include "driver/rados/rgw_fsio_lock.h"
+#include "cls/rgw/cls_rgw_fsio.h"
 #include "cls/rgw/cls_rgw_fsio_ops.h"
 #include "neorados/cls/rgw_fsio.h"
 #include "global/global_context.h"
@@ -1230,6 +1231,64 @@ std::string read_all(struct rgw_file_handle* fh)
   return r < 0 ? "<read failed>" : std::string(buf, n);
 }
 
+/* §7.5 (D-13):  a reopen whose deny another gateway's open refuses leaves its
+ * open as it was:  no write access gained or given up, nothing truncated.  One
+ * not refused does both */
+TEST(FsioLock, ARefusedReopenChangesNothing) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const std::string data = "0123456789";
+  auto write_x = [](rgw_open_fd fd) {
+    char x[] = "x";
+    struct iovec iov{x, 1};
+    uint64_t n = 0;
+    return rgw_writev2(fd, &iov, 1, 0, &n, nullptr, RGW_WRITE_FLAG_NONE);
+  };
+  int n = 0;
+  for (const int from : {O_RDONLY, O_RDWR}) {
+    for (const int to : {O_RDONLY, O_RDWR, O_RDWR | O_TRUNC}) {
+      SCOPED_TRACE(fmt::format("from {:o} to {:o}", from, to));
+      const auto name = fmt::format("reopened{}", n++);
+      File f;
+      ASSERT_EQ(0, s3_put(name, data));
+      ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &f.fh, nullptr, 0,
+			      RGW_LOOKUP_FLAG_NONE));
+      Head hd;
+      ASSERT_EQ(0, head_of(name, &hd));
+      ASSERT_EQ(0, foreign_join(name, false, 1));
+      rgw_open_fd fd = nullptr;
+      ASSERT_EQ(0, open_fd(f.fh, &fd, from, RGW_OPEN_FLAG_NONE));
+      EXPECT_EQ(-RGW_ERR_SHARE_DENIED,
+		rgw_reopen2(fd, to, RGW_OPEN_FLAG_DENY_READ))
+	<< "a deny of reads, another gateway's reader there";
+      EXPECT_EQ(data, read_all(f.fh));
+      if (from == O_RDONLY) {
+	/* no writer here:  another gateway's client may be promised so */
+	EXPECT_EQ(0, foreign_deleg(hd, 131, rgw::fsio::lock_deleg::READ, true))
+	  << "the refused writer still counted";
+	EXPECT_EQ(0, foreign_deleg(hd, 131, rgw::fsio::lock_deleg::READ, false));
+	EXPECT_GT(0, write_x(fd)) << "a read open writes";
+      } else {
+	EXPECT_EQ(0, write_x(fd)) << "its write access gone";
+      }
+      /* a deny that nobody's open refuses */
+      EXPECT_EQ(0, rgw_reopen2(fd, to, RGW_OPEN_FLAG_DENY_WRITE));
+      EXPECT_EQ(-CLS_RGW_ERR_FSIO_SHARE_DENIED, foreign_join(name, true, 2));
+      if (to & O_RDWR) {
+	EXPECT_EQ(0, write_x(fd));
+      } else {
+	EXPECT_GT(0, write_x(fd));
+      }
+      drop_fd(fd);
+      const auto want = (to & O_TRUNC) ? std::string("x") :
+	(from == O_RDWR || (to & O_RDWR)) ? "x" + data.substr(1) : data;
+      EXPECT_EQ(want, read_all(f.fh));
+      drop_file(&f);
+    }
+  }
+}
+
 /* §6.3 (2026-12-09):  a write delegation is a forward proposal, a write
  * open from the grant, bound to the content as of then:  an S3 PUT passes
  * it at once;  the delegated client's later write builds from the content
@@ -1274,6 +1333,76 @@ TEST(FsioLock, WriteDelegationIsAForwardProposal) {
     }
     drop_file(&f);
   }
+}
+
+/* §6.3 (C9):  no delegation while a rename of another gateway's holds the file, or
+ * while the current version of a versioned one is changing, S3's change too:  none
+ * granted, -EAGAIN, and granted once that is over */
+TEST(FsioLock, NoDelegationDuringARenameOrAVersionsChange) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_lock test: ");
+  const Client c{37, "host37"};
+  auto run = [](const Head& hd, neorados::WriteOp op) {
+    boost::system::error_code ec;
+    sender->execute(neorados::Object{hd.oid}, hd.ioc, std::move(op),
+		    ceph::async::use_blocked[ec]);
+    return ceph::from_error_code(ec);
+  };
+  /* the renamer alive:  its key there, so that its hold stands */
+  const auto control = rgw::init_iocontext(
+    &dp, *sender, rgw_pool(control_pool), rgw::create, ceph::async::use_blocked);
+  const uint64_t renamer = sender->instance_id();
+  rgw::fsio::incarnation_record rec{ceph::real_clock::now(), ""};
+  rec.client = renamer;
+  ASSERT_EQ(0, rgw::fsio::incarnation_add(&dp, *sender, control, renamer, rec));
+  auto remove_key = make_scope_guard([&] {
+    (void)rgw::fsio::incarnation_remove(&dp, *sender, control, renamer);
+  });
+  const std::string vb = bucket_name + "-v";
+  rgw_file_handle* vfh = nullptr;
+  ASSERT_NO_FATAL_FAILURE(versioned_bucket(vb, &vfh));
+  for (const bool version : {false, true}) {
+    SCOPED_TRACE(version ? "a version's change" : "a rename");
+    const std::string name = version ? "deleg-changing" : "deleg-renamed";
+    File f;
+    ASSERT_NO_FATAL_FAILURE(put_file(name, &f, version ? vfh : bucket_fh,
+				     version ? vb : bucket_name));
+    Head hd;
+    ASSERT_EQ(0, head_of(name, &hd, version ? vb : bucket_name));
+    rgw_open_fd fd = nullptr;
+    ASSERT_EQ(0, open_as(f.fh, c.id, O_RDONLY, &fd));
+    f.fds.push_back(fd);
+    const std::string pending = RGW_ATTR_OLH_PENDING_PREFIX "fsio-lock-test";
+    auto change = [&](bool begins) {
+      neorados::WriteOp op;
+      if (version && begins) {
+	ceph::buffer::list bl;
+	bl.append("x");
+	op.setxattr(pending, std::move(bl));
+      } else if (version) {
+	op.rmxattr(pending);
+      } else {
+	cls_rgw_fsio_replace_op in;
+	in.mode = static_cast<uint8_t>(
+	  begins ? cls_rgw_fsio::replace_mode::RENAME_HOLD :
+	  cls_rgw_fsio::replace_mode::RELEASE_HOLD);
+	in.caller = {renamer, 77};
+	in.marker = hd.marker;
+	op.exec(neorados::cls::rgw_fsio::replace_head(in, nullptr));
+      }
+      return run(hd, std::move(op));
+    };
+    ASSERT_EQ(0, change(true));
+    EXPECT_EQ(-EAGAIN, deleg(f.fh, fd, c, RGW_DELEG_READ));
+    EXPECT_EQ(0u, delegs_on(hd));
+    ASSERT_EQ(0, change(false));
+    EXPECT_EQ(0, deleg(f.fh, fd, c, RGW_DELEG_READ));
+    EXPECT_EQ(1u, delegs_on(hd));
+    drop_file(&f);
+  }
+  (void)rgw_fh_rele(fs, vfh, RGW_FH_RELE_FLAG_NONE);
 }
 
 /* §7.4 (2026-12-30):  no write delegation while another client has the file
