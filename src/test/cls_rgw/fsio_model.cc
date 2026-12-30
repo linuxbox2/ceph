@@ -1123,6 +1123,10 @@ struct Config {
   /* FSIO_MODEL_LOCK_REMOVES:  a remove or a rename of LOCK_OTHERS's is made, not
    * only judged, an S3 DELETE or PUT too, and the name made again (R-9) */
   bool lock_removes = false;
+  /* FSIO_MODEL_LATE_LEFT:  an op a dead gateway sent, a rename's hold or a
+   * reader's place in a version's open count, applied after its reclaim window
+   * has ended, its fences and hints gone (RADOS design §4.3a, 1.2) */
+  bool late_left = false;
   int lock_others = 0;           // FSIO_MODEL_LOCK_OTHERS:  operations of clients
                                  // with no open, from any gateway, and messages
   /* FSIO_MODEL_LOCK_PATIENT:  a client that waits for a lock neither cancels nor
@@ -2384,6 +2388,9 @@ struct LkOther {
 
 struct World {
   uint8_t others = 0;			// FSIO_MODEL_LOCK_OTHERS:  made
+  /* ghost:  a call refused by the hold of a gateway gone, which nothing else
+   * clears:  what is said of it */
+  std::string held_for_good;
   std::optional<LkOther> other;		// and the one under way
   std::set<LkMsg> msgs;
   /* FSIO_MODEL_LOCK_MANDATORY:  writes a gateway had admitted, on their way as it
@@ -2632,7 +2639,7 @@ struct World {
     encode(watches, bl); encode(incs, bl); encode(swept, bl);
     encode(finalizing, bl);
     encode(late_io, bl);
-    encode(others, bl); encode(other.has_value(), bl);
+    encode(others, bl); encode(held_for_good, bl); encode(other.has_value(), bl);
     if (other) {
       other->encode(bl);
     }
@@ -5868,6 +5875,43 @@ void ocnt_send(World& w, const std::string& inst)
   }
 }
 
+/* RADOS design §4.3a, 1.2:  a version removed, or rewritten, or a reader's place in
+ * its count given up, content left to the readers that remain:  each one's owner looked up, and those declared dead or without a
+ * key taken out of the count */
+std::optional<std::string> ocnt_owners(World& w, const std::string& inst)
+{
+  auto v = w.versions.find(inst);
+  if (v == w.versions.end() || !v->second.ih.ocnt) {
+    return std::nullopt;
+  }
+  fsio::expired_t e;
+  bool any = false, gone = false;
+  for (const auto& c : v->second.ih.ocnt->holders) {
+    if (declared(w, c.incarnation)) {
+      any = true;
+      e.add_declared(c.incarnation);
+      gone |= w.windows_over.contains(c.incarnation) &&
+	!w.hints.contains(presence_ih(inst, c));
+    }
+  }
+  if (FSIO_SKIP_CHECK(COUNT_OWNERS_LOOKED_UP)) {
+    if (gone) {
+      return fmt::format("{}'s content is left to a reader of a gateway gone, for "
+			 "good", inst);
+    }
+    return std::nullopt;
+  }
+  if (!any) {
+    return std::nullopt;
+  }
+  fsio::ocnt_drain d;
+  m_ocnt_expire(v->first, v->second.ih, e, d);
+  if (v->second.ih.ocnt && v->second.ih.ocnt->holders.empty()) {
+    ocnt_send(w, inst);
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> olh_expect(const World& w);
 
 /* a gateway's versioned publish still able to link:  its gateway able to
@@ -6676,6 +6720,22 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
     return;
   }
   if (stopped_zombie(w0, g)) {
+    /* but an op it sent before can be applied yet:  its place in a version's
+     * open count, its hint gone at its window's end */
+    if (cfg.late_left && g.step == V_COUNT && w0.versions.contains(g.pending) &&
+	!w0.hints.contains(presence_ih(g.pending, hd(g)))) {
+      acts.push_back({fmt::format("gw{} ocnt-add {} lands after its window's end",
+				  glabel(g), g.pending),
+	  [gi](World& w) -> std::optional<std::string> {
+	    auto& g = w.gws[gi];
+	    if (auto v = w.versions.find(g.pending); v != w.versions.end()) {
+	      fsio::ocnt_add_out ao;
+	      (void)m_ocnt_add(v->first, v->second.ih, hd(g), ao);
+	    }
+	    g.step = NONE;
+	    return std::nullopt;
+	  }});
+    }
     return;                  // its window over:  stopped (16a)
   }
   if (owed_drain_actions(g, gi, acts)) {
@@ -7889,6 +7949,10 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.step_inst = inst;
 	  } else {
 	    w.hints.erase(presence_ih(inst, hd(g)));
+	    /* content it leaves to others:  are any of them there */
+	    if (v->second.ih.ocnt && !v->second.ih.ocnt->deferred.empty()) {
+	      return ocnt_owners(w, inst);
+	    }
 	  }
 	  return std::nullopt;
 	}});
@@ -8992,6 +9056,8 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  }
 	  if (!v.ih.exists) {
 	    w.versions.erase(inst);
+	  } else if (auto e = ocnt_owners(w, inst)) {
+	    return e;
 	  }
 	  if (w.olh_cur == inst) {
 	    relink(w);
@@ -9038,7 +9104,7 @@ void s3_actions_v(const World& w0, std::vector<Action>& acts)
 	  v.tail = c;
 	  v.ih.manifest = tok_bl(c);
 	  v.ih.id_tag = fmt::format("t{}", w.next_tag++);
-	  return std::nullopt;
+	  return ocnt_owners(w, inst);
 	}});
   }
   /* item 7 (stage 3):  S3's tagging write on a version, routed:  a live
@@ -9407,6 +9473,10 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	    m_ocnt_expire(vi->first, vi->second.ih, dead, d);
 	    if (vi->second.ih.ocnt && vi->second.ih.ocnt->holders.empty()) {
 	      ocnt_send(w, h.instance);
+	    } else if (vi->second.ih.ocnt && !vi->second.ih.ocnt->deferred.empty()) {
+	      if (auto e = ocnt_owners(w, h.instance)) {
+		return e;
+	      }
 	    }
 	  }
 	  vi = w.versions.find(h.instance);
@@ -11418,6 +11488,30 @@ constexpr uint64_t LK_OTHER_HANDLE = 90;	// a name's, with no open
 bool lk_file_held(const World& w)
 {
   return w.head.hdr && w.head.hdr->rename_hold;
+}
+
+/* a call of `g`'s refused by a rename's hold (RADOS design §4.3a, 1.2):  its
+ * owner looked up, and declared dead or without a key, the hold cleared, by an
+ * expiry naming it;  whether the file is held still */
+bool lk_held_off(World& w, const Gw& g)
+{
+  if (!lk_file_held(w)) {
+    return false;
+  }
+  const auto owner = w.head.hdr->rename_hold->incarnation;
+  if (declared(w, owner) && !FSIO_SKIP_CHECK(HOLD_OWNER_LOOKED_UP)) {
+    fsio::expired_t e;
+    e.add_declared(owner);
+    fsio::expire_out out;
+    cls_rgw_fsio_effects fx;
+    (void)m_expire(w.head, xh(g.inc), e, std::nullopt, out, fx);
+    apply_remove_head(w, fx);
+  }
+  if (lk_file_held(w) && w.windows_over.contains(owner)) {
+    w.held_for_good = fmt::format("gw{} is refused by the hold of a rename of gw{}'s, "
+				  "gone, for good", g.inc, owner);
+  }
+  return lk_file_held(w);
 }
 
 /* another incarnation than `inc` writes `cs`, not declared dead:  a
@@ -15245,6 +15339,7 @@ void lk_other_actions(const World& w0, const Gw& g0, const Add& add)
 	  return std::nullopt;		// EAGAIN:  its client tries again
 	}
 	if (r == -CLS_RGW_ERR_FSIO_BUSY) {
+	  (void)lk_held_off(w, g);
 	  return std::nullopt;
 	}
 	if (r < 0) {
@@ -15384,7 +15479,7 @@ void lk_other_actions(const World& w0, const Gw& g0, const Add& add)
       if (!o0.open && serves(g0) && !own) {	// its ganesha recalls first
 	add(fmt::format("gw{} the {} opens the file", inc, what),
 	    [](World& w, Gw& g) -> std::optional<std::string> {
-	  if (lk_file_held(w)) {
+	  if (lk_held_off(w, g)) {
 	    w.other.reset();
 	    return std::nullopt;
 	  }
@@ -15496,6 +15591,7 @@ void lk_other_actions(const World& w0, const Gw& g0, const Add& add)
 	}
 	if (r < 0) {
 	  w.other.reset();		// EAGAIN, or a writer there
+	  (void)lk_held_off(w, g);
 	  return std::nullopt;
 	}
 	w.other->held = 1;
@@ -18091,7 +18187,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.lk->clients[ci].open = 1;
 	    return std::nullopt;
 	  }
-	  if (lk_file_held(w)) {
+	  if (lk_held_off(w, g)) {
 	    return std::nullopt;
 	  }
 	  fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
@@ -18257,7 +18353,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	      return lk_open_move(w, g, ci, c0.from_inc, w.held_for_reclaim.contains(
 				    {c0.from_inc, c0.from_ci}));
 	    }
-	    if (lk_file_held(w)) {
+	    if (lk_held_off(w, g)) {
 	      return std::nullopt;
 	    }
 	    const int r = lk_open(w, g, c0.writes, out,
@@ -18587,7 +18683,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	add(who + " open for writing",
 	    [ci](World& w, Gw& g) -> std::optional<std::string> {
 	  fsio::join_out out;
-	  if (lk_file_held(w)) {
+	  if (lk_held_off(w, g)) {
 	    return std::nullopt;
 	  }
 	  const int r = lk_open(w, g, true, out, 0, cfg.lock_removes);
@@ -18628,7 +18724,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.lk->clients[ci].open = 1;
 	    return std::nullopt;
 	  }
-	  if (lk_file_held(w)) {
+	  if (lk_held_off(w, g)) {
 	    return std::nullopt;
 	  }
 	  fsio::join_in in{hd(g), 0, false, w.nonce_for_join(), 10,
@@ -19088,6 +19184,9 @@ std::vector<cls_rgw_fsio_lockf_delta> lk_kept_of(const Gw& g)
 
 std::optional<std::string> lock_check_state(const World& w)
 {
+  if (!w.held_for_good.empty()) {
+    return w.held_for_good;
+  }
   /* while it decides whether a failed write
    * applied, nothing of the gateway's but that write and the empty one
    * after it moves the number the class keeps for it:  its other lock
@@ -19500,7 +19599,13 @@ std::optional<std::string> lock_check_end(const World& w)
   if (cfg.lock_writers && lk_in_session(w)) {
     return "a session left unpublished at the end";
   }
-  if (cfg.lock_removes && w.head.exists && w.head.tracking_only()) {
+  /* LATE_LEFT:  a hold alone, applied after its gateway's window ended, which
+   * nobody has met since:  the first call it refuses clears it */
+  const bool hold_unmet = cfg.late_left && w.head.hdr && w.head.hdr->rename_hold &&
+    w.windows_over.contains(w.head.hdr->rename_hold->incarnation) &&
+    w.head.hdr->chunk_sets.empty() && w.head.hdr->fenced_finalizes.empty() &&
+    !w.head.hdr->created && w.head.opens.empty() && !w.head.lockf;
+  if (cfg.lock_removes && w.head.exists && w.head.tracking_only() && !hold_unmet) {
     std::string of;
     for (const auto& [inc, o] : w.head.opens) {
       of += fmt::format("  gw{}:  {} handles, {} last sequence numbers, {} kept, the last lock write's {}, "
@@ -19893,7 +19998,9 @@ std::optional<std::string> check_state(const World& w)
      * only after the handle leaves it */
     if (v.ih.ocnt) {
       for (const auto& c : v.ih.ocnt->holders) {
-	if (!w.hints.count(presence_ih(i, c))) {
+	/* but one applied after its gateway's window ended */
+	if (!w.hints.count(presence_ih(i, c)) &&
+	    !(cfg.late_left && w.windows_over.contains(c.incarnation))) {
 	  return fmt::format("{}'s open count holds {}.{} with no open "
 			     "hint", i, c.incarnation, c.handle);
 	}
@@ -20026,7 +20133,15 @@ std::optional<std::string> check_end(const World& w)
       return fmt::format("placeholder {} left at the end (claim {})", i,
 			 *v.claim);
     }
-    if (v.ih.ocnt) {
+    /* LATE_LEFT:  a count of a version still there, applied after its
+     * gateway's window ended:  the version's removal clears it */
+    const bool unmet = cfg.late_left && v.ih.ocnt && !v.ih.ocnt->removed &&
+      v.ih.ocnt->deferred.empty() &&
+      std::all_of(v.ih.ocnt->holders.begin(), v.ih.ocnt->holders.end(),
+		  [&w](const auto& c) {
+		    return w.windows_over.contains(c.incarnation);
+		  });
+    if (v.ih.ocnt && !unmet) {
       return fmt::format("{}'s open count left at the end:  incarnations "
 			 "{{{}}}, {} deferred", i,
 			 fmt::join(ocnt_incs(*v.ih.ocnt), ","),
@@ -20248,6 +20363,18 @@ struct Explorer {
 				  [&w](const Gw& g) {
 	    return g.inc == w.other->inc && g.alive;
 	  })) {
+	/* the hold it sent, applied late:  its reclaim window over, no hint leads
+	 * a pass to it */
+	if (cfg.late_left && w.other->kind == LkOther::RENAME && !w.other->held &&
+	    w.windows_over.contains(w.other->inc)) {
+	  acts.push_back({fmt::format("gw{}'s rename's hold lands after its window's "
+				      "end", w.other->inc),
+	      [](World& w) -> std::optional<std::string> {
+	    (void)lk_replace(w.head, fsio::replace_mode::RENAME_HOLD, w.other->inc);
+	    w.other.reset();
+	    return std::nullopt;
+	  }});
+	}
 	acts.push_back({fmt::format("gw{}'s operation ends with it",
 				    w.other->inc),
 	    [](World& w) -> std::optional<std::string> {
@@ -21273,6 +21400,8 @@ TEST(FSIOModel, Explore)
       {"LOCKF_DELEG_JUDGES_ADDED", cls_rgw_fsio_check::LOCKF_DELEG_JUDGES_ADDED},
       {"LOCKF_REFUSED_SENDS_KEPT", cls_rgw_fsio_check::LOCKF_REFUSED_SENDS_KEPT},
       {"MOVE_IGNORES_BROUGHT", cls_rgw_fsio_check::MOVE_IGNORES_BROUGHT},
+      {"HOLD_OWNER_LOOKED_UP", cls_rgw_fsio_check::HOLD_OWNER_LOOKED_UP},
+      {"COUNT_OWNERS_LOOKED_UP", cls_rgw_fsio_check::COUNT_OWNERS_LOOKED_UP},
       {"RECLAIM_ANSWERED_ONCE_READ", cls_rgw_fsio_check::RECLAIM_ANSWERED_ONCE_READ},
       {"REMOVAL_FINDS_RECLAIMED", cls_rgw_fsio_check::REMOVAL_FINDS_RECLAIMED},
       {"IO_CHECKS_RECLAIMED", cls_rgw_fsio_check::IO_CHECKS_RECLAIMED},
@@ -21391,6 +21520,7 @@ TEST(FSIOModel, Explore)
   cfg.lock_data = env_int("FSIO_MODEL_LOCK_DATA", 0);
   cfg.lock_others = env_int("FSIO_MODEL_LOCK_OTHERS", 0);
   cfg.lock_removes = env_int("FSIO_MODEL_LOCK_REMOVES", 0) != 0;
+  cfg.late_left = env_int("FSIO_MODEL_LATE_LEFT", 0) != 0;
   cfg.lock_patient = env_int("FSIO_MODEL_LOCK_PATIENT", 0) != 0;
   cfg.lock_lost = env_int("FSIO_MODEL_LOCK_LOST", 0) != 0;
   cfg.lock_windows = env_int("FSIO_MODEL_LOCK_WINDOWS", 0) != 0;

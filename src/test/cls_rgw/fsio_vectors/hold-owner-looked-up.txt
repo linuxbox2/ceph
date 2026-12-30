@@ -1,0 +1,21 @@
+# skip: HOLD_OWNER_LOOKED_UP
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_LOCK_OTHERS=3 FSIO_MODEL_LOCK_REMOVES=1 FSIO_MODEL_LATE_LEFT=1 FSIO_MODEL_ROLES=11
+# replay: walk
+# RADOS design §4.3a, 1.2 (2026-12-30):  a rename's hold sent by a gateway since
+# declared dead lands after its window's end, no hint leading a pass to it.  In force
+# the first call it refuses looks up its owner and clears it;  skipped, the file is
+# never opened again.
+gw2 another client's rename reads the record
+recoverer2 passes
+recoverer1 passes
+gw2 the rename takes its hold
+gw2 presumed dead, still running
+recoverer1 passes
+recoverer1 opens gw2's reclaim window
+gw2 stops, its grace elapsed
+recoverer1 decides gw2's window ends
+recoverer1: gw2 writes declared_by
+gw1 client1 open
+recoverer1: gw2 window ends
+recoverer1: gw2 rows dropped
+gw1 client1 open

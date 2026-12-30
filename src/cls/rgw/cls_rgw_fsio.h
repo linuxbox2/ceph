@@ -164,6 +164,8 @@ enum class cls_rgw_fsio_check : uint16_t {
   RECLAIM_ANSWERED_ONCE_READ,          // the model:  a reclaim made beside a lock write is answered once the record is read after it (2026-12-30)
   REMOVAL_FINDS_RECLAIMED,             // the model:  a removal under an open reclaimed beside a pending lock write is planned from what came with it (2026-12-30)
   IO_CHECKS_RECLAIMED,                 // the model:  and the gateway's own I/O is checked against that too (2026-12-30)
+  HOLD_OWNER_LOOKED_UP,                // the model:  a call refused by a rename's hold clears one whose gateway is declared dead or has no key (2026-12-30)
+  COUNT_OWNERS_LOOKED_UP,              // the model:  whoever leaves a version's old content to its readers, by a removal, a rewrite or a close, takes such a gateway's out of the count (2026-12-30)
   MOVE_NUMBER_KEPT,                    // a lost reclaiming join's sequence number stays until its incarnation's reclaim window ends (H-2)
   MOVE_JOIN_DECIDES,                   // fsio_join:  a reclaim only from a gateway whose record is there and has not come back, or that holds the open for reclaim (2026-12-28)
   MOVE_TAKEN_ELSEWHERE,                // fsio_join:  a reclaim waits where its open's locks or deny have been reclaimed at another live gateway (2026-12-29)

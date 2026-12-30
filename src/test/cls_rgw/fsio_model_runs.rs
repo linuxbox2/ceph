@@ -305,6 +305,10 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-attrs-w-tags", &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "2"),
                                        ("FSIO_MODEL_TAGS", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                        ("FSIO_MODEL_RESENDS", "0")]));
+    /* a reader's place in a version's open count landing after its gateway's
+     * window ended (2026-12-30) */
+    v.push(run("quick-v-rr-late-left", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "rr"),
+                                         ("FSIO_MODEL_S3_OPS", "2"), ("FSIO_MODEL_LATE_LEFT", "1")]));
     /* §3:  every call that is not sequence-numbered applied twice, its
      * first reply lost (FSIO_MODEL_DUP, off elsewhere) */
     v.push(run("quick-v-w-dup", &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ROLES", "w"),
@@ -416,6 +420,7 @@ fn quick_locks() -> Vec<Run> {
     /* the file removed, by an NFS remove or a rename or S3, and its name made
      * again (R-9, 2026-12-29) */
     const REMOVES: Env = &[("FSIO_MODEL_LOCK_OTHERS", "3"), ("FSIO_MODEL_LOCK_REMOVES", "1")];
+    const LATE_LEFT: Env = &[("FSIO_MODEL_LATE_LEFT", "1")];
     const PATIENT: Env = &[("FSIO_MODEL_LOCK_PATIENT", "1")];
     const NO_ZOMBIES: Env = &[("FSIO_MODEL_ZOMBIES", "0")];
     const WRITERS: Env = &[("FSIO_MODEL_LOCK_WRITERS", "1")];
@@ -572,6 +577,9 @@ fn quick_locks() -> Vec<Run> {
          &[ZOMBIE, NO_RESTART, R4, FAILOVER, REMOVES, WRITERS, MANDATORY, RECORDS]),
         ("quick-locks-21-r4-removes-crash", "21", "1",
          &[NO_RESENDS, NO_RESTART, R4, FAILOVER, REMOVES, WRITERS, DELEGS, RECORDS]),
+        /* a rename's hold landing after its gateway's window ended (2026-12-30) */
+        ("quick-locks-11-r4-removes-late-left", "11", "1",
+         &[ZOMBIE, NO_RESTART, R4, FAILOVER, REMOVES, LATE_LEFT]),
         /* what batches 1 and 2 left (2026-12-29):  patient clients;  a second open
          * under a delegation;  the data a READ gives, writers and moves with it;  a
          * resize against mandatory locks */
@@ -935,6 +943,7 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-11-second-failure-nlm", "quick-locks-111-second-failure",
     "quick-locks-21-r4-late-removes", "quick-locks-21-r4-removes-writers",
     "quick-locks-21-r4-removes-mandatory", "quick-locks-21-r4-removes-crash",
+    "quick-locks-11-r4-removes-late-left",
     "quick-locks-21-r4-reopen-failover", "quick-locks-11-writers-mandatory",
     "quick-locks-11-r4-writers-mandatory-failover", "quick-locks-11-mandatory-restart",
     "quick-locks-11-r4-smb-mandatory-restart",
@@ -1866,6 +1875,8 @@ fn skip_table() -> Vec<Check> {
         ("VIEW_READ_DISCARDED", locks, none, true),
         ("LOCKF_IO_OWN_VIEW", locks, none, true),
         ("MOVE_IGNORES_BROUGHT", locks, none, true),
+        ("HOLD_OWNER_LOOKED_UP", locks, none, true),
+        ("COUNT_OWNERS_LOOKED_UP", ver, none, true),
         ("RECLAIM_ANSWERED_ONCE_READ", locks, none, true),
         ("REMOVAL_FINDS_RECLAIMED", locks, none, true),
         ("IO_CHECKS_RECLAIMED", locks, none, true),

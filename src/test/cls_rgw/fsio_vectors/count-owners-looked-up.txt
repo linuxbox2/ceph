@@ -1,0 +1,14 @@
+# skip: COUNT_OWNERS_LOOKED_UP
+# env: FSIO_MODEL_VERSIONED=1 FSIO_MODEL_LATE_LEFT=1 FSIO_MODEL_ROLES=rr FSIO_MODEL_S3_OPS=2
+# replay: walk
+# RADOS design §4.3a, 1.2 (2026-12-30):  a reader's place in a version's open count
+# lands after its gateway's window ended.  In force whoever leaves the version's
+# content to its readers looks up their gateways;  skipped, it is never collected.
+gw2 read-olh-read
+gw2 partition
+s3 rewrite-version I1
+expirer grace 2
+gw1 partition
+expirer declares 2 dead
+gw2 ocnt-add I1 lands after its window's end
+s3 rewrite-version I1
