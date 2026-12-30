@@ -160,7 +160,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   MOVE_RECHECKS_WAITERS,               // the model:  a gateway re-checks its waiting requests after a reclaim brought locks to it (the open move)
   MOVE_WITH_OPEN,                      // fsio_join:  a reclaimed open brings its deny and its locks (the open move, 2026-12-28)
   MOVE_LOW_ROW_STALE,                  // lockf:  a row below the next, or its client's second, a reclaiming join having come first:  ESTALE, not EINVAL (H-1)
-  MOVE_IGNORES_BROUGHT,                // the model:  a failed lock write's outcome is found without the rows a reclaimed open brought since (2026-12-28)
+  MOVE_IGNORES_BROUGHT,                // the model:  a failed lock write's outcome is found from what it names, each by itself, not from all of its gateway's rows, a reclaim's among them (2026-12-30)
   RECLAIM_ANSWERED_ONCE_READ,          // the model:  a reclaim made beside a lock write is answered once the record is read after it (2026-12-30)
   REMOVAL_FINDS_RECLAIMED,             // the model:  a removal under an open reclaimed beside a pending lock write is planned from what came with it (2026-12-30)
   IO_CHECKS_RECLAIMED,                 // the model:  and the gateway's own I/O is checked against that too (2026-12-30)
@@ -302,7 +302,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   OPENMOVE_MATCHES_OWNER,                 // the model:  it moves the locks of its open-owner alone (the open move)
   OPENMOVE_LOW_ROW_STALE,                 // the model:  a lock write whose new row is below the next, a reclaim's having come first, is planned again, not failed (H-1, 2026-12-28)
   OPENMOVE_ONE_CLIENT_ROW,                // the model:  and one that adds a row for a client that has one here since (the open move)
-  OPENMOVE_IGNORES_BROUGHT,               // the model:  a failed lock write's outcome is found without the rows a reclaim brought (the open move)
+  OPENMOVE_IGNORES_BROUGHT,               // the model:  the same, of the open move's lock writes
   OPENMOVE_NUMBER_KEPT,                   // the model:  a lost reclaiming join's sequence number stays on the head while its gateway's incarnation does (H-2, 2026-12-28)
 };
 

@@ -888,8 +888,8 @@ struct Lk {
      * the unlock comes after them, so such a grant is never told, and the
      * request waits again */
     std::set<uint64_t> unlocked;
-    /* clients whose reclaimed open came here since, their rows with it:  the
-     * outcome check passes over those (locking design §4.2, section 5) */
+    /* clients whose reclaimed open came here since, their rows with it, which
+     * the write's two sets of rows are without (locking design §4.2, section 5) */
     std::set<uint32_t> brought;
     std::map<uint32_t, rgw::fsio::lock_table> came;
     /* how many of `unreleased` it carried:  done if it applied */
@@ -12257,11 +12257,9 @@ std::optional<std::string> lk_open_moved(World& w, Gw& g, size_t ci,
   /* read again after it, and its waiters re-checked:  one behind a lock that
    * came names the dead gateway's row, which nobody releases now */
   lk.cached = false;
-  if (!FSIO_SKIP_CHECK(MOVE_IGNORES_BROUGHT)) {
-    lk.brought.insert(ci);
-    if (lk.failed) {
-      lk.failed->brought.insert(ci);
-    }
+  lk.brought.insert(ci);
+  if (lk.failed) {
+    lk.failed->brought.insert(ci);
   }
   if (!lk.waits.empty() && !FSIO_SKIP_CHECK(MOVE_RECHECKS_WAITERS)) {
     lk.wake = 1;
@@ -13456,28 +13454,89 @@ std::optional<std::string> lk_decide_as(World& w, Gw& g, bool applied,
   return then_unlocked(lk_done(w, g, 0));
 }
 
-/* the empty lock write answered:  the record read after it, and the
- * gateway's own rows compared with the failed write and without.  Neither:
- * others removed its rows, as from one presumed dead, and what the write
- * did is moot */
+/* what a failed lock write names, the owners, denies and delegations it leaves
+ * other than they were, each looked up by itself in the record:  how many are as
+ * it leaves them, how many as before it, how many neither */
+struct LkFound {
+  size_t with = 0, without = 0, neither = 0;
+};
+
+LkFound lk_find_named(const rgw::fsio::lock_table& own,
+		      const rgw::fsio::lock_table& with,
+		      const rgw::fsio::lock_table& without)
+{
+  LkFound f;
+  auto look = [&f](const auto& now, const auto& w, const auto& wo) {
+    if (w == wo) {
+      return;				// not named, or named to no effect
+    }
+    now == w ? ++f.with : now == wo ? ++f.without : ++f.neither;
+  };
+  auto each = [&](auto keys_of, auto at) {
+    auto keys = keys_of(with);
+    keys.merge(keys_of(without));
+    for (const auto& k : keys) {
+      look(at(own, k), at(with, k), at(without, k));
+    }
+  };
+  using table = rgw::fsio::lock_table;
+  using rgw::fsio::lock_row;
+  each([](const table& t) {
+    std::set<lock_row> s;
+    for (const auto& [row, o] : t.owners()) {
+      s.insert(row);
+    }
+    return s;
+  }, [](const table& t, const lock_row& row) {
+    const auto i = t.owners().find(row);
+    return i == t.owners().end() ? std::nullopt : std::optional(i->second);
+  });
+  each([](const table& t) {
+    std::set<std::pair<lock_row, uint64_t>> s;
+    for (const auto& d : t.denies) {
+      s.insert({d.row, d.open_id});
+    }
+    return s;
+  }, [](const table& t, const std::pair<lock_row, uint64_t>& k) {
+    std::vector<rgw::fsio::lock_deny> v;
+    std::copy_if(t.denies.begin(), t.denies.end(), std::back_inserter(v),
+		 [&k](const auto& d) {
+		   return d.row == k.first && d.open_id == k.second;
+		 });
+    return v;
+  });
+  each([](const table& t) {
+    std::set<lock_row> s;
+    for (const auto& d : t.delegs) {
+      s.insert(d.row);
+    }
+    return s;
+  }, [](const table& t, const lock_row& row) {
+    std::vector<rgw::fsio::lock_deleg> v;
+    std::copy_if(t.delegs.begin(), t.delegs.end(), std::back_inserter(v),
+		 [&row](const auto& d) { return d.row == row; });
+    return v;
+  });
+  return f;
+}
+
+/* the empty lock write answered:  the record read after it, and what the failed
+ * write names found there (lk_find_named()), whatever else came to the gateway's
+ * rows since.  Neither:  others removed them, as from one presumed dead, and
+ * what the write did is moot */
 std::optional<std::string> lk_empty_write_answered(World& w, Gw& g)
 {
   auto& lk = *g.lk;
   lk_cache(w, g);
-  auto own = lk_own_rows(lk.rec ? lk.rec->table : rgw::fsio::lock_table{},
-			 g.inc);
-  for (const auto ci : lk.failed->brought) {
-    std::vector<rgw::fsio::lock_row> came;
-    for (const auto& [row, c] : own.clients) {
-      if (lk_is(c, g.inc, ci)) {
-	came.push_back(row);
-      }
-    }
-    for (const auto& row : came) {
-      own.remove_client(row);
-    }
+  const auto own = lk_own_rows(lk.rec ? lk.rec->table : rgw::fsio::lock_table{},
+			       g.inc);
+  bool with = own == lk.failed->with, without = own == lk.failed->without;
+  if (!FSIO_SKIP_CHECK(MOVE_IGNORES_BROUGHT)) {
+    const auto f = lk_find_named(own, lk.failed->with, lk.failed->without);
+    const bool one = !f.neither && !(f.with && f.without);
+    with = one && !f.without;
+    without = one && !f.with;
   }
-  const bool with = own == lk.failed->with, without = own == lk.failed->without;
   if (with && without) {
     return lk_decide_as(w, g, false, false);	// the same either way
   }

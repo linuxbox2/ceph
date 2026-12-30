@@ -1925,10 +1925,8 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_OPENMOVE_OPEN", "1")], true),
         ("OPENMOVE_ONE_CLIENT_ROW", OPENMOVE,
          &[("FSIO_MODEL_OPENMOVE_OPEN", "2")], true),
-        /* not caught, and no ground to drop it (Matt, 2026-12-28:  a
-         * simplification needs an argument) */
         ("OPENMOVE_IGNORES_BROUGHT", OPENMOVE,
-         &[("FSIO_MODEL_OPENMOVE_OPEN", "1"), ("FSIO_MODEL_OPENMOVE_LOSSES", "2")], false),
+         &[("FSIO_MODEL_OPENMOVE_OPEN", "1"), ("FSIO_MODEL_OPENMOVE_LOSSES", "2")], true),
         /* a fenced finalize that carries a live writer over, on the class's own
          * calls (2026-12-29) */
         ("FINALIZE_MOVES_WRITERS", FINALIZE_MOVE, none, true),

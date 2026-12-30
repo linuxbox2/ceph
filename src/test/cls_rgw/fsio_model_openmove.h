@@ -220,14 +220,12 @@ std::string State::show() const
   return s;
 }
 
-/* the gateway's rows, as its lock writes' finding takes them:  not a
- * reclaim's */
+/* the gateway's rows, a reclaim's among them */
 std::set<Row> own_rows(const State& s, u8 gi)
 {
   std::set<Row> own;
   for (const auto& x : s.rows) {
-    if (x.gw == gi && (!s.gws[gi].brought.contains(x.h) ||
-		       FSIO_SKIP_CHECK(OPENMOVE_IGNORES_BROUGHT))) {
+    if (x.gw == gi) {
       own.insert(x);
     }
   }
@@ -455,10 +453,9 @@ Viol lreply(State& s, u8 gi, u8 r)
     } else {
       after.erase(row);
     }
-    /* as the write leaves them, as before it, or neither, rows gone or a
-     * reclaim's come since:  then what it changed is looked up by itself */
-    const bool applied = own == after ? true : own == g.before ? false :
-      own.contains(row) == g.adding;
+    /* what it names, looked up by itself, whatever else came or went since */
+    const bool applied = FSIO_SKIP_CHECK(OPENMOVE_IGNORES_BROUGHT) ?
+      own == after : own.contains(row) == g.adding;
     if (!applied) {
       s.not_applied.insert(g.id);
     }
