@@ -1,0 +1,32 @@
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1 FSIO_MODEL_CRASHES=0 FSIO_MODEL_RESENDS=0 FSIO_MODEL_LOCK_RESTART=0 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_R4=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_R4_LATE=1 FSIO_MODEL_LOCK_FAILS=1 FSIO_MODEL_LOCK_DENIES=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_OPEN_RECORDS=1
+# replay: walks
+# Locking design §4.2 (2026-12-30):  a client's open is reclaimed at a gateway,
+# its locks with it, beside a lock write there whose outcome is unknown, whose
+# rows are without them.
+# Sampled from there, all in force.
+recoverer1 passes
+gw2 client1 open
+gw2 client1 lock R[0,eof)
+gw1 client1 open
+gw1 client1 read delegation
+gw2 client1 lock R[0,eof):  fsio_lockf
+gw2 client1 open record lands
+gw1 client1 read delegation:  fsio_lockf
+gw1 client1 opens it again by itself, under its delegation
+gw1 client1 open record lands
+gw2 presumed dead, still running
+gw2 client1 fails over to gw1
+gw1 client1 delegation return
+recoverer2 passes
+gw1 client1 delegation return:  fsio_lockf fails, still in flight
+gw1's write in flight lands late
+gw2 stops, its grace elapsed
+gw1 sends an empty lock write after its failed one, reply lost
+recoverer2 opens gw2's reclaim window
+recoverer2 decides gw2 taken over
+recoverer1 passes
+recoverer2: gw2 taken over
+gw1 client2 reads what its open had
+gw1 sends an empty lock write after its failed one, in flight
+recoverer2 decides gw2's window ends
+gw1 client2 reclaims its open

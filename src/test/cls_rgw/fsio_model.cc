@@ -537,6 +537,9 @@ struct LkClient {
   /* FSIO_MODEL_LOCK_MANDATORY:  its open reclaimed, its locks here with it, and
    * not yet confirmed by every gateway with the file open:  no reply yet */
   uint8_t confirm_due = 0;
+  /* its open reclaimed beside a lock write of its gateway's, the record not
+   * read since:  no reply yet (locking design §4.2, 2026-12-30) */
+  uint8_t read_due = 0;
   /* a reopen for writing under way (D-13):  its writer joined, and bound to, its
    * deny being written (1), or without (2);  made or refused, once a client */
   uint8_t reopening = 0, reopened = 0;	// `reopened`:  1 for writing, 2 to read only
@@ -645,7 +648,7 @@ struct LkClient {
     encode(io, bl); encode(reclaim, bl); encode(deny, bl);
     encode(data, bl); encode(unsent, bl); encode(timed_out, bl);
     encode(file_closed, bl); encode(deleg2, bl);
-    encode(confirm_due, bl); encode(reopening, bl); encode(reopened, bl);
+    encode(confirm_due, bl); encode(read_due, bl); encode(reopening, bl); encode(reopened, bl);
     encode(reopen_cs, bl); encode(reopen_truncs, bl); encode(own_open, bl);
     encode(deleg_tries, bl);
     encode(deny_unknown, bl);
@@ -829,8 +832,10 @@ struct Lk {
    * mount to have (L-1), to be removed */
   std::set<uint8_t> entry_goes;
   /* clients whose reclaimed open came since its copy of the record was read,
-   * the copy without their rows */
+   * the copy without their rows;  and those rows, as read after the reclaim,
+   * what a removal of theirs is planned from (locking design §4.2) */
   std::set<uint32_t> brought;
+  std::map<uint32_t, rgw::fsio::lock_table> came;
   /* §4.3a, the take-up:  rearmed, its opens not yet taken up under a new
    * handle:  it serves nothing */
   uint8_t take_up = 0;
@@ -886,6 +891,7 @@ struct Lk {
     /* clients whose reclaimed open came here since, their rows with it:  the
      * outcome check passes over those (locking design §4.2, section 5) */
     std::set<uint32_t> brought;
+    std::map<uint32_t, rgw::fsio::lock_table> came;
     /* how many of `unreleased` it carried:  done if it applied */
     size_t carried = 0;
     /* F12:  what its own lock call's owner has unlocked of the range since,
@@ -10241,7 +10247,7 @@ void Lk::encode(ceph::buffer::list& bl) const
   };
   encode(static_cast<uint32_t>(clients.size()), bl);
   for (const auto& c : clients) c.encode(bl);
-  encode(reading, bl); encode(rcs, bl); encode(brought, bl);
+  encode(reading, bl); encode(rcs, bl); encode(brought, bl); encode(came, bl);
   encode(rearmed, bl); encode(stale_handle, bl); encode(take_up, bl);
   encode(node, bl); encode(beside, bl); encode(pred_rearms, bl);
   encode(grace_step, bl);
@@ -10274,6 +10280,7 @@ void Lk::encode(ceph::buffer::list& bl) const
   if (failed) {
     encode(seq - failed->seq, bl);
     encode(failed->unlocked, bl); encode(failed->brought, bl);
+    encode(failed->came, bl);
     encode(static_cast<uint64_t>(failed->carried), bl);
     encode(failed->own_unlocks, bl); encode(failed->own_pairs, bl);
     encode(static_cast<uint32_t>(failed->woken.size()), bl);
@@ -11186,12 +11193,20 @@ std::optional<rgw::fsio::lock_conflict> lk_io_conflict(const World& w,
       lk.clients[c.client_id - 1].moved &&
       w.held_for_reclaim.contains({g.inc, static_cast<uint8_t>(c.client_id - 1)}) &&
       !(w.head.lockf && w.head.lockf->table.clients.contains(row));
-    if (row.incarnation == g.inc && !taken) {
+    /* one that came with an open reclaimed since the pending write was
+     * planned:  its rows are not in that write's */
+    const bool came = lk.failed && c.client_id &&
+      lk.failed->brought.contains(c.client_id - 1) &&
+      !FSIO_SKIP_CHECK(IO_CHECKS_RECLAIMED);
+    if (row.incarnation == g.inc && !taken && !came) {
       mine.push_back(row);
     }
   }
   for (const auto& row : mine) {
     theirs.remove_client(row);
+  }
+  if (lk.failed && !lk.failed->brought.empty()) {
+    lk_without_kept(lk, theirs);
   }
   if (auto c = conflict(theirs)) {
     return c;
@@ -12078,6 +12093,55 @@ void lk_moved_told(World& w, Gw& g, size_t ci)
   c.confirm_due = 0;
 }
 
+/* a reclaimed open's client answered, what came with the open read */
+void lk_moved_answered(World& w, Gw& g, size_t ci)
+{
+  auto& lk = *g.lk;
+  auto& c = lk.clients[ci];
+  static const rgw::fsio::lock_table none;
+  const auto& t = w.head.lockf ? w.head.lockf->table : none;
+  c.read_due = 0;
+  /* told of its locks:  mandatory ones only once each gateway with the file
+   * open has confirmed them, since one may have been written by the dead
+   * gateway and not confirmed;  the head cannot tell */
+  const auto its = lk_held_at(t, g.inc, ci);
+  if (cfg.lock_mandatory && !FSIO_SKIP_CHECK(RECLAIM_CONFIRMS_MANDATORY) &&
+      std::any_of(its.begin(), its.end(), [](auto b) { return b; })) {
+    c.confirm_due = 1;
+  } else {
+    lk_moved_told(w, g, ci);
+  }
+  if (c.deny_unknown) {
+    c.deny = lk_deny_at(t, g.inc, ci) ? lk_deny_at(t, g.inc, ci)->deny : 0;
+    c.deny_unknown = 0;
+  }
+}
+
+/* the record read after a reclaim made beside a lock write:  what came with
+ * the open, which that write's rows are without */
+void lk_moved_read(World& w, Gw& g, size_t ci)
+{
+  auto& lk = *g.lk;
+  auto t = lk_own_rows(w.head.lockf ? w.head.lockf->table :
+		       rgw::fsio::lock_table{}, g.inc);
+  std::vector<rgw::fsio::lock_row> others;
+  for (const auto& [row, c] : t.clients) {
+    if (!lk_is(c, g.inc, ci)) {
+      others.push_back(row);
+    }
+  }
+  for (const auto& row : others) {
+    t.remove_client(row);
+  }
+  if (lk.brought.contains(ci)) {
+    lk.came[ci] = t;
+  }
+  if (lk.failed && lk.failed->brought.contains(ci)) {
+    lk.failed->came[ci] = std::move(t);
+  }
+  lk_moved_answered(w, g, ci);
+}
+
 std::optional<std::string> lk_open_moved(World& w, Gw& g, size_t ci,
 					 uint64_t from, bool given,
 					 fsio::join_out out)
@@ -12114,19 +12178,10 @@ std::optional<std::string> lk_open_moved(World& w, Gw& g, size_t ci,
   lk_boundary(w, g, true);
   c.retire = c.reopen_inc != 0;
   const auto& t = w.head.lockf ? w.head.lockf->table : none;
-  /* told of its locks:  mandatory ones only once each gateway with the file
-   * open has confirmed them, since one may have been written by the dead
-   * gateway and not confirmed;  the head cannot tell */
-  const auto its = lk_held_at(t, g.inc, ci);
-  if (cfg.lock_mandatory && !FSIO_SKIP_CHECK(RECLAIM_CONFIRMS_MANDATORY) &&
-      std::any_of(its.begin(), its.end(), [](auto b) { return b; })) {
-    c.confirm_due = 1;
+  if ((lk.failed || lk.write) && !FSIO_SKIP_CHECK(RECLAIM_ANSWERED_ONCE_READ)) {
+    c.read_due = 1;
   } else {
-    lk_moved_told(w, g, ci);
-  }
-  if (c.deny_unknown) {
-    c.deny = lk_deny_at(t, g.inc, ci) ? lk_deny_at(t, g.inc, ci)->deny : 0;
-    c.deny_unknown = 0;
+    lk_moved_answered(w, g, ci);
   }
   /* the gateway it left, back in contact:  its ganesha is told, and its
    * waiters behind those locks are its re-check's */
@@ -12179,6 +12234,7 @@ void lk_last_close_rows(Gw& g)
     }
     t->next_rows.clear();
   }
+  g.lk->failed->came.clear();
 }
 
 std::optional<std::string> lk_close_leaves(World& w, Gw& g, size_t ci);
@@ -12677,6 +12733,7 @@ void lk_cache(const World& w, Gw& g)
   g.lk->cached = true;
   g.lk->rec = w.head.lockf;
   g.lk->brought.clear();
+  g.lk->came.clear();
 }
 
 /* LockCoordinator::update()'s plan, from the cached record -- its own rows
@@ -12950,6 +13007,20 @@ std::optional<std::string> lk_removed(World& w, Gw& g, bool keep)
     }
   }
   const bool opened = c.open == 1 || c.open == 3;
+  /* told it has no such lock, of one it has */
+  if (keep && !wr.closes && wr.plan.result == -ENOENT && c.doubt.empty()) {
+    bool has = c.smb() && std::any_of(c.stack.begin(), c.stack.end(),
+				      [&wr](const auto& l) {
+					return l.second == wr.range;
+				      });
+    for (size_t b = 0; b < LOCK_BYTES && !c.smb(); ++b) {
+      has |= lk_covers(wr.range, b) && c.told[b] && !c.unknown[b];
+    }
+    if (has) {
+      return fmt::format("an unlock finds none of a lock its client has:  {}",
+			 lk_name(g, wr.client));
+    }
+  }
   if (wr.closes || wr.plan.result != -ENOENT) {
     lk_tell(c, 0, wr.range, wr.closes);
   }
@@ -12993,6 +13064,12 @@ std::optional<std::string> lk_begin(World& w, Gw& g, LkWrite wr)
     auto& now = *g.lk->write;
     if (lk_removes(now) && !FSIO_SKIP_CHECK(LOCKF_REMOVAL_ANSWERED)) {
       auto t = f.with;
+      /* an open reclaimed since that write was planned:  from what came with
+       * it, which the write's rows are without */
+      if (const auto i = f.came.find(now.client); i != f.came.end() &&
+	  !FSIO_SKIP_CHECK(REMOVAL_FINDS_RECLAIMED)) {
+	t = i->second;
+      }
       lk_without_kept(*g.lk, t);
       now.plan = now.make(t, {});
       if (!now.closes && !now.deleg &&
@@ -14216,6 +14293,7 @@ void lk_from_pred(const World& w, LkClient& c, uint64_t pred, size_t ci,
   c.asks_again.fill(0);
   c.has_read = 0;
   c.confirm_due = 0;
+  c.read_due = 0;
   c.reopening = 0;
   c.own_open = c.own_open && c.deleg && !c.deleg_unknown ? 2 : 0;
   for (size_t b = 0; b < LOCK_BYTES; ++b) {
@@ -15820,6 +15898,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 		here |= old.empty();
 		c.has_read = 0;
 		c.confirm_due = 0;
+		c.read_due = 0;
 		c.reopening = 0;
 		c.own_open = c.own_open && c.deleg && !c.deleg_unknown ? 2 : 0;
 		auto& left = from.lk->clients[ci];
@@ -16539,7 +16618,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  w.late_io.insert({lk.preds.back(), c.key});
 	  c.io = 2;
 	}
-	c.reopening = c.confirm_due = 0;
+	c.reopening = c.confirm_due = c.read_due = 0;
       }
       lk.attrs.reset();
       lk.attrs_read.reset();
@@ -16564,6 +16643,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
       lk.wake_bare = 0;
       lk.rows = 1;
       lk.brought.clear();
+      lk.came.clear();
       lk.seq = 0;
       lk.next_id = 1;
       lk.unreleased.clear();		// a new process:  its memory gone
@@ -16759,7 +16839,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  lk.clients = z.lk->clients;
 	  for (auto& c : lk.clients) {
 	    c.io = c.io == 1 ? 2 : c.io;	// the zombie's, as at a restart
-	    c.reopening = c.confirm_due = 0;
+	    c.reopening = c.confirm_due = c.read_due = 0;
 	  }
 	  if (!follow) {
 	    for (auto& c : lk.clients) {
@@ -17856,6 +17936,7 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	  Lk::FailedWrite k;
 	  k.seq = in.seq;
 	  k.brought = lk.brought;
+	  k.came = lk.came;
 	  k.carried = in.earlier.size();
 	  if (auto o = before_fail.opens.find(g.inc);
 	      o != before_fail.opens.end()) {
@@ -18109,6 +18190,15 @@ void lock_actions(const World& w0, size_t gi, std::vector<Action>& acts)
 	}
 	return std::nullopt;
       });
+    }
+    /* its open reclaimed beside a lock write:  the record read, then answered,
+     * and nothing asked before (locking design §4.2, 2026-12-30) */
+    if (c0.read_due && c0.open != 0 && c0.open != 2) {
+      add(who + "'s reclaim answered, the record read", [ci](World& w, Gw& g) {
+	lk_moved_read(w, g, ci);
+	return std::nullopt;
+      });
+      continue;
     }
     /* (B′):  its reclaimed open made:  the record retired, guarded;  gone,
      * the window ended meanwhile, and the open is not kept */
@@ -21173,6 +21263,9 @@ TEST(FSIOModel, Explore)
       {"LOCKF_DELEG_JUDGES_ADDED", cls_rgw_fsio_check::LOCKF_DELEG_JUDGES_ADDED},
       {"LOCKF_REFUSED_SENDS_KEPT", cls_rgw_fsio_check::LOCKF_REFUSED_SENDS_KEPT},
       {"MOVE_IGNORES_BROUGHT", cls_rgw_fsio_check::MOVE_IGNORES_BROUGHT},
+      {"RECLAIM_ANSWERED_ONCE_READ", cls_rgw_fsio_check::RECLAIM_ANSWERED_ONCE_READ},
+      {"REMOVAL_FINDS_RECLAIMED", cls_rgw_fsio_check::REMOVAL_FINDS_RECLAIMED},
+      {"IO_CHECKS_RECLAIMED", cls_rgw_fsio_check::IO_CHECKS_RECLAIMED},
       {"MOVE_NUMBER_KEPT", cls_rgw_fsio_check::MOVE_NUMBER_KEPT},
       {"MOVE_JOIN_DECIDES", cls_rgw_fsio_check::MOVE_JOIN_DECIDES},
       {"MOVE_TAKEN_ELSEWHERE", cls_rgw_fsio_check::MOVE_TAKEN_ELSEWHERE},
