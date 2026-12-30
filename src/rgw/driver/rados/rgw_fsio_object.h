@@ -366,6 +366,8 @@ public:
 			bc::flat_set<uint64_t>* auth);
   /* a open hint on an instance head:  fsio_ocnt_expire for the
    * incarnation, and what drained sent and forgotten (H2) */
+  /* drop_dead_readers() on the version `instance`, for the FSIO expirer */
+  int look_at_readers(const DoutPrefixProvider* dpp, const std::string& instance);
   int expire_own_instance(const DoutPrefixProvider* dpp,
 			  const std::string& instance);
   /* §3.7 (DECISIONS 2026-12-08;  increment 3):  the fenced finalize of
@@ -606,6 +608,10 @@ private:
   /* §2.5:  a drained instance count's deferred contents, then
    * fsio_ocnt_forget, any failure of which counts as done */
   int drain_count(const DoutPrefixProvider* dpp);
+  /* recovery core 1.2 (2026-12-30):  content of the instance joined left to the
+   * readers in its open count:  those of a gateway declared dead, or with no key,
+   * taken out, and the content sent to GC once none remains */
+  int drop_dead_readers(const DoutPrefixProvider* dpp);
   /* §4.2 steps 1-5:  the last writer's publish of the shadow its leave
    * froze */
   int publish(const DoutPrefixProvider* dpp);

@@ -570,6 +570,8 @@ int RadosFSIOObject::ocnt_remove(const DoutPrefixProvider* dpp)
       if (int d = drain_count(dpp); d < 0) {
 	return d;
       }
+    } else if (ret.left) {
+      (void)drop_dead_readers(dpp);
     }
   }
   if (inst_hinted) {
@@ -7058,6 +7060,72 @@ int RadosFSIOObject::expire_own_instance(const DoutPrefixProvider* dpp,
 		  "on {}:  {}", target, inst_oid, cpp_strerror(-r));
     return r;
   }
+  return ret.drained ? drain_count(dpp) : ret.left ? drop_dead_readers(dpp) : 0;
+}
+
+int RadosFSIOObject::look_at_readers(const DoutPrefixProvider* dpp,
+				     const std::string& instance)
+{
+  ndp.emplace(store->ctx(), dout_subsys);	// never opened:  instance_obj()'s
+  inst = instance;
+  if (int r = instance_obj(instance, &inst_oid, &inst_ioc); r < 0) {
+    return r;
+  }
+  return drop_dead_readers(dpp);
+}
+
+int RadosFSIOObject::drop_dead_readers(const DoutPrefixProvider* dpp)
+{
+  auto* rados = store->getRados();
+  if (!rados->fsio_control_ioc) {
+    return 0;
+  }
+  ceph::buffer::list bl;
+  sys::error_code ec;
+  store->get_neorados().execute(
+    neorados::Object{inst_oid}, inst_ioc,
+    neorados::ReadOp{}.get_xattr("user.rgw.fsio.ocnt", &bl), nullptr,
+    ceph::async::use_blocked[ec]);
+  if (ec) {
+    return ec == sys::errc::no_such_file_or_directory ||
+      ec == sys::errc::no_message_available ? 0 : ceph::from_error_code(ec);
+  }
+  cls_rgw_fsio_ocnt oc;
+  try {
+    auto it = bl.cbegin();
+    decode(oc, it);
+  } catch (const ceph::buffer::error&) {
+    return -EIO;
+  }
+  if (oc.holders.empty()) {
+    return drain_count(dpp);
+  }
+  bc::flat_set<uint64_t> owners;
+  for (const auto& c : oc.holders) {
+    if (c.incarnation != rados->fsio_incarnation()) {
+      owners.insert(c.incarnation);
+    }
+  }
+  cls_rgw_fsio_ocnt_op in;
+  for (const auto inc : owners) {
+    if (int r = add_if_declared(dpp, store, *rados->fsio_control_ioc, inc,
+				&in.expired); r < 0) {
+      return r;
+    }
+  }
+  if (in.expired.last.empty()) {
+    return 0;
+  }
+  cls_rgw_fsio_flags_ret ret;
+  neorados::WriteOp op;
+  op.exec(neorados::cls::rgw_fsio::ocnt_expire(in, &ret));
+  const int r = exec_head(inst_oid, inst_ioc, std::move(op));
+  ldpp_dout_fmt(dpp, 1, "FSIO:  the readers of {} dead gateway{} taken out of {}'s "
+		"open count:  {}", in.expired.last.size(),
+		in.expired.last.size() > 1 ? "s" : "", inst_oid, r);
+  if (r < 0) {
+    return r == -ENOENT ? 0 : r;
+  }
   return ret.drained ? drain_count(dpp) : 0;
 }
 
@@ -9404,6 +9472,13 @@ int RadosFSIOObject::leave_count(const DoutPrefixProvider* dpp,
     ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_ocnt_remove on {}:  {}", oid,
 		  cpp_strerror(-r));
     return r;
+  }
+  /* content that S3 has replaced there since, this handle's own version apart */
+  if (ret.drained || ret.left) {
+    RadosFSIOObject o(store, info, key, head_oid, head_ioc, {h.incarnation, 0});
+    if (int r = o.look_at_readers(dpp, instance); r < 0) {
+      return r;				// the hint leads the expirer to it
+    }
   }
   /* its hint goes once it is off the count (§4.3) */
   return instance_hint(dpp, false, cls_rgw_fsio_hint_kind::OPEN, instance,

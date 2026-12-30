@@ -1979,8 +1979,9 @@ int m_ocnt_remove(const std::string& inst, cls_rgw_fsio_instance_head& ih,
 				      &reply);
     if (cl.on && r == 0 && reply.length()) {
       if (auto ret = dec<cls_rgw_fsio_flags_ret>("fsio_ocnt_remove", reply);
-	  ret && (ret->drained != d.drained || ret->removed != d.removed)) {
-	cl.reply_mismatch("fsio_ocnt_remove", "drained or removed differs");
+	  ret && (ret->drained != d.drained || ret->removed != d.removed ||
+		  ret->left != d.left)) {
+	cl.reply_mismatch("fsio_ocnt_remove", "drained, removed or left differs");
       }
     }
     return r;
@@ -2001,8 +2002,9 @@ int m_ocnt_expire(const std::string& inst, cls_rgw_fsio_instance_head& ih,
 				      &reply);
     if (cl.on && r == 0 && reply.length()) {
       if (auto ret = dec<cls_rgw_fsio_flags_ret>("fsio_ocnt_expire", reply);
-	  ret && (ret->drained != d.drained || ret->removed != d.removed)) {
-	cl.reply_mismatch("fsio_ocnt_expire", "drained or removed differs");
+	  ret && (ret->drained != d.drained || ret->removed != d.removed ||
+		  ret->left != d.left)) {
+	cl.reply_mismatch("fsio_ocnt_expire", "drained, removed or left differs");
       }
     }
     return r;
@@ -7949,8 +7951,7 @@ void gw_actions_v(const World& w0, size_t gi, std::vector<Action>& acts)
 	    g.step_inst = inst;
 	  } else {
 	    w.hints.erase(presence_ih(inst, hd(g)));
-	    /* content it leaves to others:  are any of them there */
-	    if (v->second.ih.ocnt && !v->second.ih.ocnt->deferred.empty()) {
+	    if (d.left) {		// to others:  are any of them there
 	      return ocnt_owners(w, inst);
 	    }
 	  }
@@ -9473,7 +9474,7 @@ void expirer_actions_v(const World& w0, std::vector<Action>& acts,
 	    m_ocnt_expire(vi->first, vi->second.ih, dead, d);
 	    if (vi->second.ih.ocnt && vi->second.ih.ocnt->holders.empty()) {
 	      ocnt_send(w, h.instance);
-	    } else if (vi->second.ih.ocnt && !vi->second.ih.ocnt->deferred.empty()) {
+	    } else if (d.left) {
 	      if (auto e = ocnt_owners(w, h.instance)) {
 		return e;
 	      }

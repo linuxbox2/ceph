@@ -1562,7 +1562,7 @@ TEST(cls_rgw_fsio, replies_fit_the_reply_cap)
   cls_rgw_fsio_leave_ret l{true, true, true, UINT64_MAX,
 			   std::string(32, 'i'), big};   // OBJ_INSTANCE_LEN
   EXPECT_LE(size(l), cap);
-  EXPECT_LE(size(cls_rgw_fsio_flags_ret{true, true, true}), cap);
+  EXPECT_LE(size(cls_rgw_fsio_flags_ret{true, true, true, true}), cap);
   EXPECT_LE(size(cls_rgw_fsio_rebind_ret{true, big}), cap);
   EXPECT_LE(size(cls_rgw_fsio_finalize_ret{big}), cap);
   EXPECT_LE(size(cls_rgw_fsio_expire_ret{true, true}), cap);
@@ -2280,7 +2280,33 @@ TEST(cls_rgw_fsio_versioned, ocnt_expire_removes_only_the_dead)
   fsio::ocnt_drain d;
   ASSERT_EQ(0, fsio::ocnt_expire(ih, {I1}, d));
   EXPECT_FALSE(d.drained);
+  EXPECT_TRUE(d.left) << "its content, for the other";
   ASSERT_EQ(0, fsio::ocnt_expire(ih, {I2}, d));
+  EXPECT_TRUE(d.drained);
+  EXPECT_FALSE(d.left);
+}
+
+/* §4.3a, 1.2:  a reader that leaves is told of content the version keeps for
+ * those that remain, and only of that */
+TEST(cls_rgw_fsio_versioned, a_leaving_reader_is_told_what_it_leaves)
+{
+  auto ih = instance_head("C1");
+  for (const auto& h : {GW1, GW2}) {
+    ASSERT_EQ(0, fsio::ocnt_add(ih, h));
+  }
+  fsio::ocnt_drain d;
+  ASSERT_EQ(0, fsio::ocnt_remove(ih, GW1, d));
+  EXPECT_FALSE(d.left) << "nothing deferred";
+  ASSERT_EQ(0, fsio::ocnt_add(ih, GW1));
+  fsio::remove_out ro;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, fsio::rewrite_version(ih, cls_rgw_fsio_id{3000, 0}, false, ro,
+				     fx));
+  ASSERT_EQ(0, fsio::ocnt_remove(ih, GW1, d));
+  EXPECT_TRUE(d.left);
+  EXPECT_FALSE(d.drained);
+  ASSERT_EQ(0, fsio::ocnt_remove(ih, GW2, d));
+  EXPECT_FALSE(d.left);
   EXPECT_TRUE(d.drained);
 }
 

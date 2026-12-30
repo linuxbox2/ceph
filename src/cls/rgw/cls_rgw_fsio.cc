@@ -4706,6 +4706,7 @@ namespace {
  * nothing deferred it goes (§2.2) */
 void ocnt_settle(cls_rgw_fsio_instance_head& ih, ocnt_drain& out)
 {
+  out.left = ih.ocnt && !ih.ocnt->holders.empty() && !ih.ocnt->deferred.empty();
   if (!ih.ocnt || !ih.ocnt->holders.empty()) {
     return;
   }

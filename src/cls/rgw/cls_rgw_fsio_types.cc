@@ -957,6 +957,7 @@ void cls_rgw_fsio_flags_ret::dump(ceph::Formatter *f) const
   encode_json("already_applied", already_applied, f);
   encode_json("drained", drained, f);
   encode_json("removed", removed, f);
+  encode_json("left", left, f);
 }
 
 std::list<cls_rgw_fsio_flags_ret> cls_rgw_fsio_flags_ret::generate_test_instances()
@@ -966,6 +967,7 @@ std::list<cls_rgw_fsio_flags_ret> cls_rgw_fsio_flags_ret::generate_test_instance
   i.already_applied = true;
   i.drained = true;
   i.removed = true;
+  i.left = true;
   o.push_back(std::move(i));
   o.emplace_back();
   return o;

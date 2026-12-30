@@ -873,12 +873,16 @@ struct cls_rgw_fsio_flags_ret {
   bool already_applied = false;
   bool drained = false;
   bool removed = false;
+  /* an instance's open count:  content it keeps still, for the readers that
+   * remain (§4.3a, 1.2) */
+  bool left = false;
 
   void encode(ceph::buffer::list& bl) const {
     ENCODE_START(1, 1, bl);
     encode(already_applied, bl);
     encode(drained, bl);
     encode(removed, bl);
+    encode(left, bl);
     ENCODE_FINISH(bl);
   }
   void decode(ceph::buffer::list::const_iterator& bl) {
@@ -886,6 +890,7 @@ struct cls_rgw_fsio_flags_ret {
     decode(already_applied, bl);
     decode(drained, bl);
     decode(removed, bl);
+    decode(left, bl);
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter *f) const;

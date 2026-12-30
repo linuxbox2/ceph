@@ -1048,6 +1048,7 @@ struct ocnt_drain {
   bool drained = false;
   std::vector<cls_rgw_fsio_replaced> deferred;
   bool removed = false;
+  bool left = false;		// content deferred still, for the holders that remain
 };
 
 /* §3, §4.3:  on a version that is gone (absent, or its count removed),

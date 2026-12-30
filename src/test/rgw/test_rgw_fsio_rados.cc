@@ -280,6 +280,22 @@ protected:
     return rgw::init_iocontext(env->dpp.get(), neo(), pool,
 			       ceph::async::use_blocked);
   }
+  /* the instance the OLH names */
+  std::string olh_instance(const std::string& key) {
+    const auto head = head_of(key);
+    ceph::buffer::list bl;
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		  neorados::ReadOp{}.get_xattr(RGW_ATTR_OLH_INFO, &bl), nullptr,
+		  ceph::async::use_blocked[ec]);
+    if (ec) {
+      return {};
+    }
+    RGWOLHInfo info;
+    auto it = bl.cbegin();
+    decode(info, it);
+    return info.target.key.instance;
+  }
 
   /* a head's FSIO records, as the class reads them:  its header, if any,
    * and an incarnation's record, if any (§2.2) */
@@ -5330,6 +5346,139 @@ TEST_F(FSIORadosGCVersioned, VersionedReaderCloseDrainsWhileOff)
   count_drains(false);
 }
 
+/* §2.5, W7:  a reader of a session, which the publish counted on the version its
+ * content became;  S3 rewrites or deletes that version, and the reader, the last
+ * there, closes:  what it read goes to GC */
+TEST_F(FSIORadosGCVersioned, AReaderOfAPublishedSessionDrainsItsVersion)
+{
+  const auto* dpp = env->dpp.get();
+  for (const bool rewritten : {true, false}) {
+    const std::string key = rewritten ? "session-rewritten" : "session-deleted";
+    SCOPED_TRACE(key);
+    ASSERT_EQ(0, put(key, pattern(9 * MiB, 1)));
+    auto r = open(key, false);
+    ASSERT_TRUE(r);
+    ASSERT_EQ(0, r->begin_write(dpp, 0));
+    ASSERT_EQ(0, write(r, 4 * MiB, {"Z"}));	// its reader follows
+    auto w = open(key, true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 0, {"Y"}));
+    ASSERT_EQ(0, r->end_write(dpp, 0));	// the session's reader now
+    ASSERT_EQ(0, w->close(dpp, 0));	// the last writer's:  published
+    const auto inst = olh_instance(key);
+    const auto ih = instance_of(key, inst);
+    auto oc = ocnt_of(ih);
+    ASSERT_TRUE(oc);
+    ASSERT_EQ(1u, oc->holders.size()) << "the publish counts the reader";
+    if (rewritten) {
+      ASSERT_EQ(0, rados()->rewrite_obj(
+		  bucket->get_info(),
+		  rgw_obj(bucket->get_key(), rgw_obj_key(key, inst)), dpp,
+		  null_yield));
+    } else {
+      auto obj = bucket->get_object(rgw_obj_key(key, inst));
+      auto d = obj->get_delete_op();
+      ASSERT_EQ(0, d->delete_obj(dpp, null_yield, 0));
+    }
+    oc = ocnt_of(ih);
+    ASSERT_TRUE(oc);
+    ASSERT_EQ(1u, oc->deferred.size());
+    const auto tag = oc->deferred[0].gc_tag;
+    ASSERT_EQ(0, r->close(dpp, 0));
+    EXPECT_FALSE(ocnt_of(ih)) << "the count left";
+    EXPECT_FALSE(gc_entries(tag).empty()) << "what it read not sent to GC";
+  }
+}
+
+/* recovery core 1.2 (DECISIONS 2026-12-30):  a reader's place in a version's open
+ * count that a gateway sent, landed after its window ended and its key went, does
+ * not keep the version's content:  whoever leaves content there looks at the
+ * readers' gateways, an S3 delete or rewrite by the expirer's thread, a live
+ * reader that closes last by its close.  The place of one not declared dead
+ * stays */
+TEST_F(FSIORadosGCVersioned, ADeadGatewaysReaderKeepsNoContent)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_TRUE(rados()->fsio_control_ioc);
+  const auto& control = *rados()->fsio_control_ioc;
+  OtherGateway gw{*bucket};
+  struct Restore {
+    const neorados::IOContext& control;
+    neorados::RADOS& n;
+    uint64_t inc;
+    ~Restore() {
+      (void)rgw::fsio::incarnation_remove(env->dpp.get(), n, control, inc);
+    }
+  } restore{control, neo(), gw.inc};
+  enum { DELETED, REWRITTEN, CLOSED, NOT_DEAD };
+  for (const auto how : {DELETED, REWRITTEN, CLOSED, NOT_DEAD}) {
+    const auto key = fmt::format("left{}", static_cast<int>(how));
+    SCOPED_TRACE(key);
+    std::string inst;
+    ASSERT_EQ(0, put(key, pattern(9 * MiB, 1), &inst));
+    const rgw_obj version(bucket->get_key(), rgw_obj_key(key, inst));
+    const auto ih = instance_of(key, inst);
+    const auto old_chunks = chunks_of(key, inst);
+    auto late = [&] {
+      cls_rgw_fsio_ocnt_op in;
+      in.holder = {gw.inc, 5};
+      neorados::WriteOp op;
+      op.exec(neorados::cls::rgw_fsio::ocnt_add(in, nullptr));
+      ASSERT_EQ(0, gw.run(std::move(op), ih.oid, ioc_of(ih.pool)));
+    };
+    if (how == NOT_DEAD) {
+      ASSERT_EQ(0, rgw::fsio::incarnation_add(dpp, neo(), control, gw.inc,
+					      gw.record()));
+    }
+    std::unique_ptr<rgw::sal::Object::FSIOObject> r;
+    if (how == CLOSED) {
+      r = open(key, false);
+      ASSERT_TRUE(r);
+    } else {
+      ASSERT_NO_FATAL_FAILURE(late());
+    }
+    if (how == REWRITTEN || how == CLOSED) {
+      ASSERT_EQ(0, rados()->rewrite_obj(bucket->get_info(), version, dpp,
+					null_yield));
+    } else {
+      auto obj = bucket->get_object(rgw_obj_key(key, inst));
+      auto d = obj->get_delete_op();
+      ASSERT_EQ(0, d->delete_obj(dpp, null_yield, 0));
+    }
+    const auto oc = ocnt_of(ih);
+    ASSERT_TRUE(oc);
+    ASSERT_EQ(1u, oc->deferred.size()) << "its content left to the reader";
+    const auto rec = oc->deferred[0];
+    rgw_raw_obj sib = ih;
+    sib.oid = cls_rgw_fsio_clone_name(bucket->get_marker(), 'G', rec.clone,
+				      ih.oid);
+    sib.loc = ih.oid;
+    ASSERT_TRUE(bytes_of(sib));
+
+    rados()->fsio_look_at_left(dpp);	// as the expirer's thread, each interval
+    if (how == CLOSED) {
+      ASSERT_TRUE(ocnt_of(ih)) << "a live reader taken out";
+      ASSERT_NO_FATAL_FAILURE(late());
+      ASSERT_EQ(0, r->close(dpp, 0));
+    } else if (how == NOT_DEAD) {
+      const auto now = ocnt_of(ih);
+      ASSERT_TRUE(now) << "a gateway's that is not declared dead taken out";
+      EXPECT_EQ(1u, now->holders.count(cls_rgw_fsio_handle{gw.inc, 5}));
+      EXPECT_TRUE(bytes_of(sib));
+      ASSERT_EQ(0, rgw::fsio::incarnation_remove(dpp, neo(), control, gw.inc));
+      rados()->fsio_left_to_readers(version);
+      rados()->fsio_look_at_left(dpp);
+    }
+    EXPECT_FALSE(ocnt_of(ih)) << "the count left";
+    EXPECT_FALSE(bytes_of(sib)) << "its sibling left";
+    EXPECT_FALSE(gc_entries(rec.gc_tag).empty()) << "not sent to GC";
+    ASSERT_EQ(0, gc_pass());
+    for (size_t i = 1; i < old_chunks.size(); ++i) {
+      EXPECT_FALSE(bytes_of(old_chunks[i])) << old_chunks[i].oid;
+    }
+  }
+}
+
 /* §4.7 rule 6, versioned:  a write open before its first write follows
  * the version an S3 PUT made:  counted on it first, then rejoined, its
  * count on the old version removed;  its first write builds from the new
@@ -9831,22 +9980,6 @@ protected:
   void SetUp() override {
     FSIORadosAttrs::SetUp();
     set_versioning(BUCKET_VERSIONED);
-  }
-  /* the instance the OLH names */
-  std::string olh_instance(const std::string& key) {
-    const auto head = head_of(key);
-    ceph::buffer::list bl;
-    boost::system::error_code ec;
-    neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
-		  neorados::ReadOp{}.get_xattr(RGW_ATTR_OLH_INFO, &bl), nullptr,
-		  ceph::async::use_blocked[ec]);
-    if (ec) {
-      return {};
-    }
-    RGWOLHInfo info;
-    auto it = bl.cbegin();
-    decode(info, it);
-    return info.target.key.instance;
   }
   /* the versions a listing shows */
   std::set<std::string> versions(const std::string& key) {

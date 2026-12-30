@@ -8289,6 +8289,10 @@ bool RGWRados::Object::fsio_keep_tail() const
 
 void RGWRados::Object::fsio_notify() const
 {
+  /* a version, its content left to its readers:  are their gateways there */
+  if (!obj.key.instance.empty() && fsio_keep_tail()) {
+    store->fsio_left_to_readers(obj);
+  }
   if (!fsio_replaced || fsio_replaced->rval < 0 ||
       fsio_replaced->version_removal) {
     return;
@@ -15195,6 +15199,52 @@ int RGWRados::fsio_finish_end(const DoutPrefixProvider* dpp,
   return r == -ECANCELED ? 0 : r;	// another's since:  its to finish
 }
 
+void RGWRados::fsio_left_to_readers(const rgw_obj& obj)
+{
+  if (fsio_control_ioc) {		// else no expirer runs here
+    std::lock_guard l{fsio_left_mtx};
+    fsio_left.insert(obj);
+  }
+}
+
+void RGWRados::fsio_look_at_left(const DoutPrefixProvider* dpp)
+{
+  std::set<rgw_obj> left;
+  {
+    std::lock_guard l{fsio_left_mtx};
+    left.swap(fsio_left);
+  }
+  for (const auto& obj : left) {
+    std::unique_ptr<rgw::sal::Bucket> bucket;
+    int r = driver->load_bucket(dpp, obj.bucket, &bucket, null_yield);
+    if (r == -ENOENT) {
+      continue;
+    }
+    if (r == 0) {
+      const auto& info = bucket->get_info();
+      rgw_raw_obj head;
+      obj_to_raw(info.placement_rule,
+		 rgw_obj(info.bucket, rgw_obj_key(obj.key.name)), &head);
+      try {
+	rgw::sal::RadosFSIOObject o(
+	  driver, info, rgw_obj_key(obj.key.name), head.oid,
+	  rgw::init_iocontext(dpp, driver->get_neorados(), head.pool,
+			      ceph::async::use_blocked),
+	  {fsio_incarnation(), 0});
+	r = o.look_at_readers(dpp, obj.key.instance);
+      } catch (const boost::system::system_error& e) {
+	r = ceph::from_error_code(e.code());
+      }
+    }
+    if (r < 0) {
+      ldpp_dout_fmt(dpp, 1, "FSIO:  the readers of {}:{}:  {};  the next pass's",
+		    obj.bucket, obj.key, cpp_strerror(-r));
+      std::lock_guard l{fsio_left_mtx};
+      fsio_left.insert(obj);
+    }
+  }
+}
+
 void RGWRados::fsio_expirer_run()
 {
   const DoutPrefix dp(cct, dout_subsys, "rgw fsio expirer: ");
@@ -15210,6 +15260,7 @@ void RGWRados::fsio_expirer_run()
     if (fsio_rearming || fsio_expirer_held) {
       continue;				// its own pass first;  a test's hold
     }
+    fsio_look_at_left(&dp);
     if (int r = fsio_expirer_pass(&dp); r < 0) {
       ldpp_dout_fmt(&dp, 0, "ERROR: FSIO:  the expirer's pass:  {};  again "
 		    "next interval", cpp_strerror(-r));

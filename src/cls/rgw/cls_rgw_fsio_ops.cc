@@ -1257,6 +1257,7 @@ int ocnt_reply(const fsio::ocnt_drain& d, ceph::buffer::list* out)
   cls_rgw_fsio_flags_ret ret;
   ret.drained = d.drained;
   ret.removed = d.removed;
+  ret.left = d.left;
   encode(ret, *out);
   return 0;
 }

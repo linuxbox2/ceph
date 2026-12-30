@@ -2083,9 +2083,16 @@ public:
    * pass.  The key itself decides:  an incarnation's number and key are made
    * in one op, so one with no key is gone */
   bool fsio_key_maybe_gone(uint64_t inc) const;
+  /* recovery core 1.2 (2026-12-30):  a removal or a rewrite of the version `obj`
+   * left content to the readers in its open count.  The expirer's thread looks at
+   * their gateways before its next pass, off the request's path */
+  void fsio_left_to_readers(const rgw_obj& obj);
+  void fsio_look_at_left(const DoutPrefixProvider* dpp);
 private:
   bool fsio_rearm(uint64_t gen);	// true:  lapsed again, to start over
   void fsio_expirer_run();
+  std::mutex fsio_left_mtx;
+  std::set<rgw_obj> fsio_left;		// fsio_left_to_readers()'s, to look at
   std::thread fsio_expirer_thread;
   /* the expirer's:  when it first presumed each incarnation dead, which
    * its grace runs from (a restart starts the clock again), and the last
