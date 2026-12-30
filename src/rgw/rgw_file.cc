@@ -304,6 +304,33 @@ namespace rgw {
 	&sal_bucket, null_yield);
       if (rc == 0) {
 	auto* fd = fsio_driver(sal_bucket.get());
+	/* a file this mount has a handle of:  its attributes are looked up one
+	 * at a time, with GETATTR's (D-14) */
+	if (fd && type != RGW_FS_TYPE_DIRECTORY) {
+	  LookupFHResult have = lookup_fh(parent->make_fhk(path));
+	  if (RGWFileHandle* h = get<0>(have)) {
+	    bool viewed = false;
+	    {
+	      lock_guard guard(h->mtx);
+	      auto* f = std::get_if<RGWFileHandle::file>(&h->variant_type);
+	      viewed = f && f->fsio_view.valid && ! h->deleted();
+	    }
+	    if (viewed) {
+	      const auto l = lookup_attrs(&dp, h, true);
+	      if (l.rc == 0 && ! l.dir) {
+		return have;
+	      }
+	      if (l.rc < 0 && l.rc != -ENOTSUP) {
+		unref(h);
+		if (l.rc == -EAGAIN) {
+		  get<1>(fhr) |= RGWFileHandle::FLAG_RETRY;
+		}
+		return fhr;
+	      }
+	    }
+	    unref(h);			// the name is another kind's:  below
+	  }
+	}
 	struct stat st;
 	rgw::sal::Attrs attrs;
 	rgw::sal::FSIOView view;
@@ -325,35 +352,23 @@ namespace rgw {
 				 : RGWFileHandle::FLAG_CREATE);
 	  if (get<0>(fhr)) {
 	    RGWFileHandle* rgw_fh = get<0>(fhr);
-	    lock_guard guard(rgw_fh->mtx);
-	    if (view.valid) {
-	      /* §4.6:  the driver's identity and times, from the fields;
-	       * UNIX1 is the driver's to read */
-	      rgw_fh->set_fsio_stat(st, view);
-	      attrs.erase(RGW_ATTR_UNIX1);
-	    } else {
-	      rgw_fh->set_size(st.st_size);
-	      rgw_fh->set_times(st.st_mtim);
+	    unique_lock guard(rgw_fh->mtx);
+	    auto* f = std::get_if<RGWFileHandle::file>(&rgw_fh->variant_type);
+	    if (! view.valid || ! f ||
+		((get<1>(fhr) & RGWFileHandle::FLAG_CREATE) &&
+		 ! f->lookups_begun && ! f->inval_seq)) {
+	      install_leaf(rgw_fh, st, view, attrs);
+	      return fhr;
 	    }
-
-	    auto find_attr = [&attrs](const char* k) -> buffer::list* {
-	      auto it = attrs.find(k);
-	      return (it != attrs.end()) ? &(it->second) : nullptr;
-	    };
-	    auto ux_key = find_attr(RGW_ATTR_UNIX_KEY1);
-	    auto ux_attrs = find_attr(RGW_ATTR_UNIX1);
-	    auto p_etag = find_attr(RGW_ATTR_ETAG);
-	    auto p_acl = find_attr(RGW_ATTR_ACL);
-	    if (p_etag) {
-	      rgw_fh->set_etag(*p_etag);
+	    /* another made the handle since:  its attributes are read in turn
+	     * (D-14), this read perhaps the older */
+	    guard.unlock();
+	    const auto l = lookup_attrs(&dp, rgw_fh, true);
+	    if (l.rc == 0 && ! l.dir) {
+	      return fhr;
 	    }
-	    if (p_acl) {
-	      rgw_fh->set_acls(*p_acl);
-	    }
-	    if (ux_key && ux_attrs) {
-	      [[maybe_unused]] DecodeAttrsResult dar =
-		rgw_fh->decode_attrs(ux_key, ux_attrs);
-	    }
+	    unref(rgw_fh);
+	    fhr = {nullptr, l.rc == -EAGAIN ? RGWFileHandle::FLAG_RETRY : 0};
 	  }
 	  return fhr;
 	}
@@ -925,7 +940,7 @@ namespace rgw {
     return rc;
   } /* RGWLibFS::rename */
 
-  void RGWLibFS::rename_inject_delay(std::string_view pattern)
+  void RGWLibFS::inject_delay(std::string_view pattern)
   {
     if (cct->_conf->rgw_inject_delay_sec > 0 &&
 	std::string_view(cct->_conf->rgw_inject_delay_pattern) == pattern) {
@@ -1013,7 +1028,7 @@ namespace rgw {
       return r;
     }
     /* for testing:  hold the rename after its hold, before its copy */
-    rename_inject_delay("delay_rename_copy");
+    inject_delay("delay_rename_copy");
     int rc = 0;
     {
       RGWCopyObjRequest req(cct, user->clone(), src_fh, dst_fh, src_name,
@@ -1043,7 +1058,7 @@ namespace rgw {
     }
     dst_fh->set_times(t);
     /* for testing:  hold the rename after its copy, before its unlink */
-    rename_inject_delay("delay_rename_unlink");
+    inject_delay("delay_rename_unlink");
     rgw::sal::FSIORenameUnlink un;
     renamer->rename_unlink(&un);
     un.src_id_tag = copy.src_id_tag;
@@ -1390,6 +1405,126 @@ namespace rgw {
     return r;
   }
 
+  void RGWLibFS::install_leaf(RGWFileHandle* rgw_fh, const struct stat& st,
+			      const rgw::sal::FSIOView& view,
+			      rgw::sal::Attrs& attrs)
+  {
+    if (view.valid) {
+      /* §4.6:  the driver's identity and times, from the fields;
+       * UNIX1 is the driver's to read */
+      rgw_fh->set_fsio_stat(st, view);
+      attrs.erase(RGW_ATTR_UNIX1);
+    } else {
+      rgw_fh->set_size(st.st_size);
+      rgw_fh->set_times(st.st_mtim);
+    }
+
+    auto find_attr = [&attrs](const char* k) -> buffer::list* {
+      auto it = attrs.find(k);
+      return (it != attrs.end()) ? &(it->second) : nullptr;
+    };
+    auto ux_key = find_attr(RGW_ATTR_UNIX_KEY1);
+    auto ux_attrs = find_attr(RGW_ATTR_UNIX1);
+    auto p_etag = find_attr(RGW_ATTR_ETAG);
+    auto p_acl = find_attr(RGW_ATTR_ACL);
+    if (p_etag) {
+      rgw_fh->set_etag(*p_etag);
+    }
+    if (p_acl) {
+      rgw_fh->set_acls(*p_acl);
+    }
+    if (ux_key && ux_attrs) {
+      [[maybe_unused]] DecodeAttrsResult dar =
+	rgw_fh->decode_attrs(ux_key, ux_attrs);
+    }
+  }
+
+  RGWFileHandle::file::AttrLookup RGWLibFS::lookup_attrs(
+    const DoutPrefixProvider* dpp, RGWFileHandle* rgw_fh, bool by_name)
+  {
+    auto& f = std::get<RGWFileHandle::file>(rgw_fh->variant_type);
+    unique_lock guard(rgw_fh->mtx);
+    const std::shared_ptr<rgw::sal::Object::FSIOObject> live =
+      by_name ? nullptr : f.fsio_hdl;
+    const bool session = live && live->written({});
+    while (f.lookups_over != f.lookups_begun) {
+      rgw_fh->attrs_cond.wait(guard, [&f, n = f.lookups_begun] {
+	return f.lookups_over >= n;
+      });
+      if (f.last_lookup.session == session) {
+	return f.last_lookup;
+      }
+    }
+    ++f.lookups_begun;
+    RGWFileHandle::file::AttrLookup l;
+    struct stat hst;
+    rgw::sal::FSIOView view;
+    rgw::sal::Attrs attrs;
+    bool settled = false;
+    static constexpr int passes = 4;	// each a change or invalidation between
+    for (int pass = 0; pass < passes && ! settled; ++pass) {
+      const uint64_t seq = f.inval_seq;
+      /* a driver that keeps no view has its GETATTR read no more than the
+       * stat, as before */
+      const bool want_attrs = f.fsio_view.valid;
+      guard.unlock();
+      memset(&hst, 0, sizeof(hst));
+      view = {};
+      attrs.clear();
+      std::unique_ptr<rgw::sal::Bucket> b;
+      int r = g_rgwlib->get_driver()->load_bucket(
+	dpp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()), &b,
+	null_yield);
+      auto* fd = (r == 0) ? fsio_driver(b.get()) : nullptr;
+      /* §4.7 rule 13, Z3:  while the handle writes, its session's view,
+       * which an S3 write replacing the head does not change;  as its
+       * xattrs (fgetattrs()) */
+      r = (fd && live) ? live->stat_view(dpp, &hst, nullptr, &view, 0) :
+	-ENOTSUP;
+      l.session = r != -ENOTSUP;
+      if (! l.session) {
+	r = fd ? fd->stat_view(dpp, rgw_obj_key(rgw_fh->relative_object_name()),
+			       &hst, want_attrs ? &attrs : nullptr, &view, 0) :
+	  -ENOTSUP;
+      }
+      l.rc = r;
+      l.served = fd != nullptr;
+      l.dir = r == 0 && S_ISDIR(hst.st_mode);
+      ldpp_dout_fmt(dpp, 10, "{} re-read {}:  {} size {} view {} by name {}",
+		    rgw_fh->object_name(), rgw_fh->relative_object_name(), r,
+		    hst.st_size, view.valid, ! l.session);
+      inject_delay("delay_attrs_lookup");
+      guard.lock();
+      /* A.5:  an invalidation, or a change made here, since the read began:
+       * it may be older than that, so read again */
+      settled = f.inval_seq == seq;
+    }
+    if (l.rc == 0 && ! l.dir) {
+      if (view.valid) {
+	install_leaf(rgw_fh, hst, view, attrs);
+      } else {
+	rgw_fh->set_size(hst.st_size);
+	rgw_fh->set_mtime(hst.st_mtim);
+	rgw_fh->set_ctime(hst.st_ctim);
+	rgw_fh->set_atime(hst.st_atim);
+	f.attrs_read = ceph::mono_clock::now();
+      }
+    } else if (! l.served) {
+      f.attrs_read = ceph::mono_clock::now();	// asked again past the bound
+    } else if ((l.rc == -ENOENT || l.rc == -ENOTSUP) && f.fsio_hdl) {
+      /* a name the instance still has open:  the attributes it has */
+      f.attrs_read = ceph::mono_clock::now();
+      f.removed = true;			// §4.7 rule 8
+    }
+    if (! settled) {
+      f.attrs_read = {};		// used once, and read again
+    }
+    f.last_lookup = l;
+    f.lookups_over = f.lookups_begun;
+    rgw_fh->attrs_cond.notify_all();
+    return l;
+  }
+
   int RGWLibFS::getattr_stat(RGWFileHandle* rgw_fh, struct stat* st)
   {
     switch(rgw_fh->fh.fh_type) {
@@ -1408,7 +1543,6 @@ namespace rgw {
        * clarified 2026-12-02);  otherwise the head */
       const std::shared_ptr<rgw::sal::Object::FSIOObject> live = f->fsio_hdl;
       bool writes, expired;
-      uint64_t seq;
       {
 	lock_guard guard(rgw_fh->mtx);
 	writes = f->write_opens > 0;
@@ -1419,72 +1553,27 @@ namespace rgw {
 	  ceph::mono_clock::now() - f->attrs_read >=
 	  cct->_conf.get_val<std::chrono::seconds>(
 	    "rgw_nfs_attr_revalidate_secs");
-	seq = f->inval_seq;
       }
       bool missing = false;
       ldout_fmt(cct, 10, "rgw getattr: {} due {} live {}",
 		rgw_fh->object_name(), expired, !!live);
-      for (int pass = 0; expired; ++pass) {
+      if (expired) {
 	/* the cached attributes are past their bound (§4.6 Freshness):
 	 * the head */
 	const DoutPrefix dp(cct, dout_subsys, "rgw getattr: ");
-	std::unique_ptr<rgw::sal::Bucket> b;
-	int r = g_rgwlib->get_driver()->load_bucket(
-	  &dp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()), &b,
-	  null_yield);
-	auto* fd = (r == 0) ? fsio_driver(b.get()) : nullptr;
-	struct stat hst;
-	memset(&hst, 0, sizeof(hst));
-	rgw::sal::FSIOView view;
-	/* §4.7 rule 13, Z3:  while the handle writes, its session's view,
-	 * which an S3 write replacing the head does not change;  as its
-	 * xattrs (fgetattrs()) */
-	r = (fd && live) ?
-	  live->stat_view(&dp, &hst, nullptr, &view, 0) : -ENOTSUP;
-	if (r == -ENOTSUP) {
-	  r = fd ? fd->stat_view(&dp,
-				 rgw_obj_key(rgw_fh->relative_object_name()),
-				 &hst, nullptr, &view, 0) : -ENOTSUP;
-	}
-	ldpp_dout_fmt(&dp, 10, "{} re-read {}:  {} size {} view {}",
-		      rgw_fh->object_name(), rgw_fh->relative_object_name(), r,
-		      hst.st_size, view.valid);
-	if (r == 0) {
-	  lock_guard guard(rgw_fh->mtx);
-	  /* A.5:  an invalidation since the read began:  it may be older
-	   * than the change, so read again */
-	  if (f->inval_seq != seq && pass < 3) {
-	    seq = f->inval_seq;
-	    continue;
+	const auto l = lookup_attrs(&dp, rgw_fh);
+	if (l.rc < 0 && l.served) {
+	  if (l.rc != -ENOENT && l.rc != -ENOTSUP) {
+	    return l.rc;
 	  }
-	  if (view.valid) {
-	    rgw_fh->set_fsio_stat(hst, view);
-	    f->fsio_view = view;
-	  } else {
-	    rgw_fh->set_size(hst.st_size);
-	    rgw_fh->set_mtime(hst.st_mtim);
-	    rgw_fh->set_ctime(hst.st_ctim);
-	    rgw_fh->set_atime(hst.st_atim);
-	    f->attrs_read = ceph::mono_clock::now();
-	  }
-	} else if (! fd || ((r == -ENOENT || r == -ENOTSUP) && live)) {
-	  /* a bucket FSIO does not serve, or a name the instance still has
-	   * open (a session an S3 DELETE deferred):  the attributes it has,
-	   * asked again only past the bound */
-	  missing = fd != nullptr;
-	  lock_guard guard(rgw_fh->mtx);
-	  f->attrs_read = ceph::mono_clock::now();
-	  if (missing) {
-	    f->removed = true;		// §4.7 rule 8
-	  }
-	} else if (r == -ENOENT || r == -ENOTSUP) {
 	  /* stat_view()'s ENOTSUP is "the S3 op path's":  for a file, no
-	   * object */
-	  return -ESTALE;
-	} else {
-	  return r;
+	   * object.  A name the instance still has open (a session an S3
+	   * DELETE deferred) has the attributes it had */
+	  if (! live) {
+	    return -ESTALE;
+	  }
+	  missing = true;
 	}
-	break;
       }
       if (! (live && (writes || missing))) {
 	return rgw_fh->stat(st, RGWFileHandle::FLAG_STAT_HEAD);
@@ -1507,6 +1596,11 @@ namespace rgw {
 			  rgw_fh->object_name(), r);
 	  }
 	}
+      }
+      if (writes && live->written({})) {
+	/* its writes, recorded or not, are fsio_report()'s to add, with the
+	 * change value (§4.3a Part 2, item 5):  no read here */
+	return rgw_fh->stat(st, RGWFileHandle::FLAG_STAT_HEAD);
       }
     }
     /* if rgw_fh is a directory, mtime will be advanced */
@@ -1541,11 +1635,12 @@ namespace rgw {
      * as of now, once */
     const bool empty = ! set.uid && ! set.gid && ! set.mode && ! set.mtime &&
       ! set.atime && set.xattrs.empty() && remove.empty();
-    if (! empty && ! f->fsio_view.valid) {
+    if (! empty && (! f->fsio_view.valid || f->view_refused)) {
       rgw::sal::FSIOView view;
       if (fd->stat_view(&dp, key, &st, nullptr, &view, 0) == 0 &&
 	  view.valid) {
 	f->fsio_view = view;
+	f->view_refused = false;
       }
       memset(&st, 0, sizeof(st));
     }
@@ -1560,14 +1655,10 @@ namespace rgw {
     }
     if (rc == -ECANCELED) {
       /* §3.9 step 2, A.3:  the handle's view is stale, and so are the
-       * attributes ganesha checked this change against:  refresh, up-call,
-       * and have the client resend */
-      rgw::sal::FSIOView view;
-      memset(&st, 0, sizeof(st));
-      if (fd->stat_view(&dp, key, &st, nullptr, &view, 0) == 0 &&
-	  view.valid) {
-	rgw_fh->set_fsio_stat(st, view);
-      }
+       * attributes ganesha checked this change against:  they expire,
+       * up-call, and have the client resend */
+      f->expire_attrs();
+      f->view_refused = true;
       guard.unlock();
       rgw_fh->invalidate();
       return -EAGAIN;
@@ -1580,6 +1671,7 @@ namespace rgw {
     }
     /* an empty change sends nothing and returns no stat (C4) */
     if (rc == 0 && ! empty && f->fsio_view.valid) {
+      ++f->inval_seq;			// a read under way may be the older
       rgw_fh->set_fsio_stat(st, f->fsio_view);	// the post-change stat
     }
     return rc;
@@ -3338,12 +3430,7 @@ namespace rgw {
 
     /* ganesha's open2 fills attrs_out;  everything it wants was just
      * written, so returning it here saves the caller a getattr */
-    if (args && args->attrs_out) {
-      (void) stat(args->attrs_out, FLAG_LOCKED);
-    }
-    if (args && args->change_out) {
-      *args->change_out = fsio_change(FLAG_LOCKED);
-    }
+    open_report(args);
 
     return 0;
   } /* RGWFileHandle::do_open(...) */
@@ -3810,12 +3897,7 @@ namespace rgw {
             set_size(args->attrs->st_size);
           }
         }
-        if (args && args->attrs_out) {
-          (void) stat(args->attrs_out, FLAG_LOCKED);
-        }
-        if (args && args->change_out) {
-          *args->change_out = fsio_change(FLAG_LOCKED);
-        }
+        open_report(args);
         if (want_write) {
           arm_stateless_timer();
         }
@@ -4336,9 +4418,9 @@ namespace rgw {
           /* the session it leaves may live on, another's (§4.6:  an
            * overwrite this truncate began):  GETATTR re-reads the head,
            * as after a writer's close */
-          f->attrs_read = {};
           rc = f->fsio_hdl->end_write(
             &dp, rgw::sal::Object::FSIOObject::WRITE_FLAG_NONE);
+          f->expire_attrs();
         }
       }
     } /* !LOCKED */
@@ -4451,7 +4533,7 @@ namespace rgw {
              * (end_write(), or close() below) may have rebased it, and
              * sets times and identity only the head holds:  GETATTR
              * re-reads the head */
-            f->attrs_read = {};
+            f->expire_attrs();
           } else if (! f->fsio_path) {
             /* no FSIO view:  the last writer finishes the legacy write
              * transaction its writes started, or abandons it */
@@ -4953,23 +5035,61 @@ namespace rgw {
 		f->reported.local_changes != local_changes.load());
     }
 
+  void RGWFileHandle::show_written(
+    const std::optional<rgw::sal::FSIOWritten>& w, struct stat* st)
+  {
+    auto* f = std::get_if<file>(&variant_type);
+    if (! f || ! w) {
+      return;
+    }
+    /* one no write or truncate has reached starts as the head, and says
+     * nothing new */
+    const bool newer = w->recorded &&
+      w->record_mtime > f->fsio_view.record_mtime;
+    if (! newer && ! w->unrecorded) {
+      return;				// the view has it all
+    }
+    uint64_t size = newer ? w->record_size : st->st_size;
+    auto mtime = newer ? w->record_mtime :
+      real_clock::from_timespec(st->st_mtim);
+    if (w->unrecorded) {
+      size = std::max(size, w->end);
+      mtime = std::max(mtime, w->last);
+    }
+    st->st_size = state.size = size;
+    st->st_blocks = size / 512;
+    st->st_mtim = state.mtime = real_clock::to_timespec(mtime);
+    if (mtime > real_clock::from_timespec(st->st_ctim)) {
+      st->st_ctim = state.ctime = st->st_mtim;	// T9(2)
+    }
+  }
+
   uint64_t RGWFileHandle::fsio_report(struct stat* st)
   {
-      uint64_t c = fsio_change(FLAG_LOCKED);
+      const auto w = fsio_written();
+      show_written(w, st);
+      uint64_t c = fsio_change_of(w);
       auto* f = std::get_if<file>(&variant_type);
       if (! f || c == 0) {
 	return c;
       }
       if (f->alias) {
-	if (f->fsio_view.mtime == f->alias->published) {
+	/* any change since ends it:  one made here, a write moving no head
+	 * mtime;  a session in the view, this gateway's or another's */
+	const auto now = local_changes.load();
+	const bool session = f->fsio_view.live || ! f->fsio_view.session.empty();
+	if (f->fsio_view.mtime == f->alias->published && ! session &&
+	    f->alias->last.local_changes == now) {
 	  c = f->alias->last.change;
 	  st->st_mtim = f->alias->last.mtime;
 	  st->st_ctim = f->alias->last.ctime;
 	} else {
 	  ldout_fmt(fs->get_context(), 10,
-		    "FSIO:  {}'s alias dropped:  head {}, published {}",
-		    object_name(), f->fsio_view.mtime.time_since_epoch().count(),
-		    f->alias->published.time_since_epoch().count());
+		    "FSIO:  {}'s alias dropped:  head {}, published {}, "
+		    "session {}, changed here {}", object_name(),
+		    f->fsio_view.mtime.time_since_epoch().count(),
+		    f->alias->published.time_since_epoch().count(), session,
+		    f->alias->last.local_changes != now);
 	  f->alias.reset();
 	}
       }
@@ -4978,14 +5098,27 @@ namespace rgw {
       return c;
     }
 
+  void RGWFileHandle::open_report(const struct rgw_open_args* args)
+  {
+    if (! args || (! args->attrs_out && ! args->change_out)) {
+      return;
+    }
+    struct stat st;
+    struct stat* out = args->attrs_out ? args->attrs_out : &st;
+    (void) stat(out, FLAG_LOCKED);
+    const uint64_t c = fsio_report(out);
+    if (args->change_out) {
+      *args->change_out = c;
+    }
+  }
+
   void RGWFileHandle::fsio_changed(
     const std::optional<cls_rgw_fsio_view_token>& token)
   {
     using kind = cls_rgw_fsio_view_token::kind;
     lock_guard guard(mtx);
     if (auto* f = std::get_if<file>(&variant_type)) {
-      f->attrs_read = {};		// GETATTR re-reads the head
-      ++f->inval_seq;
+      f->expire_attrs();
       if (! token) {
 	f->view_changed = true;		// "changed"
       } else if (token->k == kind::published) {

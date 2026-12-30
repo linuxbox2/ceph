@@ -6024,6 +6024,142 @@ TEST_F(FSIORados, TheRecordFollowsTheBarriers)
   ASSERT_EQ(0, w2->close(dpp, 0));
 }
 
+/* §4.3a Part 2, item 5:  what a writer has written is known from memory, its
+ * record's time and the writes not in it of one moment;  a stat of its session
+ * that meets its record update under way waits for that one, and shows the
+ * record with it.  The hook parks the update once it has landed, its reply
+ * not yet taken:  read then, the record alone would count the write twice */
+TEST_F(FSIORados, AStatWaitsForItsOwnRecordUpdate)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_EQ(0, put("own", std::string(100, 'a')));
+  auto w = open("own", true);
+  ASSERT_TRUE(w);
+  EXPECT_FALSE(w->written({})) << "nothing written yet";
+  ASSERT_EQ(0, write(w, 150, {"b"}));
+  const auto attr = rados_fsio(w)->shadow_chunk(0);
+  const auto r0 = record_on(attr);
+  ASSERT_TRUE(r0);
+  auto w0 = w->written({});
+  ASSERT_TRUE(w0);
+  EXPECT_EQ(1u, w0->unrecorded);
+  EXPECT_EQ(151u, w0->end);
+  EXPECT_EQ(r0->mtime, w0->record_mtime);
+  EXPECT_FALSE(w0->recorded) << "as its shadow was made";
+  EXPECT_FALSE(w->written("another")) << "another session's";
+
+  std::mutex m;
+  std::condition_variable cv;
+  bool parked = false, go = false;
+  std::atomic<bool> armed{true};
+  rados_fsio(w)->on_recording([&] {
+    if (!armed.exchange(false)) {
+      return;
+    }
+    std::unique_lock l{m};
+    parked = true;
+    cv.notify_all();
+    cv.wait(l, [&] { return go; });
+  });
+  std::thread update([&] { EXPECT_EQ(0, w->commit(dpp, 0)); });
+  {
+    std::unique_lock l{m};
+    cv.wait(l, [&] { return parked; });
+  }
+  const auto r1 = record_on(attr);
+  EXPECT_TRUE(r1 && r1->mtime > r0->mtime) << "the update has landed";
+  auto w1 = w->written({});
+  EXPECT_TRUE(w1 && w1->unrecorded == 1 && w1->record_mtime == r0->mtime)
+    << "from memory, both as before the update, and no wait";
+  std::atomic<bool> done{false};
+  struct stat st{};
+  rgw::sal::FSIOView view;
+  int sr = -1;
+  std::thread stat([&] {
+    sr = w->stat_view(dpp, &st, nullptr, &view, 0);
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_FALSE(done) << "the stat did not wait for the update";
+  {
+    std::lock_guard l{m};
+    go = true;
+  }
+  cv.notify_all();
+  update.join();
+  stat.join();
+  ASSERT_EQ(0, sr);
+  EXPECT_EQ(151, st.st_size);
+  auto w2 = w->written(view.session);
+  ASSERT_TRUE(w2) << "the view is of its session";
+  EXPECT_EQ(0u, w2->unrecorded);
+  EXPECT_TRUE(w2->recorded);
+  EXPECT_EQ(view.record_mtime, w2->record_mtime);
+  ASSERT_TRUE(r1);
+  EXPECT_EQ(r1->mtime, w2->record_mtime);
+  ASSERT_EQ(0, w->close(dpp, 0));
+}
+
+/* the same:  what a writer keeps of its record is the record's own, after
+ * a truncate too, whose time moves on from a record ahead of this gateway's
+ * clock, and for a writer that joins a shadow another built */
+TEST_F(FSIORados, AWriterKeepsItsRecordsTime)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_EQ(0, put("ahead", std::string(100, 'a')));
+  auto w1 = open("ahead", true);
+  auto w2 = open("ahead", true);
+  ASSERT_TRUE(w1 && w2);
+  ASSERT_EQ(0, write(w1, 0, {"b"}));
+  const auto attr = rados_fsio(w1)->shadow_chunk(0);
+  auto r = record_on(attr);
+  ASSERT_TRUE(r);
+  r->mtime = ceph::real_clock::now() + std::chrono::hours(1);
+  {
+    auto ioc = ioc_of(attr.pool);
+    if (!attr.loc.empty()) {
+      ioc.set_key(attr.loc);
+    }
+    ceph::buffer::list bl;
+    encode(*r, bl);
+    neorados::WriteOp op;
+    op.setxattr("user.rgw.fsio.rec", std::move(bl));
+    boost::system::error_code ec;
+    neo().execute(neorados::Object{attr.oid}, ioc, std::move(op),
+		  ceph::async::use_blocked[ec]);
+    ASSERT_FALSE(ec) << ec.message();
+  }
+  ASSERT_EQ(0, write(w2, 0, {"c"}));
+  auto k2 = w2->written({});
+  ASSERT_TRUE(k2);
+  EXPECT_EQ(r->mtime, k2->record_mtime) << "as it joined";
+  ASSERT_EQ(0, w1->ftruncate(dpp, 40, 0));
+  r = record_on(attr);
+  ASSERT_TRUE(r);
+  auto k1 = w1->written({});
+  ASSERT_TRUE(k1);
+  EXPECT_EQ(r->mtime, k1->record_mtime) << "after a truncate";
+  EXPECT_EQ(40u, k1->record_size);
+  EXPECT_EQ(0u, k1->unrecorded);
+  /* and it passes the writes not recorded, each of which moved the change
+   * value (2.4) */
+  ASSERT_EQ(0, w2->commit(dpp, 0));
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(0, write(w2, 0, {"d"}));
+  }
+  k2 = w2->written({});
+  ASSERT_TRUE(k2);
+  EXPECT_EQ(5u, k2->unrecorded);
+  ASSERT_EQ(0, w2->ftruncate(dpp, 30, 0));
+  auto k3 = w2->written({});
+  ASSERT_TRUE(k3);
+  EXPECT_GT(k3->record_mtime,
+	    k2->record_mtime + std::chrono::nanoseconds(k2->unrecorded))
+    << "the change value goes back at a truncate";
+  ASSERT_EQ(0, w1->close(dpp, 0));
+  ASSERT_EQ(0, w2->close(dpp, 0));
+}
+
 /* the recovery core 2.5:  a stat by name, as another gateway's GETATTR,
  * shows the record's size:  what the shadow started from until a barrier,
  * then what was committed, then what a truncate set, at once */

@@ -638,6 +638,62 @@ TEST(FsioPut, ChangeValueMovesWithEachWrite) {
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* §4.3a Part 2, item 5:  a COMMIT, then a GETATTR before the cached attributes
+ * expire:  the change value is past the one the write not yet recorded gave,
+ * and a recorded state's (a multiple of four);  the size and mtime are the
+ * write's still.  A truncate the same */
+TEST(FsioPut, ChangeValueMovesOnAtACommit) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the change value is FSIO's";
+  }
+  const auto name = fmt::format("commit-{}", getpid());
+  put(name, 'a');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  auto change = [&] {
+    uint64_t c = 0;
+    EXPECT_EQ(0, rgw_getattr2(fs, fh, &st, &c, RGW_GETATTR_FLAG_NONE));
+    return c;
+  };
+  auto ns = [](const struct timespec& t) {
+    return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+  };
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  const auto c0 = change();
+  const auto end = uint64_t(st.st_size) + 100;
+  char b = 'x';
+  struct iovec iov{&b, 1};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, end, &n, RGW_WRITE_FLAG_NONE));
+  const auto c1 = change();
+  const auto m1 = ns(st.st_mtim);
+  EXPECT_GT(c1, c0);
+  EXPECT_EQ(2u, c1 % 4) << "a write not recorded";
+  EXPECT_EQ(end + 1, uint64_t(st.st_size));
+  ASSERT_EQ(0, rgw_commit(fs, fh, 0, 0, RGW_COMMIT_FLAG_NONE));
+  const auto c2 = change();
+  EXPECT_GT(c2, c1) << "the change value went back at the commit";
+  EXPECT_EQ(0u, c2 % 4) << "recorded";
+  EXPECT_EQ(end + 1, uint64_t(st.st_size));
+  EXPECT_GE(ns(st.st_mtim), m1);
+  EXPECT_GE(ns(st.st_ctim), ns(st.st_mtim));
+  EXPECT_EQ(c2, change()) << "a getattr alone moved it";
+  st.st_size = 10;
+  ASSERT_EQ(0, rgw_setattr(fs, fh, &st, RGW_SETATTR_SIZE,
+			   RGW_SETATTR_FLAG_NONE));
+  const auto c3 = change();
+  EXPECT_GT(c3, c2);
+  EXPECT_EQ(10, st.st_size);
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 /* stage 4 (§4.6), the overwrite access check, as secret.txt:  mode
  * 0600;  one mount's handle overwrites it;  another mount's handle widens
  * it to 0644, its view read again with the change, which carries the
@@ -881,6 +937,165 @@ TEST(FsioPut, AliasKeepsTheWritersChangeValue) {
     ASSERT_EQ(0, rgw_setattr(fs, fh, &s, RGW_SETATTR_MODE,
 			     RGW_SETATTR_FLAG_NONE));
   });
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
+/* §4.6, D-12:  a write after the publish ends the alias, though it moves no
+ * head mtime:  this gateway's, seen at its next GETATTR;  another's, seen once
+ * the cached attributes are told of it or expire.  The change value moves on
+ * from the alias's, never back to it */
+TEST(FsioPut, AWriteEndsTheAlias) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the change value is FSIO's";
+  }
+  struct rgw_fs* fs2 = nullptr;
+  ASSERT_EQ(0, rgw_mount2(lrgw, uid.c_str(), access_key.c_str(),
+			  secret_key.c_str(), "/", &fs2, RGW_MOUNT_FLAG_NONE));
+  const auto name = fmt::format("alias-ends-{}", getpid());
+  put(name, 'a');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  struct rgw_file_handle* b2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, fs2->root_fh, bucket_name.c_str(), &b2, &st,
+			  0, RGW_LOOKUP_FLAG_NONE));
+  struct rgw_file_handle* fh2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, b2, name.c_str(), &fh2, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  auto change = [&] {
+    uint64_t c = 0;
+    EXPECT_EQ(0, rgw_getattr2(fs, fh, &st, &c, RGW_GETATTR_FLAG_NONE));
+    return c;
+  };
+  auto write = [](rgw_open_fd fd, uint64_t off) {
+    char b = 'w';
+    struct iovec iov{&b, 1};
+    uint64_t n = 0;
+    return rgw_writev(fd, &iov, 1, off, &n, RGW_WRITE_FLAG_NONE);
+  };
+  /* written, reported and published:  the alias's value */
+  auto publish = [&]() -> uint64_t {
+    rgw_open_fd fd = nullptr;
+    EXPECT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+    EXPECT_EQ(0, write(fd, 0));
+    const auto last = change();
+    EXPECT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+    EXPECT_EQ(last, change()) << "its own publish moved its change";
+    return last;
+  };
+  const auto a1 = publish();
+  const auto a1_mtime = st.st_mtim;
+  rgw_open_fd fd = nullptr;
+  {
+    /* D-17:  an open reports as a GETATTR does, the alias too */
+    struct stat ost{};
+    uint64_t oc = 0;
+    struct rgw_open_args args{};
+    args.attrs_out = &ost;
+    args.change_out = &oc;
+    ASSERT_EQ(0, rgw_open2(fs, fh, &fd, &args, O_RDWR, 0));
+    EXPECT_EQ(a1, oc) << "the open's change value";
+    EXPECT_EQ(a1_mtime.tv_sec, ost.st_mtim.tv_sec);
+    EXPECT_EQ(a1_mtime.tv_nsec, ost.st_mtim.tv_nsec);
+    EXPECT_EQ(a1, change()) << "a GETATTR after it";
+  }
+  const auto end = uint64_t(st.st_size);
+  ASSERT_EQ(0, write(fd, end));
+  const auto c1 = change();
+  EXPECT_GT(c1, a1) << "the alias hid this gateway's write";
+  EXPECT_EQ(end + 1, uint64_t(st.st_size));
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  EXPECT_EQ(c1, change()) << "the next publish's alias";
+
+  const auto a2 = publish();
+  ASSERT_EQ(0, rgw_open2(fs2, fh2, &fd, nullptr, O_RDWR, 0));
+  const auto end2 = uint64_t(st.st_size);
+  ASSERT_EQ(0, write(fd, end2));
+  ASSERT_EQ(0, rgw_commit(fs2, fh2, 0, 0, RGW_COMMIT_FLAG_NONE));
+  auto c2 = change();
+  for (int i = 0; i < 60 && uint64_t(st.st_size) != end2 + 1; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    c2 = change();
+  }
+  EXPECT_EQ(end2 + 1, uint64_t(st.st_size)) << "the cached attributes' time";
+  EXPECT_GT(c2, a2) << "the alias hid another gateway's write";
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+  rgw_fh_rele(fs2, fh2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs2, b2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  ASSERT_EQ(0, rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE));
+}
+
+/* §4.3a Part 2, item 5 (D-14):  one lookup of a file's attributes at a time.  A
+ * GETATTR held up once it has read (delay_attrs_lookup):  a chmod meanwhile
+ * does not wait for it, and it reads again, so the older attributes are neither
+ * answered nor kept;  a LOOKUP that comes while it is held up waits for it */
+TEST(FsioPut, AnOlderReadDoesNotReplaceAChange) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the attributes' lookups are FSIO's";
+  }
+  using clock = std::chrono::steady_clock;
+  const auto name = fmt::format("lookups-{}", getpid());
+  put(name, 'a');
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  auto chmod = [&](mode_t mode) {
+    struct stat m{};
+    m.st_mode = mode;
+    return rgw_setattr(fs, fh, &m, RGW_SETATTR_MODE, RGW_SETATTR_FLAG_NONE);
+  };
+  ASSERT_EQ(0, chmod(0600));
+  auto& conf = g_ceph_context->_conf;
+  ASSERT_LT(0, conf->rgw_inject_delay_sec) << "INIT sets the delay";
+  const auto delay = std::chrono::duration_cast<clock::duration>(
+    std::chrono::duration<double>(conf->rgw_inject_delay_sec));
+  /* past the cached attributes' time */
+  std::this_thread::sleep_for(
+    conf.get_val<std::chrono::seconds>("rgw_nfs_attr_revalidate_secs") +
+    std::chrono::milliseconds(200));
+  ASSERT_EQ(0, conf.set_val("rgw_inject_delay_pattern", "delay_attrs_lookup"));
+  conf.apply_changes(nullptr);
+  int grc = -1, lrc = -1;
+  struct stat gst{};
+  uint64_t gc = 0;
+  clock::time_point looked;
+  std::thread g([&] {
+    grc = rgw_getattr2(fs, fh, &gst, &gc, RGW_GETATTR_FLAG_NONE);
+  });
+  std::this_thread::sleep_for(delay / 4);	// it has read, and is held up
+  EXPECT_EQ(0, conf.set_val("rgw_inject_delay_pattern", ""));
+  conf.apply_changes(nullptr);
+  struct rgw_file_handle* fh2 = nullptr;
+  const auto t0 = clock::now();
+  std::thread l([&] {
+    struct stat lst{};
+    lrc = rgw_lookup(fs, bucket_fh, name.c_str(), &fh2, &lst, 0,
+		     RGW_LOOKUP_FLAG_FILE);
+    looked = clock::now();
+  });
+  EXPECT_EQ(0, chmod(0644));
+  EXPECT_LT(clock::now() - t0, delay / 2) << "the chmod waited for the read";
+  g.join();
+  l.join();
+  ASSERT_EQ(0, grc);
+  ASSERT_EQ(0, lrc);
+  EXPECT_EQ(fh, fh2);
+  EXPECT_GT(looked - t0, delay / 2) << "two lookups of one file at once";
+  EXPECT_EQ(0644u, gst.st_mode & 07777) << "the older read answered";
+  uint64_t c = 0;
+  ASSERT_EQ(0, rgw_getattr2(fs, fh, &st, &c, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(0644u, st.st_mode & 07777) << "the older read kept";
+  EXPECT_EQ(gc, c);
+  rgw_fh_rele(fs, fh2, RGW_FH_RELE_FLAG_NONE);
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 

@@ -186,6 +186,8 @@ namespace rgw {
     std::mutex mtx;
     /* a record's i/o drained, or its finalize done */
     std::condition_variable_any io_cond;
+    /* a lookup of its attributes over (file::lookups_over) */
+    std::condition_variable attrs_cond;
 
     RGWLibFS* fs;
     RGWFileHandle* bucket;
@@ -342,10 +344,28 @@ namespace rgw {
        * (set_fsio_stat(), or GETATTR's re-read):  GETATTR re-reads past
        * rgw_nfs_attr_revalidate_secs, at once if never.  Under mtx */
       ceph::mono_time attrs_read{};
-      /* §4.6, A.5:  bumped by every invalidation, so a head read in
-       * flight when one arrives installs nothing and reads again.  Under
-       * mtx */
+      /* §4.6, A.5:  bumped by every invalidation, and every change made
+       * here, so a head read in flight when one comes installs nothing and
+       * reads again.  Under mtx */
       uint64_t inval_seq{0};
+      void expire_attrs() {
+	attrs_read = {};		// GETATTR re-reads the head
+	++inval_seq;
+      }
+      /* §4.3a Part 2, item 5 (D-14):  lookups of the attributes begun and
+       * over, one at a time, and the last one's result, which whoever waited
+       * for it uses (RGWLibFS::lookup_attrs()).  Under mtx */
+      struct AttrLookup {
+	int rc{0};			// the driver's
+	bool served{true};		// the bucket's driver serves FSIO
+	bool session{false};		// this handle's session's, not by name
+	bool dir{false};		// the name is a directory's
+      };
+      uint64_t lookups_begun{0}, lookups_over{0};
+      AttrLookup last_lookup;
+      /* a change guarded on fsio_view was refused:  the next one reads a view
+       * of its own first.  Under mtx */
+      bool view_refused{false};
       /* §4.7 rule 7:  a head read showed the view changed since the
        * readers' binding (what a reader should rebind to or follow);  the
        * next READ revalidates first and clears it.  Under mtx */
@@ -363,8 +383,9 @@ namespace rgw {
       rgw::sal::FSIOView fsio_view;
       /* §4.6, A.5:  the change value, mtime and ctime getattr last
        * reported;  and the publish alias:  while the head's mtime is the
-       * one this handle's own publish set, those values as the session
-       * last reported them.  Under the handle's mtx */
+       * one this handle's own publish set, and nothing has changed since,
+       * here or in a session of anybody's, those values as the session last
+       * reported them.  Under the handle's mtx */
       struct Reported {
 	uint64_t change = 0;
 	struct timespec mtime{}, ctime{};
@@ -1134,12 +1155,28 @@ namespace rgw {
      * handle's n writes not recorded yet add n, and 2, a form no recorded
      * state has;  a record update moves the record's time n + 1, past it.
      * mdcache's fabricated change + 1 never equals a real one.  0 with no
-     * view, the caller deriving its own.  Under mtx, or with FLAG_LOCKED */
+     * view, the caller deriving its own.  Its record is the newer of the
+     * view's and this handle's last (FSIOWritten).  Under mtx, or with
+     * FLAG_LOCKED */
     uint64_t fsio_change(uint32_t cflags = 0) {
       std::unique_lock guard(mtx, std::defer_lock);
       if (! (cflags & FLAG_LOCKED)) {
 	guard.lock();
       }
+      return fsio_change_of(fsio_written());
+    }
+
+    /* what this handle has written to the session its view is of, as of
+     * now:  its size, times and change value are then of one moment.  Under
+     * mtx */
+    std::optional<rgw::sal::FSIOWritten> fsio_written() const {
+      auto* f = std::get_if<file>(&variant_type);
+      return f && f->fsio_hdl ? f->fsio_hdl->written(f->fsio_view.session) :
+	std::nullopt;
+    }
+
+    uint64_t fsio_change_of(
+      const std::optional<rgw::sal::FSIOWritten>& w) const {
       auto* f = std::get_if<file>(&variant_type);
       if (! f || ! f->fsio_view.valid) {
 	return 0;
@@ -1149,9 +1186,11 @@ namespace rgw {
 	  t.time_since_epoch()).count();
       };
       const uint64_t head = ns(f->fsio_view.mtime);
-      const uint64_t shadow = ceph::real_clock::is_zero(
-	f->fsio_view.record_mtime) ? head : ns(f->fsio_view.record_mtime);
-      const uint64_t n = f->fsio_hdl ? f->fsio_hdl->unrecorded() : 0;
+      const auto record = std::max(f->fsio_view.record_mtime,
+				   w ? w->record_mtime : ceph::real_time{});
+      const uint64_t shadow = ceph::real_clock::is_zero(record) ? head :
+	ns(record);
+      const uint64_t n = w ? w->unrecorded : 0;
       return 4 * (head + shadow + n) + (n ? 2 : 0);
     }
 
@@ -1162,9 +1201,16 @@ namespace rgw {
     void record_alias();
     /* §4.6, A.5:  getattr's report:  the change value, aliased while the
      * head's mtime is still its own publish's, with the times reported
-     * with it;  any other head drops the alias;  what is reported kept.
+     * with it;  any later change drops the alias;  what is reported kept.
      * Under mtx, the view just read */
     uint64_t fsio_report(struct stat* st);
+    /* an open's attributes and change value (rgw_open_args), as GETATTR
+     * reports them, the alias too (D-17).  Under mtx */
+    void open_report(const struct rgw_open_args* args);
+    /* the size and times of `st`, the view's, brought up to what this handle
+     * has written since:  `w`.  Under mtx */
+    void show_written(const std::optional<rgw::sal::FSIOWritten>& w,
+		      struct stat* st);
 
     void local_change() {
       local_changes.fetch_add(1, std::memory_order_acq_rel);
@@ -1224,6 +1270,7 @@ namespace rgw {
 	  }
 	}
 	f->fsio_view = view;
+	f->view_refused = false;
 	f->attrs_read = ceph::mono_clock::now();
       }
     }
@@ -2074,9 +2121,24 @@ namespace rgw {
 		uint64_t* change = nullptr);
     int getattr_stat(RGWFileHandle* rgw_fh, struct stat* st);
 
+    /* §4.3a Part 2, item 5 (D-14):  a file's attributes read from the driver
+     * and installed in its handle, one read at a time:  a call that finds one
+     * under way waits for it and has its result, a failure too.  A change made
+     * here does not wait, and has a read under way read again.  Through the
+     * handle's own write session if it has one, else, or with `by_name`
+     * (LOOKUP's, which asks whether the name is there), by name;  a result
+     * read the other way is not used.  Not under the handle's mtx */
+    RGWFileHandle::file::AttrLookup lookup_attrs(const DoutPrefixProvider* dpp,
+						 RGWFileHandle* rgw_fh,
+						 bool by_name = false);
+    /* what a stat by name returned, installed:  the view's attributes and the
+     * object's etag, ACL and unix attributes.  Under the handle's mtx */
+    void install_leaf(RGWFileHandle* rgw_fh, const struct stat& st,
+		      const rgw::sal::FSIOView& view, rgw::sal::Attrs& attrs);
+
     /* §3.9, §7:  an rgw_file attribute change, guarded on the handle's
      * view:  through the open file's FSIO handle when it has one, else the
-     * bucket's FSIO subinterface;  a stale view is refreshed, ganesha
+     * bucket's FSIO subinterface;  a stale view expires, ganesha
      * up-called after `guard` (on the handle's mtx) is released, and
      * -EAGAIN returned, so the client resends and ganesha's check runs
      * again;  -ENOTSUP:  the caller's own path */
@@ -2127,7 +2189,7 @@ namespace rgw {
 		    RGWFileHandle* dst_fh, const std::string& src_name,
 		    const std::string& dst_name, real_time t);
     /* for testing:  rgw_inject_delay_sec, at `pattern`'s point */
-    void rename_inject_delay(std::string_view pattern);
+    void inject_delay(std::string_view pattern);
 
     MkObjResult create(RGWFileHandle* parent, const char *name, struct stat *st,
 		      uint32_t mask, uint32_t flags);

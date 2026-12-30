@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "include/function2.hpp"
 #include "include/neorados/RADOS.hpp"
 
 #include <boost/asio/io_context.hpp>
@@ -27,6 +28,9 @@
 #include "rgw_putobj_processor.h"
 #include "services/svc_tier_rados.h"
 #include "cls/lock/cls_lock_client.h"
+
+struct cls_rgw_fsio_id;
+struct cls_rgw_fsio_record;
 
 namespace rgw { namespace sal {
 
@@ -672,11 +676,16 @@ class RadosObject : public StoreObject {
      * identity and times NFS shows, by the fields (cls_rgw_fsio::
      * nfs_stat());  `view` the head's ID tag and RADOS mtime.  `session`
      * the caller's own write session, shown as its live view (§4.7 rule
-     * 13, Z3).  RadosFSIODriver::stat_view()'s */
+     * 13, Z3).  `newest`:  called with a shadow and its record, as each is
+     * read, to replace it by a newer one the caller has (§4.3a Part 2, item
+     * 5).  RadosFSIODriver::stat_view()'s */
     int stat_fsio_view(const DoutPrefixProvider* dpp, struct stat* st,
 		       Attrs* attrs, FSIOView* view,
 		       const std::optional<cls_rgw_fsio_id>& session,
-		       uint32_t flags);
+		       uint32_t flags,
+		       fu2::function_view<void(const cls_rgw_fsio_id&,
+					       cls_rgw_fsio_record&)>
+			 newest = {});
     /* §3.9:  an rgw_file attribute change on the unversioned head, in its
      * own head op between the index prepare and complete:  guarded on the
      * handle's ID tag (`*id_tag`, empty for a tracking-only head, which

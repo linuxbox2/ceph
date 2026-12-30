@@ -1106,8 +1106,22 @@ int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
   }
   auto b = store->get_bucket(info);
   auto obj = b->get_object(key);
+  /* Part 2, item 5:  an update of this handle's under way may be in the
+   * record as read, or not:  that one is waited for, and the newer of the two
+   * taken.  Neither a write nor an update waits for this */
+  auto newest = [this](const cls_rgw_fsio_id& of, cls_rgw_fsio_record& rec) {
+    std::unique_lock l{state_lock};
+    if (!(of == wcs)) {
+      return;
+    }
+    rec_cond.wait(l, [this, want = rec_begun] { return rec_over >= want; });
+    if (rec_of == of && rec_mtime > rec.mtime) {
+      rec.size = rec_size;
+      rec.mtime = rec_mtime;
+    }
+  };
   int sr = static_cast<RadosObject*>(obj.get())->stat_fsio_view(
-    dpp, st, attrs, view, session, flags);
+    dpp, st, attrs, view, session, flags, newest);
   if (sr < 0 || !info.versioned()) {
     return sr;
   }
@@ -1139,6 +1153,26 @@ int RadosFSIOObject::stat_view(const DoutPrefixProvider* dpp,
     *attrs = xa;
   }
   return 0;
+}
+
+std::optional<FSIOWritten> RadosFSIOObject::written(
+  const std::string& session) const
+{
+  std::lock_guard l{state_lock};
+  if (!writing || !constructed ||
+      (!session.empty() && !writes_session(session))) {
+    return std::nullopt;
+  }
+  FSIOWritten w;
+  if (rec_of == wcs) {
+    w.record_size = rec_size;
+    w.record_mtime = rec_mtime;
+    w.recorded = rec_updated;
+  }
+  w.unrecorded = unrec;
+  w.end = hwm;
+  w.last = wmtime;
+  return w;
 }
 
 int RadosFSIOObject::fstat(struct stat* st, uint32_t flags)
@@ -1337,6 +1371,28 @@ int RadosFSIOObject::record_call(
   return 0;
 }
 
+int RadosFSIOObject::update_record(
+  const DoutPrefixProvider* dpp,
+  fu2::function_view<void(neorados::WriteOp&)> f,
+  fu2::function_view<void()> done)
+{
+  {
+    std::lock_guard l{state_lock};
+    ++rec_begun;
+  }
+  const int r = record_call(dpp, f);
+  if (record_hook) {
+    record_hook();			// test only
+  }
+  std::lock_guard l{state_lock};
+  if (r == 0) {
+    done();
+  }
+  rec_over = rec_begun;			// one at a time:  this one
+  rec_cond.notify_all();
+  return r;
+}
+
 int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
 				 uint64_t size, ceph::real_time mtime)
 {
@@ -1351,8 +1407,10 @@ int RadosFSIOObject::init_record(const DoutPrefixProvider* dpp,
     std::lock_guard l{state_lock};
     rec_tc = 0;
     unrec = 0;
+    rec_of = wcs;
     rec_size = size;
     rec_mtime = mtime;
+    rec_updated = false;
   }
   return record_call(dpp, [&](neorados::WriteOp& op) {
     op.setxattr("user.rgw.fsio.rec", std::move(bl));
@@ -1389,8 +1447,7 @@ int RadosFSIOObject::reread_record(const DoutPrefixProvider* dpp,
       return -EIO;
     }
     std::lock_guard l{state_lock};
-    rec_size = rec.size;
-    rec_mtime = rec.mtime;
+    heard_record(wcs, rec);
     if (out) {
       *out = std::move(rec);
     }
@@ -1405,13 +1462,14 @@ int RadosFSIOObject::finish_truncate(const DoutPrefixProvider* dpp,
   if (int r = cut_chunks(dpp, t.size, t.n); r < 0) {
     return r;
   }
-  return record_call(dpp, [&](neorados::WriteOp& op) {
+  cls_rgw_fsio_record_ret ret;
+  return update_record(dpp, [&](neorados::WriteOp& op) {
     cls_rgw_fsio_record_op in;
     in.caller = h;			// W4 row 3:  the record names it
     in.n = t.n;
     in.mtime = ceph::real_clock::now();
-    op.exec(neorados::cls::rgw_fsio::trunc_done(in));
-  });
+    op.exec(neorados::cls::rgw_fsio::trunc_done(in, &ret));
+  }, [&] { heard_record(wcs, ret.record); });
 }
 
 int RadosFSIOObject::record_barrier(const DoutPrefixProvider* dpp)
@@ -1443,17 +1501,18 @@ int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
       in.steps = unrec + 1;
     }
     cls_rgw_fsio_record_ret ret;
-    if (int r = record_call(dpp, [&](neorados::WriteOp& op) {
+    if (int r = update_record(dpp, [&](neorados::WriteOp& op) {
 	  op.exec(neorados::cls::rgw_fsio::record(in, &ret));
+	}, [&] {
+	  if (ret.result == cls_rgw_fsio_record_ret::DONE) {
+	    last_record = ceph::mono_clock::now();
+	    unrec -= std::min(unrec, seen_unrec);
+	    heard_record(wcs, ret.record);
+	  }
 	}); r < 0) {
       return r;
     }
     if (ret.result == cls_rgw_fsio_record_ret::DONE) {
-      std::lock_guard l{state_lock};
-      last_record = ceph::mono_clock::now();
-      unrec -= std::min(unrec, seen_unrec);
-      rec_size = ret.record.size;
-      rec_mtime = ret.record.mtime;
       return 0;
     }
     if (ret.result == cls_rgw_fsio_record_ret::INTENT) {
@@ -1487,8 +1546,7 @@ int RadosFSIOObject::record_barrier_locked(const DoutPrefixProvider* dpp)
     std::lock_guard l{state_lock};
     hwm = hwm == in.size ? end : std::max(hwm, end);
     rec_tc = ret.record.tc;
-    rec_size = ret.record.size;
-    rec_mtime = ret.record.mtime;
+    heard_record(wcs, ret.record);
   }
   return -EAGAIN;
 }
@@ -1537,7 +1595,15 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
    * 2026-12-22, W4 row 5):  its first overwrite below the parent's size,
    * and whether the session is the name's view.  The first data write's
    * is the construct's, made above (ensure_constructed()) */
-  const auto mtime = ceph::real_clock::now();
+  auto mtime = ceph::real_clock::now();
+  {
+    /* past what this handle's writes not recorded have shown (2.4), its clock
+     * behind the record's or not */
+    std::lock_guard l{state_lock};
+    if (rec_of == wcs) {
+      mtime = std::max(mtime, rec_mtime + std::chrono::nanoseconds(unrec + 1));
+    }
+  }
   const bool head_call = size < parent_size && !overwriting;
   cls_rgw_fsio_truncate_ret ret;
   if (head_call) {
@@ -1562,24 +1628,22 @@ int RadosFSIOObject::ftruncate(const DoutPrefixProvider* dpp, uint64_t size,
   } else {
     ret.view = true;		// other gateways learn the size, as a barrier's
   }
-  if (int d = record_call(dpp, [&](neorados::WriteOp& op) {
+  cls_rgw_fsio_record_ret dret;
+  if (int d = update_record(dpp, [&](neorados::WriteOp& op) {
 	cls_rgw_fsio_record_op in;
 	in.caller = h;			// W4 row 3:  the record names it
 	in.n = intent.n;
 	in.mtime = mtime;
-	op.exec(neorados::cls::rgw_fsio::trunc_done(in));
+	op.exec(neorados::cls::rgw_fsio::trunc_done(in, &dret));
+      }, [&] {
+	rec_tc = intent.n;
+	unrec = 0;		// recorded exactly, past whatever it wrote
+	heard_record(wcs, dret.record);
+	hwm = size;
+	wmtime = mtime;
       }); d < 0) {
     return d;
   }
-  {
-    std::lock_guard l{state_lock};
-    rec_tc = intent.n;
-    unrec = 0;			// recorded exactly, past whatever it wrote
-    rec_size = size;
-    rec_mtime = mtime;
-  }
-  hwm = size;
-  wmtime = mtime;
   if (ret.already_applied) {
     /* §3.3:  applied, its reply lost:  the size and time are the record's,
      * set above */
@@ -2603,8 +2667,7 @@ int RadosFSIOObject::shadow_head_read(const DoutPrefixProvider* dpp,
       return -EIO;
     }
     std::lock_guard l{state_lock};
-    rec_size = rec->size;
-    rec_mtime = rec->mtime;
+    heard_record(id, *rec);
     *rr = 0;
     return 0;
   }
@@ -10068,7 +10131,10 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 				struct stat* st, Attrs* attrs,
 				FSIOView* view,
 				const std::optional<cls_rgw_fsio_id>& session,
-				uint32_t flags)
+				uint32_t flags,
+				fu2::function_view<void(
+				  const cls_rgw_fsio_id&,
+				  cls_rgw_fsio_record&)> newest)
 {
   if (!bucket->have_fsio()) {
     return -ENOTSUP;
@@ -10113,6 +10179,9 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 			&rec);
     if (rec_r != 0) {
       break;
+    }
+    if (newest) {
+      newest(*ret.cs, rec);		// its writer's own, before the head again
     }
     /* the change value (2026-12-22, N-6):  the head's time and the
      * record's are read by two operations;  the pair is one that existed
@@ -10166,6 +10235,7 @@ int RadosObject::stat_fsio_view(const DoutPrefixProvider* dpp,
 	mtime = rec.mtime;
 	if (view) {
 	  view->record_mtime = rec.mtime;
+	  view->session = ret.cs->to_str();
 	}
       } else if (r != -ENOENT) {
 	return r;

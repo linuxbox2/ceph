@@ -1338,8 +1338,24 @@ struct FSIOView {
   /* stage 4:  the current overwrite, read with the attributes the view installs */
   std::optional<FSIOOverwrite> overwrite;
   /* the recovery core 2.4:  the time on the view's shadow's record;  zero
-   * with no shadow, or none recorded */
+   * with no shadow, or none recorded;  and that shadow (FSIOOverwrite's
+   * form), empty with none */
   ceph::real_time record_mtime;
+  std::string session;
+};
+
+/* §4.3a Part 2, item 5:  what a handle has written to its session, all as of
+ * one moment:  its shadow's record as this handle last wrote or read it
+ * (`record_mtime` zero, neither), whether any handle has updated it since the
+ * shadow was made, and how many of this one's writes are not in it, the end of
+ * them and the last one's time */
+struct FSIOWritten {
+  uint64_t record_size = 0;
+  ceph::real_time record_mtime;
+  bool recorded = false;
+  uint64_t unrecorded = 0;
+  uint64_t end = 0;
+  ceph::real_time last;
 };
 
 class Object {
@@ -1444,9 +1460,14 @@ class Object {
       virtual bool before_first_write() const {
 	return false;
       }
-      /* the recovery core 2.4:  this handle's writes not recorded yet,
-       * which its change value counts */
-      virtual uint64_t unrecorded() const { return 0; }
+      /* the recovery core 2.4, Part 2 item 5:  what this handle has written
+       * to `session` (FSIOView's;  empty, whichever it writes), for the size,
+       * times and change value GETATTR shows:  from memory, waiting for no
+       * operation.  None if it writes no built session, or another */
+      virtual std::optional<FSIOWritten> written(
+	const std::string& session) const {
+	return std::nullopt;
+      }
       /* A.5:  the last publish this handle made, until its next write
        * session;  none from a driver that keeps none */
       virtual std::optional<FSIOPublished> last_publish() const {

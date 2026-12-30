@@ -119,10 +119,7 @@ public:
    * fence returns -EIO */
   int pwritev(const struct iovec* iov, int iovcnt, uint64_t ofs,
 	      uint64_t* bytes_written, uint32_t flags) override;
-  uint64_t unrecorded() const override {
-    std::lock_guard l{state_lock};
-    return writing ? unrec : 0;
-  }
+  std::optional<FSIOWritten> written(const std::string& session) const override;
   /* the recovery core 2.2:  NFS's barrier (COMMIT, a stable write's
    * fsync, and from librgw an unlock, a downgrade, a delegation's return):
    * the record updated with what this handle has written */
@@ -282,6 +279,9 @@ public:
   /* test only:  called by a fenced finalize once its call has removed the
    * dead writers' opens, before it fences a chunk (§3.7) */
   void on_finalizing(fu2::unique_function<void()> f) { finalize_hook = std::move(f); }
+  /* test only:  called by each record update once it has landed, its result
+   * not yet taken */
+  void on_recording(fu2::unique_function<void()> f) { record_hook = std::move(f); }
   /* the most bytes of a manifest its holes may take (a test sets it less) */
   static inline std::atomic<size_t> holes_max_bytes{16 * 1024};
   /* for a test:  the last publish's count of stripes its source had and its
@@ -962,6 +962,22 @@ private:
 		  fu2::function_view<void(neorados::WriteOp&)> f);
   int record_barrier(const DoutPrefixProvider* dpp);
   int record_barrier_locked(const DoutPrefixProvider* dpp);
+  /* a record update:  counted in flight from its start until `done`, which
+   * has taken its result, both under state_lock.  Under record_lock */
+  int update_record(const DoutPrefixProvider* dpp,
+		    fu2::function_view<void(neorados::WriteOp&)> f,
+		    fu2::function_view<void()> done);
+  /* shadow `of`'s record, as written or read:  kept unless the one kept is
+   * newer, a read begun before an update of this handle's coming after it.
+   * Under state_lock */
+  void heard_record(const cls_rgw_fsio_id& of, const cls_rgw_fsio_record& r) {
+    if (!(rec_of == of) || r.mtime >= rec_mtime) {
+      rec_of = of;
+      rec_size = r.size;
+      rec_mtime = r.mtime;
+      rec_updated = r.recorder.has_value();
+    }
+  }
   int init_record(const DoutPrefixProvider* dpp, uint64_t size,
 		  ceph::real_time mtime);
   /* rec_size and rec_mtime from the record on the bound shadow's
@@ -1004,9 +1020,16 @@ private:
   ceph::buffer::list seg_tag;	//   guarded by its tail tag
   std::optional<std::string> seg_moved;	// where it went, once it moved
   /* the recovery core 2.1:  the shadow's record's size and time, as this
-   * handle last read or wrote it */
+   * handle last read or wrote it, and the shadow it is of (heard_record()) */
   uint64_t rec_size = 0;
   ceph::real_time rec_mtime;
+  cls_rgw_fsio_id rec_of;
+  bool rec_updated = false;	// since the shadow was made, by any handle
+  /* Part 2, item 5:  this handle's record updates begun, and those over,
+   * their results taken:  a GETATTR's read of the record waits for the one
+   * under way as it ends */
+  uint64_t rec_begun = 0, rec_over = 0;
+  ceph::condition_variable rec_cond;
   uint64_t hwm = 0;		// the end of this handle's writes
   std::vector<cls_rgw_fsio_run> known;	// runs it knows are reserved, merged
   /* the recovery core 2.2:  the record's truncate count as this handle
@@ -1041,6 +1064,7 @@ private:
   fu2::unique_function<void()> linked;	// test only
   fu2::unique_function<void()> quiesce_hook;	// test only
   fu2::unique_function<void()> finalize_hook;	// test only
+  fu2::unique_function<void()> record_hook;	// test only
   uint64_t n_lost = 0;		// test only
   std::string placed;		// test only:  placed_instance()
   std::string identity;		// the writer open's, as the join records it
