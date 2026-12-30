@@ -116,7 +116,8 @@ public:
 	     uint64_t* bytes_read, uint32_t flags) override;
   /* §2.7, §3.7:  into the shadow's chunks, each reserved first and each
    * write carrying the chunk write fence's check;  one that meets the
-   * fence returns -EIO */
+   * fence goes on in the shadow a finalize moved its writer to, once it
+   * is ready (follow_finalize_move()), else returns -EIO */
   int pwritev(const struct iovec* iov, int iovcnt, uint64_t ofs,
 	      uint64_t* bytes_written, uint32_t flags) override;
   std::optional<FSIOWritten> written(const std::string& session) const override;
@@ -156,7 +157,7 @@ public:
   void set_origin(uint64_t mount) override { origin = mount; }
   bool writes_session(const std::string& session) const override {
     auto s = write_session.load(std::memory_order_acquire);
-    return s && *s == session;
+    return s && std::find(s->begin(), s->end(), session) != s->end();
   }
   /* §3.4:  the record's barrier, then fsio_leave as writer;  the last
    * writer's freezes the shadow, which the publish (plan, driver step 8)
@@ -279,6 +280,9 @@ public:
   /* test only:  called by a fenced finalize once its call has removed the
    * dead writers' opens, before it fences a chunk (§3.7) */
   void on_finalizing(fu2::unique_function<void()> f) { finalize_hook = std::move(f); }
+  /* test only:  the next n ops on chunks of its next fenced finalize fail with
+   * EIO, not sent */
+  void fail_finalize_ops(int n) { fail_chunk_ops = n; }
   /* test only:  called by each record update once it has landed, its result
    * not yet taken */
   void on_recording(fu2::unique_function<void()> f) { record_hook = std::move(f); }
@@ -366,10 +370,13 @@ public:
    * `from`, a shadow whose writers, or whose publisher, were this
    * incarnation's:  fsio_fenced_finalize, then every chunk in its extent
    * fenced (an absent one a fenced hole) and recloned to the finalize's
-   * new shadow, its shadow head with it, then the new shadow
-   * published.  CONFLICT from the call:  not this pass's to finalize (the
-   * call rechecks every condition, W5), 0.  Unversioned;  a versioned
-   * bucket's is increment 3b */
+   * new shadow, its shadow head with it, a window of them at once.  Then
+   * the new shadow published;  or, live writers moved to it, made
+   * ready, for the last one's close to publish (§4.3a 1.6a).  A chunk whose op
+   * fails is tried again;  one not done within rgw_fsio_reclaim_window is
+   * recorded, so that they do not wait, and the next pass goes on.
+   * CONFLICT from the call:  not this pass's to finalize (the call rechecks
+   * every condition, W5), 0 */
   int finalize_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from,
 		   const std::string& aborted = {});
   /* §4.2 (increment 3b):  this incarnation's versioned publish of `from`,
@@ -404,11 +411,6 @@ public:
    * with a claim when versioned) and published as it is */
   int resolve_uncompleted(const DoutPrefixProvider* dpp,
 			  const cls_rgw_fsio_hint& hint, bool* drop);
-  /* §3.7 step 2:  `oid` fenced:  assert_exists and the fence;  absent, an
-   * exclusive create as a fenced hole;  that create's EEXIST (a late
-   * write recreated it) fenced again.  `hole`:  a fenced hole */
-  int fence_chunk(const DoutPrefixProvider* dpp, const std::string& oid,
-		  const neorados::IOContext& ioc, bool* hole);
   /* test only:  the instance its last placeholder was for */
   const std::string& placed_instance() const { return placed; }
   /* test only:  the next n publish calls (a head or instance write, a
@@ -581,10 +583,16 @@ private:
     ceph::real_time mtime;
   };
   /* the read of iov at ofs from the shadow or published content g, short
-   * at end;  a held binding's content, or the view's (null) */
+   * at end;  a held binding's content, or the view's (null).  A
+   * shadow's chunk a finalize has fenced:  ECANCELED, unless `fenced_too` */
   int read_from(const DoutPrefixProvider* dpp, const struct iovec* iov,
 		int iovcnt, uint64_t ofs, uint64_t* bytes_read, bool shadow,
-		const FSIOGeometry& g, uint64_t end, Content* held);
+		const FSIOGeometry& g, uint64_t end, Content* held,
+		bool fenced_too = false);
+  /* §3.7:  a read of shadow `was` met a finalize's fence.  `fenced_too`:  it
+   * is the session's still, and read as it is;  else the handle has moved */
+  int read_refused(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& was,
+		   bool* fenced_too);
   int read_piece(const DoutPrefixProvider* dpp, const FSIOChunk& c,
 		 bool shadow, uint64_t off, uint64_t len,
 		 ceph::buffer::list* bl, Content* held = nullptr);
@@ -962,6 +970,48 @@ private:
 		  fu2::function_view<void(neorados::WriteOp&)> f);
   int record_barrier(const DoutPrefixProvider* dpp);
   int record_barrier_locked(const DoutPrefixProvider* dpp);
+  int ftruncate_once(const DoutPrefixProvider* dpp, uint64_t size,
+		     cls_rgw_fsio_id* on);
+  /* pieces of `all`, the data at ofs, from *pos on, which it moves past what
+   * was written;  into shadow `on` */
+  int write_once(const DoutPrefixProvider* dpp, const ceph::buffer::list& all,
+		 uint64_t ofs, uint64_t* pos, cls_rgw_fsio_id* on);
+
+  /* §3.7, §4.3a 1.6a:  a finalize, a gateway writing the shadow having died,
+   * moves this handle's writer to a new shadow, and its gateway finds out
+   * when a call on the old one is refused (refused()), or, for a GETATTR, by
+   * the shadow the head names.  The head decides:
+   * MOVED, its writer is on another shadow, which is ready;  RUNNING, the
+   * finalize is not done;  TIMED_OUT, nor is it to be waited for;  STAYS, on
+   * the one it writes, no finalize having moved it;  GONE, on none */
+  enum class FinalizeMove : uint8_t { MOVED, RUNNING, TIMED_OUT, STAYS, GONE };
+  /* what a call on a shadow since fenced, or frozen, returns */
+  static bool refused(int r) {
+    return r == -ECANCELED || r == -CLS_RGW_ERR_FSIO_BUSY || r == -EINVAL;
+  }
+  int look_finalize_move(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& was,
+		   FinalizeMove* to, cls_rgw_fsio_id* at);
+  /* the handle moved off `was`, by this call or another;  RUNNING, waited for
+   * until `until`:  one look when it is past */
+  int follow_finalize_move(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& was,
+		     ceph::mono_time until, FinalizeMove* to);
+  /* its writer, and the reader bound with it, to `to`, ready:  the same
+   * chunks and layout under a new id.  Under Quiesce */
+  int move_writer(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& to);
+  /* a call on `was` returned `r`, a refusal:  0, to be sent again;  EAGAIN,
+   * still running at `until`;  else its error */
+  int follow_refused(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& was,
+		     ceph::mono_time until, int r);
+  /* a writer's leave, which a finalize under way refuses until it is done or
+   * timed out */
+  int leave_writer(const DoutPrefixProvider* dpp, cls_rgw_fsio_leave_ret* ret,
+		   const cls_rgw_fsio_intent* intent = nullptr,
+		   bool discard = false,
+		   const cls_rgw_fsio_expired* expired = nullptr);
+  cls_rgw_fsio_id write_binding() const {
+    std::lock_guard l{state_lock};
+    return wcs;
+  }
   /* a record update:  counted in flight from its start until `done`, which
    * has taken its result, both under state_lock.  Under record_lock */
   int update_record(const DoutPrefixProvider* dpp,
@@ -983,7 +1033,11 @@ private:
   /* rec_size and rec_mtime from the record on the bound shadow's
    * shadow head, and the record into `rec`:  ENOENT before it has one */
   int reread_record(const DoutPrefixProvider* dpp,
-		    cls_rgw_fsio_record* rec = nullptr);
+		    cls_rgw_fsio_record* rec = nullptr, bool fenced_too = true);
+  /* shadow `of`'s record, as it is;  ECANCELED where a finalize has fenced its
+   * shadow head, unless `fenced_too` */
+  int read_record_of(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& of,
+		     cls_rgw_fsio_record* rec, bool fenced_too);
   int finish_truncate(const DoutPrefixProvider* dpp,
 		      const cls_rgw_fsio_trunc_intent& t);
   int cut_chunks(const DoutPrefixProvider* dpp, uint64_t size, uint64_t n);
@@ -1064,6 +1118,7 @@ private:
   fu2::unique_function<void()> linked;	// test only
   fu2::unique_function<void()> quiesce_hook;	// test only
   fu2::unique_function<void()> finalize_hook;	// test only
+  int fail_chunk_ops = 0;		// test only:  fail_finalize_ops()
   fu2::unique_function<void()> record_hook;	// test only
   uint64_t n_lost = 0;		// test only
   std::string placed;		// test only:  placed_instance()
@@ -1081,11 +1136,19 @@ private:
   /* stage 4 (§4.6):  the session this handle writes, built, as
    * writes_session() reads it lock-free;  stored wherever `writing`,
    * `constructed` or `wcs` change together */
-  std::atomic<std::shared_ptr<const std::string>> write_session;
+  std::atomic<std::shared_ptr<const std::vector<std::string>>> write_session;
+  /* the ids the session had before a finalize moved it to `wcs`:  its own
+   * still, to a caller with attributes from before */
+  std::vector<std::string> earlier_ids;
   void publish_session() {
-    write_session.store(writing && constructed ?
-			std::make_shared<const std::string>(wcs.to_str()) :
-			nullptr, std::memory_order_release);
+    if (!writing || !constructed) {
+      earlier_ids.clear();
+      write_session.store(nullptr, std::memory_order_release);
+      return;
+    }
+    auto s = std::make_shared<std::vector<std::string>>(earlier_ids);
+    s->push_back(wcs.to_str());
+    write_session.store(std::move(s), std::memory_order_release);
   }
   uint64_t n_extends = 0;
   std::map<rgw_pool, neorados::IOContext> iocs;
@@ -1124,7 +1187,8 @@ private:
    * guarded source read, or the construct's or fsio_overwrite's reply */
   uint64_t parent_size = 0;
   bool overwriting = false;
-  int overwrite_first(const DoutPrefixProvider* dpp, uint64_t offset);
+  int overwrite_first(const DoutPrefixProvider* dpp, uint64_t offset,
+		      const cls_rgw_fsio_id& on);
   void notify_session(const cls_rgw_fsio_id& session);
   int head_change(const DoutPrefixProvider* dpp, const FSIOAttrSet& set,
 		  const std::set<std::string>& remove);

@@ -636,6 +636,48 @@ CORO_TEST_F(NeoRadosClsRgwFsio, RecordOnTheAttributeClone, FsioTest) {
   co_return;
 }
 
+/* §3.7:  a finalize fences the shadow head, then clones it, its record
+ * with it:  an update after the fence would be lost, so each is refused
+ * and changes nothing */
+CORO_TEST_F(NeoRadosClsRgwFsio, FencedShadowHeadTakesNoRecord, FsioTest) {
+  auto stored = [&]() -> boost::asio::awaitable<cls_rgw_fsio_record> {
+    ceph::buffer::list bl;
+    co_await execute(oid, ReadOp{}.get_xattr("user.rgw.fsio.rec", &bl));
+    cls_rgw_fsio_record r;
+    auto it = bl.cbegin();
+    decode(r, it);
+    co_return r;
+  };
+  co_await execute(oid, WriteOp{}.create(false));
+  cls_rgw_fsio_record_op op;
+  op.size = 4096;
+  op.mtime = ceph::real_time(std::chrono::seconds(10));
+  co_await execute(oid, WriteOp{}.exec(f::record(op)));
+  op.size = 1024;
+  co_await execute(oid, WriteOp{}.exec(f::trunc_begin(op)));
+  const auto before = co_await stored();
+  EXPECT_EQ(4096u, before.size);
+  EXPECT_TRUE(before.intent);
+  /* a truncate is under way, so that fsio_trunc_done would finish it */
+  co_await execute(oid, WriteOp{}.setxattr("user.rgw.fsio.fence",
+					   to_buffer_list("data")));
+  op.size = 8192;
+  op.n = 1;
+  auto refused = [&](WriteOp&& w) -> boost::asio::awaitable<int> {
+    try {
+      co_await execute(oid, std::move(w));
+    } catch (const sys::system_error& e) {
+      co_return e.code().value();
+    }
+    co_return 0;
+  };
+  EXPECT_EQ(ECANCELED, co_await refused(WriteOp{}.exec(f::record(op))));
+  EXPECT_EQ(ECANCELED, co_await refused(WriteOp{}.exec(f::trunc_begin(op))));
+  EXPECT_EQ(ECANCELED, co_await refused(WriteOp{}.exec(f::trunc_done(op))));
+  EXPECT_EQ(before, co_await stored());
+  co_return;
+}
+
 /* [P10]:  a cut makes the object if it is not there, empties it but never
  * removes it, and keeps its number;  that truncate again, or an older one,
  * changes nothing, though data has been written since */

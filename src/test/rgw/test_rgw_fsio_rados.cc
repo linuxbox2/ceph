@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <atomic>
+#include <future>
 #include <thread>
 #include <set>
 #include <string>
@@ -11770,6 +11771,522 @@ TEST_F(FSIORadosLogging, PublishLoggingFailureIsCounted)
   ASSERT_EQ(0, write(w, 0, {"Z"}));
   EXPECT_EQ(0, w->close(env->dpp.get(), 0)) << "the publish was denied";
   EXPECT_EQ(failed + 1, perfcounter->get(l_rgw_fsio_publish_log_failed));
+}
+
+/* §3.7, §4.3a 1.6a (R-13):  a gateway that writes a file with this one dies.
+ * The finalize that shuts out what it sent moves this gateway's writer to
+ * the new shadow, and the writer goes on there */
+class FSIORadosFinalizeMove : public FSIORadosVersionedPublish {
+protected:
+  using FO = rgw::sal::Object::FSIOObject;
+  static constexpr uint64_t wh = 5;	// the other gateway's handle
+  std::optional<OtherGateway> gw;
+  std::unique_ptr<FO> w;		// this gateway's writer
+  std::string want;			// what the file is to hold
+  cls_rgw_fsio_id from;			// the shadow both write
+  std::string finalizers;		// the version its finalizer placed
+
+  void TearDown() override {
+    w.reset();
+    if (gw) {
+      auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+      (void)rgw::fsio::incarnation_remove(env->dpp.get(), neo(),
+					  *rados->fsio_control_ioc, gw->inc);
+      gw.reset();
+    }
+    g_conf().set_val_or_die("rgw_fsio_reclaim_window", "90");
+    FSIORadosVersionedPublish::TearDown();
+  }
+  uint64_t self() const {
+    return static_cast<rgw::sal::RadosStore*>(env->driver)->getRados()
+      ->fsio_incarnation();
+  }
+  static std::string str(const cls_rgw_fsio_id& id) { return id.to_str(); }
+  int put_in(const std::unique_ptr<FO>& fh, uint64_t ofs, const std::string& d) {
+    const int r = write(fh, ofs, {d});
+    if (r == 0) {
+      want.resize(std::max<uint64_t>(want.size(), ofs + d.size()), '\0');
+      want.replace(ofs, d.size(), d);
+    }
+    return r;
+  }
+  /* `key`, 9 MiB, written here and open to write on the other gateway */
+  void begin(const std::string& key, bool versioned) {
+    set_versioning(versioned ? BUCKET_VERSIONED : 0);
+    want = pattern(9 * MiB, 1);
+    ASSERT_EQ(0, put(key, want));
+    w = open(key, true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, put_in(w, 10, "first"));
+    from = rados_fsio(w)->writing_to();
+    if (!gw) {
+      gw.emplace(*bucket);
+      /* its key, as its presence start adds it:  with none, any open here takes
+       * it for gone, and runs the pass itself (clear_dead_records()) */
+      auto* rados = static_cast<rgw::sal::RadosStore*>(env->driver)->getRados();
+      ASSERT_TRUE(rados->fsio_control_ioc);
+      ASSERT_EQ(0, rgw::fsio::incarnation_add(
+		  env->dpp.get(), neo(), *rados->fsio_control_ioc, gw->inc,
+		  gw->record()));
+    }
+    const auto head = head_of(key);
+    gw->hint(rgw_obj_key(key), head.oid, wh);
+    cls_rgw_fsio_join_op in;
+    in.caller = {gw->inc, wh};
+    in.seq = 1;
+    in.writer = true;
+    in.nonce = wh;
+    in.counter_seed = 10;
+    in.marker = gw->marker;
+    in.instance = rados_fsio(w)->instance();
+    cls_rgw_fsio_join_ret ret;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::join(in, &ret));
+    ASSERT_EQ(0, gw->run(std::move(op), head.oid, ioc_of(head.pool)));
+    ASSERT_EQ(from, ret.bound) << "it does not write the same shadow";
+  }
+  /* the other gateway declared dead:  the pass over the file's head.  `then`,
+   * after the call that moves the writer, before a chunk is fenced */
+  int pass(const std::string& key, fu2::unique_function<void()> then = {},
+	   int fail_ops = 0) {
+    auto* store = static_cast<rgw::sal::RadosStore*>(env->driver);
+    const auto head = head_of(key);
+    rgw::sal::RadosFSIOObject o(store, bucket->get_info(), rgw_obj_key(key),
+				head.oid, ioc_of(head.pool), {self(), 0});
+    o.set_expiring(gw->inc);
+    o.set_window_over();
+    o.set_declared();
+    o.fail_finalize_ops(fail_ops);
+    bool ran = false;
+    o.on_finalizing([&] {
+      ran = true;
+      if (then) {
+	then();
+      }
+    });
+    bool cleared = false;
+    const int r = o.expire_own_head(env->dpp.get(), &cleared);
+    EXPECT_TRUE(ran) << "no finalize";
+    finalizers = o.placed_instance();
+    return r;
+  }
+  /* `f` begun while the finalize runs, which it waits for;  its return */
+  int across(const std::string& key, fu2::unique_function<int()> f) {
+    std::future<int> done;
+    EXPECT_EQ(0, pass(key, [&] {
+      done = std::async(std::launch::async, std::move(f));
+      EXPECT_EQ(std::future_status::timeout,
+		done.wait_for(std::chrono::milliseconds(300)))
+	<< "it did not wait for the finalize";
+    }));
+    return done.valid() ? done.get() : -ENOTRECOVERABLE;
+  }
+  cls_rgw_fsio_id running_to(const std::string& key) {
+    const auto rec = records_of(head_of(key), 0);
+    if (!rec.hdr || rec.hdr->fenced_finalizes.empty()) {
+      ADD_FAILURE() << "no finalize under way";
+      return {};
+    }
+    return rec.hdr->fenced_finalizes.front().to;
+  }
+  void published(const std::string& key) {
+    std::string now;
+    ASSERT_EQ(0, get(key, &now));
+    EXPECT_EQ("same", diff(now, want, pattern(want.size(), 1)));
+    const auto rec = records_of(head_of(key), self());
+    EXPECT_FALSE(rec.opens && rec.opens->handles.size()) << "an open left";
+    if (rec.hdr) {
+      EXPECT_TRUE(rec.hdr->fenced_finalizes.empty());
+      EXPECT_FALSE(entry_of(*rec.hdr, from)) << "the old shadow kept";
+    }
+  }
+};
+
+/* what it wrote before the call, and between it and the fences, is kept;  its
+ * next write meets a fence, and lands in the new shadow;  its close publishes,
+ * once, with no alias (D-13) */
+TEST_F(FSIORadosFinalizeMove, TheWriterGoesOnInTheNewShadow)
+{
+  for (const bool versioned : {false, true}) {
+    SCOPED_TRACE(versioned ? "versioned" : "unversioned");
+    const std::string key = versioned ? "goes-on-v" : "goes-on";
+    ASSERT_NO_FATAL_FAILURE(begin(key, versioned));
+    const auto before = versioned ? versions(key) : std::set<std::string>{};
+    ASSERT_EQ(0, pass(key, [&] {
+      EXPECT_EQ(0, put_in(w, 4 * MiB + 7, "between")) << "no chunk is fenced yet";
+    }));
+    EXPECT_EQ(from, rados_fsio(w)->writing_to()) << "it has not been told";
+    ASSERT_EQ(0, put_in(w, 8 * MiB + 3, "after"));
+    const auto to = rados_fsio(w)->writing_to();
+    EXPECT_NE(from, to);
+    ASSERT_EQ(0, w->commit(env->dpp.get(), 0));
+    EXPECT_EQ(want.size(), size_of(w));
+    EXPECT_TRUE(want == read(w, 0, want.size())) << "its own reads";
+    ASSERT_EQ(0, w->close(env->dpp.get(), 0));
+    if (versioned) {
+      auto now = versions(key);
+      EXPECT_EQ(before.size() + 1, now.size()) << "not one new version";
+      EXPECT_TRUE(now.contains(olh_instance(key)));
+      EXPECT_FALSE(before.contains(olh_instance(key)));
+      ASSERT_FALSE(finalizers.empty());
+      EXPECT_FALSE(bytes_of(instance_of(key, finalizers)))
+	<< "the finalizer's placeholder left";
+    } else {
+      auto p = w->last_publish();
+      ASSERT_TRUE(p);
+      EXPECT_FALSE(p->sole_recorder) << "an alias over a dead writer's writes";
+    }
+    ASSERT_NO_FATAL_FAILURE(published(key));
+  }
+}
+
+/* each call that needs the head, or the record, sent while the finalize runs */
+TEST_F(FSIORadosFinalizeMove, CallsWaitForTheFinalize)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("far", false));
+  const uint64_t far = 1000 * 4 * MiB;
+  EXPECT_EQ(0, across("far", [&] { return write(w, far, {"z"}); }))
+    << "a write that reserves its chunk";
+  EXPECT_EQ("z", read(w, far, 1));
+  EXPECT_EQ("first", read(w, 10, 5));
+  ASSERT_EQ(0, w->close(dpp, FO::CLOSE_FLAG_DISCARD));
+
+  ASSERT_NO_FATAL_FAILURE(begin("grow", false));
+  EXPECT_EQ(0, across("grow", [&] {
+    return w->ftruncate(dpp, 90 * MiB, 0);
+  }));
+  EXPECT_EQ(90 * MiB, size_of(w));
+  {
+    const auto rec = record_of("grow", rados_fsio(w)->writing_to());
+    ASSERT_TRUE(rec);
+    EXPECT_EQ(90 * MiB, rec->size);
+    EXPECT_FALSE(rec->intent) << "a truncate left under way";
+  }
+  ASSERT_EQ(0, w->close(dpp, FO::CLOSE_FLAG_DISCARD));
+
+  ASSERT_NO_FATAL_FAILURE(begin("owner", false));
+  const rgw_owner other{rgw_user{"", "fsio-other-writer"}};
+  EXPECT_EQ(0, across("owner", [&] {
+    return w->begin_write(dpp, FO::WRITE_FLAG_NONE, &other);
+  }));
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_NO_FATAL_FAILURE(published("owner"));
+
+  for (const bool versioned : {false, true}) {
+    SCOPED_TRACE(versioned ? "versioned" : "unversioned");
+    const std::string key = versioned ? "close-v" : "close";
+    ASSERT_NO_FATAL_FAILURE(begin(key, versioned));
+    EXPECT_EQ(0, across(key, [&] { return w->close(dpp, 0); }));
+    ASSERT_NO_FATAL_FAILURE(published(key));
+    if (versioned) {
+      EXPECT_EQ(2u, versions(key).size());
+    }
+  }
+}
+
+/* a finalize that has timed out is recorded so:  the writer is told, rather
+ * than wait, and what it was told written is published by the finalizer */
+TEST_F(FSIORadosFinalizeMove, AFinalizeTimedOutFailsTheWriter)
+{
+  const auto* dpp = env->dpp.get();
+  for (const bool versioned : {false, true}) {
+    SCOPED_TRACE(versioned ? "versioned" : "unversioned");
+    const std::string key = versioned ? "late-v" : "late";
+    ASSERT_NO_FATAL_FAILURE(begin(key, versioned));
+    EXPECT_EQ(0, pass(key, [&] {
+      EXPECT_EQ(0, put_in(w, 4 * MiB, "between"));
+      const auto head = head_of(key);
+      neorados::WriteOp op;
+      op.exec(neorados::cls::rgw_fsio::finalize_done(
+		cls_rgw_fsio_finalize_done_op{{self(), 0}, running_to(key),
+					      true}));
+      neo().execute(neorados::Object{head.oid}, ioc_of(head.pool),
+		    std::move(op), ceph::async::use_blocked);
+      EXPECT_EQ(-EIO, write(w, 1000 * 4 * MiB, {"z"}));
+      EXPECT_EQ(-EIO, w->close(dpp, 0));
+    }));
+    ASSERT_NO_FATAL_FAILURE(published(key));
+    if (versioned) {
+      EXPECT_EQ(2u, versions(key).size()) << "not one new version";
+      EXPECT_EQ(finalizers, olh_instance(key));
+    }
+  }
+}
+
+/* a finalize's op on a chunk fails, more than once each:  tried again within
+ * the pass, and the writer's call, waiting, does not fail */
+TEST_F(FSIORadosFinalizeMove, AFailedChunkIsTriedAgain)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("again", false));
+  std::future<int> far;
+  EXPECT_EQ(0, pass("again", [&] {
+    EXPECT_EQ(0, put_in(w, 4 * MiB, "between"));
+    far = std::async(std::launch::async, [&] {
+      return write(w, 1000 * 4 * MiB, {"z"});
+    });
+  }, 12));
+  ASSERT_TRUE(far.valid());
+  EXPECT_EQ(0, far.get());
+  EXPECT_NE(from, rados_fsio(w)->writing_to());
+  EXPECT_TRUE(want == read(w, 0, want.size()));
+  ASSERT_EQ(0, w->close(dpp, FO::CLOSE_FLAG_DISCARD));
+}
+
+/* one that fails each time, until rgw_fsio_reclaim_window has passed:  timed
+ * out.  The writer's calls fail then, and not before;  a later pass, its ops
+ * applied, is done, and the writer goes on */
+TEST_F(FSIORadosFinalizeMove, AChunkFailingPastTheWindowTimesOut)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("fails", false));
+  g_conf().set_val_or_die("rgw_fsio_reclaim_window", "2");
+  std::future<int> far;
+  ceph::timespan waited{};
+  EXPECT_EQ(-ETIMEDOUT, pass("fails", [&] {
+    far = std::async(std::launch::async, [&] {
+      const auto began = ceph::mono_clock::now();
+      const int r = write(w, 1000 * 4 * MiB, {"z"});
+      waited = ceph::mono_clock::now() - began;
+      return r;
+    });
+  }, std::numeric_limits<int>::max()));
+  ASSERT_TRUE(far.valid());
+  EXPECT_EQ(-EIO, far.get());
+  /* the write may begin a little after the first chunk op */
+  EXPECT_LE(std::chrono::milliseconds(1500), waited)
+    << "failed before the window ended";
+  EXPECT_EQ(0, pass("fails"));
+  EXPECT_EQ(0, put_in(w, 8 * MiB, "after"));
+  EXPECT_NE(from, rados_fsio(w)->writing_to());
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_NO_FATAL_FAILURE(published("fails"));
+}
+
+/* D-1:  a GETATTR once the finalize is done, the writer's next call still to
+ * come:  its writes not recorded are the session's, under the name the file's
+ * attributes were read with before, and under the new one */
+TEST_F(FSIORadosFinalizeMove, AGetattrFindsTheMove)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("stat", false));
+  struct stat st;
+  rgw::sal::FSIOView view;
+  ASSERT_EQ(0, pass("stat", [&] {
+    EXPECT_EQ(0, put_in(w, 9 * MiB, "tail"));
+    ASSERT_EQ(0, w->stat_view(dpp, &st, nullptr, &view, 0));
+    EXPECT_EQ(str(from), view.session) << "the old shadow is the session still";
+    EXPECT_TRUE(w->written(view.session));
+  }));
+  ASSERT_EQ(0, w->stat_view(dpp, &st, nullptr, &view, 0));
+  const auto to = rados_fsio(w)->writing_to();
+  EXPECT_NE(from, to) << "its writer was not moved";
+  EXPECT_EQ(str(to), view.session);
+  for (const auto& s : {str(from), str(to)}) {
+    const auto wr = w->written(s);
+    ASSERT_TRUE(wr) << s;
+    EXPECT_LT(0u, wr->unrecorded);
+    EXPECT_EQ(9 * MiB + 4, wr->end);
+    EXPECT_EQ(9 * MiB, wr->record_size) << "the new shadow's record";
+  }
+  ASSERT_EQ(0, w->close(dpp, 0));
+  EXPECT_FALSE(w->written(str(from))) << "a session it no longer writes";
+  ASSERT_NO_FATAL_FAILURE(published("stat"));
+}
+
+/* the readers of the session:  opened before the finalize, and during it;  each
+ * reads the old shadow until it is done, then what is written to the new */
+TEST_F(FSIORadosFinalizeMove, ReadersFollow)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("read", false));
+  auto r1 = open("read", false);
+  ASSERT_TRUE(r1);
+  EXPECT_EQ("first", read(r1, 10, 5));
+  ASSERT_EQ(0, w->revalidate(dpp, 0));		// the writer's handle reads too
+  std::unique_ptr<FO> r2;
+  ASSERT_EQ(0, pass("read", [&] {
+    EXPECT_EQ("first", read(r1, 10, 5));
+    r2 = open("read", false);
+    ASSERT_TRUE(r2);
+    EXPECT_EQ("first", read(r2, 10, 5)) << "the published content, not the session";
+  }));
+  ASSERT_TRUE(r2);
+  ASSERT_EQ(0, put_in(w, 12, "later"));
+  ASSERT_EQ(0, put_in(w, 9 * MiB, "tail"));
+  ASSERT_EQ(0, w->commit(dpp, 0));
+  const auto to = rados_fsio(w)->writing_to();
+  EXPECT_EQ("filater", read(w, 10, 7));
+  for (auto* r : {&r1, &r2}) {
+    EXPECT_EQ("filater", read(*r, 10, 7));
+    EXPECT_EQ(to, rados_fsio(*r)->bound());
+    EXPECT_EQ(9 * MiB + 4, size_of(*r));
+  }
+  {
+    const auto rec = records_of(head_of("read"), 0);
+    ASSERT_TRUE(rec.hdr);
+    EXPECT_FALSE(entry_of(*rec.hdr, from)) << "nothing is bound to it now";
+  }
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_EQ(0, r1->close(dpp, 0));
+  ASSERT_EQ(0, r2->close(dpp, 0));
+  ASSERT_NO_FATAL_FAILURE(published("read"));
+}
+
+/* fstat alone, by a reader that has not read since */
+TEST_F(FSIORadosFinalizeMove, AReadersFstatFollows)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("fstat", false));
+  auto r = open("fstat", false);
+  ASSERT_TRUE(r);
+  ASSERT_EQ(0, pass("fstat"));
+  ASSERT_EQ(0, put_in(w, 9 * MiB, "tail"));
+  ASSERT_EQ(0, w->commit(dpp, 0));
+  EXPECT_EQ(9 * MiB + 4, size_of(r));
+  ASSERT_EQ(0, r->close(dpp, 0));
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_NO_FATAL_FAILURE(published("fstat"));
+}
+
+/* the dead gateway's truncate, under way:  its intent recorded, and one chunk
+ * of two cut.  The writer's barrier finishes it on the new shadow, where that
+ * chunk keeps the truncate's number, so what was written to it since stays */
+TEST_F(FSIORadosFinalizeMove, ADeadGatewaysTruncateIsFinishedThere)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("cut", false));
+  const auto head = head_of("cut");
+  const uint64_t size = 4 * MiB + 100;
+  auto at = [&](const rgw_raw_obj& raw) {
+    auto c = ioc_of(raw.pool);
+    c.set_key(raw.loc.empty() ? raw.oid : raw.loc);
+    return c;
+  };
+  bool begun = false;
+  for (const char role : {'a', 'd'}) {
+    const rgw_raw_obj sh{head.pool,
+			 cls_rgw_fsio_clone_name(bucket->get_marker(), role,
+						 from, head.oid), head.oid};
+    if (begun || !record_on(sh)) {
+      continue;
+    }
+    cls_rgw_fsio_record_op in;
+    in.caller = {gw->inc, wh};
+    in.size = size;
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::trunc_begin(in));
+    ASSERT_EQ(0, gw->run(std::move(op), sh.oid, at(sh)));
+    begun = true;
+  }
+  ASSERT_TRUE(begun);
+  const auto c2 = rados_fsio(w)->shadow_chunk(8 * MiB);
+  {
+    neorados::WriteOp op;
+    op.exec(neorados::cls::rgw_fsio::cut(cls_rgw_fsio_cut_op{1, 0}));
+    ASSERT_EQ(0, gw->run(std::move(op), c2.oid, at(c2)));
+  }
+  ASSERT_EQ(0, write(w, 8 * MiB, {"kept"}));
+  want.resize(size);
+  want.resize(8 * MiB, '\0');
+  want += "kept";
+  ASSERT_EQ(0, pass("cut"));
+  ASSERT_EQ(0, w->commit(dpp, 0));
+  const auto to = rados_fsio(w)->writing_to();
+  EXPECT_NE(from, to);
+  const auto rec = record_of("cut", to);
+  ASSERT_TRUE(rec);
+  EXPECT_FALSE(rec->intent) << "the truncate not finished";
+  EXPECT_EQ(1u, rec->tc);
+  EXPECT_EQ(want.size(), rec->size);
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_NO_FATAL_FAILURE(published("cut"));
+}
+
+/* D-13:  one that joined once the finalize was done, and closes last */
+TEST_F(FSIORadosFinalizeMove, OneThatJoinedAfterHasNoAlias)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("joined", false));
+  ASSERT_EQ(0, w->commit(dpp, 0));
+  ASSERT_EQ(0, pass("joined"));
+  auto w2 = open("joined", true);
+  ASSERT_TRUE(w2);
+  ASSERT_EQ(0, put_in(w2, 20, "second"));
+  EXPECT_NE(from, rados_fsio(w2)->writing_to());
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_EQ(0, w2->close(dpp, 0));
+  auto p = w2->last_publish();
+  ASSERT_TRUE(p);
+  EXPECT_FALSE(p->sole_recorder);
+  ASSERT_NO_FATAL_FAILURE(published("joined"));
+}
+
+/* many of the handle's calls at once, across the finalize:  none fails, and
+ * none told written is lost */
+TEST_F(FSIORadosFinalizeMove, ConcurrentCallsAcrossTheFinalize)
+{
+  const auto* dpp = env->dpp.get();
+  ASSERT_NO_FATAL_FAILURE(begin("many", false));
+  constexpr int writers = 6;
+  constexpr uint64_t blk = 4096, each = 180;
+  std::atomic<bool> stop{false};
+  std::atomic<int> failed{0};
+  std::vector<uint64_t> wrote(writers, 0);
+  std::vector<std::thread> ts;
+  for (int i = 0; i < writers; ++i) {
+    ts.emplace_back([&, i] {
+      for (uint64_t n = 0; n < each && !stop; ++n) {
+	/* its own blocks, over all three chunks */
+	const uint64_t ofs = (n * writers + i + 1) * 2 * blk;
+	if (write(w, ofs, {pattern(blk, 10 + i)}) != 0) {
+	  ++failed;
+	}
+	wrote[i] = n + 1;
+	std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+  }
+  ts.emplace_back([&] {
+    while (!stop) {
+      failed += w->commit(dpp, 0) != 0;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  ts.emplace_back([&] {
+    while (!stop) {
+      struct stat st;
+      rgw::sal::FSIOView view;
+      const int r = w->stat_view(dpp, &st, nullptr, &view, 0);
+      failed += r != 0 && r != -EAGAIN;	// the head moved, twice
+      failed += r == 0 && !w->written(view.session);
+      std::string got;
+      failed += read(w, 10, {5}, &got) != 0 || got != "first";
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(0, pass("many", [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }));
+  for (int i = 0; i < writers; ++i) {
+    ts[i].join();
+  }
+  stop = true;
+  ts[writers].join();
+  ts[writers + 1].join();
+  EXPECT_EQ(0, failed.load());
+  EXPECT_NE(from, rados_fsio(w)->writing_to());
+  for (int i = 0; i < writers; ++i) {
+    for (uint64_t n = 0; n < wrote[i]; ++n) {
+      const uint64_t ofs = (n * writers + i + 1) * 2 * blk;
+      want.resize(std::max<uint64_t>(want.size(), ofs + blk), '\0');
+      want.replace(ofs, blk, pattern(blk, 10 + i));
+    }
+  }
+  ASSERT_EQ(0, w->close(dpp, 0));
+  ASSERT_NO_FATAL_FAILURE(published("many"));
 }
 
 int main(int argc, char** argv)

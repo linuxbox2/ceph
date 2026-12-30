@@ -2064,13 +2064,22 @@ int rgw_fsio_olh_clear(cls_method_context_t hctx, ceph::buffer::list* in,
 
 constexpr std::string_view RECORD = "user.rgw.fsio.rec";
 constexpr std::string_view CUT_N = "user.rgw.fsio.tn";
+constexpr std::string_view FENCE = "user.rgw.fsio.fence";
 
 /* the shadow head's record, its transition, the record stored and
- * returned;  absent, an empty one.  The clone must exist */
+ * returned;  absent, an empty one.  The clone must exist, and have no
+ * fence (ECANCELED):  a finalize clones the record once it is fenced
+ * (§3.7), so an update after would be lost */
 template <typename F>
 int on_record(cls_method_context_t hctx, ceph::buffer::list* out, F&& f)
 {
   if (int r = cls_cxx_stat(hctx, nullptr, nullptr); r < 0) {
+    return r;
+  }
+  ceph::buffer::list fence;
+  if (int r = cls_cxx_getxattr(hctx, FENCE.data(), &fence); r >= 0) {
+    return -ECANCELED;
+  } else if (r != -ENODATA && r != -ENOENT) {
     return r;
   }
   cls_rgw_fsio_record_ret ret;

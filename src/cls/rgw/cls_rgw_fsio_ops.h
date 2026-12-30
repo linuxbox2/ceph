@@ -698,7 +698,8 @@ WRITE_CLASS_ENCODER(cls_rgw_fsio_leave_ret)
  * nanoseconds, under the truncate count `tc` the data was sent with.
  * fsio_trunc_begin:  a truncate's intent, to `size`.  fsio_trunc_done:
  * truncate `n` finished, its size set and the count raised;  done already,
- * nothing changes */
+ * nothing changes.  ECANCELED, each of them, where a finalize has fenced
+ * the shadow head */
 struct cls_rgw_fsio_record_op {
   uint64_t tc = 0;
   uint64_t size = 0;
