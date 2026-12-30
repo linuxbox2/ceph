@@ -5914,6 +5914,21 @@ int RadosFSIOObject::remove_dead(
   return 0;
 }
 
+sys::error_code RadosFSIOObject::read_version(
+  const std::string& oid, const neorados::IOContext& ioc,
+  boost::container::flat_map<std::string, ceph::buffer::list>* attrs)
+{
+  if (fail_version_reads > 0) {
+    --fail_version_reads;
+    return sys::errc::make_error_code(sys::errc::io_error);
+  }
+  sys::error_code ec;
+  store->get_neorados().execute(neorados::Object{oid}, ioc,
+				neorados::ReadOp{}.get_xattrs(attrs), nullptr,
+				ceph::async::use_blocked[ec]);
+  return ec;
+}
+
 int RadosFSIOObject::resolve_own(const DoutPrefixProvider* dpp,
 				 const cls_rgw_fsio_id& from)
 {
@@ -5946,13 +5961,17 @@ int RadosFSIOObject::resolve_own(const DoutPrefixProvider* dpp,
     return r;
   }
   boost::container::flat_map<std::string, ceph::buffer::list> ia;
-  sys::error_code ec;
-  store->get_neorados().execute(neorados::Object{ioid}, iioc,
-				neorados::ReadOp{}.get_xattrs(&ia), nullptr,
-				ceph::async::use_blocked[ec]);
+  const auto ec = read_version(ioid, iioc, &ia);
+  if (ec && ec != sys::errc::no_such_file_or_directory) {
+    /* not known whether it was written:  the data is this publish's alone,
+     * and a later pass reads again (DECISIONS 2026-12-28) */
+    ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  reading {}, a dead gateway's version:  "
+		  "{};  its publish kept for a later pass", ioid, ec.message());
+    return ceph::from_error_code(ec);
+  }
   const auto claim = ia.find("user.rgw.fsio.claim");
   /* the ID tag first (Z6):  written, whatever its claim */
-  if (!ec && ia.count(RGW_ATTR_ID_TAG)) {
+  if (ia.count(RGW_ATTR_ID_TAG)) {
     /* written:  completed, its attributes computed against the version
      * current now (DECISIONS 2026-12-06), linked under the validity fence,
      * which retargets and rewrites if it moved (DECISIONS 2026-12-08) */
@@ -8612,14 +8631,20 @@ void RadosFSIOObject::cleanup_versioned(const DoutPrefixProvider* dpp,
 			      const bc::flat_set<cls_rgw_fsio_handle>& readers)
 {
   /* V4:  while a chunk-set entry names the instance the placeholder is
-   * the expirer's to resolve, and the publish hint stays (H1) */
+   * the expirer's to resolve, and the publish hint stays (H1).  So where
+   * the head cannot be read:  the placeholder gone, resolve_own() takes the
+   * version for one written and removed, and its data goes */
   cls_rgw_fsio_hdr hdr;
-  if (read_header(dpp, &hdr) == 0) {
-    for (const auto& e : hdr.chunk_sets) {
-      if ((e.instance && *e.instance == intent.instance) ||
-	  (e.publishing && e.publishing->instance == intent.instance)) {
-	return;
-      }
+  const int r = fail_release ? -EIO : read_header(dpp, &hdr);
+  if (r < 0 && r != -ENOENT && r != -ENODATA) {
+    ldpp_dout_fmt(dpp, 1, "FSIO:  {} not read:  the placeholder of {} and its "
+		  "hint kept:  {}", head_oid, intent.instance, cpp_strerror(-r));
+    return;
+  }
+  for (const auto& e : hdr.chunk_sets) {
+    if ((e.instance && *e.instance == intent.instance) ||
+	(e.publishing && e.publishing->instance == intent.instance)) {
+      return;
     }
   }
   for (const auto& r : readers) {		// H3f:  first its readers' hints
@@ -8649,7 +8674,8 @@ int RadosFSIOObject::release_versioned(const DoutPrefixProvider* dpp,
     neorados::WriteOp rop;
     rop.exec(neorados::cls::rgw_fsio::publish_release(
 	       cls_rgw_fsio_cs_op{h, wcs}));
-    if (int e = exec_head(head_oid, head_ioc, std::move(rop)); e < 0) {
+    if (int e = fail_release ? -EIO :
+	exec_head(head_oid, head_ioc, std::move(rop)); e < 0) {
       ldpp_dout_fmt(dpp, 0, "ERROR: FSIO:  fsio_publish_release of {}:  {}",
 		    wcs.to_str(), cpp_strerror(-e));
     }
@@ -8756,10 +8782,7 @@ int RadosFSIOObject::publish_versioned(const DoutPrefixProvider* dpp,
      * so it releases;  an ID tag, written, so it completes;  otherwise
      * the claim was aborted and the expirer owns the shadow (§4.2) */
     boost::container::flat_map<std::string, ceph::buffer::list> ia;
-    sys::error_code ec;
-    store->get_neorados().execute(neorados::Object{ioid}, iioc,
-				  neorados::ReadOp{}.get_xattrs(&ia), nullptr,
-				  ceph::async::use_blocked[ec]);
+    const auto ec = read_version(ioid, iioc, &ia);
     const auto c = ia.find("user.rgw.fsio.claim");
     if (!ec && c != ia.end() && c->second.to_str() == intent.token) {
       if (tagged) {

@@ -288,6 +288,12 @@ public:
   /* test only:  called by each record update once it has landed, its result
    * not yet taken */
   void on_recording(fu2::unique_function<void()> f) { record_hook = std::move(f); }
+  /* test only:  as a publish that failed gives its claim up, its release of
+   * the shadow, not sent, and its read of the head after fail with EIO */
+  void fail_release_of_claim() { fail_release = true; }
+  /* test only:  the next n reads of a version that tell whether its publish
+   * wrote it fail with EIO, any handle's */
+  static inline std::atomic<int> fail_version_reads{0};
   /* the most bytes of a manifest its holes may take (a test sets it less) */
   static inline std::atomic<size_t> holes_max_bytes{16 * 1024};
   /* for a test:  the last publish's count of stripes its source had and its
@@ -383,6 +389,11 @@ public:
    * every condition, W5), 0 */
   int finalize_own(const DoutPrefixProvider* dpp, const cls_rgw_fsio_id& from,
 		   const std::string& aborted = {});
+  /* the attributes of a version's head, by which its publish is judged
+   * written or not */
+  boost::system::error_code read_version(
+    const std::string& oid, const neorados::IOContext& ioc,
+    boost::container::flat_map<std::string, ceph::buffer::list>* attrs);
   /* §4.2 (increment 3b):  this incarnation's versioned publish of `from`,
    * taken over by the pass's expire, resolved by its instance head's
    * claim:  still its token, aborted then finalized;  aborted already,
@@ -1111,6 +1122,7 @@ private:
   bool lose_reply = false;	// test only:  lose_publish_reply()
   fu2::unique_function<void(const ceph::buffer::list&)> tags_read;	// test only
   int lose_instance = 0;	// test only:  lose_instance_reply()
+  bool fail_release = false;	// fail_release_of_claim()
   int fail_attrs = 0;		// test only:  fail_attr_read()
   bool lose_attrs = false;	// test only:  lose_attr_reads()
   int busy_calls = 0;		// test only:  busy_publish_calls()

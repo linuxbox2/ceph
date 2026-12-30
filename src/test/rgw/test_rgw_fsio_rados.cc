@@ -10925,6 +10925,100 @@ TEST_F(FSIORadosVersionedPublish, AmbiguousInstanceWriteThatDidNot)
   ASSERT_EQ(0, w->close(env->dpp.get(), 0));
 }
 
+/* a gateway dies in a versioned publish of 9 MiB, its version not written;  the
+ * passes of another gateway, that gateway's window over */
+class FSIORadosDeadPublish : public FSIORadosVersionedPublish {
+protected:
+  const std::string old = pattern(9 * MiB, 1);
+  std::string want = old, i1;
+  std::unique_ptr<rgw::sal::Object::FSIOObject> w;
+  cls_rgw_fsio_id shadow;
+
+  void SetUp() override {
+    FSIORadosVersionedPublish::SetUp();
+    ASSERT_EQ(0, put("obj", old, &i1));
+    w = open("obj", true);
+    ASSERT_TRUE(w);
+    ASSERT_EQ(0, write(w, 4 * MiB, {"Z"}));
+    want[4 * MiB] = 'Z';
+    shadow = rados_fsio(w)->writing_to();
+  }
+  void TearDown() override {
+    rgw::sal::RadosFSIOObject::fail_version_reads = 0;
+    if (w) {
+      (void)w->close(env->dpp.get(),
+		     rgw::sal::Object::FSIOObject::CLOSE_FLAG_DISCARD);
+    }
+    FSIORadosVersionedPublish::TearDown();
+  }
+  int pass() {
+    const auto mine = rados_fsio(w)->handle();
+    cls_rgw_fsio_hint hint;
+    hint.kind = cls_rgw_fsio_hint_kind::OPEN;
+    hint.target = cls_rgw_fsio_hint_target::HEAD;
+    hint.bucket = bucket->get_key();
+    hint.key = rgw_obj_key("obj");
+    hint.incarnation = mine.incarnation;
+    hint.handle = mine.handle;
+    return rados()->fsio_expire_hint(
+      env->dpp.get(), OtherGateway::shard(head_of("obj").oid), hint,
+      {mine.incarnation + 1, 0}, mine.handle, false, true, true, true);
+  }
+  std::string claim() {
+    const auto c = xattr_of(instance_of("obj", rados_fsio(w)->placed_instance()),
+			    "user.rgw.fsio.claim");
+    return c ? c->to_str() : "none";
+  }
+  /* the publish as its gateway left it, nothing of it published */
+  void kept() {
+    EXPECT_EQ(std::optional(cls_rgw_fsio_cs_state::PUBLISHING),
+	      state_of(shadow));
+    EXPECT_NE("none", claim()) << "its placeholder gone";
+    EXPECT_EQ(i1, olh_instance("obj"));
+  }
+  void published() {
+    EXPECT_NE(i1, olh_instance("obj"));
+    std::string got;
+    ASSERT_EQ(0, get("obj", &got));
+    EXPECT_EQ("same", diff(got, want, old));
+  }
+};
+
+/* the pass that takes over cannot read whether the version was written:
+ * nothing is decided by that (DECISIONS 2026-12-28), and the next publishes what
+ * the client was told is stored */
+TEST_F(FSIORadosDeadPublish, AFailedReadOfItsVersionKeepsTheData)
+{
+  auto& fail = rgw::sal::RadosFSIOObject::fail_version_reads;
+  /* its write not sent, and nothing read after it:  as it dies there */
+  rados_fsio(w)->lose_instance_reply(2);
+  fail = 1;
+  ASSERT_GT(0, w->end_write(env->dpp.get(), 0));
+  ASSERT_EQ(0, fail);
+  ASSERT_NO_FATAL_FAILURE(kept());
+  EXPECT_NE("aborted", claim());
+  fail = 1;
+  EXPECT_EQ(-EIO, pass());
+  EXPECT_EQ(0, fail);
+  ASSERT_NO_FATAL_FAILURE(kept());
+  EXPECT_EQ(0, pass());
+  published();
+}
+
+/* the publisher gave its claim up, but neither released its shadow nor could
+ * read the head after:  the placeholder stays, by which the pass knows that the
+ * version was not written */
+TEST_F(FSIORadosDeadPublish, AFailedReadOfTheHeadKeepsThePlaceholder)
+{
+  rados_fsio(w)->lose_instance_reply(2);
+  rados_fsio(w)->fail_release_of_claim();
+  ASSERT_GT(0, w->end_write(env->dpp.get(), 0));
+  ASSERT_NO_FATAL_FAILURE(kept());
+  EXPECT_EQ("aborted", claim());
+  EXPECT_EQ(0, pass());
+  published();
+}
+
 /* Z34:  a version removed between the instance write and the link leaves
  * no phantom entry:  the linker finds no instance head and unlinks it */
 TEST_F(FSIORadosVersionedPublish, VersionRemovedBeforeTheLink)
