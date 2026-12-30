@@ -12204,6 +12204,49 @@ TEST_F(FSIORadosFinalizeMove, ADeadGatewaysTruncateIsFinishedThere)
   ASSERT_NO_FATAL_FAILURE(published("cut"));
 }
 
+/* §4.6:  a session that overwrites the published file still does after a
+ * finalize:  another gateway, whose view this is, checks a read against the
+ * identity the file had as the overwrite began, a change of it since
+ * notwithstanding.  A versioned one's shadow, its writes discarded, is
+ * collected beside the version it was built from (2026-12-30) */
+TEST_F(FSIORadosFinalizeMove, TheOverwriteAndTheVersionAreKept)
+{
+  const auto* dpp = env->dpp.get();
+  auto overwrite = [&](const std::string& key) {
+    struct stat st{};
+    rgw::sal::FSIOView v;
+    EXPECT_EQ(0, bucket->fsio()->stat_view(dpp, rgw_obj_key(key), &st, nullptr,
+					    &v, 0));
+    return v.overwrite;
+  };
+  for (const bool versioned : {false, true}) {
+    SCOPED_TRACE(versioned ? "versioned" : "unversioned");
+    const std::string key = versioned ? "overwrites-v" : "overwrites";
+    ASSERT_NO_FATAL_FAILURE(begin(key, versioned));
+    const auto before = overwrite(key);
+    ASSERT_TRUE(before) << "as the test needs it";
+    EXPECT_EQ(str(from), before->session);
+    ASSERT_EQ(0, pass(key));
+    const auto after = overwrite(key);
+    ASSERT_TRUE(after) << "no longer known to overwrite";
+    EXPECT_NE(before->session, after->session);
+    EXPECT_EQ(before->present, after->present);
+    EXPECT_EQ(before->uid, after->uid);
+    EXPECT_EQ(before->gid, after->gid);
+    EXPECT_EQ(before->mode, after->mode);
+    ASSERT_EQ(0, put_in(w, 8 * MiB, "after"));
+    const auto c2 = rados_fsio(w)->shadow_chunk(8 * MiB);
+    ASSERT_TRUE(bytes_of(c2));
+    EXPECT_EQ(0, w->close(dpp, FO::CLOSE_FLAG_DISCARD));
+    EXPECT_FALSE(overwrite(key));
+    const auto rec = records_of(head_of(key), self());
+    EXPECT_FALSE(rec.hdr && std::any_of(
+		   rec.hdr->chunk_sets.begin(), rec.hdr->chunk_sets.end(),
+		   [](const auto& c) { return c.shadow.has_value(); }))
+      << "a shadow left on the head, not collected";
+  }
+}
+
 /* D-13:  one that joined once the finalize was done, and closes last */
 TEST_F(FSIORadosFinalizeMove, OneThatJoinedAfterHasNoAlias)
 {

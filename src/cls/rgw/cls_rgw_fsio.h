@@ -178,6 +178,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   FINALIZE_BEFORE_RECLAIM,             // the model:  a dead gateway's writes are shut out before a client reclaims from it (2026-12-29)
   FINALIZE_SESSION_IS_VIEW,            // fsio_join, fsio_stat:  while a finalize runs the session is the view, read where it is cloned from (2026-12-29)
   MOVED_WRITER_HOLDS_OLD_SHADOW,       // fsio_fenced_finalize:  the gateway of a writer it moves is counted on the old shadow until it moves its reads (2026-12-29)
+  FINALIZE_KEEPS_SHADOW_ENTRY,         // fsio_fenced_finalize:  the new shadow's entry has all that the old one's has of the session (2026-12-30)
   READ_CHECKS_FENCE,                   // the model:  a read of a shadow's chunk is refused by its fence, and the head read (2026-12-29)
   MOVE_COUNTS_ROWS,                    // fsio_join:  more to move than the rows reserved, or below the next:  ESTALE, nothing done (H-1)
   MOVE_FENCES_FOR_READER,              // fsio_join:  a reader's reclaim fences the dead handles too (C5)

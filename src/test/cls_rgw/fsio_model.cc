@@ -19692,6 +19692,28 @@ std::optional<std::string> check_state(const World& w)
 			     "whose record names no manifest", sname(e.id));
 	}
       }
+      /* §3.7:  a finalize's new shadow goes on with the session of the old one,
+       * whose entry it has:  an overwrite recorded since is its own */
+      for (const auto& ff : hdr.fenced_finalizes) {
+	const auto* from = ff.to == e.id ? hdr.find(ff.from) : nullptr;
+	if (!from || !from->shadow || !e.shadow) {
+	  continue;
+	}
+	const auto& a = *from->shadow;
+	const auto& b = *e.shadow;
+	if (a.base != b.base || a.parent != b.parent ||
+	    a.parent_lineage_tag != b.parent_lineage_tag ||
+	    a.parent_size != b.parent_size ||
+	    a.tracked_identity != b.tracked_identity ||
+	    a.tracked_mtimes != b.tracked_mtimes ||
+	    (a.data_written && !b.data_written) ||
+	    (a.overwrite_identity &&
+	     a.overwrite_identity != b.overwrite_identity)) {
+	  return fmt::format("{}, which a finalize made of {}, lacks some of "
+			     "what its entry says of the session", sname(e.id),
+			     sname(ff.from));
+	}
+      }
       /* §3.4, W14:  a publishing entry has its publisher, and no writer
        * but the publisher, or a presumed-dead incarnation's, which only
        * a fenced finalize removes */
@@ -21167,6 +21189,7 @@ TEST(FSIOModel, Explore)
       {"RECLONE_KEEPS_CUT", cls_rgw_fsio_check::RECLONE_KEEPS_CUT},
       {"FINALIZE_BEFORE_RECLAIM", cls_rgw_fsio_check::FINALIZE_BEFORE_RECLAIM},
       {"FINALIZE_SESSION_IS_VIEW", cls_rgw_fsio_check::FINALIZE_SESSION_IS_VIEW},
+      {"FINALIZE_KEEPS_SHADOW_ENTRY", cls_rgw_fsio_check::FINALIZE_KEEPS_SHADOW_ENTRY},
       {"MOVED_WRITER_HOLDS_OLD_SHADOW", cls_rgw_fsio_check::MOVED_WRITER_HOLDS_OLD_SHADOW},
       {"READ_CHECKS_FENCE", cls_rgw_fsio_check::READ_CHECKS_FENCE},
       {"MOVE_COUNTS_ROWS", cls_rgw_fsio_check::MOVE_COUNTS_ROWS},

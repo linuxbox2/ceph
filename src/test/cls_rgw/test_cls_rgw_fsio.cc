@@ -1471,6 +1471,46 @@ TEST(cls_rgw_fsio, a_finalizes_shadow_says_so)
   EXPECT_TRUE(h.hdr->find(to)->shadow->finalized);
 }
 
+/* §3.7:  and it goes on with the session of the shadow it was made of:  every
+ * member of its entry is that one's, but for who built it (2026-12-30).  With no
+ * `base` its clones were looked for beside the wrong object, and never
+ * collected;  with no overwrite_identity the overwrite was no longer known */
+TEST(cls_rgw_fsio, a_finalizes_shadow_keeps_the_sessions_entry)
+{
+  auto h = head("C0");
+  fsio::join_out out;
+  cls_rgw_fsio_effects fx;
+  ASSERT_EQ(0, join_and_construct(h, {GW1, next_seq(), true, 1, 10, {}}, out, fx));
+  const auto s = out.bound;
+  ASSERT_EQ(0, fsio::ready(h, GW1, s, runs{{0, 3}}));
+  auto& a = *h.hdr->find(s)->shadow;
+  a.base = "v1";
+  a.parent = cls_rgw_fsio_id{7, 8};
+  a.parent_lineage_tag = "l1";
+  a.data_written = true;
+  a.parent_size = 4096;
+  cls_rgw_fsio_identity id;
+  id.present = cls_rgw_fsio_identity::UID | cls_rgw_fsio_identity::MODE;
+  id.uid = 11;
+  id.mode = 0640;
+  a.overwrite_identity = id;
+  id.uid = 12;
+  a.tracked_identity = id;
+  a.tracked_mtimes["uid"] = ceph::real_time(std::chrono::seconds(5));
+  auto want = a;
+  want.constructor = {};
+  want.finalized = true;
+  cls_rgw_fsio_id to;
+  ASSERT_EQ(0, fsio::fenced_finalize(h, EXPIRER, s, {I1}, to));
+  /* encoded, so that a member added later is compared too */
+  auto encoded = [](const cls_rgw_fsio_shadow& x) {
+    ceph::buffer::list bl;
+    encode(x, bl);
+    return bl;
+  };
+  EXPECT_TRUE(encoded(want).contents_equal(encoded(*h.hdr->find(to)->shadow)));
+}
+
 /* Z11:  fsio_ready records the constructor's runs, fsio_extend adds
  * one, and a fenced finalize carries them to `to` (design §2.7, §3.7) */
 TEST(cls_rgw_fsio, Z11_runs_carried_to_the_finalize)

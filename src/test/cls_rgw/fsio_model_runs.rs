@@ -1587,6 +1587,11 @@ fn skip_table() -> Vec<Check> {
          &[("FSIO_MODEL_OVERWRITE", "1"), ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
            ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"), ("FSIO_MODEL_ZOMBIES", "0"),
            ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
+        /* a finalize's new shadow with its session's entry (2026-12-30) */
+        ("FINALIZE_KEEPS_SHADOW_ENTRY", unv,
+         &[("FSIO_MODEL_OVERWRITE", "1"), ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "ww"),
+           ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "1"), ("FSIO_MODEL_ZOMBIES", "0"),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_RESENDS", "0")], true),
         /* increment 6:  the versioned identity's read guarded, each
          * change tracked, in its instance calls' order */
         ("V_IDENTITY_SEQ_GUARD", ver, V_OVER_WW, true),
