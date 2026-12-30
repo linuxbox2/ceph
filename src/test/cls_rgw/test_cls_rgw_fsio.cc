@@ -7623,6 +7623,43 @@ void moved_locks_beside_own_delegation()
   EXPECT_TRUE(refused) << "a lock beside another client's write delegation";
 }
 
+/* D-15:  a client's open reclaimed at a second gateway, which died before its
+ * delegation was:  the open's next reclaim names that one alone, and the
+ * delegation, still under the first, does not refuse it.  Another client's does */
+void own_delegation_left_behind()
+{
+  auto h = head("C0");
+  join_reader(h, GW1);
+  auto cl = [](uint64_t inc, const std::string& who) {
+    rgw::fsio::lock_client c;
+    c.incarnation = inc;
+    c.client_id = 7;
+    c.client_owner = who;
+    return c;
+  };
+  cls_rgw_fsio_lockf_delta d;
+  d.add_clients[{I1, 1}] = cl(I1, "A");
+  d.add_delegs.push_back({{I1, 1}, rgw::fsio::lock_deleg::WRITE});
+  ASSERT_EQ(0, lockf(h, I1, d, nullptr, nullptr, 0, {}, 0, {}, {},
+		     {GW1.handle}));
+  auto reclaim = [&h, &cl](const cls_rgw_fsio_handle& to, uint64_t from,
+			   uint64_t last, const std::string& who) {
+    cls_rgw_fsio_effects fx;
+    fsio::join_in in{to, next_seq(), false, 1, 10, {}};
+    in.reclaim_client = who;
+    in.move = cls_rgw_fsio_open_move{cl(to.incarnation, who), 77, who, 1, 1};
+    in.expired.last[from] = last;
+    fsio::join_out out;
+    return fsio::join(h, in, out, fx);
+  };
+  ASSERT_EQ(0, reclaim(GW2, I1, GW1.handle, "A"));
+  ASSERT_EQ(1u, h.lockf->table.delegs.size());
+  EXPECT_EQ(-CLS_RGW_ERR_FSIO_CONFLICT, reclaim(GW3, I2, GW2.handle, "B"));
+  EXPECT_EQ(0, reclaim(GW3, I2, GW2.handle, "A"))
+    << "refused for its own delegation";
+  EXPECT_EQ(1u, h.lockf->table.delegs.size());	// its own reclaim's to take
+}
+
 /* locking design §4.5 (N1):  an NLM lock belongs to no open:  its gateway's
  * last leave takes the NFSv4 lock beside it and leaves it, with the
  * gateway's record, whose sequence number answers a resend.  Unlocked with
@@ -7984,6 +8021,7 @@ TEST(cls_rgw_fsio, a_record_of_numbers_ends_no_wait)
   a_record_of_numbers_ends_no_wait();
 }
 TEST(cls_rgw_fsio, moved_locks_beside_own_delegation) { moved_locks_beside_own_delegation(); }
+TEST(cls_rgw_fsio, own_delegation_left_behind) { own_delegation_left_behind(); }
 TEST(cls_rgw_fsio, lockf_grants_two_new_clients) {
   lockf_grants_two_new_clients();
 }
@@ -8054,6 +8092,7 @@ TEST(cls_rgw_fsio, lockf_checks_are_load_bearing)
     {cls_rgw_fsio_check::MOVE_NUMBER_KEPT, lost_join_never_lands},
     {cls_rgw_fsio_check::LOCKF_DELEG_JUDGES_ADDED,
      moved_locks_beside_own_delegation},
+    {cls_rgw_fsio_check::RECLAIM_OWN_DELEGATION, own_delegation_left_behind},
     {cls_rgw_fsio_check::NLM_OUTLIVES_OPEN, nlm_outlives_open},
     {cls_rgw_fsio_check::MOVE_WITH_OPEN, locks_move_with_the_open},
     {cls_rgw_fsio_check::MOVE_COUNTS_ROWS, locks_move_with_the_open},

@@ -1,0 +1,51 @@
+# RECLAIM_OWN_DELEGATION:  2026-12-29 (D-15).  A client's open reclaimed at a second
+# gateway, which dies before the client's delegation is:  the open's next reclaim is
+# refused for that delegation, still under the first.
+# env: FSIO_MODEL_LOCKS=1 FSIO_MODEL_LOCK_FAILOVER=1 FSIO_MODEL_EXPIRERS=2 FSIO_MODEL_RECLAIM_WINDOWS=1 FSIO_MODEL_RESENDS=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_OPEN_RECORDS=1 FSIO_MODEL_LOCK_DELEGS=1 FSIO_MODEL_PASSES=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_LOCK_OPS=1
+# skip: RECLAIM_OWN_DELEGATION
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw1 client1 open record lands
+recoverer1 passes
+recoverer2 passes
+gw1 crash
+gw1's watch lapses
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw1 client1 fails over to gw2
+gw2 client2 reads what its open had
+gw2 client2 reclaims its open
+gw2 client2 retires its open record
+gw2 client2 open record lands
+gw2 crash
+gw2's watch lapses
+recoverer1 passes
+recoverer1 opens gw2's reclaim window
+recoverer2 passes
+gw2 restarts
+gw12 client2 reads what its open had
+gw12 client2 reclaims its open
+gw1 client1 open
+gw1 client1 write delegation
+gw1 client1 write delegation:  fsio_lockf
+gw1 client1 open record lands
+recoverer1 passes
+recoverer2 passes
+gw1 crash
+gw1's watch lapses
+recoverer1 passes
+recoverer1 opens gw1's reclaim window
+gw1 client1 fails over to gw2
+gw2 client2 reads what its open had
+gw2 client2 reclaims its open
+gw2 client2 retires its open record
+gw2 client2 open record lands
+gw2 crash
+gw2's watch lapses
+recoverer1 passes
+recoverer1 opens gw2's reclaim window
+recoverer2 passes
+gw2 restarts
+gw12 client2 reads what its open had
+gw12 client2 reclaims its open

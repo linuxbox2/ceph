@@ -1,0 +1,79 @@
+# MULTIGW_LETS_GO_ITS_OWN:  2026-12-29 (D-6, D-10).  c1 leaves gw1, is given up there,
+# comes back, reclaims there and leaves it again:  two opens held there, each with
+# its timer.  The first one's ends, and releases what is held for the second
+# (§4.3a 1.4a, step 6).
+# what is held for c1's later open at gw1 is released as an earlier one's time ends
+# skip: MULTIGW_LETS_GO_ITS_OWN
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=800 FSIO_MODEL_ROLES=10 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MULTIGW_RESTARTS=1 FSIO_MODEL_MULTIGW_MOVES=6 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_DENY=1
+gw2 is cut off
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw2 is back in contact
+gw1 join c1 by id1
+gw1 share c1 w1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 writes
+gw1 takes up c1's write
+c1 moves to gw2
+c1 opens to reclaim
+gw1 construct by id1
+gw2 takes up c1's open
+gw1 clone by id1
+c1 moves to gw1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+gw2 hint-add by id2
+gw2 join c1 by id2
+gw2 key-read of id1 by id2
+c1 opens to reclaim
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 note c1 of id1 by id2
+gw2 closes the file
+gw2 meet by id2
+gw1 key-read of id2 by id1
+gw2 key-read of id1 by id2
+gw1 share c1 w1 by id1
+gw1 reads that c1 asks elsewhere
+gw2 leave by id2
+gw2 hint-drop of id2 by id2
+c1 reclaims
+c1 moves to gw2
+gw1 takes up c1's lock
+c1 opens to reclaim
+gw1 lock c1 by id1
+gw2 takes up c1's open
+gw2 hint-add by id2
+gw2 join c1 by id2
+gw2 key-read of id1 by id2
+gw1 ends c1's lease
+c1 moves to gw1
+gw1 record w1 by id1
+gw2 note c1 of id1 by id2
+c1 opens to reclaim
+gw2 closes the file
+gw2 meet by id2
+gw2 key-read of id1 by id2
+gw1 give-up c1 by id1
+gw2 leave by id2
+gw1 takes up c1's open
+gw2 hint-drop of id2 by id2
+gw1 meet c1 by id1
+gw1 share c1 w1 by id1
+c1 reclaims
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 moves to gw2
+gw1 reads that c1 asks elsewhere
+gw1 ends c1's lease
+c1 opens to reclaim
+gw1 give-up c1 by id1
+gw2 takes up c1's open
+gw2 hint-add by id2
+c1 moves to gw1
+gw1 lets c1's lock go, its time to reclaim over
+gw1 let-given c1 by id1

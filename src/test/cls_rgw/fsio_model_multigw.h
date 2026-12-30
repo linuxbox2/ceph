@@ -83,7 +83,12 @@
  * value it last gave, while nobody else changed the file.  A GETATTR reads the
  * head and then the clone, two objects.  One value never stands for two
  * contents (the attributes, and the data as recorded, or as written at the
- * writer's gateway), and a client never sees it go back.
+ * writer's gateway), and a client never sees it go back.  A GETATTR shows every
+ * write its gateway had answered before it began (RADOS design §4.3a Part 2,
+ * item 5):  a gateway keeps the attributes it last read, till an open or a
+ * grant drops them or they expire, and its last record update's result with
+ * the count of its writes not recorded.  A record update lands and is answered
+ * in two steps, one under way at a time, the handle's record lock.
  * FSIO_MODEL_MULTIGW_ATTRS (0) attribute changes, each moving the head's time;
  * FSIO_MODEL_MULTIGW_S3_ATTRS (0) S3 changes in place, which wait for nothing;
  * FSIO_MODEL_MULTIGW_TIMED (0) a writer's gateway recording on its own
@@ -142,6 +147,7 @@ struct Cfg {
   bool change = false;
   int attrs = 0;
   int s3_attrs = 0;
+  int expiries = 4;		// of attributes kept
   int timed = 0;
   int rename = 0;
   int rename_puts = 0;
@@ -192,6 +198,7 @@ struct Op {
   u8 c = 0xff, w = 0;		// the client's, and its write
   u8 tgt = 0, th = 0;		// the identity acted on, its handle
   u8 shadow = 0, arg = 0;
+  u8 n = 0;			// the client's open, its number;  0, all
 };
 
 enum Reply : u8 { OK, REFUSED, BUSY, GONE, AGAIN, DENIED };
@@ -209,6 +216,7 @@ struct Task {
   u8 kind = 0, id = 0, pc = 0;
   u8 c = 0xff, serial = 0, w = 0;
   bool queued = true, reclaim = false;
+  u8 n = 0;			// LET_GO:  the held open its timer is for
   u8 part = BOTH;
   bool waited = false;		// NFSv3:  granted by a call to the client
   u8 h = 0;			// the handle it started under
@@ -223,11 +231,18 @@ struct Task {
   bool joined = false;		// this request opened the file here
   bool failover = false;	// its client's old gateway was gone by then
   bool ends = false;		// DECLARE:  its clients' time is over
-  bool nodeleg = false;		// its delegation not reclaimed
+  bool nodeleg = false;		// its open granted, its delegation not
   bool aliased = false;		// GETATTR:  the alias's value (A.6)
   u8 lt = 0, lv = 0, ld = 0, lshadow = 0;	// GETATTR:  the head's time, attributes,
 				// data and shadow, as read
   u8 lc = 0, lcell = 0;		// GETATTR:  the clone's time and data, as read
+  /* GETATTR:  answered from the attributes kept;  the record it goes by, with
+   * the writes not in it;  the update it waits for;  a change here, or a drop,
+   * since it began;  ghost, the newest write answered here before */
+  bool hit = false, dirty = false, dropped = false;
+  u8 sct = 0, scell = 0, sn = 0, sw = 0, wait_rec = 0xff, must = 0;
+  bool landed = false;		// its record update, the reply still to come
+  bool recwait = false;		// waits for the one under way
   u8 tries = 0;			// GETATTR, a first write's ready:  retried
   u8 copied = 0;		// a first write:  the head's time the clone took
   u8 ctag = 0;			// RENAME:  the ID tag its copy read
@@ -243,6 +258,36 @@ struct Task {
   mask r_dident = 0;		// identities holding the client's deny
 };
 
+/* clients, by the number of their open at a gateway:  a client that leaves it
+ * twice has two opens held there, each with a timer of its own (D-6) */
+constexpr u8 OPENS = 6;
+mask bit(u8 i);
+struct ByOpen {
+  std::array<mask, OPENS> m{};
+  mask any() const {
+    mask a = 0;
+    for (auto x : m) {
+      a |= x;
+    }
+    return a;
+  }
+  explicit operator bool() const { return any() != 0; }
+  bool has(u8 c, u8 n) const { return m[n] & bit(c); }
+  void add(u8 c, u8 n) { m[n] |= bit(c); }
+  void del(u8 c, u8 n) { m[n] &= ~bit(c); }
+  void del(u8 c) {
+    for (auto& x : m) {
+      x &= ~bit(c);
+    }
+  }
+  void merge(const ByOpen& o) {
+    for (u8 i = 0; i < OPENS; ++i) {
+      m[i] |= o.m[i];
+    }
+  }
+  bool operator==(const ByOpen&) const = default;
+};
+
 struct Proc {
   bool up = true, cut = false;
   bool waits = false;		// declared dead, and not yet in contact
@@ -252,9 +297,10 @@ struct Proc {
   mask open_c = 0, told = 0;
   mask ended = 0;		// whose open here is gone, ganesha yet to drop it
   mask seen = 0;		// the head's names of who moved, dealt with
-  mask kept = 0;		// whose lock is let go unless reclaimed in time
+  std::array<u8, 8> cur{};	// each client's open here, its number
+  ByOpen kept;			// whose lock is let go unless reclaimed in time
   mask noted = 0;		// who asks elsewhere, as it has read
-  mask given = 0;		// whom it has given up, their time not over
+  ByOpen given;			// whom it has given up, their time not over
   mask revoked = 0;		// to be told that their open here is gone
   uint16_t last_v = 0;		// the change value it last gave
   u8 alias_t = 0;		// after its own publish:  the head's time it left
@@ -263,6 +309,16 @@ struct Proc {
   u8 last_ht = 0, last_ct = 0;	// the times it gave last_v for
   u8 unrec = 0;			// its newest write not yet recorded
   u8 nun = 0;			// how many of its writes are not recorded
+  /* the record update under way, its task;  the last one's result, and its
+   * shadow */
+  u8 rec_task = 0xff, rt = 0, rcl = 0, rsh = 0;
+  u8 reading = 0xff;		// the GETATTR reading the attributes, if any
+  /* the attributes kept:  the head's time, attributes and data, the shadow,
+   * its record's time and data */
+  bool cv = false;
+  u8 cv_t = 0, cv_v = 0, cv_d = 0, cv_sh = 0, cv_ct = 0, cv_cell = 0;
+  /* ghost:  the last write it has answered, and when that landed */
+  u8 done_w = 0, done_at = 0;
   bool refused = false;
   bool building = false;	// a shadow, for a write
   u8 next_id = 0;
@@ -296,8 +352,8 @@ struct Open {
 				// it, elsewhere since:  what they asked under
 				// this handle is superseded
   mask given = 0;		// clients given up, what they had held for them
-  mask cl = 0, deny = 0;	// clients with an open here, and a deny
-  mask hcl = 0, hdeny = 0;	// the same, held for a client given up or
+  ByOpen cl, deny;		// clients with an open here, and a deny
+  ByOpen hcl, hdeny;		// the same, held for a client given up or
 				// dropped, with its lock
   bool operator==(const Open&) const = default;
 };
@@ -316,9 +372,10 @@ struct State {
   std::map<u8, Key> keys;
   std::set<u8> hints;
   std::map<u8, mask> notes;	// by identity:  its clients asking elsewhere
-  std::map<u8, std::pair<mask, mask>> held;	// a dead identity's opens' access
+  std::map<u8, std::pair<ByOpen, ByOpen>> held;	// a dead identity's opens' access
   std::map<u8, Open> opens;
   u8 row = 0, row_c = 0xff;	// the lock:  its identity and client
+  u8 row_open = 0;		// and the number of the open it is under
   bool row_reclaimed = false;	// a reclaim brought it, which its gateway
 				// remembers
   u8 shadow = 0, next_shadow = 1;	// 0, none
@@ -328,6 +385,8 @@ struct State {
    * another has recorded since */
   u8 rec_by = 0, rec_by_h = 0;
   bool rec_others = false;
+  bool finalized = false;	// the shadow is a finalize's:  a dead writer's data
+				// may be in nobody's record (D-13)
   u8 rcell = 0;			// the content as last recorded
   std::map<u8, u8> clone_names, data_names;
   u8 pub = 0, pub_shadow = 0;
@@ -362,6 +421,11 @@ struct State {
    * identity that gave it, since another writer's data not committed is not
    * owed to anybody elsewhere */
   std::map<uint32_t, uint16_t> values;
+  /* and the order writes landed in, a client that moved sending an older one
+   * again;  and what each client was given it for */
+  u8 landings = 0, expiries = 0;
+  std::map<u8, u8> landed_at;
+  std::map<uint64_t, uint16_t> cvalues;
 
   void key(ceph::buffer::list& bl) const;
   std::string show() const;
@@ -376,15 +440,16 @@ void State::key(ceph::buffer::list& bl) const
   auto p = [&s](auto v) {
     s.append(reinterpret_cast<const char*>(&v), sizeof(v));
   };
+  auto b = [&p](const ByOpen& x) { p(x.m); };
   for (const auto& g : procs) {
     p(g.up); p(g.cut); p(g.waits); p(g.ident); p(g.h); p(g.next_h); p(g.shadow);
-    p(g.open_c); p(g.told); p(g.ended); p(g.seen); p(g.kept);
-    p(g.noted); p(g.given); p(g.revoked); p(g.unrec); p(g.nun);
+    p(g.open_c); p(g.told); p(g.ended); p(g.seen); b(g.kept); p(g.cur);
+    p(g.noted); b(g.given); p(g.revoked); p(g.unrec); p(g.nun);
     p(g.last_v); p(g.alias_t); p(g.changed); p(g.last_ht); p(g.last_ct); p(g.refused); p(g.building); p(g.next_id);
     p(g.tasks.size());
     for (const auto& t : g.tasks) {
       p(t.kind); p(t.id); p(t.pc); p(t.c); p(t.serial); p(t.w); p(t.queued);
-      p(t.reclaim); p(t.part); p(t.waited); p(t.h); p(t.others); p(t.tgt); p(t.th); p(t.sub);
+      p(t.reclaim); p(t.part); p(t.n); p(t.waited); p(t.h); p(t.others); p(t.tgt); p(t.th); p(t.sub);
       p(t.back); p(t.moving); p(t.returns); p(t.tgt_dead);
       p(t.r_row); p(t.r_row_c); p(t.r_given); p(t.r_dident); p(t.found); p(t.joined);
       p(t.failover); p(t.ends); p(t.nodeleg);
@@ -392,6 +457,14 @@ void State::key(ceph::buffer::list& bl) const
       p(t.lc); p(t.lcell); p(t.tries); p(t.copied); p(t.ctag);
       p(t.dtag); p(t.rn); p(t.rtag); p(t.rtail);
       p(t.replaces); p(t.keep);
+      if (conf.change) {
+	p(t.hit); p(t.dirty); p(t.dropped); p(t.sct); p(t.scell); p(t.sn);
+	p(t.sw); p(t.wait_rec); p(t.must); p(t.landed); p(t.recwait);
+      }
+    }
+    if (conf.change) {
+      p(g.rec_task); p(g.rt); p(g.rcl); p(g.rsh); p(g.cv); p(g.cv_t); p(g.cv_v);
+      p(g.cv_d); p(g.cv_sh); p(g.cv_ct); p(g.cv_cell); p(g.done_w); p(g.done_at); p(g.reading);
     }
   }
   for (const auto& c : clients) {
@@ -413,12 +486,12 @@ void State::key(ceph::buffer::list& bl) const
   for (auto i : hints) { p(i); }
   p(opens.size());
   for (const auto& [i, o] : opens) { p(i); p(o.h); p(o.fence); p(o.moved); p(o.past); p(o.given);
-    p(o.cl); p(o.deny); p(o.hcl); p(o.hdeny); }
+    b(o.cl); b(o.deny); b(o.hcl); b(o.hdeny); }
   p(held.size());
-  for (const auto& [i, h] : held) { p(i); p(h.first); p(h.second); }
+  for (const auto& [i, h] : held) { p(i); b(h.first); b(h.second); }
   p(notes.size());
   for (const auto& [i, n] : notes) { p(i); p(n); }
-  p(row); p(row_c); p(row_c != 0xff && row_reclaimed); p(shadow); p(phase); p(builder); p(next_shadow); p(cell); p(rec); p(rcell); p(rec_by); p(rec_by_h); p(rec_others);
+  p(row); p(row_c); p(row_open); p(row_c != 0xff && row_reclaimed); p(shadow); p(phase); p(builder); p(next_shadow); p(cell); p(rec); p(rcell); p(rec_by); p(rec_by_h); p(rec_others);
   m(clone_names); m(data_names); p(pub); p(pub_shadow); m(pub_names);
   p(next_ident); p(next_w); p(answered); p(committed); p(ever_dead);
   p(broken);
@@ -428,6 +501,9 @@ void State::key(ceph::buffer::list& bl) const
   p(dtag); p(dwrites); p(renamed); p(src_gone); p(ttag); p(removes);
   p(values.size());
   for (const auto& [v, w] : values) { p(v); p(w); }
+  p(landings); p(expiries); p(finalized); m(landed_at);
+  p(cvalues.size());
+  for (const auto& [v, w] : cvalues) { p(v); p(w); }
   encode(s, bl);
 }
 
@@ -459,7 +535,7 @@ std::string State::show() const
     s += fmt::format("\n  gw{} unrec w{} n{} last_v {} alias {}", i + 1, g.unrec, g.nun, g.last_v, g.alias_t);
     s += fmt::format("\n  gw{} id{}{}{} h{} open {:b} told {:b} ended {:b} kept {:b} noted {:b} given {:b} revoked {:b} tasks", i + 1, g.ident,
 		     g.up ? "" : " down", g.cut ? " cut" : "", g.h, g.open_c, g.told,
-		     g.ended, g.kept, g.noted, g.given, g.revoked);
+		     g.ended, g.kept.any(), g.noted, g.given.any(), g.revoked);
     for (const auto& t : g.tasks) {
       s += fmt::format(" {}/c{}/pc{}{}", t.kind, t.c + 1, t.pc, t.queued ? "q" : "");
     }
@@ -514,7 +590,7 @@ void no_shadow(State& s)
   s.shadow = s.phase = s.builder = 0;
   s.cell = s.rec = 0;
   s.rec_by = s.rec_by_h = 0;
-  s.rec_others = false;
+  s.rec_others = s.finalized = false;
   s.clone_names.clear();
   s.data_names.clear();
 }
@@ -550,7 +626,7 @@ void fill(const State& s, const Op& o, Task& t)
   t.r_dident = 0;
   if (o.c != 0xff) {
     for (const auto& [i, x] : s.opens) {
-      if (x.deny & bit(o.c)) {
+      if (x.deny.any() & bit(o.c)) {
 	t.r_dident |= bit(i);
       }
     }
@@ -601,48 +677,62 @@ bool share_conflict(const State& s, u8 c, bool want)
     return (deny & ~bit(c)) || (want && (cl & ~bit(c)));
   };
   for (const auto& [i, x] : s.opens) {
-    if (in_way(x.cl | x.hcl, x.deny | x.hdeny)) {
+    if (in_way(x.cl.any() | x.hcl.any(), x.deny.any() | x.hdeny.any())) {
       return true;
     }
   }
   for (const auto& [i, h] : s.held) {
-    if (in_way(h.first, h.second)) {
+    if (in_way(h.first.any(), h.second.any())) {
       return true;
     }
   }
   return false;
 }
 
-void unshare(Open& x, u8 c)
+/* `n`, one of its opens there;  0, all */
+void unshare(Open& x, u8 c, u8 n)
 {
-  x.cl &= ~bit(c);
-  x.deny &= ~bit(c);
+  for (auto* v : {&x.cl, &x.deny}) {
+    n ? v->del(c, n) : v->del(c);
+  }
 }
 
 /* its access kept with its lock, for its reclaim */
-void hold(Open& x, u8 c)
+void hold(Open& x, u8 c, u8 n)
 {
-  x.hcl |= x.cl & bit(c);
-  x.hdeny |= x.deny & bit(c);
-  unshare(x, c);
+  if (x.cl.has(c, n)) {
+    x.hcl.add(c, n);
+  }
+  if (x.deny.has(c, n)) {
+    x.hdeny.add(c, n);
+  }
+  unshare(x, c, n);
 }
 
-void unhold(Open& x, u8 c)
+void unhold(Open& x, u8 c, u8 n = 0)
 {
-  x.hcl &= ~bit(c);
-  x.hdeny &= ~bit(c);
+  for (auto* v : {&x.hcl, &x.hdeny}) {
+    n ? v->del(c, n) : v->del(c);
+  }
 }
 
 /* what an identity holds for c after it has closed the file, with its lock */
-void unhold_closed(State& s, u8 ident, u8 c)
+void unhold_closed(State& s, u8 ident, u8 c, u8 n = 0)
 {
   if (auto h = s.held.find(ident); h != s.held.end() && listed(s, ident)) {
-    h->second.first &= ~bit(c);
-    h->second.second &= ~bit(c);
+    for (auto* v : {&h->second.first, &h->second.second}) {
+      n ? v->del(c, n) : v->del(c);
+    }
     if (!h->second.first && !h->second.second) {
       s.held.erase(h);
     }
   }
+}
+
+void no_row(State& s)
+{
+  s.row = s.row_open = 0;
+  s.row_c = 0xff;
 }
 
 /* the op lands.  `t`, whoever waits for its reply, if anyone */
@@ -786,6 +876,7 @@ Viol land(State& s, const Op& o, Task* t)
 	i->second.given &= ~bit(o.c);
 	unhold(i->second, o.c);
       }
+      s.row_open = o.n;
       supersede(s, o.ident, o.c);	// a grant, as the first was
       break;
     }
@@ -819,6 +910,7 @@ Viol land(State& s, const Op& o, Task* t)
     }
     s.row = o.ident;
     s.row_c = o.c;
+    s.row_open = o.n;
     s.row_reclaimed = o.arg;
     supersede(s, o.ident, o.c);
     if (const auto i = s.opens.find(o.ident); i != s.opens.end()) {
@@ -826,22 +918,25 @@ Viol land(State& s, const Op& o, Task* t)
     }
     break;
   case UNLOCK:				// and closes
-    if (s.row == o.ident && s.row_c == o.c) {
-      s.row = 0;
-      s.row_c = 0xff;
+    if (s.row == o.ident && s.row_c == o.c && (!o.n || s.row_open == o.n)) {
+      no_row(s);
     }
     if (auto i = s.opens.find(o.ident); i != s.opens.end() && admitted(s, o)) {
-      unshare(i->second, o.c);
-      unhold(i->second, o.c);
+      unshare(i->second, o.c, o.n);
+      if (!o.n) {
+	unhold(i->second, o.c);
+      }
     }
-    unhold_closed(s, o.ident, o.c);
+    if (!o.n) {
+      unhold_closed(s, o.ident, o.c);
+    }
     break;
   case UNSHARE:				// ganesha's drop;  o.arg, with its lock
     if (auto i = s.opens.find(o.ident); i != s.opens.end()) {
       if (o.arg) {
-	hold(i->second, o.c);
+	hold(i->second, o.c, o.n);
       } else {
-	unshare(i->second, o.c);
+	unshare(i->second, o.c, o.n);
       }
     }
     break;
@@ -852,9 +947,10 @@ Viol land(State& s, const Op& o, Task* t)
     }
     a.r_arg = 0;
     if (share_conflict(s, o.c, o.w)) {
-      /* a delegation reclaimed that another's open now conflicts with:
-       * the open is reclaimed, the delegation not (1.5a) */
-      if (!(conf.deleg && o.arg && o.w && !share_conflict(s, o.c, false))) {
+      /* a delegation, asked for or reclaimed, that another's open conflicts
+       * with:  the open is granted, the delegation not (1.4a, 1.5a) */
+      if (!(conf.deleg && o.w && !share_conflict(s, o.c, false) &&
+	    (o.arg || !FSIO_SKIP_CHECK(MULTIGW_OPEN_WITHOUT_DELEG)))) {
 	a.r = DENIED;
 	break;
       }
@@ -864,9 +960,9 @@ Viol land(State& s, const Op& o, Task* t)
      * its clients' time is over (12-17), for one that gave it up till the
      * lock's reclaim */
     auto& me = s.opens[o.ident];
-    me.cl |= bit(o.c);
+    me.cl.add(o.c, o.n);
     if (o.w && !a.r_arg) {
-      me.deny |= bit(o.c);
+      me.deny.add(o.c, o.n);
     }
     break;
   }
@@ -901,7 +997,7 @@ Viol land(State& s, const Op& o, Task* t)
     break;
   case UNDENY:				// the delegation's return
     if (auto i = s.opens.find(o.ident); i != s.opens.end() && admitted(s, o)) {
-      i->second.deny &= ~bit(o.c);
+      i->second.deny.del(o.c);
     } else {
       a.r = REFUSED;
     }
@@ -912,10 +1008,10 @@ Viol land(State& s, const Op& o, Task* t)
       break;
     }
     a.r_arg = 0;
-    if (const auto& me = s.opens[o.ident]; me.hcl | me.hdeny) {
+    if (const auto& me = s.opens[o.ident]; me.hcl || me.hdeny) {
       auto& h = s.held[o.ident];	// kept with the lock, past the close
-      h.first |= me.hcl;
-      h.second |= me.hdeny;
+      h.first.merge(me.hcl);
+      h.second.merge(me.hdeny);
     }
     if (s.opens.size() == 1 && s.phase == READY_NOW) {
       s.phase = PUBLISHING;		// its open goes with the publish
@@ -977,7 +1073,8 @@ Viol land(State& s, const Op& o, Task* t)
     a.r_pub = s.cell != s.rcell;	// a writer that did not record
     /* W4 row 3:  the record named only the publisher, as its read of the
      * record tells it */
-    a.r_given = s.rec_by == o.ident && s.rec_by_h == o.h && !s.rec_others;
+    a.r_given = s.rec_by == o.ident && s.rec_by_h == o.h && !s.rec_others &&
+      (!s.finalized || FSIO_SKIP_CHECK(MULTIGW_FINALIZED_HAS_NO_ALIAS));
     s.opens.erase(s.builder);
     s.pub = o.w;
     ++s.idtag;
@@ -1055,18 +1152,41 @@ Viol land(State& s, const Op& o, Task* t)
       break;
     }
     s.opens[o.ident].given |= bit(o.c);
-    hold(s.opens[o.ident], o.c);
+    hold(s.opens[o.ident], o.c, o.n);
     break;
-  case LET_GIVEN:
-    if (const auto i = s.opens.find(o.ident);
-	i != s.opens.end() && (i->second.given & bit(o.c))) {
-      i->second.given &= ~bit(o.c);
-      unhold(i->second, o.c);
-      if (s.row == o.ident && s.row_c == o.c) {
-	s.row = 0;
-	s.row_c = 0xff;
+  case LET_GIVEN:				// o.arg:  kept with a lock
+    if (s.opens.contains(o.ident) && !admitted(s, o) &&
+	!FSIO_SKIP_CHECK(MULTIGW_LET_GO_TRIED_AGAIN)) {
+      a.r = REFUSED;			// hold_for_reclaim():  FENCED
+      break;
+    }
+    /* the held open's own state:  one its client has made here since, or
+     * another held open of its, keeps its access, deny and lock (1.4a, step 6) */
+    if (FSIO_SKIP_CHECK(MULTIGW_LETS_GO_ITS_OWN)) {
+      const auto& g = s.procs[o.proc];
+      const auto i = s.opens.find(o.ident);
+      for (u8 n = 1; n < OPENS; ++n) {
+	if (n != o.n && (g.kept.has(o.c, n) || g.given.has(o.c, n)) &&
+	    ((s.row == o.ident && s.row_c == o.c && s.row_open == n) ||
+	     (i != s.opens.end() && (i->second.hcl.has(o.c, n) ||
+				     i->second.hdeny.has(o.c, n))))) {
+	  return fmt::format("what is held for c{}'s later open at gw{} is "
+			     "released as an earlier one's time ends", o.c + 1,
+			     o.proc + 1);
+	}
       }
     }
+    if (s.row == o.ident && s.row_c == o.c && s.row_open == o.n) {
+      no_row(s);
+    }
+    if (auto i = s.opens.find(o.ident); i != s.opens.end() &&
+	(!o.arg || admitted(s, o))) {
+      unhold(i->second, o.c, o.n);
+      if (!o.arg && o.w) {
+	i->second.given &= ~bit(o.c);	// the last held open of its here
+      }
+    }
+    unhold_closed(s, o.ident, o.c, o.n);
     break;
   case NOTE:
     s.notes[o.tgt] |= bit(o.c);
@@ -1091,17 +1211,21 @@ Viol land(State& s, const Op& o, Task* t)
 	return fmt::format("c{}'s lock at id{} cleared, its time to reclaim "
 			   "not over", s.row_c + 1, o.tgt);
       }
-      s.row = 0;
-      s.row_c = 0xff;
+      no_row(s);
     }
     a.r_pub = false;
     if (!o.arg) {
       s.held.erase(o.tgt);
     } else if (const auto i = s.opens.find(o.tgt);
-	       i != s.opens.end() && (i->second.cl | i->second.hcl)) {
+	       i != s.opens.end() && (i->second.cl || i->second.hcl)) {
       auto& h = s.held[o.tgt];
-      h.first |= i->second.cl | i->second.hcl;
-      h.second |= i->second.deny | i->second.hdeny;
+      h.first.merge(i->second.cl);
+      h.first.merge(i->second.hcl);
+      h.second.merge(i->second.deny);
+      h.second.merge(i->second.hdeny);
+    }
+    if (s.shadow && s.opens.contains(o.tgt)) {
+      s.finalized = true;	// its finalize's new shadow, whose entry says so
     }
     if (s.opens.erase(o.tgt) && s.opens.empty() && s.phase == READY_NOW) {
       s.phase = PUBLISHING;
@@ -1139,6 +1263,8 @@ Viol land(State& s, const Op& o, Task* t)
     s.rec = std::max(s.rec, o.w);
     s.rcell = s.cell;
     s.ct += o.arg + 1;			// past what its gateway showed (2.4)
+    a.r_h = s.ct;
+    a.r_arg = s.rcell;
     if (!s.rec_by) {			// W4 row 3:  the record names it
       s.rec_by = o.ident;
       s.rec_by_h = o.h;
@@ -1192,6 +1318,8 @@ Viol land(State& s, const Op& o, Task* t)
 			 o.c, s.phase == BUILDING ? "built" : "published");
     }
     s.cell = o.w;
+    s.landed_at[o.w] = ++s.landings;
+    a.r_h = s.landings;
     break;
   }
   case CLONE:				// to its own shadow, or a dropped one
@@ -1448,13 +1576,27 @@ Viol answer(State& s, u8 pi, const Task& t, u8 a)
       c.seen_v = v;
     }
     const uint32_t k = v | (own ? uint32_t(s.procs[pi].ident) << 16 : 0);
-    if (const auto i = s.values.find(k); i != s.values.end() &&
-	i->second != what) {
-      return fmt::format("change value {} given for attributes v{} data w{}, "
-			 "and for v{} w{}", v, i->second >> 8,
-			 i->second & 0xff, what >> 8, what & 0xff);
+    auto two = [&](const auto& m, auto key) -> Viol {
+      if (const auto i = m.find(key); i != m.end() && i->second != what) {
+	return fmt::format("change value {} given for attributes v{} data w{}, "
+			   "and for v{} w{}", v, i->second >> 8,
+			   i->second & 0xff, what >> 8, what & 0xff);
+      }
+      return std::nullopt;
+    };
+    /* a pair kept, an attribute change elsewhere not heard of, may never have
+     * been:  to one client its value stands for one content still */
+    const uint64_t ck = k | (uint64_t(t.c) << 32);
+    if (auto x = two(s.cvalues, ck)) {
+      return x;
     }
-    s.values[k] = what;
+    s.cvalues[ck] = what;
+    if (!t.hit) {
+      if (auto x = two(s.values, k)) {
+	return x;
+      }
+      s.values[k] = what;
+    }
     break;
   }
   case SETATTR:
@@ -1520,8 +1662,14 @@ void start_again(State& s, u8 pi)
   }
   g.tasks.clear();
   g.h = g.shadow = g.unrec = g.nun = 0;
-  g.open_c = g.told = g.ended = g.seen = g.kept = 0;
-  g.noted = g.given = g.revoked = 0;
+  g.rec_task = 0xff;
+  g.reading = 0xff;
+  g.rt = g.rcl = g.rsh = g.done_w = g.done_at = 0;
+  g.cv = false;
+  g.open_c = g.told = g.ended = g.seen = 0;
+  g.noted = g.revoked = 0;
+  g.kept = g.given = {};
+  g.cur = {};
   g.refused = g.building = false;
   g.waits = g.cut;
   if (g.waits) {
@@ -1536,6 +1684,22 @@ void start_again(State& s, u8 pi)
 constexpr u8 SUB_NONE = 0, SUB_KEY = 1, SUB_BEGIN = 2, SUB_CLONE = 3,
   SUB_DATA = 4, SUB_DONE = 5, SUB_CLEAR = 6, SUB_NOTE = 7,
   SUB_SCAN = 8, SUB_PUBLISH = 9;
+
+/* a number for c's new open:  none of its held opens' there, nor one that an
+ * operation of its on its way names */
+u8 new_open(const State& s, u8 pi, u8 c)
+{
+  const auto& g = s.procs[pi];
+  for (u8 n = 1; n < OPENS; ++n) {
+    if (!g.kept.has(c, n) && !g.given.has(c, n) &&
+	std::none_of(s.net.begin(), s.net.end(), [&](const Op& o) {
+	  return o.proc == pi && o.c == c && o.n == n;
+	})) {
+      return n;
+    }
+  }
+  ceph_abort_msg("more held opens than are modelled");
+}
 
 /* deals with the next identity met, or false, none left.  True:  an op is
  * on its way */
@@ -1656,6 +1820,69 @@ bool met_step(State& s, u8 pi, Task& t)
 
 /* the task's next step, its last op answered:  every path sends one op or
  * ends it */
+/* a change made here:  counted, and since a GETATTR began;  it drops the
+ * publish's alias, as any change does (§4.6, A.6) */
+void local_change(Proc& g)
+{
+  g.changed = true;
+  if (!FSIO_SKIP_CHECK(MULTIGW_WRITE_DROPS_ALIAS)) {
+    g.alias_t = 0;
+  }
+  for (auto& t : g.tasks) {
+    t.dirty |= t.kind == GETATTR;
+  }
+}
+
+/* an open, a grant, or a change of the binding:  what was read is read again
+ * (DECISIONS 2026-12-29, "(L-4, revised)") */
+void drop_attrs(Proc& g)
+{
+  g.cv = false;
+  for (auto& t : g.tasks) {
+    t.dropped |= t.kind == GETATTR;
+  }
+}
+
+/* `n` writes recorded, the newest `w`;  by their count where one update goes
+ * at a time, a client that moved sending an older write again */
+void recorded(Proc& g, u8 n, u8 w)
+{
+  g.nun -= std::min(g.nun, n);
+  if (conf.change ? !g.nun : g.unrec == w) {
+    g.unrec = 0;
+  }
+}
+
+/* the record lock:  false, another update is under way, and it waits */
+bool may_record(Proc& g, Task& t)
+{
+  if (!conf.change) {
+    return true;
+  }
+  if (g.rec_task != 0xff) {
+    t.recwait = true;
+    return false;
+  }
+  g.rec_task = t.id;
+  return true;
+}
+
+/* the record a GETATTR goes by, and what is not in it, taken together
+ * (state_lock) */
+void snapshot(const Proc& g, Task& t)
+{
+  const bool own = g.shadow && (!t.lshadow || t.lshadow == g.shadow);
+  t.sct = t.lshadow ? t.lc : t.lt;
+  t.scell = t.lshadow ? t.lcell : t.ld;
+  if (own && (t.lshadow || t.hit) && g.rsh == g.shadow && g.rt > t.sct &&
+      !FSIO_SKIP_CHECK(MULTIGW_GETATTR_TAKES_NEWER)) {
+    t.sct = g.rt;
+    t.scell = g.rcl;
+  }
+  t.sn = own && (t.lshadow || t.hit) ? g.nun : 0;
+  t.sw = own && (t.lshadow || t.hit) && g.unrec ? g.done_w : 0;
+}
+
 Viol advance(State& s, u8 pi, u8 id)
 {
   auto& g = s.procs[pi];
@@ -1702,7 +1929,8 @@ Viol advance(State& s, u8 pi, u8 id)
 	}
 	t.h = g.h;
 	t.pc = 5;
-	send(s, pi, t, Op{.kind = LOCK, .c = t.c, .arg = u8(t.reclaim)});
+	send(s, pi, t, Op{.kind = LOCK, .c = t.c, .arg = u8(t.reclaim),
+			  .n = g.cur[t.c]});
 	return std::nullopt;
       }
       if (!g.h) {
@@ -1782,6 +2010,9 @@ Viol advance(State& s, u8 pi, u8 id)
       if (!g.shadow) {
 	g.shadow = t.r_arg;
       }
+      if (!(g.open_c & bit(t.c))) {
+	g.cur[t.c] = new_open(s, pi, t.c);
+      }
       g.open_c |= bit(t.c);
       if (t.reclaim) {
 	g.seen &= ~bit(t.c);
@@ -1796,16 +2027,19 @@ Viol advance(State& s, u8 pi, u8 id)
       if (conf.deny && t.part == OPEN) {
 	t.pc = 15;
 	send(s, pi, t, Op{.kind = SHARE, .c = t.c,
-			  .w = u8(wants_deny(s, t.c)), .arg = u8(t.reclaim)});
+			  .w = u8(wants_deny(s, t.c)), .arg = u8(t.reclaim),
+			  .n = g.cur[t.c]});
 	return std::nullopt;
       }
       [[fallthrough]];
     case 17:
       if (t.part == OPEN) {
+	drop_attrs(g);
 	return done(DID);
       }
       t.pc = 5;
-      send(s, pi, t, Op{.kind = LOCK, .c = t.c, .arg = u8(t.reclaim)});
+      send(s, pi, t, Op{.kind = LOCK, .c = t.c, .arg = u8(t.reclaim),
+			  .n = g.cur[t.c]});
       return std::nullopt;
     case 5:
       if (t.r == REFUSED && t.waited && t.h != g.h && g.h &&
@@ -1840,13 +2074,12 @@ Viol advance(State& s, u8 pi, u8 id)
 	}
 	/* the client, told of the grant, turns it down */
 	t.pc = 11;
-	send(s, pi, t, Op{.kind = UNLOCK, .c = t.c});
+	send(s, pi, t, Op{.kind = UNLOCK, .c = t.c, .n = g.cur[t.c]});
 	return std::nullopt;
       }
       g.told |= bit(t.c);
-      g.seen &= ~bit(t.c);
-      g.kept &= ~bit(t.c);
-      g.given &= ~bit(t.c);
+      g.seen &= ~bit(t.c);	// an open held here before keeps its timer
+      drop_attrs(g);
       return done(DID);
     case 11:
       return done(ASK_AGAIN);
@@ -1877,7 +2110,7 @@ Viol advance(State& s, u8 pi, u8 id)
       return advance(s, pi, id);
     case WAITING:				// the lock in the way has gone
       t.pc = 5;
-      send(s, pi, t, Op{.kind = LOCK, .c = t.c});
+      send(s, pi, t, Op{.kind = LOCK, .c = t.c, .n = g.cur[t.c]});
       return std::nullopt;
     }
     break;
@@ -1946,8 +2179,10 @@ Viol advance(State& s, u8 pi, u8 id)
       return std::nullopt;
     }
     g.unrec = std::max(g.unrec, t.w);
-    g.changed = true;			// a local change (librgw's)
+    local_change(g);			// librgw's
     ++g.nun;
+    g.done_w = t.w;
+    g.done_at = t.r_h;
     return done(DID);
   case COMMIT:
     if (t.pc == 0) {
@@ -1960,6 +2195,9 @@ Viol advance(State& s, u8 pi, u8 id)
       if (!g.h || g.refused) {
 	return done(ASK_AGAIN);
       }
+      if (!may_record(g, t)) {
+	return std::nullopt;
+      }
       t.h = g.h;
       t.pc = 1;
       t.back = std::max(t.w, g.unrec);
@@ -1970,10 +2208,7 @@ Viol advance(State& s, u8 pi, u8 id)
     if (t.r == REFUSED) {
       return refused();
     }
-    g.nun -= std::min(g.nun, t.th);
-    if (g.unrec == t.back) {
-      g.unrec = 0;			// recorded
-    }
+    recorded(g, t.th, t.back);
     return done(DID);
   case RECORD_TIMED:
     /* DECISIONS 2026-12-22, W4 row 1:  while another client has the file
@@ -1982,6 +2217,9 @@ Viol advance(State& s, u8 pi, u8 id)
     if (t.pc == 0) {
       if (!g.h || g.refused || !g.unrec) {
 	return done(DID);
+      }
+      if (!may_record(g, t)) {
+	return std::nullopt;
       }
       t.h = g.h;
       t.pc = 1;
@@ -1993,10 +2231,7 @@ Viol advance(State& s, u8 pi, u8 id)
     if (t.r == REFUSED) {
       return refused();
     }
-    g.nun -= std::min(g.nun, t.th);
-    if (g.unrec == t.back) {
-      g.unrec = 0;
-    }
+    recorded(g, t.th, t.back);
     return done(DID);
   case RELEASE:
   case EXPIRE:
@@ -2018,6 +2253,10 @@ Viol advance(State& s, u8 pi, u8 id)
       }
       return advance(s, pi, id);		// erased tasks move this one
     case 10:
+      if (g.unrec && !FSIO_SKIP_CHECK(MULTIGW_UNLOCK_IS_A_BARRIER) &&
+	  !may_record(g, t)) {
+	return std::nullopt;
+      }
       t.h = g.h;
       t.pc = 1;
       if (g.unrec && !FSIO_SKIP_CHECK(MULTIGW_UNLOCK_IS_A_BARRIER)) {
@@ -2032,23 +2271,20 @@ Viol advance(State& s, u8 pi, u8 id)
       if (t.r == REFUSED) {
 	return refused();
       }
-      g.nun -= std::min(g.nun, t.th);
-      if (g.unrec == t.w) {
-	g.unrec = 0;
-      }
+      recorded(g, t.th, t.w);
       t.pc = 2;
       if (t.kind == EXPIRE && (g.noted & g.told & bit(t.c))) {
 	t.pc = 3;
-	send(s, pi, t, Op{.kind = GIVE_UP, .c = t.c});
+	send(s, pi, t, Op{.kind = GIVE_UP, .c = t.c, .n = g.cur[t.c]});
 	return std::nullopt;
       }
-      send(s, pi, t, Op{.kind = UNLOCK, .c = t.c});
+      send(s, pi, t, Op{.kind = UNLOCK, .c = t.c, .n = g.cur[t.c]});
       return std::nullopt;
     case 3:
       if (t.r == REFUSED) {
 	return refused();
       }
-      g.given |= bit(t.c);
+      g.given.add(t.c, g.cur[t.c]);
       [[fallthrough]];
     case 2:
       g.told &= ~bit(t.c);
@@ -2098,7 +2334,12 @@ Viol advance(State& s, u8 pi, u8 id)
       g.alias_t = t.pc == 6 && t.r == OK && g.last_v && !g.changed &&
 	t.r_given && g.last_ht == t.r_shut ? t.r_h : 0;
       forget_handle(s, pi);
+      if (g.unrec) {
+	g.done_at = 0;		// fenced, never recorded:  its client sends it again
+      }
       g.h = g.shadow = g.unrec = g.nun = 0;
+      g.rt = g.rcl = g.rsh = 0;
+      drop_attrs(g);
       g.seen = 0;
       if (g.kept) {
 	return done(DID);		// the listing stays for the lock
@@ -2119,18 +2360,31 @@ Viol advance(State& s, u8 pi, u8 id)
     case 0:
       t.h = g.h;
       t.pc = 1;
-      if (g.given & bit(t.c)) {
+      if (g.given.has(t.c, t.n)) {
 	t.pc = 3;
-	send(s, pi, t, Op{.kind = LET_GIVEN, .c = t.c});
+	auto left = g.given;
+	left.del(t.c, t.n);
+	send(s, pi, t, Op{.kind = LET_GIVEN, .c = t.c,
+			  .w = u8(!(left.any() & bit(t.c))), .n = t.n});
 	return std::nullopt;
       }
-      send(s, pi, t, Op{.kind = UNLOCK, .c = t.c});
+      if (FSIO_SKIP_CHECK(MULTIGW_LETS_GO_HELD_ONLY)) {
+	send(s, pi, t, Op{.kind = UNLOCK, .c = t.c});
+	return std::nullopt;
+      }
+      send(s, pi, t, Op{.kind = LET_GIVEN, .c = t.c, .arg = 1, .n = t.n});
       return std::nullopt;
     case 3:
-      g.given &= ~bit(t.c);
+      if (t.r == REFUSED) {
+	return refused();		// its timer stays, for the new handle
+      }
+      g.given.del(t.c, t.n);
       return done(DID);			// the file is closed as any other
     case 1:
-      g.kept &= ~bit(t.c);
+      if (t.r == REFUSED) {
+	return refused();
+      }
+      g.kept.del(t.c, t.n);
       if (g.h || g.kept) {
 	return done(DID);
       }
@@ -2152,13 +2406,40 @@ Viol advance(State& s, u8 pi, u8 id)
       return std::nullopt;
     }
     if (t.r == OK) {
-      g.changed = true;			// a local change (librgw's)
+      local_change(g);			// librgw's
+      drop_attrs(g);
     }
     return t.r == REFUSED ? refused() :
       t.r == BUSY ? done(ASK_AGAIN) : done(DID);
   case GETATTR:
     switch (t.pc) {
     case 0:
+      t.must = g.done_at;
+      t.dirty = false;
+      [[fallthrough]];
+    case 7:				// or another's read is over
+      t.dropped = false;
+      if (g.cv && (!g.shadow || !g.cv_sh || g.cv_sh == g.shadow)) {
+	/* the attributes kept:  no read, and no wait */
+	t.hit = true;
+	t.lt = g.cv_t;
+	t.lv = g.cv_v;
+	t.ld = g.cv_d;
+	t.lshadow = g.cv_sh;
+	t.lc = g.cv_ct;
+	t.lcell = g.cv_cell;
+	snapshot(g, t);
+	t.pc = 4;
+	return advance(s, pi, id);
+      }
+      /* one read of the attributes at a time:  another's under way is waited
+       * for, and its result used (D-14) */
+      if (g.reading != 0xff && g.reading != id &&
+	  !FSIO_SKIP_CHECK(MULTIGW_ONE_ATTRS_READ)) {
+	t.pc = 7;
+	return std::nullopt;
+      }
+      g.reading = id;
       t.pc = 1;
       send(s, pi, t, Op{.kind = STATH});
       return std::nullopt;
@@ -2166,14 +2447,29 @@ Viol advance(State& s, u8 pi, u8 id)
       /* N-6:  the head held still across the clone's read:  the two
        * times are a pair that existed at once */
       if (t.r_h == t.lt && t.r_row == t.lshadow) {
-	t.r_h = t.lc;
-	t.r_arg = t.lcell;
 	t.pc = 4;
 	return advance(s, pi, id);
       }
       if (t.tries) {
-	return done(ASK_AGAIN);		// moved again:  EAGAIN, the client
-					// told to try again (O-a)
+	/* moved again:  EAGAIN, the client told to try again (O-a), and whoever
+	 * waited for this read the same */
+	g.reading = 0xff;
+	std::vector<u8> waited;
+	for (const auto& x : g.tasks) {
+	  if (x.kind == GETATTR && x.pc == 7) {
+	    waited.push_back(x.id);
+	  }
+	}
+	for (auto w : waited) {
+	  const Task copy = *task_of(s, pi, w);
+	  finish(s, pi, w);
+	  if (auto v = answer(s, pi, copy, ASK_AGAIN)) {
+	    return v;
+	  }
+	}
+	const Task copy = *task_of(s, pi, id);
+	finish(s, pi, id);
+	return answer(s, pi, copy, ASK_AGAIN);
       }
       t.tries = 1;
       [[fallthrough]];
@@ -2187,30 +2483,56 @@ Viol advance(State& s, u8 pi, u8 id)
 	send(s, pi, t, Op{.kind = STATC, .shadow = t.lshadow});
 	return std::nullopt;
       }
-      t.r_h = t.lt;			// no shadow:  the clone's is the head's
+      snapshot(g, t);			// no shadow:  the head's twice
       t.pc = 4;
-      [[fallthrough]];
+      return advance(s, pi, id);
     case 2:
-      if (t.pc == 2) {
-	if (t.r == GONE) {
-	  t.pc = 0;
-	  return advance(s, pi, id);
-	}
-	if (!FSIO_SKIP_CHECK(MULTIGW_GETATTR_HEAD_HOLDS)) {
-	  t.lc = t.r_h;
-	  t.lcell = t.r_arg;
-	  t.pc = 3;
-	  send(s, pi, t, Op{.kind = STATH});
-	  return std::nullopt;
-	}
+      if (t.r == GONE) {
+	t.pc = 7;
+	return advance(s, pi, id);
+      }
+      t.lc = t.r_h;
+      t.lcell = t.r_arg;
+      /* its own update under way may be in what was read, or not:  that one's
+       * end tells */
+      if (g.rec_task != 0xff && g.shadow == t.lshadow &&
+	  !FSIO_SKIP_CHECK(MULTIGW_GETATTR_WAITS_FOR_RECORD)) {
+	t.wait_rec = g.rec_task;
+	t.pc = 6;
+	return std::nullopt;
       }
       [[fallthrough]];
+    case 6:
+      snapshot(g, t);
+      if (!FSIO_SKIP_CHECK(MULTIGW_GETATTR_HEAD_HOLDS)) {
+	t.pc = 3;
+	send(s, pi, t, Op{.kind = STATH});
+	return std::nullopt;
+      }
+      t.pc = 4;
+      [[fallthrough]];
     case 4: {
-      u8 data = t.lshadow ? t.r_arg : t.ld;
-      uint16_t v = 4 * (uint16_t(t.lt) + t.r_h);
-      if (t.lshadow && g.unrec && g.shadow == t.lshadow) {
-	v += 4 * g.nun + 2;		// its own writes, not recorded
-	data = g.unrec;
+      const u8 data = t.sw ? t.sw : t.scell;
+      uint16_t v = 4 * (uint16_t(t.lt) + t.sct);
+      if (t.sw) {
+	v += 4 * t.sn + 2;		// its own writes, not recorded
+      }
+      if (const auto at = s.landed_at.find(data);
+	  t.must && (at == s.landed_at.end() || at->second < t.must)) {
+	return fmt::format("a GETATTR at gw{} shows w{}, not a write answered "
+			   "there before it began", pi + 1, data);
+      }
+      if (!t.hit) {
+	g.reading = 0xff;
+	if (!t.dropped) {
+	  g.cv = true;
+	  g.cv_t = t.lt;
+	  g.cv_v = t.lv;
+	  g.cv_d = t.ld;
+	  g.cv_sh = t.lshadow;
+	  g.cv_ct = t.lshadow ? t.lc : 0;
+	  g.cv_cell = t.lshadow ? t.lcell : 0;
+	}
       }
       if (g.alias_t && (t.lshadow || t.lt != g.alias_t)) {
 	g.alias_t = 0;			// somebody else changed it
@@ -2220,10 +2542,10 @@ Viol advance(State& s, u8 pi, u8 id)
 	v = g.last_v;
       } else {
 	g.last_ht = t.lt;
-	g.last_ct = t.lshadow ? t.r_h : 0;
+	g.last_ct = t.lshadow ? t.sct : 0;
       }
       g.last_v = v;
-      g.changed = false;
+      g.changed = t.dirty;		// counted as it began
       t.w = data;
       t.lt = v & 0xff;
       t.ld = v >> 8;
@@ -2402,6 +2724,7 @@ Viol advance(State& s, u8 pi, u8 id)
 	  }
 	}
 	g.refused = false;
+	drop_attrs(g);
 	return done(DID);
       }
       t.th = t.r_h;
@@ -2464,6 +2787,7 @@ Viol advance(State& s, u8 pi, u8 id)
       }
       g.h = t.h;
       g.refused = false;
+      drop_attrs(g);
       for (auto& o : g.tasks) {
 	if (o.kind == ACQUIRE && o.pc == WAITING) {
 	  o.h = g.h;
@@ -2831,6 +3155,10 @@ void actions(const State& s0, const Add& add)
 	    s.broken |= bit(ci);
 	  }
 	}
+	if (t && conf.change && o.kind == RECORD) {
+	  t->landed = true;		// its reply on its way
+	  return std::nullopt;
+	}
 	return t ? advance(s, o.proc, o.thread) : std::nullopt;
       }, false);
     }
@@ -2862,6 +3190,53 @@ void actions(const State& s0, const Add& add)
 	}, false);
       }
       continue;
+    }
+    for (const auto& t : g.tasks) {
+      if (t.landed) {
+	add(name + " has its record's reply", [pi, id = t.id](State& s) -> Viol {
+	  auto& g = s.procs[pi];
+	  auto& t = *task_of(s, pi, id);
+	  t.landed = false;
+	  g.rec_task = 0xff;
+	  if (t.r == OK) {
+	    g.rt = t.r_h;
+	    g.rcl = t.r_arg;
+	    g.rsh = g.shadow;
+	  }
+	  if (auto v = advance(s, pi, id)) {
+	    return v;
+	  }
+	  /* who waited for this one */
+	  std::vector<u8> woken;
+	  for (auto& x : s.procs[pi].tasks) {
+	    if (x.wait_rec == id) {
+	      x.wait_rec = 0xff;
+	      woken.push_back(x.id);
+	    }
+	  }
+	  for (auto w : woken) {
+	    if (auto v = advance(s, pi, w)) {
+	      return v;
+	    }
+	  }
+	  return std::nullopt;
+	}, false);
+      } else if (t.kind == GETATTR && t.pc == 7 && g.reading == 0xff) {
+	add(fmt::format("{} goes on with c{}'s GETATTR", name, t.c + 1),
+	    [pi, id = t.id](State& s) { return advance(s, pi, id); }, false);
+      } else if (t.recwait && g.rec_task == 0xff) {
+	add(name + " goes on to record", [pi, id = t.id](State& s) -> Viol {
+	  task_of(s, pi, id)->recwait = false;
+	  return advance(s, pi, id);
+	}, false);
+      }
+    }
+    if (conf.change && g.cv && s0.expiries < conf.expiries) {
+      add(name + "'s attributes expire", [pi](State& s) -> Viol {
+	++s.expiries;
+	s.procs[pi].cv = false;
+	return std::nullopt;
+      }, false);
     }
     for (const auto& t : g.tasks) {
       if (g.waits) {
@@ -2939,11 +3314,14 @@ void actions(const State& s0, const Add& add)
 	add(fmt::format("{} drops c{}'s old open", name, ci + 1),
 	    [pi, ci](State& s) -> Viol {
 	  auto& x = s.procs[pi];
-	  x.kept |= x.told & bit(ci);
+	  const u8 n = x.cur[ci];
+	  if (x.told & bit(ci)) {
+	    x.kept.add(ci, n);
+	  }
 	  if (conf.deny) {
 	    Task none{.id = 0xfe, .h = x.h};
 	    send(s, pi, none, Op{.kind = UNSHARE, .c = ci,
-				 .arg = u8((x.kept & bit(ci)) != 0)});
+				 .arg = u8(x.kept.has(ci, n)), .n = n});
 	  }
 	  if (!conf.v3) {
 	    x.revoked |= x.open_c & bit(ci);
@@ -2956,12 +3334,20 @@ void actions(const State& s0, const Add& add)
       }
       /* the time to reclaim is longer than a lease:  a client that is here
        * has been told by then */
-      if (((g.kept | g.given) & bit(ci)) &&
-	  !((g.revoked & bit(ci)) && c.gw == pi && c.sess == pi &&
-	    (c.st == IDLE || c.st == ASKING))) {
-	add(fmt::format("{} lets c{}'s lock go, its time to reclaim over",
-			name, ci + 1), [pi, ci](State& s) {
-	  return run_task(s, pi, Task{.kind = LET_GO, .c = ci});
+      const bool waits = g.refused ||
+	((g.revoked & bit(ci)) && c.gw == pi && c.sess == pi &&
+	 (c.st == IDLE || c.st == ASKING));
+      const auto holds = [&g, ci](u8 n) {
+	return g.kept.has(ci, n) || g.given.has(ci, n);
+      };
+      for (u8 n = 1, many = 0; n < OPENS && !waits; ++n) {
+	if (!holds(n)) {
+	  continue;
+	}
+	add(fmt::format("{} lets c{}'s lock go, its time to reclaim over{}",
+			name, ci + 1, many++ ? fmt::format(" ({})", many) : ""),
+	    [pi, ci, n](State& s) {
+	  return run_task(s, pi, Task{.kind = LET_GO, .c = ci, .n = n});
 	}, false);
       }
     }

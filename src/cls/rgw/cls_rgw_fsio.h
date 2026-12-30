@@ -30,7 +30,7 @@
  * A build defining CLS_RGW_FSIO_SKIP_CHECKS (the unit test and the model
  * checker, never cls_rgw) can skip one, to show that the tests or the
  * model fail without it. */
-enum class cls_rgw_fsio_check : uint8_t {
+enum class cls_rgw_fsio_check : uint16_t {
   NONE,
   W5_FINALIZE_RECHECKS_STATE,          // fsio_fenced_finalize
   W6_EXPIRE_TAKES_OVER_PUBLISH,        // fsio_expire
@@ -165,6 +165,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   MOVE_JOIN_DECIDES,                   // fsio_join:  a reclaim only from a gateway whose record is there and has not come back, or that holds the open for reclaim (2026-12-28)
   MOVE_TAKEN_ELSEWHERE,                // fsio_join:  a reclaim waits where its open's locks or deny have been reclaimed at another live gateway (2026-12-29)
   MOVE_RECORD_HOLDS_ACCESS,            // fsio_join:  a dead gateway's record kept for sequence numbers alone does not show its window open (2026-12-29)
+  RECLAIM_OWN_DELEGATION,              // fsio_join:  a client's own delegation, wherever recorded, does not refuse its reclaim of its open (D-15, 2026-12-29)
   LOCKF_TAKES_HELD_ONLY,               // lockf:  an NLM reclaim takes a live gateway's lock only while that gateway holds it for reclaim (2026-12-29)
   NLM_DEAD_FIRST,                      // the model:  an NLM reclaim takes the lock at a dead gateway, though its client has another at a live one (2026-12-29)
   NLM_LOOKS_AGAIN,                     // the model:  an NLM reclaim whose write is refused is answered by who has the lock then (2026-12-29)
@@ -218,6 +219,7 @@ enum class cls_rgw_fsio_check : uint8_t {
   STAT_ASKS_HOLDER,                    // the model:  a stat under another gateway's write delegation asks its holder (C8)
   RECALL_SPARES_HELD,                  // the model:  nor one it holds for reclaim (L-1, 2026-12-29)
   RECALL_COUNTS_GRANT,                 // the model:  a recall takes an entry for nobody's only if no grant of it is under way (L-1)
+  RECALL_CHECKED_AT_REMOVAL,           // the model:  that no mount has a delegation is checked again as its entry's removal is planned (D-16, 2026-12-29)
   REMOVE_READS_DEAD_ROWS,              // the model:  a remove, rename or resize waits for what a dead gateway's client can reclaim (43a-2)
   NLM_TIMEOUT_CHECKED_AT_RELEASE,      // the model:  the NLM client timeout is checked in the step that releases its locks (N2)
   LOCKF_UNLOCK_ENDS_TRYING,            // the model:  an unlock of a waiting lock call's range ends its gateway's trying (F12)
@@ -252,6 +254,15 @@ enum class cls_rgw_fsio_check : uint8_t {
   MULTIGW_CLOSE_LOOKS,                    // the model:  a last close looks for identities declared dead
   MULTIGW_MOVED_CLIENT_ENDS,              // the model:  a gateway fenced takes up nothing of the moved client's under its new handle
   MULTIGW_GETATTR_HEAD_HOLDS,             // the model:  a GETATTR's two times are a pair, the head holding still across the clone's read
+  MULTIGW_LETS_GO_HELD_ONLY,              // the model:  the end of a held open's time releases that open's state only
+  MULTIGW_LETS_GO_ITS_OWN,                // the model:  a held open's timer releases what is held for that open, not for a later one of its client's
+  MULTIGW_OPEN_WITHOUT_DELEG,             // the model:  an open whose delegation conflicts is granted with none
+  MULTIGW_LET_GO_TRIED_AGAIN,             // the model:  a held open's release refused by a fence is sent again under the new handle
+  MULTIGW_GETATTR_WAITS_FOR_RECORD,       // the model:  a GETATTR's read of the record waits out its gateway's own update under way
+  MULTIGW_GETATTR_TAKES_NEWER,            // the model:  a GETATTR goes by the newer of the record it read and its gateway's last update
+  MULTIGW_WRITE_DROPS_ALIAS,              // the model:  a change made after its own publish ends a gateway's alias
+  MULTIGW_FINALIZED_HAS_NO_ALIAS,         // the model:  no alias for the publish of a shadow a finalize made
+  MULTIGW_ONE_ATTRS_READ,                 // the model:  a gateway reads a file's attributes once at a time, others waiting for it
   READY_HEAD_UNMOVED,                  // fsio_ready:  the head's time is still the one the clone took
   MULTIGW_JOIN_WAITS_FOR_HOLD,            // the model:  no open joins a file a rename holds (§6.3 step 2)
   MULTIGW_RENAME_UNLINK_GUARDED,          // the model:  a rename's unlink requires its hold, still its own

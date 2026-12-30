@@ -1,0 +1,52 @@
+# MULTIGW_GETATTR_TAKES_NEWER:  2026-12-29 (D-1;  the daily tier's
+# sample-multigw-11-change showed it first).  A write is recorded and counted
+# no more, and a GETATTR goes by the record as read, or kept, before:  the write,
+# answered, does not show.  With the check, it goes by the last update's result.
+# a GETATTR at gw1 shows w0, not a write answered there before it began
+# skip: MULTIGW_GETATTR_TAKES_NEWER
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MULTIGW_RESTARTS=0 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_CHANGE=1 FSIO_MODEL_MULTIGW_ATTRS=2 FSIO_MODEL_ROLES=1
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+c1 sends GETATTR
+gw1's attributes expire
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1's attributes expire
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1's attributes expire
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+c1 locks
+gw1's attributes expire
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1 write c1 w1 by id1
+c1 commits
+gw1 takes up c1's commit
+gw1 record w1 by id1
+gw1 has its record's reply
+c1 sends GETATTR
+gw1 takes up c1's GETATTR

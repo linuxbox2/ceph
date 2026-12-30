@@ -1,0 +1,609 @@
+# MULTIGW_OPEN_WITHOUT_DELEG:  found 2026-12-29, one walk in about 1.5 million
+# (roles 11, delegations, seed 302).  c1 returns its delegation and moves before
+# the reply;  back, it opens asking for one again, which c2's open conflicts
+# with.  The open refused with the delegation, c1 tries again for ever, its
+# lock never let go, and c2 waits for that lock for ever.
+# walk exceeds 600 steps without an end
+# skip: MULTIGW_OPEN_WITHOUT_DELEG
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_ROLES=11 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MULTIGW_RESTARTS=1 FSIO_MODEL_MULTIGW_MOVES=4 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_DENY=2
+c1 opens
+c2 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw1 join c1 by id1
+gw2 join c2 by id2
+gw1 share c1 w1 by id1
+gw2 key-read of id1 by id2
+c1 locks
+gw2 share c2 by id2
+gw1 takes up c1's lock
+gw2 closes the file
+gw2 is cut off
+c1 moves to gw2
+gw1 lock c1 by id1
+gw1 declares id2 dead
+gw2 meet by id2
+gw2 is back in contact
+gw2 key-read of id1 by id2
+gw2 leave by id2
+gw1 key-read of id2 by id1
+gw2 hint-drop of id2 by id2
+gw2 crashes
+c2 opens
+c1 moves to gw1
+c1 returns its delegation
+gw1 declares id2 dead
+gw2 is replaced
+gw2 key-read of id2 by id3
+c2 opens
+gw1 key-read of id2 by id1
+gw1 key-declare of id2 by id1
+gw2 key-declare w1 of id2 by id3
+gw1 hint-read of id2 by id1
+gw2 hint-read of id2 by id3
+gw1 key-remove of id2 by id1
+c1 moves to gw2
+gw1 takes up c1's return
+c1 opens
+gw1 undeny c1 by id1
+c1 moves to gw1
+gw2 key-remove of id2 by id3
+c1 opens
+gw2 hint-drop of id3 by id3
+gw2 takes up c2's open
+gw2 hint-add by id3
+gw1 takes up c1's open
+gw2 join c2 by id3
+gw1 meet c1 by id1
+gw2 key-read of id1 by id3
+gw2 share c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+c2 locks
+gw2 takes up c1's open
+gw2 meet c1 by id3
+gw1 takes up c1's open
+gw2 key-read of id1 by id3
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 share c1 w1 by id3
+c1 opens
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1
+c2 locks
+gw2 takes up c2's lock
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+c1 opens
+gw1 takes up c1's open
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+c1 opens
+gw2 lock c2 by id3
+gw1 takes up c1's open
+c2 locks
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 lock c2 by id3
+c2 locks
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+gw1 takes up c1's open
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c2 locks
+c1 opens
+gw2 takes up c2's lock
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1
+c2 locks
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw2 takes up c2's lock
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+c1 opens
+gw1 takes up c1's open
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 takes up c1's open
+c2 locks
+gw1 meet c1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+c1 opens
+gw2 lock c2 by id3
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c2 locks
+c1 opens
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c2 locks
+c1 opens
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 takes up c1's open
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 meet c1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+gw1 takes up c1's open
+c2 locks
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+c2 locks
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+c1 opens
+gw1 takes up c1's open
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 takes up c1's open
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+c2 locks
+gw1 share c1 w1 by id1
+c1 opens
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+c1 opens
+gw2 lock c2 by id3
+gw1 takes up c1's open
+c2 locks
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+c1 opens
+gw2 lock c2 by id3
+gw1 takes up c1's open
+c2 locks
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+c1 opens
+gw2 lock c2 by id3
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 takes up c1's open
+gw1 meet c1 by id1
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1
+c1 opens
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 takes up c1's open
+c2 locks
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw2 lock c2 by id3
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c1 opens
+gw2 lock c2 by id3
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 share c1 w1 by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+c2 locks
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 takes up c2's lock
+c1 opens
+gw2 lock c2 by id3
+gw1 takes up c1's open
+c2 locks
+gw2 takes up c2's lock
+gw1 meet c1 by id1
+gw2 lock c2 by id3
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+c1 opens
+gw1 takes up c1's open
+c2 locks
+gw2 takes up c2's lock
+gw2 lock c2 by id3
+gw1 meet c1 by id1
+c2 locks
+gw2 takes up c2's lock
+gw1 key-read of id3 by id1
+gw1 share c1 w1 by id1
+gw2 lock c2 by id3
+c1 opens
+c2 locks
+gw2 takes up c2's lock
+gw1 takes up c1's open
+gw1 meet c1 by id1
+gw1 key-read of id3 by id1
+gw2 lock c2 by id3
+gw1 share c1 w1 by id1

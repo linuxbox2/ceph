@@ -1020,9 +1020,10 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
    * open, a read one against a writer -- refuses it, nothing changed;  the
    * gateway recalls it.  Its own clients' are its own to check.  A holder
    * presumed dead is not passed over:  its state ends only by its removal
-   * from the record (§9, DECISIONS 2026-12-11);  but an open reclaim's
-   * client's own, held by an incarnation the caller names dead, is its to
-   * reclaim (R6, DECISIONS 2026-12-12) */
+   * from the record (§9, DECISIONS 2026-12-11);  but a client's own does
+   * not refuse its reclaim, wherever it is recorded:  the gateway its open is
+   * reclaimed from may have died before the delegation was moved there
+   * (R6, DECISIONS 2026-12-12;  D-15, 2026-12-29) */
   const auto moved = find_moves(h, in);
   if (int r = may_reclaim(h, in, moved); r < 0) {
     return r;
@@ -1045,7 +1046,8 @@ int join(cls_rgw_fsio_head& h, const join_in& in, join_out& out,
 	continue;
       }
       if (!in.reclaim_client.empty() &&
-	  (in.expired.contains(c->second.incarnation) ||
+	  (!FSIO_SKIP_CHECK(RECLAIM_OWN_DELEGATION) ||
+	   in.expired.contains(c->second.incarnation) ||
 	   std::find(moved.held_at.begin(), moved.held_at.end(),
 		     c->second.incarnation) != moved.held_at.end()) &&
 	  c->second.client_owner == in.reclaim_client) {

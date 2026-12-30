@@ -1,0 +1,73 @@
+# MULTIGW_WRITE_DROPS_ALIAS:  2026-12-29 (D-12).  After its own publish a gateway
+# goes on giving the value it gave before (§4.6, A.6).  A write after it moves
+# no head time:  without the check the value stays, for new content.
+# change value 30 given for attributes v2 data w1, and for v2 w2
+# skip: MULTIGW_WRITE_DROPS_ALIAS
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MULTIGW_RESTARTS=0 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_CHANGE=1 FSIO_MODEL_MULTIGW_ATTRS=2 FSIO_MODEL_ROLES=1
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+c1 sends GETATTR
+gw1's attributes expire
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1's attributes expire
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1's attributes expire
+gw1 write c1 w1 by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1 stat-clone by id1
+gw1 stat-head by id1
+gw1's attributes expire
+c1 unlocks and closes
+gw1 takes up c1's unlock
+gw1 record w1 by id1
+gw1 has its record's reply
+gw1 unlock c1 by id1
+gw1 closes the file
+gw1 meet by id1
+c1 opens
+gw1 leave by id1
+gw1 scan by id1
+gw1 publish w1 by id1
+gw1 hint-drop of id1 by id1
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c1 locks
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+c1 writes
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw1 ready by id1
+gw1 write c1 w2 by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR

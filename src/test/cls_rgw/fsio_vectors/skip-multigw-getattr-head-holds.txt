@@ -9,6 +9,8 @@
 # after the clone, and takes the pair only if the head held still.
 # skip: MULTIGW_GETATTR_HEAD_HOLDS
 # env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_ROLES=11 FSIO_MODEL_MULTIGW_CHANGE=1 FSIO_MODEL_MULTIGW_ATTRS=2 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0
+# replay: walk
+# (2026-12-29:  a record update's reply is a step of its own.)
 c1 opens
 gw1 takes up c1's open
 gw1 hint-add by id1
@@ -25,6 +27,7 @@ gw1 write c1 w1 by id1
 c1 commits
 gw1 takes up c1's commit
 gw1 record w1 by id1
+gw1 has its record's reply
 c2 opens
 gw2 takes up c2's open
 gw2 hint-add by id2
@@ -49,4 +52,5 @@ gw1 write c1 w2 by id1
 c1 commits
 gw1 takes up c1's commit
 gw1 record w2 by id1
+gw1 has its record's reply
 gw2 stat-clone by id2

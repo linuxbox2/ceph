@@ -1,0 +1,127 @@
+# MULTIGW_LETS_GO_HELD_ONLY:  found 2026-12-29 by the daily tier's
+# sample-multigw-110-denies.  c1 leaves gw1, reclaims at gw2, comes back and
+# opens at gw1 anew, denying;  gw1's time for the open it held then ends, and
+# ended with an unlock and close of all c1 has there, the new open's deny too:
+# c2's open is granted beside it.  Only the held open's own state goes
+# (§4.3a 1.4a, step 6).
+# c1's deny and c2's open both held
+# skip: MULTIGW_LETS_GO_HELD_ONLY
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_ROLES=110 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=1 FSIO_MODEL_MULTIGW_RESTARTS=1 FSIO_MODEL_MULTIGW_MOVES=4 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_DENY=1
+c1 opens
+gw1 takes up c1's open
+gw1 hint-add by id1
+gw1 join c1 by id1
+c2 opens
+gw2 takes up c2's open
+gw1 share c1 w1 by id1
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 hint-drop of id2 by id2
+c2 opens
+gw2 takes up c2's open
+c1 locks
+gw1 takes up c1's lock
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 hint-drop of id2 by id2
+c2 opens
+gw2 takes up c2's open
+gw1 lock c1 by id1
+c1 writes
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw2 hint-drop of id2 by id2
+c2 opens
+c1 moves to gw2
+gw2 takes up c2's open
+c1 opens to reclaim
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw1 is cut off
+gw2 hint-drop of id2 by id2
+gw2 takes up c1's open
+gw2 hint-add by id2
+gw2 join c1 by id2
+c2 opens
+gw2 key-read of id1 by id2
+gw1 takes up c1's write
+gw1 construct by id1
+gw1 clone by id1
+gw2 fence-begin c1 of id1 by id2
+gw2 name-clone of id1 by id2
+gw2 name-data of id1 by id2
+gw1 is back in contact
+gw1 takes a new handle
+gw1 ready by id1
+gw1 key-read of id1 by id1
+gw1 meet by id1
+gw2 fence-done of id1 by id2
+gw1 name-clone of id1 by id1
+gw1 name-data of id1 by id1
+gw2 share c1 w1 by id2
+c1 reclaims
+gw2 takes up c1's lock
+gw2 lock c1 by id2
+c1 writes
+gw1 fence-done of id1 by id1
+gw1 meet by id1
+gw2 takes up c1's write
+gw2 construct by id2
+gw1 readmit w1 by id1
+gw2 takes up c2's open
+gw2 clone by id2
+gw2 meet c2 by id2
+gw1 drops c1's old open
+gw2 ready by id2
+c2 opens
+gw2 write c1 w1 by id2
+gw2 takes up c2's open
+c1 unlocks and closes
+gw1 closes the file
+gw2 meet c2 by id2
+gw2 takes up c1's unlock
+gw2 record w1 by id2
+gw1 unshare c1 by id1
+gw2 unlock c1 by id2
+gw1 meet by id1
+c1 opens
+gw1 key-read of id2 by id1
+gw2 takes up c1's open
+c2 opens
+gw2 meet c1 by id2
+gw2 key-read of id1 by id2
+gw1 leave by id1
+gw2 share c1 w1 by id2
+gw2 takes up c2's open
+gw2 meet c2 by id2
+c1 locks
+c2 opens
+c1 moves to gw1
+c1 opens
+gw1 takes up c1's open
+gw2 takes up c1's lock
+gw2 lock c1 by id2
+gw2 ends c1's lease
+gw1 hint-add by id1
+gw1 join c1 by id1
+gw2 unlock c1 by id2
+gw2 takes up c2's open
+gw1 key-read of id2 by id1
+gw2 meet c2 by id2
+gw1 share c1 w1 by id1
+c2 opens
+c1 locks
+c2 moves to gw1
+c2 opens
+gw1 takes up c2's open
+gw2 takes up c2's open
+gw1 meet c2 by id1
+gw1 lets c1's lock go, its time to reclaim over
+gw1 unlock c1 by id1
+c2 opens
+gw2 meet c2 by id2
+gw1 takes up c2's open
+gw1 meet c2 by id1
+gw1 key-read of id2 by id1
+gw1 share c2 by id1

@@ -747,6 +747,15 @@ fn quick_locks() -> Vec<Run> {
          &[&[("FSIO_MODEL_RESENDS", "0")], NO_RESTART, R4, NLM, FAILOVER, LATE]),
         ("quick-locks-11-r4-late-nlm-failover-ops2-fails", "11", "2",
          &[ZOMBIE, NO_RESTART, R4, NLM, FAILOVER, FAILS, LATE]),
+        /* a second failure during recovery (D-10, 2026-12-29) */
+        ("quick-locks-11-second-failure", "11", "1",
+         &[NO_RESENDS, R4, FAILOVER, LATE, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-11-second-failure-writers", "11", "1",
+         &[NO_RESENDS, R4, FAILOVER, WRITERS, DENIES, DELEGS, RECORDS]),
+        ("quick-locks-11-second-failure-nlm", "11", "1",
+         &[NO_RESENDS, R4, NLM, FAILOVER]),
+        ("quick-locks-111-second-failure", "111", "1",
+         &[NO_RESENDS, R4, FAILOVER, DENIES, RECORDS]),
         /* a close's release lost:  the gateway's last open takes it */
         ("quick-locks-21-lost", "21", "1", &[QUIET, NO_RESTART, LOST]),
         ("quick-locks-21-lost-failover", "21", "1",
@@ -922,6 +931,8 @@ const QUICK_LONG: &[&str] = &[
     "quick-locks-21-writers-resend", "quick-locks-21-r4-writers-resend-failover",
     "quick-locks-11-r4-writers-resend-mandatory",
     "quick-locks-21-removes", "quick-locks-21-r4-removes-mixed",
+    "quick-locks-11-second-failure", "quick-locks-11-second-failure-writers",
+    "quick-locks-11-second-failure-nlm", "quick-locks-111-second-failure",
     "quick-locks-21-r4-late-removes", "quick-locks-21-r4-removes-writers",
     "quick-locks-21-r4-removes-mandatory", "quick-locks-21-r4-removes-crash",
     "quick-locks-21-r4-reopen-failover", "quick-locks-11-writers-mandatory",
@@ -1040,6 +1051,10 @@ fn walked(mut r: Run, prefix: &str, seed: u64) -> Run {
         Some(rest) => format!("{prefix}{rest}"),
         None => r.name,
     };
+    /* a walk's refused opens, tried again at random, each count a step */
+    if r.env.iter().any(|(k, _)| k == "FSIO_MODEL_LOCKS") {
+        r.env.push(("FSIO_MODEL_MAX_DEPTH".into(), "400".into()));
+    }
     r.env.push(("FSIO_MODEL_WALKS".into(), WALKS.into()));
     r.env.push(("FSIO_MODEL_SEED".into(), seed.to_string()));
     r
@@ -1366,13 +1381,11 @@ fn skip_table() -> Vec<Check> {
          * caught it (2026-12-27):  the check carries P8's keeping of the
          * hint to the window's end.  Its vector re-enabled */
         ("V4_HINT_WAITS_FOR_GRACE", ver, CAPPED, true),
-        /* subsumed in the model by the window rule (2026-12-27):  the
-         * expirer aborts a zombie's claim only at its window's end, when
-         * the zombie has stopped;  the check stands, in the code (16a's
-         * second limit) */
+        /* whoever takes over aborts a zombie's claim at the declaration
+         * (43a-1), the zombie still running */
         ("V4_PUBLISHER_KEEPS_HINT", null,
          &[("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "0"), ("FSIO_MODEL_CRASHES", "0"),
-           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SHORTEST", "0")], false),
+           ("FSIO_MODEL_EXPIRER_CRASHES", "0"), ("FSIO_MODEL_SHORTEST", "0")], true),
         ("NULL_IS_HEAD", null, none, true),
         ("NULL_REMOVAL_RETIRES", null, none, true),
         ("PUBLISH_FOLLOWS_STATE", null, none, true),
@@ -1706,6 +1719,20 @@ fn skip_table() -> Vec<Check> {
         /* the change value's pair and the construction race (2026-12-22,
          * N-6, N-7):  the recovery model's, kept as vectors */
         ("MULTIGW_GETATTR_HEAD_HOLDS", none, none, true),
+        /* the attributes a gateway keeps (2026-12-29, D-1, D-12 to D-14):
+         * kept as vectors */
+        ("MULTIGW_GETATTR_WAITS_FOR_RECORD", none, none, true),
+        ("MULTIGW_GETATTR_TAKES_NEWER", none, none, true),
+        ("MULTIGW_WRITE_DROPS_ALIAS", none, none, true),
+        ("MULTIGW_FINALIZED_HAS_NO_ALIAS", none, none, true),
+        ("MULTIGW_LETS_GO_ITS_OWN", none, none, true),
+        ("MULTIGW_ONE_ATTRS_READ", none, none, true),
+        /* found by a long walk (2026-12-29, D-6):  kept as a vector */
+        ("MULTIGW_LETS_GO_HELD_ONLY", none, none, true),
+        /* a release refused by a fence (2026-12-29, D-11):  as a vector */
+        ("MULTIGW_LET_GO_TRIED_AGAIN", none, none, true),
+        /* two clients trying again for ever (2026-12-29, D-9):  as a vector */
+        ("MULTIGW_OPEN_WITHOUT_DELEG", none, none, true),
         ("READY_HEAD_UNMOVED", none, none, true),
         /* the rename's hold and its guarded unlink (inflight/fsio-rename.md,
          * 2026-12-22):  kept as vectors */
@@ -1823,6 +1850,7 @@ fn skip_table() -> Vec<Check> {
         ("DELEG_ONE_PER_CLIENT", locks, none, true),
         ("STAT_ASKS_HOLDER", locks, none, true),
         ("RECALL_COUNTS_GRANT", locks, none, true),
+        ("RECALL_CHECKED_AT_REMOVAL", locks, none, true),
         ("RECALL_SPARES_HELD", locks, none, true),
         ("REMOVE_READS_DEAD_ROWS", locks, none, true),
         ("NLM_TIMEOUT_CHECKED_AT_RELEASE", locks, none, true),
@@ -1908,6 +1936,8 @@ fn skip_table() -> Vec<Check> {
         /* one client's reclaims at two gateways (2026-12-29) */
         ("MOVE_TAKEN_ELSEWHERE", OPENMOVE,
          &[("FSIO_MODEL_OPENMOVE_THIRD", "2")], true),
+        /* its second gateway dead too, its delegation still at the first (D-15) */
+        ("RECLAIM_OWN_DELEGATION", none, none, true),
         ("OPENMOVE_MATCHES_OWNER", OPENMOVE,
          &[("FSIO_MODEL_OPENMOVE_OWNERS", "2")], true),
     ]
@@ -2179,6 +2209,13 @@ fn shut_sample(seed: u64) -> Vec<Run> {
         ("sample-multigw-101-delegs", "101", &[("FSIO_MODEL_MULTIGW_DENY", "2")]),
         ("sample-multigw-11-change", "11", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
                                           ("FSIO_MODEL_MULTIGW_ATTRS", "2")]),
+        /* two clients of one gateway, and its records on their own cadence */
+        ("sample-multigw-2-change", "2", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                        ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
+                                        ("FSIO_MODEL_MULTIGW_TIMED", "2")]),
+        ("sample-multigw-21-change", "21", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
+                                          ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
+                                          ("FSIO_MODEL_MULTIGW_TIMED", "2")]),
         ("sample-multigw-1-change", "1", &[("FSIO_MODEL_MULTIGW_CHANGE", "1"),
                                         ("FSIO_MODEL_MULTIGW_ATTRS", "2"),
                                         ("FSIO_MODEL_MULTIGW_RESTARTS", "2")]),

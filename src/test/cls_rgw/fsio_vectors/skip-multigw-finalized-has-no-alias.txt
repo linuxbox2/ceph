@@ -1,0 +1,114 @@
+# MULTIGW_FINALIZED_HAS_NO_ALIAS:  2026-12-29 (D-13).  A gateway dies with a write
+# not recorded.  Its session finalized, another publishes what it wrote and, the
+# record's only recorder, keeps the value it gave for the content before.  With
+# the check, the finalize's new shadow says so, and its publish has no alias.
+# change value 24 given for attributes v2 data w1, and for v2 w2
+# skip: MULTIGW_FINALIZED_HAS_NO_ALIAS
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_CRASHES=1 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MULTIGW_RESTARTS=1 FSIO_MODEL_MULTIGW_MOVES=2 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_CHANGE=1 FSIO_MODEL_MULTIGW_ATTRS=2 FSIO_MODEL_ROLES=11
+c2 opens
+c1 opens
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+c2 locks
+gw1 takes up c1's open
+gw2 takes up c2's lock
+gw2 lock c2 by id2
+c2 sends GETATTR
+gw2 takes up c2's GETATTR
+gw1 hint-add by id1
+gw1 join c1 by id1
+gw1 key-read of id2 by id1
+c1 locks
+gw2 stat-head by id2
+c2 writes
+gw2 takes up c2's write
+gw2's attributes expire
+gw1 takes up c1's lock
+gw2 construct by id2
+gw2 clone by id2
+gw2 ready by id2
+gw2 write c2 w1 by id2
+c2 unlocks and closes
+gw1 lock c1 by id1
+gw2 takes up c2's unlock
+c1 sends SETATTR
+gw2 record w1 by id2
+gw2 has its record's reply
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+c1 locks
+gw2 unlock c2 by id2
+gw1 takes up c1's lock
+c2 opens
+gw2 takes up c2's open
+gw1 lock c1 by id1
+gw2 meet c2 by id2
+c1 writes
+gw1 takes up c1's write
+gw2 key-read of id1 by id2
+c2 sends GETATTR
+gw1 construct by id1
+gw1 write c1 w2 by id1
+c1 sends GETATTR
+gw2 takes up c2's GETATTR
+gw1 takes up c1's GETATTR
+gw2 stat-head by id2
+gw1 stat-head by id1
+gw2 stat-clone by id2
+gw2 stat-head by id2
+c2 sends SETATTR
+gw2 takes up c2's SETATTR
+gw1 stat-clone by id1
+gw1 crashes
+gw2's attributes expire
+gw1 stat-head by id1
+gw2 fsio_setattrs by id2
+gw2 declares id1 dead
+c1 gives up, its gateway gone
+c2 sends GETATTR
+gw2 key-read of id1 by id2
+gw1 is replaced
+gw2 takes up c2's GETATTR
+gw1 key-read of id1 by id3
+gw2 key-declare of id1 by id2
+gw1 key-declare w1 of id1 by id3
+gw2 hint-read of id1 by id2
+gw2 stat-head by id2
+gw2 stat-clone by id2
+gw2 fence-begin of id1 by id2
+gw2 stat-head by id2
+gw2 name-clone of id1 by id2
+gw2's attributes expire
+c2 moves to gw1
+gw2 name-data of id1 by id2
+gw2 fence-done of id1 by id2
+c2 opens
+gw1 hint-read of id1 by id3
+gw2 clear of id1 by id2
+gw2 hint-drop of id1 by id2
+gw1 hint-add by id3
+gw1 fence-begin of id1 by id3
+gw2 key-remove of id1 by id2
+gw1 clear of id1 by id3
+gw1 key-remove of id1 by id3
+gw2 ends c2's lease
+gw2 unlock c2 by id2
+gw2 closes the file
+gw2 meet by id2
+gw2 leave by id2
+gw2 scan by id2
+gw2 publish w2 by id2
+c2 moves to gw2
+gw2 hint-drop of id2 by id2
+gw1 hint-drop of id3 by id3
+c2 opens
+gw1 takes up c2's open
+gw2 takes up c2's open
+gw2 hint-add by id2
+gw2 join c2 by id2
+gw1 hint-add by id3
+c2 sends GETATTR
+gw2 takes up c2's GETATTR
+gw2 stat-head by id2

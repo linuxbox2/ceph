@@ -1,0 +1,71 @@
+# MULTIGW_GETATTR_WAITS_FOR_RECORD:  2026-12-29 (D-1;  RADOS design §4.3a Part 2,
+# item 5).  A GETATTR reads the record while its gateway's own update of it is
+# under way:  landed, its reply not back.  The writes in it are counted again as
+# not recorded, and the value given stands for a later write's too.  With the
+# check, the GETATTR waits for that update's end.
+# change value 38 given for attributes v2 data w2, and for v2 w3
+# skip: MULTIGW_GETATTR_WAITS_FOR_RECORD
+# replay: walk
+# env: FSIO_MODEL_MULTIGW=1 FSIO_MODEL_MAX_DEPTH=600 FSIO_MODEL_CRASHES=0 FSIO_MODEL_ZOMBIES=0 FSIO_MODEL_MULTIGW_RESTARTS=0 FSIO_MODEL_MULTIGW_MOVES=0 FSIO_MODEL_MULTIGW_WRITES=2 FSIO_MODEL_MULTIGW_CHANGE=1 FSIO_MODEL_MULTIGW_ATTRS=2 FSIO_MODEL_ROLES=2 FSIO_MODEL_MULTIGW_TIMED=2
+c2 opens
+gw1 takes up c2's open
+gw1 hint-add by id1
+gw1 join c2 by id1
+c2 locks
+gw1 takes up c2's lock
+gw1 lock c2 by id1
+c2 writes
+gw1 takes up c2's write
+gw1 construct by id1
+c1 opens
+gw1 takes up c1's open
+gw1 meet c1 by id1
+c1 sends SETATTR
+gw1 clone by id1
+gw1 takes up c1's SETATTR
+gw1 ready by id1
+gw1 fsio_setattrs by id1
+c1 sends SETATTR
+gw1 takes up c1's SETATTR
+gw1 fsio_setattrs by id1
+gw1 write c2 w1 by id1
+c1 locks
+gw1 records its writes (timed)
+gw1 record w1 by id1
+c2 writes
+gw1 has its record's reply
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c1 sends GETATTR
+gw1 takes up c2's write
+gw1 write c2 w2 by id1
+c2 unlocks and closes
+gw1 takes up c2's unlock
+gw1 takes up c1's GETATTR
+gw1 records its writes (timed)
+gw1 record w2 by id1
+gw1 stat-head by id1
+gw1 stat-clone by id1
+gw1 stat-head by id1
+gw1 has its record's reply
+c1 locks
+gw1 goes on to record
+gw1's attributes expire
+gw1 unlock c2 by id1
+gw1 takes up c1's lock
+gw1 lock c1 by id1
+c2 is done
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1 stat-clone by id1
+gw1 stat-head by id1
+c1 writes
+gw1 takes up c1's write
+gw1's attributes expire
+gw1 write c1 w3 by id1
+c1 sends GETATTR
+gw1 takes up c1's GETATTR
+gw1 stat-head by id1
+gw1 stat-clone by id1
+gw1 stat-head by id1
