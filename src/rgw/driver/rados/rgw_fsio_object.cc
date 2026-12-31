@@ -10377,6 +10377,11 @@ int RadosFSIODriver::reclaim_hold(const DoutPrefixProvider* dpp,
   const auto& info = bucket->get_info();
   rgw_raw_obj head;
   rados->obj_to_raw(info.placement_rule, rgw_obj(info.bucket, key), &head);
+  /* no pool yet (the zone's first object makes it):  nothing is held */
+  if (rados->get_rados_handle()->pool_lookup(head.pool.name.c_str()) ==
+      -ENOENT) {
+    return 0;
+  }
   neorados::IOContext ioc;
   try {
     ioc = rgw::init_iocontext(dpp, store->get_neorados(), head.pool,
