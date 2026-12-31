@@ -2132,6 +2132,23 @@ namespace rgw {
     return keystr;
   }
 
+  /* the key an NFS client's xattr is set or removed by, or none if it is not
+   * the client's to write:  an exposed attribute, RGW's own user metadata, or
+   * the object's owner and mode (the S3 Files names, §4.6) */
+  static inline std::optional<std::string>
+  writable_xattr_keystr(const rgw_xattrstr& key) {
+    if (exposed_attr_key(key) ||
+	rgw::unix_fields::reserved_meta_name(
+	  std::string_view{key.val, key.len})) {
+      return std::nullopt;
+    }
+    std::string k = prefix_xattr_keystr(key);
+    if (is_internal_meta_key(k)) {
+      return std::nullopt;
+    }
+    return k;
+  }
+
   static inline std::string_view unprefix_xattr_keystr(const std::string& key)
   {
     if (is_internal_meta_key(key)) {
@@ -2378,20 +2395,14 @@ namespace rgw {
 	if (!(xattr.key.len > 0)) {
 	  continue;
 	}
-	if (exposed_attr_key(xattr.key) ||
-	    rgw::unix_fields::reserved_meta_name(
-	      std::string_view{xattr.key.val, xattr.key.len})) {
-	  skipped = true;
-	  continue;
-	}
-	string k = prefix_xattr_keystr(xattr.key);
-	if (is_internal_meta_key(k)) {
+	auto k = writable_xattr_keystr(xattr.key);
+	if (! k) {
 	  skipped = true;
 	  continue;
 	}
 	buffer::list bl;
 	bl.append(xattr.val.val, xattr.val.len);
-	change.xattrs[k] = std::move(bl);
+	change.xattrs[*k] = std::move(bl);
       }
       if (change.xattrs.empty()) {
 	return skipped ? 0 : -EINVAL;
@@ -2411,16 +2422,13 @@ namespace rgw {
 	if (!(xattr.key.len > 0)) {
 	  continue;
 	}
-	if (exposed_attr_key(xattr.key)) {
-	  continue;
-	}
-	string k = prefix_xattr_keystr(xattr.key);
-	if (is_internal_meta_key(k)) {
+	auto k = writable_xattr_keystr(xattr.key);
+	if (! k) {
 	  continue;
 	}
 	buffer::list bl;
 	bl.append(xattr.val.val, xattr.val.len);
-	int rc = f->fsio_hdl->fsetattr(&xdp, k, bl, 0);
+	int rc = f->fsio_hdl->fsetattr(&xdp, *k, bl, 0);
 	if (rc < 0) {
 	  return rc;
 	}
@@ -2441,20 +2449,15 @@ namespace rgw {
       if (! (xattr.key.len > 0))
 	continue;
 
-      /* skip any exposed attr:  not writable, and not failed, so the
-       * rest of a batch is applied */
-      if (exposed_attr_key(xattr.key)) {
-	skipped = true;
-	continue;
-      }
-
-      string k = prefix_xattr_keystr(xattr.key);
-      if (is_internal_meta_key(k)) {
+      /* skip any name not writable, and not failed, so the rest of a
+       * batch is applied */
+      auto k = writable_xattr_keystr(xattr.key);
+      if (! k) {
 	skipped = true;
 	continue;
       }
       attr_bl.append(xattr.val.val, xattr.val.len);
-      req.emplace_attr(k.c_str(), std::move(attr_bl));
+      req.emplace_attr(std::move(*k), std::move(attr_bl));
     }
 
     /* don't send null requests;  one made only of unwritable names
@@ -2489,18 +2492,12 @@ namespace rgw {
 	if (!(xattr.key.len > 0)) {
 	  continue;
 	}
-	if (exposed_attr_key(xattr.key) ||
-	    rgw::unix_fields::reserved_meta_name(
-	      std::string_view{xattr.key.val, xattr.key.len})) {
+	auto k = writable_xattr_keystr(xattr.key);
+	if (! k) {
 	  skipped = true;
 	  continue;
 	}
-	string k = prefix_xattr_keystr(xattr.key);
-	if (is_internal_meta_key(k)) {
-	  skipped = true;
-	  continue;
-	}
-	remove.insert(std::move(k));
+	remove.insert(std::move(*k));
       }
       if (remove.empty()) {
 	return skipped ? 0 : -EINVAL;
@@ -2520,14 +2517,11 @@ namespace rgw {
 	if (!(xattr.key.len > 0)) {
 	  continue;
 	}
-	if (exposed_attr_key(xattr.key)) {
+	auto k = writable_xattr_keystr(xattr.key);
+	if (! k) {
 	  continue;
 	}
-	string k = prefix_xattr_keystr(xattr.key);
-	if (is_internal_meta_key(k)) {
-	  continue;
-	}
-	int rc = f->fsio_hdl->fremovexattr(&xdp, k, 0);
+	int rc = f->fsio_hdl->fremovexattr(&xdp, *k, 0);
 	if (rc < 0 && rc != -ENODATA) {
 	  return rc;
 	}
@@ -2547,18 +2541,14 @@ namespace rgw {
       if (! (xattr.key.len > 0)) {
 	continue;
       }
-      /* an exposed attr is not removable, and its name must not reach a
+      /* a name not writable is not removable, and must not reach a
        * user-metadata key of the same spelling */
-      if (exposed_attr_key(xattr.key)) {
+      auto k = writable_xattr_keystr(xattr.key);
+      if (! k) {
 	skipped = true;
 	continue;
       }
-      string k = prefix_xattr_keystr(xattr.key);
-      if (is_internal_meta_key(k)) {
-	skipped = true;
-	continue;
-      }
-      req.emplace_key(std::move(k));
+      req.emplace_key(std::move(*k));
     }
 
     /* don't send null requests;  one made only of unwritable names

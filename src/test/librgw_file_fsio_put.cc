@@ -1059,6 +1059,118 @@ TEST(FsioPut, IdentityOfADirectoryVersioned) {
   directory_identity(versioned_name, versioned_fh);
 }
 
+/* W45:  the names of an object's S3 Files identity are not an NFS client's to
+ * set or remove as xattrs, on a file or a directory;  another in the same call
+ * is stored, or removed */
+void identity_names_reserved(const std::string& bname,
+			     struct rgw_file_handle* parent)
+{
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_put test: ");
+  auto stored = [&](const std::string& key, rgw::sal::Attrs* attrs) {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    ASSERT_EQ(0, rgw::g_rgwlib->get_driver()->load_bucket(
+		&dp, rgw_bucket("", bname), &b, null_yield));
+    auto obj = b->get_object(rgw_obj_key(key));
+    ASSERT_EQ(0, obj->get_obj_attrs(null_yield, &dp));
+    *attrs = obj->get_attrs();
+  };
+  const std::string owner{RGW_ATTR_META_PREFIX "file-owner"},
+    group{RGW_ATTR_META_PREFIX "file-group"},
+    mode{RGW_ATTR_META_PREFIX "file-permissions"},
+    plain{RGW_ATTR_META_PREFIX "plain"};
+  std::vector<std::pair<std::string, std::string>> given{
+    {"file-owner", "0"}, {"File-Group", "0"}, {"file-permissions", "0777"},
+    {"plain", "value"}};
+  std::vector<rgw_xattr> xs;
+  for (auto& [k, v] : given) {
+    xs.push_back({{k.data(), uint32_t(k.size())},
+		  {v.data(), uint32_t(v.size())}});
+  }
+  for (const bool is_dir : {false, true}) {
+    SCOPED_TRACE(is_dir ? "a directory" : "a file");
+    const auto name = fmt::format("reserved-{}-{}", is_dir ? "dir" : "file",
+				  getpid());
+    const auto key = is_dir ? name + "/" : name;
+    rgw::sal::Attrs keys;
+    keys[owner].append("1000");
+    keys[group].append("1001");
+    keys[mode].append(is_dir ? "0040750" : "0100640");
+    ASSERT_NO_FATAL_FAILURE(put(key, 'a', parent, keys));
+    struct rgw_file_handle* h = nullptr;
+    ASSERT_EQ(0, rgw_lookup(fs, parent, name.c_str(), &h, nullptr, 0,
+			    is_dir ? RGW_LOOKUP_FLAG_DIR :
+			    RGW_LOOKUP_FLAG_FILE));
+    struct stat was{}, st{};
+    ASSERT_EQ(0, rgw_getattr(fs, h, &was, RGW_GETATTR_FLAG_NONE));
+    auto as_it_was = [&] {
+      rgw::sal::Attrs now;
+      ASSERT_NO_FATAL_FAILURE(stored(key, &now));
+      for (const auto& k : {owner, group, mode}) {
+	ASSERT_TRUE(now.count(k)) << k;
+	EXPECT_TRUE(now[k].contents_equal(keys[k])) << k;
+      }
+      EXPECT_FALSE(now.count(RGW_ATTR_META_PREFIX "File-Group"));
+      ASSERT_EQ(0, rgw_getattr(fs, h, &st, RGW_GETATTR_FLAG_NONE));
+      EXPECT_EQ(was.st_mode, st.st_mode);
+      EXPECT_EQ(was.st_uid, st.st_uid);
+      EXPECT_EQ(was.st_gid, st.st_gid);
+    };
+    rgw::sal::Attrs now;
+    rgw_xattrlist xl{xs.data(), uint32_t(xs.size())};
+    ASSERT_EQ(0, rgw_setxattrs(fs, h, &xl, RGW_SETXATTR_FLAG_NONE));
+    ASSERT_NO_FATAL_FAILURE(as_it_was());
+    ASSERT_NO_FATAL_FAILURE(stored(key, &now));
+    EXPECT_TRUE(now.count(plain));
+    ASSERT_EQ(0, rgw_rmxattrs(fs, h, &xl, RGW_RMXATTR_FLAG_NONE));
+    ASSERT_NO_FATAL_FAILURE(as_it_was());
+    ASSERT_NO_FATAL_FAILURE(stored(key, &now));
+    EXPECT_FALSE(now.count(plain));
+    rgw_fh_rele(fs, h, RGW_FH_RELE_FLAG_NONE);
+  }
+}
+
+TEST(FsioPut, IdentityNamesAreReserved) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  identity_names_reserved(bucket_name, bucket_fh);
+}
+
+TEST(FsioPut, IdentityNamesAreReservedVersioned) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  identity_names_reserved(versioned_name, versioned_fh);
+}
+
+/* a bucket FSIO does not serve, here for its Swift versioning:  FSIO may serve
+ * it later, and would take the names for the object's identity */
+TEST(FsioPut, IdentityNamesAreReservedWithoutFsio) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_put test: ");
+  const auto name = fmt::format("fsio-unserved-{}", getpid());
+  struct stat st{};
+  st.st_mode = 0755;
+  struct rgw_file_handle* fh = nullptr;
+  ASSERT_EQ(0, rgw_mkdir(fs, fs->root_fh, name.c_str(), &st, RGW_SETATTR_MODE,
+			 &fh, RGW_MKDIR_FLAG_NONE));
+  auto load = [&](std::unique_ptr<rgw::sal::Bucket>* b) {
+    ASSERT_EQ(0, rgw::g_rgwlib->get_driver()->load_bucket(
+		&dp, rgw_bucket("", name), b, null_yield));
+  };
+  std::unique_ptr<rgw::sal::Bucket> b;
+  ASSERT_NO_FATAL_FAILURE(load(&b));
+  b->get_info().swift_versioning = true;
+  b->get_info().swift_ver_location = name;
+  ASSERT_EQ(0, b->put_info(&dp, false, ceph::real_time(), null_yield));
+  ASSERT_NO_FATAL_FAILURE(load(&b));
+  ASSERT_FALSE(b->have_fsio());
+  identity_names_reserved(name, fh);
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 /* A.6:  what the update callback last received */
 struct Updated {
   int calls = 0;
