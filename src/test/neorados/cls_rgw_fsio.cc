@@ -34,6 +34,8 @@ using namespace std::literals;
 /* the test's key, key.<test name>:  on FSIO_TEST_POOL the tests share
  * one pool;  set by FsioTest for each test */
 std::string oid;
+/* an index shard, the test's own likewise */
+std::string shard;
 /* the test's gateway:  its own RADOS client, an incarnation being the
  * op's origin (§3, Z28);  set by FsioTest for each test */
 cls_rgw_fsio_handle GW1;
@@ -92,6 +94,9 @@ class FsioTest : public NeoRadosTestBase {
   /* FSIO_TEST_POOL:  an existing pool to run on, kept;  else the
    * test's own, as NeoRadosTest makes */
   boost::asio::awaitable<uint64_t> create_pool() override {
+    if (needs_omap && test_pool() && !co_await supports_omap(test_pool())) {
+      use_test_pool = false;
+    }
     if (const char* p = test_pool()) {
       co_return co_await rados().lookup_pool(p, boost::asio::use_awaitable);
     }
@@ -105,12 +110,28 @@ class FsioTest : public NeoRadosTestBase {
     }
   }
 
-protected:
+  boost::asio::awaitable<bool> supports_omap(std::string name) {
+    // Workaround for https://gcc.gnu.org/bugzilla/show_bug.cgi?id=110913
+    std::vector<std::string> get = {
+      fmt::format(
+	R"({{"prefix": "osd pool get", "pool": "{}", "var": "supports_omap", "format": "json"}})",
+	name)
+    };
+    ceph::buffer::list out;
+    co_await rados().mon_command(std::move(get), {}, nullptr, &out,
+				 boost::asio::use_awaitable);
+    co_return out.to_str().find(R"("supports_omap":true)") !=
+      std::string::npos;
+  }
   bool use_test_pool = true;
+
+protected:
+  bool needs_omap = false;
 
   boost::asio::awaitable<void> CoSetUp() override {
     oid = fmt::format(
       "key.{}", ::testing::UnitTest::GetInstance()->current_test_info()->name());
+    shard = "fsio_state_index." + oid;
     co_await NeoRadosTestBase::CoSetUp();
     GW1 = cls_rgw_fsio_handle{rados().instance_id(), 1};
     M1 = fmt::format("user.rgw.fsio.m.{:016x}", GW1.incarnation);
@@ -254,14 +275,12 @@ CORO_TEST_F(NeoRadosClsRgwFsio, WrongMarkerIsEinval, FsioTest) {
 
 namespace {
 
-constexpr auto shard = "fsio_state_index.0000000000"sv;
-
-/* index shards are omap, in the bucket's index pool, never a data pool:
- * these tests keep a replicated pool of their own whatever FSIO_TEST_POOL
- * names */
-class FsioHintTest : public FsioTest {
+/* index shards and incarnations are omap, in the bucket's index pool and the
+ * control pool, never a data pool:  FSIO_TEST_POOL if it supports omap, else
+ * a replicated pool of the test's own */
+class FsioOmapTest : public FsioTest {
 public:
-  FsioHintTest() { use_test_pool = false; }
+  FsioOmapTest() { needs_omap = true; }
 };
 
 rgw_bucket bucket_named(const std::string& name)
@@ -292,7 +311,7 @@ cls_rgw_fsio_hint_op hint_op(uint64_t incarnation, uint64_t handle,
 
 /* the key the class builds:  {incarnation:016x}_{handle:016x}_{kind}_
  * {target oid}[_{r}] */
-CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintKey, FsioHintTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintKey, FsioOmapTest) {
   auto presence = hint_op(0xa1, 2, "b1", "k1");
   auto publish = hint_op(0xa1, 2, "b1", "k1");
   publish.hint.kind = cls_rgw_fsio_hint_kind::PUBLISH;
@@ -315,7 +334,7 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintKey, FsioHintTest) {
 
 /* the record comes back whole;  pages follow the marker;  a removal, and
  * a removal of an absent hint, succeed */
-CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintAddListRemove, FsioHintTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintAddListRemove, FsioOmapTest) {
   for (uint64_t h = 1; h <= 3; ++h) {
     co_await execute(shard, WriteOp{}.exec(
                        f::state_index_add(hint_op(0xa1, h, "b1", "k1"))));
@@ -365,7 +384,7 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintAddListRemove, FsioHintTest) {
 
 /* by incarnation:  only its hints, the others' keys not read;  by
  * bucket:  only the hints naming it */
-CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioHintTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioOmapTest) {
   co_await execute(shard, WriteOp{}.exec(
                      f::state_index_add(hint_op(0xa1, 1, "b1", "k1"))));
   co_await execute(shard, WriteOp{}.exec(
@@ -410,7 +429,7 @@ CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListFilters, FsioHintTest) {
 /* §4.3, 8j:  an uncompleted-publish hint is keyed by its head and
  * shadow;  its own listing returns it alone, an incarnation's never, a
  * bucket's with the rest */
-CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListUncompleted, FsioHintTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioHint, OpenHintListUncompleted, FsioOmapTest) {
   co_await execute(shard, WriteOp{}.exec(
                      f::state_index_add(hint_op(0xa1, 1, "b1", "k1"))));
   auto u = hint_op(0xa1, 1, "b1", "k2");
@@ -704,7 +723,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, CutKeepsItsNumber, FsioTest) {
  * number, kept in the object's omap header and started at the first add's
  * seed;  a number whose key is there already is passed over, and 0 is
  * never one */
-CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationAddTakesTheSequence, FsioTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioOmap, IncarnationAddTakesTheSequence, FsioOmapTest) {
   auto add = [&](uint64_t seed, uint64_t client)
     -> boost::asio::awaitable<uint64_t> {
     cls_rgw_fsio_inc_add_op op;
@@ -743,7 +762,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationAddTakesTheSequence, FsioTest) {
   co_return;
 }
 
-CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationAddNeverZero, FsioTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioOmap, IncarnationAddNeverZero, FsioOmapTest) {
   cls_rgw_fsio_inc_add_op op;
   op.seed = 0;
   cls_rgw_fsio_inc_add_ret ret;
@@ -752,7 +771,7 @@ CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationAddNeverZero, FsioTest) {
   co_return;
 }
 
-CORO_TEST_F(NeoRadosClsRgwFsio, IncarnationKey, FsioTest) {
+CORO_TEST_F(NeoRadosClsRgwFsioOmap, IncarnationKey, FsioOmapTest) {
   const uint64_t dead = 0x1234, peer = 0x99;
   const std::string name = "0000000000001234_00000000";
   EXPECT_EQ(name, cls_rgw_fsio_incarnation_key(dead));
