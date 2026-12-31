@@ -126,10 +126,27 @@ rgw_state_owner owner_a(uint32_t type, const std::string& owner,
   return o;
 }
 
-/* the owners' ranges:  "o1" [0, 10), "o2" [20, 30), "o3" [40, 50) */
+/* a lock owner of the NFSv3 client host "host-A" (its caller name, which
+ * its reclaims are matched by) */
+rgw_state_owner owner_nlm(const std::string& owner)
+{
+  static const std::string host = "host-A";
+  rgw_state_owner o{};
+  o.owner_type = RGW_STATE_OWNER_NLM;
+  o.owner_id = 401;
+  o.client_len = host.size();
+  o.client = host.data();
+  o.owner_len = owner.size();
+  o.owner = owner.data();
+  return o;
+}
+
+/* the owners' ranges:  "o1" [0, 10), "o2" [20, 30), "o3" [40, 50);  an
+ * NFSv3 client's, "n1" [60, 70), "n2" [80, 90) */
 uint64_t range_of(const std::string& owner)
 {
-  return owner == "o1" ? 0 : owner == "o2" ? 20 : 40;
+  return owner == "o1" ? 0 : owner == "o2" ? 20 : owner == "n1" ? 60 :
+    owner == "n2" ? 80 : 40;
 }
 
 /* --- the second gateway:  a command loop on its pipes --- */
@@ -225,6 +242,21 @@ struct Child {
 	fs, fhs.at(name), fds.at("w:" + name), &o, RGW_LOCK_OP_LOCK,
 	RGW_LOCK_WRITE, range_of(owner), 10, nullptr, nullptr,
 	cmd == "reclaim" ? RGW_LOCK_RECLAIM : RGW_LOCK_FLAG_NONE));
+    }
+    /* "nlm name owner":  a write lock of the NFSv3 client's owner's range,
+     * through the file's global open, as NLM's are */
+    if (cmd == "nlm") {
+      std::string owner;
+      in >> owner;
+      rgw_open_fd g = nullptr;
+      if (int r = rgw_open2(fs, fhs.at(name), &g, nullptr, O_RDWR,
+			    RGW_OPEN_FLAG_V3); r < 0) {
+	return std::to_string(r);
+      }
+      const auto o = owner_nlm(owner);
+      return std::to_string(rgw_lock(
+	fs, fhs.at(name), g, &o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+	range_of(owner), 10, nullptr, nullptr, RGW_LOCK_FLAG_NONE));
     }
     /* "opendeny name client_id", "reclaimdeny ...":  a write open denying
      * writes (its fd "d:name") */
@@ -753,10 +785,9 @@ TEST(FSIOGateways, ARestartReclaimsItsLocks)
   ASSERT_TRUE(restart_child());
   ASSERT_EQ("0", ask("lookup reclaim"));
   ASSERT_EQ("0", ask("openw reclaim"));
-  /* the predecessor presumed dead once its watches lapse:  the reclaim
-   * conflicts with its own old lock until then */
-  EXPECT_TRUE(eventually([] { return ask("reclaim reclaim o1 2") == "0"; },
-			 180));
+  /* its replacement declared it dead as it started (§4.3a, 1.1), so the
+   * first reclaim is granted, its watches lapsed or not */
+  ASSERT_EQ("0", ask("reclaim reclaim o1 2"));
   /* the deny reclaimed once the predecessor's opens are expired */
   ASSERT_EQ("0", ask("lookup reclaimdeny"));
   EXPECT_TRUE(eventually([] {
@@ -874,6 +905,47 @@ TEST(FSIOGateways, AFailedOverClientReclaimsHere)
     << "renamed over once the window ended";
   EXPECT_EQ(0, rgw_unlink(fs, bfh, "failover", RGW_UNLINK_FLAG_NONE))
     << "removed once the window ended";
+}
+
+/* the same of an NFSv3 client's locks:  its reclaim waits while the dead
+ * gateway is listed and until its window opens, and NLM's caller sends it
+ * again (-EBUSY, never a conflict, which would end it) */
+TEST(FSIOGateways, AFailedOverNlmClientReclaimsHere)
+{
+  (void)ask("crash");			// a fresh second gateway
+  ASSERT_TRUE(restart_child());
+  rgw_file_handle* fh = write_file("nlmfailover", "held");
+  ASSERT_NE(nullptr, fh);
+  ASSERT_EQ("0", ask("lookup nlmfailover"));
+  ASSERT_EQ("0", ask("nlm nlmfailover n1"));
+  ASSERT_EQ("0", ask("nlm nlmfailover n2"));
+  EXPECT_EQ("EOF", ask("crash"));
+  rgw_open_fd g = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &g, nullptr, O_RDWR, RGW_OPEN_FLAG_V3));
+  auto reclaim = [&] (const std::string& owner) {
+    const auto o = owner_nlm(owner);
+    return rgw_lock(fs, fh, g, &o, RGW_LOCK_OP_LOCK, RGW_LOCK_WRITE,
+		    range_of(owner), 10, nullptr, nullptr, RGW_LOCK_RECLAIM);
+  };
+  EXPECT_EQ(-EBUSY, reclaim("n1")) << "the dead still listed";
+  int r = -EBUSY;
+  EXPECT_TRUE(eventually([&] {
+    r = reclaim("n1");
+    return r != -EBUSY;
+  }, 180)) << "the reclaim never left -EBUSY";
+  ASSERT_EQ(0, r) << "the reclaim in the open window";
+  EXPECT_EQ(0, reclaim("n1")) << "sent again, its reply lost";
+  EXPECT_EQ(-RGW_ERR_NO_GRACE, reclaim("n3")) << "nothing of n3's";
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 60)) << "n1:  reclaimed";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 80)) << "n2:  still the dead's";
+  EXPECT_TRUE(eventually([&] { return parent_lock(fh, fd, 80) == 0; }, 120))
+    << "n2 outlived the reclaim window";
+  EXPECT_EQ(-EAGAIN, parent_lock(fh, fd, 60)) << "n1:  reclaimed, kept";
+  close_fd(fd);
+  EXPECT_EQ(0, rgw_close(fs, fh, RGW_CLOSE_FLAG_NONE));
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
 /* §9 (R6, DECISIONS 2026-12-12):  a handle this gateway never looked up,

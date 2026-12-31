@@ -83,9 +83,8 @@
 #              (RFC 8881 18.51.3).  The pynfs clients' output goes to
 #              LOGDIR/restart-pynfs.out and restart-recc.out.  An NLM
 #              client holds [60, 70) and reclaims it as soon as A is back,
-#              while A's predecessor is still listed, as the Linux client
-#              does:  sent again when unanswered, given up at any refusal
-#              (nlmclnt_call()).  Reclaimed once more, then locked anew,
+#              granted the first time:  A declared its predecessor dead as
+#              it started.  Reclaimed once more, then locked anew,
 #              librgw must answer, not ganesha's own lock list.  It speaks
 #              RPC itself, its output in
 #              LOGDIR/restart-nlm.out:  a kernel NLM client on this host
@@ -849,8 +848,7 @@ print("unlock %s" % STATS.get(status(r)), flush=True)
 		test "$(warmed)" -gt "$wbefore"
 	check "the reclaimer registered before A died" \
 		grep -aq '^registered' "$OUT/restart-recc.out"
-	# in A's grace:  the reclaimer reclaims its open (NFS4ERR_DELAY until
-	# the watch of A's predecessor lapses), sends a global
+	# in A's grace:  the reclaimer reclaims its open, sends a global
 	# RECLAIM_COMPLETE, then tries a LOCK reclaim:  NFS4ERR_NO_GRACE
 	(cd "$PYNFS/nfs4.1" && exec runuser -u "${SUDO_USER:-root}" -- "$PY" -c '
 import use_local
@@ -869,7 +867,7 @@ s = c.new_client(b"fsio-recc-" + bkt).create_session()
 res = s.compound([op.putrootfh(), op.lookup(bkt), op.lookup(b"f"), op.getfh()])
 check(res)
 fh = res.resarray[-1].object
-# NFS4ERR_DELAY while the predecessor of A is still listed
+# A declared its predecessor dead as it started:  no NFS4ERR_DELAY
 seen = []
 for _ in range(600):
     res = open_file(s, b"ro", path=fh, claim_type=CLAIM_PREVIOUS,
@@ -898,7 +896,7 @@ print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
 	ingrace=$([[ "$(swept)" -eq "$before" ]] && echo yes || echo no)
 	check "during A's grace (still in it:  $ingrace), [20, 30) held (got $got)" \
 		test "$got" = EAGAIN -a "$ingrace" = yes
-	# A's grace (45 s), after its predecessor's watch lapses
+	# A's grace (45 s)
 	for _ in $(seq 1200); do
 		[[ "$(swept)" -gt "$before" ]] && break
 		sleep 0.1
@@ -909,16 +907,17 @@ print("lock reclaim after RECLAIM_COMPLETE", nfsstat4[res.status], flush=True)
 	check "after A's grace, [20, 30) free:  dropped (got $got)" test "$got" = ok
 	got="$(try "$B/$BKT/f" 0 10)"
 	check "after A's grace, [0, 10) held:  reclaimed (got $got)" test "$got" = EAGAIN
-	# the NLM reclaim:  sent while A's predecessor was listed, so it had to
-	# wait;  any answer but GRANTED ends it, as Linux does
+	# the NLM reclaim:  any reply but GRANTED ends it, as Linux does
 	for _ in $(seq 100); do
 		grep -aq '^reclaim' "$OUT/restart-nlm.out" && break
 		kill -0 "$NLM_PID" 2>/dev/null || break
 		sleep 0.1
 	done
 	nlm="$(grep -a '^reclaim\|^unanswered' "$OUT/restart-nlm.out" | tr '\n' ' ')"
-	check "the NLM client's reclaim waited unanswered (${nlm:-no reclaim})" \
-		grep -aq '^unanswered [1-9]' "$OUT/restart-nlm.out"
+	check "A's open reclaim made with no wait:  $(grep -a '^open reclaim' "$OUT/restart-recc.out")" \
+		grep -aq '^open reclaim NFS4_OK$' "$OUT/restart-recc.out"
+	check "the NLM client's reclaim replied to with no wait (${nlm:-no reclaim})" \
+		grep -aq '^unanswered 0 ' "$OUT/restart-nlm.out"
 	check "the NLM client's reclaim granted" \
 		grep -aq '^reclaim GRANTED' "$OUT/restart-nlm.out"
 	already() { grep -ac 'FSIO:  reclaim on .*:  reclaimed already' "$ALOG" 2>/dev/null || true; }
