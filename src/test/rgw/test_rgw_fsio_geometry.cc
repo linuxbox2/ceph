@@ -266,6 +266,59 @@ RGWObjManifest published(const RGWObjManifest& source, const cls_rgw_fsio_id& id
 
 /* every location resolves to f(name, id), its locator the name, so every
  * manifest reader follows a published object's chunks unchanged */
+/* RGWObjManifestRule as an RGW older than FSIO reads it, version 2 */
+struct RuleV2 {
+  uint32_t start_part_num = 0;
+  uint64_t start_ofs = 0, part_size = 0, stripe_max_size = 0;
+  std::string override_prefix;
+  void decode(ceph::buffer::list::const_iterator& bl) {
+    DECODE_START(2, bl);
+    ceph::decode(start_part_num, bl);
+    ceph::decode(start_ofs, bl);
+    ceph::decode(part_size, bl);
+    ceph::decode(stripe_max_size, bl);
+    if (struct_v >= 2) {
+      ceph::decode(override_prefix, bl);
+    }
+    DECODE_FINISH(bl);
+  }
+};
+
+/* an older RGW reads a rule with no FSIO id as before, and fails to decode
+ * one with an id, whose chunks it would misname (DECISIONS 2026-11-16) */
+TEST(FSIOGeometry, AnOlderReaderFailsOnAnFsioRule)
+{
+  RGWObjManifestRule r(1, 4 * MiB, 8 * MiB, 4 * MiB);
+  r.override_prefix = "p";
+  {
+    ceph::buffer::list bl;
+    encode(r, bl);
+    encode(uint32_t(77), bl);
+    auto it = bl.cbegin();
+    RuleV2 old;
+    ASSERT_NO_THROW(old.decode(it));
+    EXPECT_EQ(1u, old.start_part_num);
+    EXPECT_EQ(4 * MiB, old.start_ofs);
+    EXPECT_EQ(8 * MiB, old.part_size);
+    EXPECT_EQ(4 * MiB, old.stripe_max_size);
+    EXPECT_EQ("p", old.override_prefix);
+    uint32_t next = 0;
+    decode(next, it);
+    EXPECT_EQ(77u, next) << "what follows the rule, read at its place";
+  }
+  r.fsio = cls_rgw_fsio_id{7, 0xabc};
+  ceph::buffer::list bl;
+  encode(r, bl);
+  auto it = bl.cbegin();
+  RuleV2 old;
+  EXPECT_THROW(old.decode(it), ceph::buffer::malformed_input);
+  /* one that knows it reads it */
+  auto now = bl.cbegin();
+  RGWObjManifestRule d;
+  ASSERT_NO_THROW(decode(d, now));
+  EXPECT_EQ(r.fsio, d.fsio);
+}
+
 TEST(FSIOGeometry, IteratorNamesPublishedChunks)
 {
   test_rgw_env env;

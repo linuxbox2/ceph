@@ -185,7 +185,9 @@ struct RGWObjManifestRule {
                        start_part_num(_start_part_num), start_ofs(_start_ofs), part_size(_part_size), stripe_max_size(_stripe_max_size) {}
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(3, 1, bl);
+    /* a reader that knows no FSIO id would name the wrong objects:  it
+     * fails to decode such a rule, and reads every other */
+    ENCODE_START(3, fsio ? 3 : 1, bl);
     encode(start_part_num, bl);
     encode(start_ofs, bl);
     encode(part_size, bl);
