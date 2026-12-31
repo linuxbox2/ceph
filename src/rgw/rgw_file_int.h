@@ -267,6 +267,9 @@ namespace rgw {
          * admitted while it waits.  Both under the handle's mtx */
         uint32_t in_flight{0};
         bool finalizing{false};
+        /* a global record's session:  a read of it has been authorized (its
+         * write is, by is_write_open()).  Under the handle's mtx */
+        bool reads_allowed{false};
         /* FSIO_LOCKING_DESIGN.md §7.4:  the delegation granted on this
          * open, returned at its close.  Under the handle's mtx */
         std::optional<rgw::sal::Object::FSIOObject::LockClient> deleg_client;
@@ -935,12 +938,15 @@ namespace rgw {
       std::unique_ptr<rgw::sal::Object> sal_object;
     };
 
-    /* design §7:  the path this file's opens take.  With an open, the one
-     * recorded;  without, runs the open's RGWOpenRequest (the permission
-     * check, the bucket, the object), records the bucket's have_fsio()
-     * and versioned(), and keeps its handles in *fo.  mtx not held */
+    /* design §7:  the path this file's opens take, and their permission
+     * (§3.5):  runs an RGWOpenRequest for each access asked for, whether
+     * or not the file is open, s3:GetObject to read, s3:PutObject to
+     * write.  Without an open it records the bucket's have_fsio() and
+     * versioned().  The request's bucket and object are kept in *fo.
+     * `io`, of the file's global record:  none where its session has been
+     * allowed that access.  mtx not held */
     int choose_path(uint32_t posix_flags, uint32_t rgw_openflags,
-                    first_open* fo, bool* fsio);
+                    first_open* fo, bool* fsio, bool io = false);
 
     int open2(file::Open** /* out */, uint32_t posix_flags,
               uint32_t rgw_openflags,

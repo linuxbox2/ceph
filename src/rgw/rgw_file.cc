@@ -3478,13 +3478,19 @@ namespace rgw {
   } /* RGWFileHandle::do_open(...) */
 
   int RGWFileHandle::choose_path(uint32_t posix_flags, uint32_t rgw_openflags,
-                                 first_open* fo, bool* fsio)
+                                 first_open* fo, bool* fsio, bool io)
   {
     *fsio = false;
     auto* driver = g_rgwlib->get_driver();
     if (! driver->have_fsio()) {
       return 0;              /* no request:  this driver's path, as today */
     }
+    const bool writes = (posix_flags & (O_WRONLY | O_RDWR)) ||
+      (rgw_openflags & RGW_OPEN_FLAG_CREATE);
+    /* the global record is read-write once written, whatever its clients
+     * asked for:  its reads are authorized as they come (readv()) */
+    const bool reads = ! (posix_flags & O_WRONLY) &&
+      ! (writes && (rgw_openflags & RGW_OPEN_FLAG_V3));
     {
       lock_guard guard(mtx);
       file* f = get_if<file>(&variant_type);
@@ -3492,8 +3498,13 @@ namespace rgw {
         return -EISDIR;
       }
       if (is_open()) {
-        *fsio = f->fsio_path;
-        return 0;
+        const file::Open* g = f->global_open;
+        if (! f->fsio_path ||
+            (io && g && g->established &&
+             (writes ? f->global_open->is_write_open() : g->reads_allowed))) {
+          *fsio = f->fsio_path;
+          return 0;
+        }
       }
     }
     auto* fs = get_fs();
@@ -3505,30 +3516,32 @@ namespace rgw {
      * name of its containing directory and got NoSuchBucket */
     const std::string& bkt_name = bucket_name();
     std::string obj_name = relative_object_name();
-    uint32_t op_flags = RGWOpenRequest::FLAG_NONE;
-    if (posix_flags & (O_WRONLY | O_RDWR)) {
-      op_flags |= RGWOpenRequest::FLAG_WRITE;
+    std::optional<RGWOpenRequest> req0;
+    auto ask = [&] (uint32_t op_flags) {
+      req0.emplace(cct, driver->get_user(fs->get_user()->user_id), bkt_name,
+		   obj_name, op_flags);
+      return g_rgwlib->get_fe()->execute_req(&*req0);
+    };
+    int rc = 0;
+    if (reads) {
+      rc = ask(RGWOpenRequest::FLAG_NONE);
+      /* §3.1 step 1:  a name created and not yet published has no S3
+       * object, which a read open's object load requires;  bucket-only,
+       * and the driver's join returns ENOENT for a name that does not exist
+       * (2026-12-02) */
+      if (rc == -ENOENT) {
+        rc = ask(RGWOpenRequest::FLAG_UNPUBLISHED);
+      }
     }
-    if (rgw_openflags & RGW_OPEN_FLAG_CREATE) {
-      op_flags |= RGWOpenRequest::FLAG_CREATE;
-    }
-    RGWOpenRequest req0(cct, driver->get_user(fs->get_user()->user_id),
-			bkt_name, obj_name, op_flags);
-    int rc = g_rgwlib->get_fe()->execute_req(&req0);
-    /* §3.1 step 1:  a name created and not yet published has no S3
-     * object, which a read open's object load requires;  bucket-only,
-     * and the driver's join returns ENOENT for a name that does not exist
-     * (2026-12-02) */
-    std::optional<RGWOpenRequest> req1;
-    if (rc == -ENOENT && ! (op_flags & RGWOpenRequest::FLAG_WRITE)) {
-      req1.emplace(cct, driver->get_user(fs->get_user()->user_id), bkt_name,
-		   obj_name, op_flags | RGWOpenRequest::FLAG_UNPUBLISHED);
-      rc = g_rgwlib->get_fe()->execute_req(&*req1);
+    if (rc == 0 && writes) {
+      rc = ask(RGWOpenRequest::FLAG_WRITE |
+	       ((rgw_openflags & RGW_OPEN_FLAG_CREATE) ?
+		RGWOpenRequest::FLAG_CREATE : RGWOpenRequest::FLAG_NONE));
     }
     if (rc < 0) {
       return rc;
     }
-    RGWOpenRequest& req = req1 ? *req1 : req0;
+    RGWOpenRequest& req = *req0;
     const bool serves = req.sal_bucket->have_fsio();
     if (! serves) {
       ldpp_dout_fmt(fs, 4, "{} {}: bucket {} does not serve FSIO;  the legacy path",
@@ -3807,6 +3820,29 @@ namespace rgw {
       return -EBADF;
     }
 
+    const bool writes = posix_flags & (O_WRONLY | O_RDWR);
+    /* §3.5:  what access it adds is authorized, before the lock is taken */
+    {
+      bool add_read = ! (posix_flags & O_WRONLY), add_write = writes;
+      {
+        lock_guard guard(mtx);
+        if (! open->global && ! open->established) {
+          return -EBADF;	/* closed, not yet released */
+        }
+        add_read = add_read && (open->posix_flags & O_WRONLY);
+        add_write = add_write && ! open->is_write_open();
+      }
+      if (add_read || add_write) {
+        first_open fo;
+        bool fsio;
+        if (int rc = choose_path(! add_write ? O_RDONLY :
+				 add_read ? O_RDWR : O_WRONLY,
+				 RGW_OPEN_FLAG_NONE, &fo, &fsio); rc < 0) {
+          return rc;
+        }
+      }
+    }
+
     lock_guard guard(mtx);
     if (! open->global && ! open->established) {
       return -EBADF;	/* closed, not yet released */
@@ -3816,7 +3852,6 @@ namespace rgw {
       return -EISDIR;
     }
     const DoutPrefix dp(fs->get_context(), dout_subsys, "rgw reopen2: ");
-    const bool writes = posix_flags & (O_WRONLY | O_RDWR);
     const bool wrote = open->is_write_open();
     const bool truncs = writes && (posix_flags & O_TRUNC);
 
@@ -3959,6 +3994,8 @@ namespace rgw {
         open_report(args);
         if (want_write) {
           arm_stateless_timer();
+        } else {
+          g->reads_allowed = true;	// choose_path() asked
         }
         if (out) {
           *out = g;
@@ -3983,6 +4020,7 @@ namespace rgw {
       }
       /* a new write session:  its own idle event, matched by gen */
       g->established = true;
+      g->reads_allowed = ! want_write;	// choose_path() asked
       ++g->gen;
       g->sole_writer = 0;
       g->mixed = false;
@@ -4142,7 +4180,7 @@ namespace rgw {
           io_cond.wait(guard, [open] { return ! open->finalizing; });
           continue;
         }
-        if (open->global && ! open->established) {
+        if (open->global && (! open->established || ! open->reads_allowed)) {
           guard.unlock();
           if (int rc = open_global(O_RDONLY, RGW_OPEN_FLAG_V3); rc < 0) {
             return rc == -ENOENT ? -ESTALE : rc;	// §3.1 step 1:  by handle
@@ -4415,7 +4453,7 @@ namespace rgw {
   {
     first_open fo;
     bool fsio;
-    if (int rc = choose_path(O_RDWR, RGW_OPEN_FLAG_NONE, &fo, &fsio); rc < 0) {
+    if (int rc = choose_path(O_WRONLY, RGW_OPEN_FLAG_NONE, &fo, &fsio); rc < 0) {
       return rc;
     }
     if (! fsio) {
@@ -6932,8 +6970,8 @@ int rgw_read(struct rgw_fs *rgw_fs,
   RGWFileHandle::first_open fo;
   bool fsio{false};
   if (rgw_fh->is_file()) {
-    if (int rc = rgw_fh->choose_path(O_RDONLY, RGW_OPEN_FLAG_V3, &fo, &fsio);
-        rc < 0) {
+    if (int rc = rgw_fh->choose_path(O_RDONLY, RGW_OPEN_FLAG_V3, &fo, &fsio,
+				     true); rc < 0) {
       return rc;
     }
   }
@@ -7015,7 +7053,7 @@ int rgw_write(struct rgw_fs *rgw_fs,
 
   RGWFileHandle::first_open fo;
   bool fsio;
-  rc = rgw_fh->choose_path(O_RDWR, flags, &fo, &fsio);
+  rc = rgw_fh->choose_path(O_WRONLY, flags, &fo, &fsio, true);
   if (rc < 0) {
     return rc;
   }

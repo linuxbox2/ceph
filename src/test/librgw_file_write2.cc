@@ -3392,6 +3392,212 @@ TEST(OPEN2, HANDLE_KEY_IS_THE_OBJECTS_THROUGH_EVERY_MOUNT)
   (void) s3_delete(name);
 }
 
+/* §3.5, authorization:  every open, and every widening of one, asks for
+ * each access it is to have, whatever the file has open already.  A second
+ * RGW user, whose rights on the bucket its policy sets */
+struct LimitedUser {
+  static constexpr const char* name = "fsio-limited";
+  static constexpr const char* akey = "FSIOLIMITEDACCESS0001";
+  static constexpr const char* skey = "fsiolimitedsecret0001";
+  const DoutPrefix dp{g_ceph_context, ceph_subsys_rgw, "limited user: "};
+  rgw_fs* m{nullptr};
+  rgw_file_handle* bfh{nullptr};
+  bool policy_set{false};
+
+  static std::string statement(const char* actions)
+  {
+    return fmt::format(
+      R"({{"Effect":"Allow","Principal":{{"AWS":["arn:aws:iam:::user/{}"]}},)"
+      R"("Action":[{}],"Resource":["arn:aws:s3:::{}","arn:aws:s3:::{}/*"]}})",
+      name, actions, bucket_name, bucket_name);
+  }
+  int policy(const std::string& statements)
+  {
+    auto* driver = rgw::g_rgwlib->get_driver();
+    std::unique_ptr<rgw::sal::Bucket> b;
+    if (int r = driver->load_bucket(&dp, rgw_bucket("", bucket_name), &b,
+				    null_yield); r < 0) {
+      return r;
+    }
+    ceph::buffer::list bl;
+    bl.append(fmt::format(R"({{"Version":"2012-10-17","Statement":[{}]}})",
+			  statements));
+    rgw::sal::Attrs attrs;
+    attrs[RGW_ATTR_IAM_POLICY] = std::move(bl);
+    policy_set = true;
+    return b->merge_and_store_attrs(&dp, attrs, null_yield);
+  }
+  /* `actions` alone, on the bucket and its objects */
+  int allow(const char* actions)
+  {
+    return policy(statement(actions));
+  }
+  int start()
+  {
+    auto* driver = rgw::g_rgwlib->get_driver();
+    auto u = driver->get_user(rgw_user("", name));
+    auto& info = u->get_info();
+    info.user_id = rgw_user("", name);
+    info.display_name = name;
+    info.access_keys[akey] = RGWAccessKey(akey, skey);
+    if (int r = u->store_user(&dp, null_yield, false); r < 0) {
+      return r;
+    }
+    if (int r = allow(R"("s3:*")"); r < 0) {
+      return r;
+    }
+    if (int r = rgw_mount2(rgw_h, name, akey, skey, bucket_name.c_str(), &m,
+			   RGW_MOUNT_FLAG_NONE); r < 0) {
+      return r;
+    }
+    bfh = m->root_fh;
+    return 0;
+  }
+  int lookup(const std::string& obj, rgw_file_handle** fh)
+  {
+    return rgw_lookup(m, bfh, obj.c_str(), fh, nullptr, 0,
+		      RGW_LOOKUP_FLAG_NONE);
+  }
+  ~LimitedUser()
+  {
+    if (m) {
+      (void) rgw_umount(m, RGW_UMOUNT_FLAG_NONE);
+    }
+    auto* driver = rgw::g_rgwlib->get_driver();
+    if (policy_set) {
+      std::unique_ptr<rgw::sal::Bucket> b;
+      if (driver->load_bucket(&dp, rgw_bucket("", bucket_name), &b,
+			      null_yield) == 0) {
+	auto attrs = b->get_attrs();
+	attrs.erase(RGW_ATTR_IAM_POLICY);
+	b->set_attrs(attrs);
+	(void) b->put_info(&dp, false, ceph::real_time(), null_yield);
+      }
+    }
+    auto u = driver->get_user(rgw_user("", name));
+    if (u->load_user(&dp, null_yield) == 0) {
+      (void) u->remove_user(&dp, null_yield);
+    }
+  }
+};
+
+static int limited_read(rgw_open_fd fd, char* buf, size_t len)
+{
+  struct iovec iov{buf, len};
+  uint64_t n = 0;
+  const int r = rgw_readv(fd, &iov, 1, 0, &n, RGW_READ_FLAG_NONE);
+  return r < 0 ? r : static_cast<int>(n);
+}
+
+/* a user that may only read:  no write open, no widening, no truncate and
+ * no NFSv3 write, while a read open of the file is held */
+TEST(OPEN2, AUTHZ_A_READER_CANNOT_WRITE_AN_OPEN_FILE)
+{
+  LimitedUser u;
+  ASSERT_EQ(0, u.start());
+  const std::string name{"authz-reader"};
+  ASSERT_EQ(0, s3_put(name, "original"));
+  rgw_file_handle* fh = nullptr;
+  ASSERT_EQ(0, u.lookup(name, &fh));
+  ASSERT_EQ(0, u.allow(R"("s3:GetObject","s3:ListBucket")"));
+
+  rgw_open_fd r{};
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &r, nullptr, O_RDONLY, RGW_OPEN_FLAG_NONE));
+  rgw_open_fd w{};
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, fh, &w, nullptr, O_WRONLY,
+			       RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, fh, &w, nullptr, O_RDWR,
+			       RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_reopen2(r, O_RDWR, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_reopen2(r, O_WRONLY, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_truncate(u.m, fh, 0, RGW_TRUNCATE_FLAG_NONE));
+  size_t n = 0;
+  char x[] = "XX";
+  EXPECT_EQ(-EACCES, rgw_write(u.m, fh, 0, 2, &n, x, RGW_OPEN_FLAG_V3));
+  /* and by an NFSv3 client that has read the file */
+  char buf[16];
+  ASSERT_EQ(0, rgw_read(u.m, fh, 0, 8, &n, buf, RGW_READ_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_write(u.m, fh, 0, 2, &n, x, RGW_OPEN_FLAG_V3));
+
+  /* the read open is as it was */
+  EXPECT_EQ(8, limited_read(r, buf, 8));
+  EXPECT_EQ("original", std::string(buf, 8));
+  ASSERT_EQ(0, rgw_close2(r, RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_release2(r, RGW_RELEASE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_fh_rele(u.m, fh, RGW_FH_RELE_FLAG_NONE));
+  EXPECT_EQ("original", s3_contents(name));
+  (void) s3_delete(name);
+}
+
+/* a user that may only write:  no read-write open, no read open beside its
+ * write open, no widening to read, and no NFSv3 read through the record its
+ * write made read-write */
+TEST(OPEN2, AUTHZ_A_WRITER_CANNOT_READ)
+{
+  LimitedUser u;
+  ASSERT_EQ(0, u.start());
+  const std::string name{"authz-writer"};
+  ASSERT_EQ(0, s3_put(name, "secret!!"));
+  rgw_file_handle* fh = nullptr;
+  ASSERT_EQ(0, u.lookup(name, &fh));
+  ASSERT_EQ(0, u.allow(R"("s3:PutObject","s3:ListBucket")"));
+
+  rgw_open_fd w{}, r{};
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, fh, &w, nullptr, O_RDWR,
+			       RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &w, nullptr, O_WRONLY, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, fh, &r, nullptr, O_RDONLY,
+			       RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_reopen2(w, O_RDWR, RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, rgw_close2(w, RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_release2(w, RGW_RELEASE_FLAG_NONE));
+
+  size_t n = 0;
+  char x[] = "XX", buf[16];
+  ASSERT_EQ(0, rgw_write(u.m, fh, 0, 2, &n, x, RGW_OPEN_FLAG_V3));
+  EXPECT_EQ(-EACCES, rgw_read(u.m, fh, 0, 8, &n, buf, RGW_READ_FLAG_NONE));
+  rgw_open_fd g{};
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &g, nullptr, O_RDWR, RGW_OPEN_FLAG_V3));
+  EXPECT_EQ(-EACCES, limited_read(g, buf, 8));
+  /* allowed since, it reads what it wrote */
+  ASSERT_EQ(0, u.allow(R"("s3:GetObject","s3:PutObject","s3:ListBucket")"));
+  EXPECT_EQ(8, limited_read(g, buf, 8));
+  EXPECT_EQ("XXcret!!", std::string(buf, 8));
+  ASSERT_EQ(0, rgw_close(u.m, fh, RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_fh_rele(u.m, fh, RGW_FH_RELE_FLAG_NONE));
+  EXPECT_EQ("XXcret!!", s3_contents(name));
+  (void) s3_delete(name);
+}
+
+/* a right taken away between two opens is missed by the second, though the
+ * first is still held;  given back, an open has it */
+TEST(OPEN2, AUTHZ_EACH_OPEN_ASKS_AGAIN)
+{
+  LimitedUser u;
+  ASSERT_EQ(0, u.start());
+  const std::string name{"authz-again"};
+  ASSERT_EQ(0, s3_put(name, "original"));
+  rgw_file_handle* fh = nullptr;
+  ASSERT_EQ(0, u.lookup(name, &fh));
+
+  rgw_open_fd a{}, b{};
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &a, nullptr, O_RDWR, RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, u.allow(R"("s3:GetObject","s3:ListBucket")"));
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, fh, &b, nullptr, O_RDWR,
+			       RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &b, nullptr, O_RDONLY, RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_reopen2(b, O_RDWR, RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, u.allow(R"("s3:GetObject","s3:PutObject","s3:ListBucket")"));
+  EXPECT_EQ(0, rgw_reopen2(b, O_RDWR, RGW_OPEN_FLAG_NONE));
+  for (auto fd : {b, a}) {
+    ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+    ASSERT_EQ(0, rgw_release2(fd, RGW_RELEASE_FLAG_NONE));
+  }
+  ASSERT_EQ(0, rgw_fh_rele(u.m, fh, RGW_FH_RELE_FLAG_NONE));
+  EXPECT_EQ("original", s3_contents(name));
+  (void) s3_delete(name);
+}
+
 /* a file still open at the unmount is closed by it, and published */
 TEST(OPEN2, UMOUNT_PUBLISHES_AN_UNCLOSED_WRITE)
 {
