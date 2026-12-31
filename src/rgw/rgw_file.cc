@@ -278,6 +278,17 @@ namespace rgw {
     return fhr;
   } /* RGWLibFS::fake_leaf */
 
+  /* the bucket's driver if it takes attribute changes in place:  an empty
+   * change returns 0 there (A.1, §7) */
+  rgw::sal::FSIODriver* RGWLibFS::fsio_in_place_driver(
+    const DoutPrefixProvider* dpp, rgw::sal::Bucket* bucket)
+  {
+    auto* fd = fsio_driver(bucket);
+    rgw::sal::FSIOView probe;
+    return (fd && fd->setattrs(dpp, rgw_obj_key{}, {}, {}, nullptr, probe,
+			       nullptr, nullptr, 0) == 0) ? fd : nullptr;
+  }
+
   LookupFHResult RGWLibFS::stat_leaf(RGWFileHandle* parent,
 				     const char *path,
 				     enum rgw_fh_type type,
@@ -291,6 +302,11 @@ namespace rgw {
 
     std::string obj_path = parent->format_child_name(path, false);
 
+    /* a driver that takes a directory's changes in place, and its bucket */
+    std::unique_ptr<rgw::sal::Bucket> sal_bucket;
+    rgw::sal::FSIODriver* dir_fd = nullptr;
+    bool no_dir_object = false;
+
     /* Resolve the NFS view directly, when the driver has one.  The
      * fallback below synthesizes an S3 GET, which cannot see a shadow
      * and brings a lookup-time s3:GetObject check that is the wrong
@@ -298,12 +314,12 @@ namespace rgw {
      * positional view, and should not be extended. */
     {
       const DoutPrefix dp(cct, dout_subsys, "rgw stat_leaf: ");
-      std::unique_ptr<rgw::sal::Bucket> sal_bucket;
       int rc = g_rgwlib->get_driver()->load_bucket(
 	&dp, rgw_bucket(user->get_tenant(), parent->bucket_name()),
 	&sal_bucket, null_yield);
       if (rc == 0) {
 	auto* fd = fsio_driver(sal_bucket.get());
+	dir_fd = fsio_in_place_driver(&dp, sal_bucket.get());
 	/* a file this mount has a handle of:  its attributes are looked up one
 	 * at a time, with GETATTR's (D-14) */
 	if (fd && type != RGW_FS_TYPE_DIRECTORY) {
@@ -439,6 +455,45 @@ namespace rgw {
 	  continue;
 
 	obj_path += "/";
+	if (dir_fd) {
+	  /* §4.6:  its object as a file's, by the driver */
+	  const DoutPrefix dp(cct, dout_subsys, "rgw stat_leaf: ");
+	  struct stat st{};
+	  rgw::sal::Attrs attrs;
+	  rgw::sal::FSIOView view;
+	  const int r = dir_fd->stat_view(&dp, rgw_obj_key(obj_path), &st,
+					  &attrs, &view, 0);
+	  if (r == -ENOTSUP || r == -ENOENT) {
+	    no_dir_object = true;
+	    continue;
+	  }
+	  if (r < 0) {
+	    if (r == -EAGAIN) {
+	      get<1>(fhr) |= RGWFileHandle::FLAG_RETRY;
+	    }
+	    goto done;
+	  }
+	  fhr = lookup_fh(parent, path, RGWFileHandle::FLAG_DIRECTORY);
+	  if (RGWFileHandle* rgw_fh = get<0>(fhr)) {
+	    lock_guard guard(rgw_fh->mtx);
+	    if (auto* d = std::get_if<RGWFileHandle::directory>(
+		  &rgw_fh->variant_type)) {
+	      if (get<1>(fhr) & RGWFileHandle::FLAG_CREATE) {
+		rgw_fh->set_times(view.mtime);
+		rgw_fh->set_dir_stat(st, view);
+	      } else {
+		d->expire_attrs();	// this read may be the older
+	      }
+	      if (auto i = attrs.find(RGW_ATTR_ETAG); i != attrs.end()) {
+		rgw_fh->set_etag(i->second);
+	      }
+	      if (auto i = attrs.find(RGW_ATTR_ACL); i != attrs.end()) {
+		rgw_fh->set_acls(i->second);
+	      }
+	    }
+	  }
+	  goto done;
+	}
 	RGWStatObjRequest req(cct, user->clone(),
 			      parent->bucket_name(), obj_path,
 			      RGWStatObjRequest::FLAG_NONE);
@@ -503,6 +558,17 @@ namespace rgw {
 	      RGWFileHandle* rgw_fh = get<0>(fhr);
 	      lock_guard guard(rgw_fh->mtx);
 	      rgw_fh->set_mtime(parent->get_mtime());
+	      auto* d = std::get_if<RGWFileHandle::directory>(
+		&rgw_fh->variant_type);
+	      if (d && dir_fd) {
+		if (get<1>(fhr) & RGWFileHandle::FLAG_CREATE) {
+		  rgw_fh->set_dir_stat({}, {});
+		}
+		if (! (get<1>(fhr) & RGWFileHandle::FLAG_CREATE) ||
+		    ! no_dir_object) {
+		  d->expire_attrs();
+		}
+	      }
 	    }
 	  }
 	}
@@ -1184,9 +1250,26 @@ namespace rgw {
        * set on it since (DECISIONS 2026-12-23) */
       req.create_only = true;
 
-      /* save attrs */
-      req.emplace_attr(RGW_ATTR_UNIX_KEY1, std::move(ux_key));
-      req.emplace_attr(RGW_ATTR_UNIX1, std::move(ux_attrs));
+      /* save attrs:  the fields, where the driver changes them in place */
+      const DoutPrefix dp(cct, dout_subsys, "rgw mkdir: ");
+      std::unique_ptr<rgw::sal::Bucket> b;
+      if (g_rgwlib->get_driver()->load_bucket(
+	    &dp, rgw_bucket(user->get_tenant(), parent->bucket_name()), &b,
+	    null_yield) == 0 && fsio_in_place_driver(&dp, b.get())) {
+	namespace uf = rgw::unix_fields;
+	auto put = [&req](std::string_view k, const std::string& v) {
+	  buffer::list f;
+	  f.append(v);
+	  req.emplace_attr(std::string{k}, std::move(f));
+	};
+	put(uf::FILE_OWNER, uf::format_id(rgw_fh->state.owner_uid));
+	put(uf::FILE_GROUP, uf::format_id(rgw_fh->state.owner_gid));
+	put(uf::FILE_PERMISSIONS,
+	    uf::format_permissions(rgw_fh->state.unix_mode));
+      } else {
+	req.emplace_attr(RGW_ATTR_UNIX_KEY1, std::move(ux_key));
+	req.emplace_attr(RGW_ATTR_UNIX1, std::move(ux_attrs));
+      }
 
       rc = g_rgwlib->get_fe()->execute_req(&req);
       rc2 = req.get_ret();
@@ -1609,9 +1692,168 @@ namespace rgw {
 	return rgw_fh->stat(st, RGWFileHandle::FLAG_STAT_HEAD);
       }
     }
+    /* §4.6 Freshness:  a directory's owner and mode, past their bound */
+    if (auto* d = std::get_if<RGWFileHandle::directory>(
+	  &rgw_fh->variant_type);
+	d && ! rgw_fh->is_root() && ! rgw_fh->is_bucket()) {
+      bool expired;
+      {
+	lock_guard guard(rgw_fh->mtx);
+	expired = ! fsio_trusted ||
+	  ceph::mono_clock::now() - d->attrs_read >=
+	  cct->_conf.get_val<std::chrono::seconds>(
+	    "rgw_nfs_attr_revalidate_secs");
+      }
+      if (expired) {
+	const DoutPrefix dp(cct, dout_subsys, "rgw getattr: ");
+	if (int r = lookup_dir_attrs(&dp, rgw_fh); r < 0) {
+	  return r;
+	}
+      }
+    }
     /* if rgw_fh is a directory, mtime will be advanced */
     return rgw_fh->stat(st);
   } /* RGWLibFS::getattr */
+
+  int RGWLibFS::lookup_dir_attrs(const DoutPrefixProvider* dpp,
+				 RGWFileHandle* rgw_fh)
+  {
+    std::unique_ptr<rgw::sal::Bucket> b;
+    int r = g_rgwlib->get_driver()->load_bucket(
+      dpp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()), &b,
+      null_yield);
+    if (r < 0) {
+      return r;
+    }
+    auto* fd = fsio_in_place_driver(dpp, b.get());
+    const rgw_obj_key key(rgw_fh->relative_object_name() + "/");
+    unique_lock guard(rgw_fh->mtx);
+    auto& d = std::get<RGWFileHandle::directory>(rgw_fh->variant_type);
+    if (! fd) {
+      d.attrs_read = ceph::mono_clock::now();	// asked again past the bound
+      return 0;
+    }
+    struct stat st;
+    rgw::sal::FSIOView view;
+    bool settled = false;
+    static constexpr int passes = 4;	// each a change or invalidation between
+    for (int pass = 0; pass < passes && ! settled; ++pass) {
+      const uint64_t seq = d.inval_seq;
+      guard.unlock();
+      memset(&st, 0, sizeof(st));
+      view = {};
+      r = fd->stat_view(dpp, key, &st, nullptr, &view, 0);
+      guard.lock();
+      settled = d.inval_seq == seq;
+    }
+    if (r == -ENOTSUP || r == -ENOENT) {
+      st = {};				// no object:  the defaults
+      view = {};
+    } else if (r < 0) {
+      return r;
+    }
+    rgw_fh->set_dir_stat(st, view);
+    if (! settled) {
+      d.attrs_read = {};		// used once, and read again
+    }
+    return 0;
+  }
+
+  int RGWLibFS::fsio_dir_change(RGWFileHandle* rgw_fh,
+				const rgw::sal::FSIOAttrSet& set,
+				unique_lock& guard)
+  {
+    const DoutPrefix dp(cct, dout_subsys, "rgw fsio_dir_change: ");
+    std::unique_ptr<rgw::sal::Bucket> b;
+    int rc = g_rgwlib->get_driver()->load_bucket(
+      &dp, rgw_bucket(user->get_tenant(), rgw_fh->bucket_name()), &b,
+      null_yield);
+    if (rc < 0) {
+      return rc;
+    }
+    auto* fd = fsio_in_place_driver(&dp, b.get());
+    if (! fd) {
+      return -ENOTSUP;
+    }
+    if (! set.uid && ! set.gid && ! set.mode && ! set.atime) {
+      return 0;				// its mtime is not a client's to set
+    }
+    auto& d = std::get<RGWFileHandle::directory>(rgw_fh->variant_type);
+    const std::string obj_name = rgw_fh->relative_object_name() + "/";
+    const rgw_obj_key key(obj_name);
+    struct stat st{};
+    static constexpr int tries = 3;	// its object made, or removed, between
+    rc = -ENOENT;
+    for (int t = 0; t < tries && rc == -ENOENT; ++t) {
+      if (! d.fsio_view.valid) {
+	rgw::sal::FSIOView view;
+	rc = fd->stat_view(&dp, key, &st, nullptr, &view, 0);
+	if (rc == -ENOTSUP || rc == -ENOENT) {
+	  /* materialize it, with nothing set;  another may have since */
+	  buffer::list bl;
+	  RGWPutObjRequest req(get_context(), user->clone(),
+			       rgw_fh->bucket_name(), obj_name, bl);
+	  req.create_only = true;
+	  rc = g_rgwlib->get_fe()->execute_req(&req);
+	  if (rc == 0) {
+	    rc = req.get_ret();
+	  }
+	  if (rc < 0 && rc != -ERR_PRECONDITION_FAILED) {
+	    return rc;
+	  }
+	  view = {};
+	  rc = fd->stat_view(&dp, key, &st, nullptr, &view, 0);
+	  if (rc == -ENOTSUP) {
+	    rc = -ENOENT;		// removed again
+	  }
+	}
+	if (rc == -ENOENT) {
+	  continue;
+	}
+	if (rc < 0) {
+	  return rc;
+	}
+	d.fsio_view = view;
+      }
+      st = {};
+      RGWFSIOSetAttrsRequest req(
+	cct, user->clone(), rgw_fh->bucket_name(), obj_name,
+	[&](const DoutPrefixProvider* rdp) {
+	  return fd->setattrs(rdp, key, set, {}, nullptr, d.fsio_view, &st,
+			      nullptr, 0);
+	});
+      rc = g_rgwlib->get_fe()->execute_req(&req);
+      if (rc == 0) {
+	rc = req.get_ret();
+      }
+      if (rc == -ENOENT) {
+	d.fsio_view.valid = false;
+      }
+    }
+    if (rc == -ECANCELED) {
+      /* as a file's (§3.9 step 2):  the client checks and sends it again */
+      d.fsio_view.valid = false;
+      d.expire_attrs();
+      guard.unlock();
+      rgw_fh->invalidate();
+      return -EAGAIN;
+    }
+    if (rc == -ERR_FSIO_BUSY) {
+      return -EAGAIN;
+    }
+    if (rc == -ENOENT) {
+      return -ESTALE;
+    }
+    if (rc == 0) {
+      ++d.inval_seq;			// a read under way may be the older
+      if (st.st_mode) {
+	rgw_fh->set_dir_stat(st, d.fsio_view);
+      } else {
+	d.expire_attrs();		// made, but its re-read failed
+      }
+    }
+    return rc;
+  }
 
   int RGWLibFS::fsio_change(RGWFileHandle* rgw_fh,
 			    const rgw::sal::FSIOAttrSet& set,
@@ -1765,6 +2007,27 @@ namespace rgw {
 	if (rc == 0) {
 	  rgw_fh->create_stat(st, mask);
 	}
+	return rc;
+      }
+    }
+
+    if (std::holds_alternative<RGWFileHandle::directory>(
+	  rgw_fh->variant_type)) {
+      rgw::sal::FSIOAttrSet change;
+      if (mask & RGW_SETATTR_UID) {
+	change.uid = st->st_uid;
+      }
+      if (mask & RGW_SETATTR_GID) {
+	change.gid = st->st_gid;
+      }
+      if (mask & RGW_SETATTR_MODE) {
+	change.mode = (st->st_mode & ~S_IFMT) | S_IFDIR;
+      }
+      if (mask & RGW_SETATTR_ATIME) {
+	change.atime = real_clock::from_timespec(st->st_atim);
+      }
+      rc = fsio_dir_change(rgw_fh, change, guard);
+      if (rc != -ENOTSUP) {
 	return rc;
       }
     }
@@ -5271,6 +5534,8 @@ namespace rgw {
       }
       return;
     }
+    /* its own attributes may be what changed */
+    std::get<directory>(variant_type).expire_attrs();
     /* a directory's entries:  a forced, monotone advance, its clients'
      * next GETATTR seeing a changed directory (A.5) */
     const auto now = real_clock::now();

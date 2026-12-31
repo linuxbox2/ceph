@@ -10708,9 +10708,6 @@ int RadosFSIODriver::setattrs(const DoutPrefixProvider* dpp,
 			      uint32_t flags)
 {
   const auto& info = bucket->get_info();
-  if (key.name.ends_with('/')) {
-    return -ENOTSUP;			// directories:  legacy
-  }
   /* C4:  an empty change sends nothing */
   if (!set.uid && !set.gid && !set.mode && !set.mtime && !set.atime &&
       set.xattrs.empty() && remove.empty()) {

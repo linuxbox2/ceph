@@ -66,6 +66,10 @@
  * default (FSIO_RADOS_DESIGN.md §4.6) */
 #define RGW_FSIO_DEFAULT_MODE (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
 
+/* and a directory's */
+#define RGW_FSIO_DEFAULT_DIR_MODE (S_IRWXU | S_IRGRP | S_IXGRP |	\
+				   S_IROTH | S_IXOTH)
+
 
 namespace rgw {
 
@@ -454,6 +458,18 @@ namespace rgw {
       uint32_t flags;
       rgw_obj_key last_marker;
       struct timespec last_readdir;
+
+      /* §4.6:  its object's view, for its changes;  when its attributes
+       * were last read (zero:  due now);  and the changes and
+       * invalidations since, as a file's.  Under mtx */
+      rgw::sal::FSIOView fsio_view;
+      ceph::mono_time attrs_read{};
+      uint64_t inval_seq{0};
+
+      void expire_attrs() {
+	attrs_read = {};
+	++inval_seq;
+      }
 
       directory() : flags(FLAG_NONE), last_readdir{0,0} {}
     };
@@ -1244,6 +1260,28 @@ namespace rgw {
       local_changes.fetch_add(1, std::memory_order_acq_rel);
     }
 
+    /* §4.6:  an FSIO-served directory's identity, from its object, or the
+     * defaults with none (`view` not valid);  its times stay the
+     * namespace's (advance_mtime()), a change moving ctime.  Under mtx */
+    void set_dir_stat(const struct stat& st,
+		      const rgw::sal::FSIOView& view) {
+      state.owner_uid = view.has_uid ? st.st_uid : 0;
+      state.owner_gid = view.has_gid ? st.st_gid : 0;
+      state.unix_mode = S_IFDIR |
+	(view.has_mode ? (st.st_mode & ~(S_IFMT | S_ISUID)) :
+	 RGW_FSIO_DEFAULT_DIR_MODE);
+      if (view.valid) {
+	state.atime = st.st_atim;
+	if (real_clock::from_timespec(state.ctime) <
+	    real_clock::from_timespec(st.st_ctim)) {
+	  state.ctime = st.st_ctim;
+	}
+      }
+      auto& d = std::get<directory>(variant_type);
+      d.fsio_view = view;
+      d.attrs_read = ceph::mono_clock::now();
+    }
+
     /* §4.6:  what the driver shows of an FSIO-served file:  its size,
      * times, and identity, a default for each field the object does not
      * have (never the handle's last, which a replaced object's was);  the
@@ -1859,6 +1897,8 @@ namespace rgw {
       }
       return fd;
     }
+    rgw::sal::FSIODriver* fsio_in_place_driver(const DoutPrefixProvider* dpp,
+					       rgw::sal::Bucket* b);
     /* what the conflicting-exports rule compares (§7):  the bucket a
      * mount serves, empty for "/" */
     std::string served_bucket() const {
@@ -2159,6 +2199,15 @@ namespace rgw {
 						 bool by_name = false);
     /* what a stat by name returned, installed:  the view's attributes and the
      * object's etag, ACL and unix attributes.  Under the handle's mtx */
+    /* §4.6:  a directory's attributes, read from its object;  0 and nothing
+     * read where the driver takes no change in place */
+    int lookup_dir_attrs(const DoutPrefixProvider* dpp,
+			 RGWFileHandle* rgw_fh);
+    /* a directory's change, in place, its object made first if it has none;
+     * -ENOTSUP where the driver takes none.  `guard` holds rgw_fh->mtx */
+    int fsio_dir_change(RGWFileHandle* rgw_fh,
+			const rgw::sal::FSIOAttrSet& set,
+			std::unique_lock<std::mutex>& guard);
     void install_leaf(RGWFileHandle* rgw_fh, const struct stat& st,
 		      const rgw::sal::FSIOView& view, rgw::sal::Attrs& attrs);
 
@@ -4039,6 +4088,24 @@ public:
   void send_response() override {}
 
 }; /* RGWSetAttrsRequest */
+
+/* a change the FSIO driver makes, under RGWSetAttrs' permission check */
+class RGWFSIOSetAttrsRequest : public RGWSetAttrsRequest
+{
+  std::function<int(const DoutPrefixProvider*)> change;
+
+public:
+  RGWFSIOSetAttrsRequest(CephContext* _cct,
+			 std::unique_ptr<rgw::sal::User> _user,
+			 const std::string& _bname, const std::string& _oname,
+			 std::function<int(const DoutPrefixProvider*)> _change)
+    : RGWSetAttrsRequest(_cct, std::move(_user), _bname, _oname),
+      change(std::move(_change)) {}
+
+  void execute(optional_yield) override {
+    op_ret = change(this);
+  }
+}; /* RGWFSIOSetAttrsRequest */
 
 class RGWRMAttrsRequest : public RGWLibRequest,
 			  public RGWRMAttrs /* RGWOp */

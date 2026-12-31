@@ -3529,6 +3529,32 @@ TEST(OPEN2, AUTHZ_A_READER_CANNOT_WRITE_AN_OPEN_FILE)
   (void) s3_delete(name);
 }
 
+/* a user that may only read:  no change of a directory's attributes, one
+ * with an object or without */
+TEST(OPEN2, AUTHZ_A_READER_CANNOT_CHANGE_A_DIRECTORY)
+{
+  LimitedUser u;
+  ASSERT_EQ(0, u.start());
+  ASSERT_EQ(0, s3_put("authz-dir/", ""));
+  ASSERT_EQ(0, s3_put("authz-implicit/f", "x"));
+  ASSERT_EQ(0, u.allow(R"("s3:GetObject","s3:ListBucket")"));
+  for (const std::string name : {"authz-dir", "authz-implicit"}) {
+    rgw_file_handle* fh = nullptr;
+    ASSERT_EQ(0, u.lookup(name, &fh)) << name;
+    struct stat was{}, st{};
+    ASSERT_EQ(0, rgw_getattr(u.m, fh, &was, RGW_GETATTR_FLAG_NONE));
+    st.st_mode = 0777;
+    ASSERT_NE(was.st_mode & 07777, st.st_mode);
+    EXPECT_GT(0, rgw_setattr(u.m, fh, &st, RGW_SETATTR_MODE,
+			     RGW_SETATTR_FLAG_NONE)) << name;
+    ASSERT_EQ(0, rgw_getattr(u.m, fh, &st, RGW_GETATTR_FLAG_NONE));
+    EXPECT_EQ(was.st_mode, st.st_mode) << name;
+    ASSERT_EQ(0, rgw_fh_rele(u.m, fh, RGW_FH_RELE_FLAG_NONE));
+  }
+  (void) s3_delete("authz-dir/");
+  (void) s3_delete("authz-implicit/f");
+}
+
 /* a user that may only write:  no read-write open, no read open beside its
  * write open, no widening to read, and no NFSv3 read through the record its
  * write made read-write */

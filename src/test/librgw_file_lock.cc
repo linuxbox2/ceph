@@ -926,8 +926,8 @@ TEST(FsioLock, AttrChangeOverAMarkerRecallsDelegations) {
   }
 }
 
-/* a directory's attributes are its object's, stored by an ordinary RGW request:
- * one that fails, here for the object's owner, leaves the handle's as they were */
+/* a directory's attributes are its object's:  a change that is denied, here for
+ * the object's owner, leaves the handle's as they were */
 TEST(FsioLock, AFailedChangeOfADirectoryIsNotReported) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
@@ -952,9 +952,13 @@ TEST(FsioLock, AFailedChangeOfADirectoryIsNotReported) {
       RGW_ATTR_ACL, bl, null_yield, &dp, 0);
   };
   ASSERT_EQ(0, owned_by(rgw_user("", "someone-else")));
-  EXPECT_EQ(-EIO, chmod_of(fh, 0700));
+  EXPECT_EQ(-EACCES, chmod_of(fh, 0700));
   EXPECT_EQ(0750u, mode_of(fh));
   ASSERT_EQ(0, owned_by(b->get_owner()));
+  /* the object changed since the handle read it:  the client sends it again
+   * (RADOS design §3.9, step 2) */
+  EXPECT_EQ(-EAGAIN, chmod_of(fh, 0700));
+  EXPECT_EQ(0750u, mode_of(fh));
   EXPECT_EQ(0, chmod_of(fh, 0700));
   EXPECT_EQ(0700u, mode_of(fh));
   (void)rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);

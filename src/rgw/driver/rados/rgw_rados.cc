@@ -14555,6 +14555,9 @@ void RGWRados::fsio_notify_change(
     return;
   }
   const auto b = bucket.get_namespaced_name();
+  if (key.ends_with('/')) {
+    key.remove_suffix(1);		// a directory's handle is by its name
+  }
   fsio_notifier->add(key.empty() ? rgw::fh_hk_bucket(b) :
 		     rgw::fh_hk_object(b, key), token, origin_mount);
 }

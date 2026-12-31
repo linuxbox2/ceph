@@ -924,6 +924,141 @@ TEST(FsioPut, IdentityOfAnObjectS3Wrote) {
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
+/* §4.6, W40:  a directory's owner and mode, in `parent`'s bucket */
+void directory_identity(const std::string& bname,
+			struct rgw_file_handle* parent)
+{
+  struct rgw_fs* fs2 = nullptr;		// as another gateway's
+  ASSERT_EQ(0, rgw_mount2(lrgw, uid.c_str(), access_key.c_str(),
+			  secret_key.c_str(), "/", &fs2, RGW_MOUNT_FLAG_NONE));
+  struct stat st{};
+  struct rgw_file_handle* b2 = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs2, fs2->root_fh, bname.c_str(), &b2, &st, 0,
+			  RGW_LOOKUP_FLAG_NONE));
+  auto dir = [](struct rgw_fs* f, struct rgw_file_handle* p,
+		const std::string& name, struct rgw_file_handle** h) {
+    return rgw_lookup(f, p, name.c_str(), h, nullptr, 0,
+		      RGW_LOOKUP_FLAG_DIR);
+  };
+  auto get = [](struct rgw_fs* f, struct rgw_file_handle* h) {
+    struct stat s{};
+    EXPECT_EQ(0, rgw_getattr(f, h, &s, RGW_GETATTR_FLAG_NONE));
+    return s;
+  };
+  /* a client's:  sent again when told to */
+  auto set = [](struct rgw_fs* f, struct rgw_file_handle* h, struct stat s,
+		uint32_t mask) {
+    int r = -EAGAIN;
+    for (int i = 0; i < 3 && r == -EAGAIN; ++i) {
+      r = rgw_setattr(f, h, &s, mask, RGW_SETATTR_FLAG_NONE);
+    }
+    return r;
+  };
+  /* what fs2 shows, once it is `mode` or the bound is well past */
+  auto shown_there = [&](struct rgw_file_handle* h, mode_t mode) {
+    const auto until = std::chrono::steady_clock::now() +
+      g_ceph_context->_conf.get_val<std::chrono::seconds>(
+	"rgw_nfs_attr_revalidate_secs") + std::chrono::seconds(5);
+    struct stat s = get(fs2, h);
+    while (s.st_mode != mode && std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      s = get(fs2, h);
+    }
+    return s;
+  };
+
+  /* (1) no object of its own:  the defaults;  its first change makes one,
+   * with that change alone */
+  const auto implicit = fmt::format("dir-implicit-{}", getpid());
+  ASSERT_NO_FATAL_FAILURE(put(implicit + "/f", 'a', parent));
+  struct rgw_file_handle *h = nullptr, *h2 = nullptr;
+  ASSERT_EQ(0, dir(fs, parent, implicit, &h));
+  ASSERT_EQ(0, dir(fs2, b2, implicit, &h2));
+  st = get(fs, h);
+  EXPECT_EQ(mode_t(S_IFDIR | 0755), st.st_mode);
+  EXPECT_EQ(0u, st.st_uid);
+  EXPECT_EQ(0u, st.st_gid);
+  EXPECT_EQ(mode_t(S_IFDIR | 0755), get(fs2, h2).st_mode);
+  struct stat s{};
+  s.st_uid = 1000;
+  ASSERT_EQ(0, set(fs, h, s, RGW_SETATTR_UID));
+  st = get(fs, h);
+  EXPECT_EQ(mode_t(S_IFDIR | 0755), st.st_mode);
+  EXPECT_EQ(1000u, st.st_uid);
+
+  /* (4) the other mount's change of the mode alone keeps that owner,
+   * which it has not read */
+  s = {};
+  s.st_mode = 0711;
+  ASSERT_EQ(0, set(fs2, h2, s, RGW_SETATTR_MODE));
+  st = get(fs2, h2);
+  EXPECT_EQ(mode_t(S_IFDIR | 0711), st.st_mode);
+  EXPECT_EQ(1000u, st.st_uid) << "the other mount's chown undone";
+
+  /* (3) and a change made here is seen there, on the handle it holds */
+  s.st_mode = 0700;
+  ASSERT_EQ(0, set(fs, h, s, RGW_SETATTR_MODE));
+  st = shown_there(h2, S_IFDIR | 0700);
+  EXPECT_EQ(mode_t(S_IFDIR | 0700), st.st_mode);
+  EXPECT_EQ(1000u, st.st_uid);
+  rgw_fh_rele(fs2, h2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs, h, RGW_FH_RELE_FLAG_NONE);
+
+  /* (2) what S3 wrote on its object;  a directory's setgid bit is shown,
+   * its setuid bit is not */
+  const auto s3 = fmt::format("dir-s3-{}", getpid());
+  rgw::sal::Attrs keys;
+  keys[RGW_ATTR_META_PREFIX "file-owner"].append("1000");
+  keys[RGW_ATTR_META_PREFIX "file-group"].append("1001");
+  keys[RGW_ATTR_META_PREFIX "file-permissions"].append("0046750");
+  ASSERT_NO_FATAL_FAILURE(put(s3 + "/", 'a', parent, keys));
+  ASSERT_EQ(0, dir(fs, parent, s3, &h));
+  st = get(fs, h);
+  EXPECT_EQ(mode_t(S_IFDIR | 02750), st.st_mode);
+  EXPECT_EQ(1000u, st.st_uid);
+  EXPECT_EQ(1001u, st.st_gid);
+  rgw_fh_rele(fs, h, RGW_FH_RELE_FLAG_NONE);
+
+  /* an NFS mkdir's, read by the other mount */
+  const auto made = fmt::format("dir-made-{}", getpid());
+  s = {};
+  s.st_mode = 0750;
+  s.st_uid = 1002;
+  s.st_gid = 1003;
+  ASSERT_EQ(0, rgw_mkdir(fs, parent, made.c_str(), &s, RGW_SETATTR_MODE |
+			 RGW_SETATTR_UID | RGW_SETATTR_GID, &h,
+			 RGW_MKDIR_FLAG_NONE));
+  ASSERT_EQ(0, dir(fs2, b2, made, &h2));
+  st = get(fs2, h2);
+  EXPECT_EQ(mode_t(S_IFDIR | 0750), st.st_mode);
+  EXPECT_EQ(1002u, st.st_uid);
+  EXPECT_EQ(1003u, st.st_gid);
+  rgw_fh_rele(fs2, h2, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs, h, RGW_FH_RELE_FLAG_NONE);
+  rgw_fh_rele(fs2, b2, RGW_FH_RELE_FLAG_NONE);
+  rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE);
+}
+
+TEST(FsioPut, IdentityOfADirectory) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the identity shown is FSIO's";
+  }
+  directory_identity(bucket_name, bucket_fh);
+}
+
+TEST(FsioPut, IdentityOfADirectoryVersioned) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the identity shown is FSIO's";
+  }
+  directory_identity(versioned_name, versioned_fh);
+}
+
 /* A.6:  what the update callback last received */
 struct Updated {
   int calls = 0;
