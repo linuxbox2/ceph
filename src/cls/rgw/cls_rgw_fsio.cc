@@ -2739,6 +2739,25 @@ int rename_check(const cls_rgw_fsio_head& h,
   return 0;
 }
 
+namespace {
+
+/* §3.5:  the head's content is about to go:  the records of the write
+ * sessions whose parent it is keep its attributes */
+void keep_parent_attrs(cls_rgw_fsio_head& h, bool removal)
+{
+  if (h.olh && FSIO_SKIP_CHECK(NULL_REPLACED_KEEPS_ATTRS)) {
+    return;
+  }
+  auto v = attr_view(h);
+  attrs_replace(v, removal);
+  h.replaced = std::move(v.replaced);
+  if (removal) {
+    h.attrs = std::move(v.head);
+  }
+}
+
+} // anonymous namespace
+
 int replace_head(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
 		 cls_rgw_fsio_effects& fx)
 {
@@ -2970,6 +2989,9 @@ int replace_once(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
     if (is_null(hdr.cur_instance)) {
       hdr.cur_shadow.reset();        // the current version gone
     }
+    /* W42:  its attributes kept for the sessions it is the parent of, as
+     * below:  the leaf clone goes with its last user, before they publish */
+    keep_parent_attrs(h, true);
     h.lineage_tag.reset();
     return 0;
   }
@@ -2981,15 +3003,8 @@ int replace_once(cls_rgw_fsio_head& h, const replace_in& in, replace_out& out,
    * name an S3 object (Z24) */
   /* §3.6, §3.5:  before the content goes, the records of the write
    * sessions whose parent it is keep its attributes (parent_attrs);  a
-   * removal also clears the head's (versioned:  stage 3) */
-  if (!h.olh) {
-    auto v = attr_view(h);
-    attrs_replace(v, removal);
-    h.replaced = std::move(v.replaced);
-    if (removal) {
-      h.attrs = std::move(v.head);
-    }
-  }
+   * removal also clears the head's.  On an OLH head, the null version's */
+  keep_parent_attrs(h, removal);
   const auto lineage = std::exchange(h.lineage_tag, std::nullopt);
   h.tags.clear();
   if (h.hdr && (in.mode == replace_mode::SUPERSEDE ||

@@ -2512,6 +2512,9 @@ struct World {
    * was suspended, which it does not model */
   std::map<std::string, oa::VersionId> oversion;
   std::map<std::string, cls_rgw_fsio_attrs> sibs;
+  /* the null version's among them:  its leaf clone, found by its retired
+   * entry and gone once that drains (W42) */
+  std::set<std::string> null_sibs;
   bool ooff = false;
   /* the newest delete marker's epoch:  current when no version is newer */
   uint64_t marker_epoch = 0;
@@ -2702,7 +2705,7 @@ struct World {
     encode(marker_epoch, bl);
     if (cfg.vattrs) {
       encode(nt_held, bl);
-      encode(oversion, bl); encode(sibs, bl); encode(ooff, bl);
+      encode(oversion, bl); encode(sibs, bl); encode(null_sibs, bl); encode(ooff, bl);
       encode(oattrs.next_version, bl); encode(oattrs.next_lineage, bl);
       encode(static_cast<uint32_t>(oattrs.versions.size()), bl);
       for (const auto& v : oattrs.versions) {
@@ -6166,8 +6169,17 @@ cls_rgw_fsio_attrs publish_attrs(const World& w, const fid_t& cs,
 	px = v.ih.attrs;
       }
     }
+    auto held = [&] {
+      return !w.null_sibs.count(*parent) ||
+	(w.head.hdr && std::any_of(
+	  w.head.hdr->chunk_sets.begin(), w.head.hdr->chunk_sets.end(),
+	  [&](const auto& e) {
+	    return e.state == cls_rgw_fsio_cs_state::RETIRED && e.clone &&
+	      !e.drained && e.lineage_tag == parent;
+	  }));
+    };
     if (!px) {
-      if (auto s = w.sibs.find(*parent); s != w.sibs.end()) {
+      if (auto s = w.sibs.find(*parent); s != w.sibs.end() && held()) {
 	px = s->second;
       }
     }
@@ -8912,6 +8924,7 @@ void remove_null(World& w)
    * of */
   if (cfg.vattrs && !vi->second.lineage.empty()) {
     w.sibs[vi->second.lineage] = vi->second.ih.attrs;
+    w.null_sibs.insert(vi->second.lineage);
   }
   auto old = w.head_tok();
   fsio::replace_in in;
@@ -21342,6 +21355,8 @@ TEST(FSIOModel, Explore)
       {"V4_PUBLISHER_KEEPS_HINT", cls_rgw_fsio_check::V4_PUBLISHER_KEEPS_HINT},
       {"NULL_IS_HEAD", cls_rgw_fsio_check::NULL_IS_HEAD},
       {"NULL_REMOVAL_RETIRES", cls_rgw_fsio_check::NULL_REMOVAL_RETIRES},
+      {"NULL_REPLACED_KEEPS_ATTRS",
+       cls_rgw_fsio_check::NULL_REPLACED_KEEPS_ATTRS},
       {"PUBLISH_FOLLOWS_STATE", cls_rgw_fsio_check::PUBLISH_FOLLOWS_STATE},
       {"OPEN_HINT_BEFORE_JOIN", cls_rgw_fsio_check::OPEN_HINT_BEFORE_JOIN},
       {"OPEN_HINT_BEFORE_OCNT", cls_rgw_fsio_check::OPEN_HINT_BEFORE_OCNT},

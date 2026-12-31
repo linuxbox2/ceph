@@ -2716,6 +2716,51 @@ TEST(cls_rgw_fsio_versioned, null_removal_retires_the_head_chunk_set)
   null_removal_retires_the_head_chunk_set();
 }
 
+/* W42 (§3.5):  the null version removed, or replaced by a suspended
+ * bucket's PUT, under a writer, one that has written or not:  its
+ * attributes as it went are in the record its session publishes from */
+void null_version_gone_keeps_its_attributes()
+{
+  for (const auto mode : {fsio::replace_mode::REMOVE_NULL,
+			  fsio::replace_mode::SUPERSEDE}) {
+    for (const bool written : {false, true}) {
+      auto h = head("C0");
+      h.olh = true;
+      h.lineage_tag = "L0";
+      fsio::join_out jo;
+      cls_rgw_fsio_effects fx;
+      fsio::join_in ji{GW1, next_seq(), true, 1, 10, {}};
+      ji.instance = "null";
+      ASSERT_EQ(0, fsio::join(h, ji, jo, fx));
+      if (written) {
+	fsio::construct_out co;
+	ASSERT_EQ(0, fsio::construct(h, {GW1, next_seq(), jo.bound, {}, true},
+				     co, fx));
+	h.hdr->find(co.bound)->shadow->parent_lineage_tag = "L0";
+      }
+      h.attrs.identity = cls_rgw_fsio_identity{1000, 1001, 0100604};
+      h.attrs.user_meta["user.rgw.x-amz-meta-k"] = "v";
+      fsio::replace_in in;
+      in.mode = mode;
+      in.r = cls_rgw_fsio_id{3000, 0};
+      fsio::replace_out out;
+      ASSERT_EQ(0, fsio::replace_head(h, in, out, fx));
+      const auto r = h.replaced.find("L0");
+      ASSERT_NE(h.replaced.end(), r) << int(mode) << written;
+      ASSERT_TRUE(r->second.parent_attrs) << int(mode) << written;
+      const auto& pa = *r->second.parent_attrs;
+      EXPECT_EQ(0100604u, pa.identity.mode);
+      EXPECT_EQ(1000u, pa.identity.uid);
+      EXPECT_EQ(1u, pa.user_meta.count("user.rgw.x-amz-meta-k"));
+    }
+  }
+}
+
+TEST(cls_rgw_fsio_versioned, null_version_gone_keeps_its_attributes)
+{
+  null_version_gone_keeps_its_attributes();
+}
+
 /* every check's tests fail without it */
 /* a time n seconds after the epoch */
 ceph::real_time secs(uint64_t n)
@@ -3673,6 +3718,8 @@ TEST(cls_rgw_fsio, each_check_is_detected)
     {cls_rgw_fsio_check::NULL_IS_HEAD, null_is_the_heads_content},
     {cls_rgw_fsio_check::NULL_REMOVAL_RETIRES,
      null_removal_retires_the_head_chunk_set},
+    {cls_rgw_fsio_check::NULL_REPLACED_KEEPS_ATTRS,
+     null_version_gone_keeps_its_attributes},
     {cls_rgw_fsio_check::W15_CONSTRUCTOR_MAY_ABANDON, w15_constructor_abandons},
     {cls_rgw_fsio_check::MOVED_WRITER_READS_JOINED,
      moved_writer_reads_what_it_joined},

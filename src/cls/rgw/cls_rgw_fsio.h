@@ -54,6 +54,7 @@ enum class cls_rgw_fsio_check : uint16_t {
   V4_PUBLISHER_KEEPS_HINT,             // the gateway's failed instance write (model)
   NULL_IS_HEAD,                        // fsio_join, published_chunk_set:  null is the head's content
   NULL_REMOVAL_RETIRES,                // fsio_replace_head, remove-null mode
+  NULL_REPLACED_KEEPS_ATTRS,           // fsio_replace_head:  the null version's, for its sessions (W42)
   PUBLISH_FOLLOWS_STATE,               // the gateway's publish, suspended bucket (model)
   OPEN_HINT_BEFORE_JOIN,           // the gateway's head open hint (model)
   OPEN_HINT_BEFORE_OCNT,           // the gateway's instance-head open hint (model)

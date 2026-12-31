@@ -45,6 +45,8 @@
 #include "rgw_lib.h"
 #include "rgw_file_int.h"
 #include "rgw_sal.h"
+#include "rgw_tag.h"
+#include "include/scope_guard.h"
 #include "driver/rados/rgw_sal_rados.h"
 #include "global/global_context.h"
 #include "gtest/gtest.h"
@@ -92,7 +94,8 @@ struct {
  * `parent` is the bucket's handle.  The data pool exists once RGW has
  * written an object, so it is opened after the first */
 void put(const std::string& name, char fill,
-	 struct rgw_file_handle* parent = nullptr)
+	 struct rgw_file_handle* parent = nullptr,
+	 rgw::sal::Attrs attrs = {})
 {
   const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_put test: ");
   auto* driver = rgw::g_rgwlib->get_driver();
@@ -118,7 +121,6 @@ void put(const std::string& name, char fill,
   }
   ASSERT_EQ(0, writer->process({}, SIZE));
   ceph::real_time mtime;
-  rgw::sal::Attrs attrs;
   req_context rctx{&dp, null_yield, nullptr};
   ASSERT_EQ(0, writer->complete(SIZE, "", &mtime, ceph::real_time(), attrs,
 				std::nullopt, ceph::real_time(), nullptr,
@@ -1913,12 +1915,127 @@ TEST(FsioPut, RemoveNullVersionUnderAReader) {
   }
 }
 
-/* DECISIONS 2026-12-08, (a') and (b'):  a writer opens the null version,
- * which is then removed before its first write.  Its session builds from
- * the null version's leaf clone, and its publish starts from the removed
- * version's attributes, read from that clone, its sibling:  the mode set
- * on it before the removal.  Before (b'), the gateway found no parent's
- * attributes once the head lost its ID tag, and the publish dropped them */
+/* DECISIONS 2026-12-08, (a') and (b'), W42:  a writer opens the null
+ * version, which S3 then removes or replaces, before the writer's first
+ * write or after it.  The version its close publishes has the attributes
+ * of the one it opened, as they were when it went:  owner, mode, user
+ * metadata and S3 tags, never the replacement's */
+void null_gone_under_writer(bool write_first, bool replaced)
+{
+  auto& conf = g_ceph_context->_conf;
+  const auto secs = conf.get_val<std::chrono::seconds>(
+    "rgw_nfs_attr_revalidate_secs");
+  /* every GETATTR reads:  the last shows what was published, not what the
+   * handle has cached */
+  ASSERT_EQ(0, conf.set_val("rgw_nfs_attr_revalidate_secs", "0"));
+  conf.apply_changes(nullptr);
+  auto restore = make_scope_guard([&] {
+    (void) conf.set_val("rgw_nfs_attr_revalidate_secs",
+			std::to_string(secs.count()));
+    conf.apply_changes(nullptr);
+  });
+  const auto name = fmt::format("null-gone-writer-{}-{}-{}", write_first,
+				replaced, getpid());
+  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_SUSPENDED, 0));
+  rgw::sal::Attrs attrs;
+  attrs[RGW_ATTR_META_PREFIX "probe"].append("kept");
+  buffer::list tags;
+  {
+    RGWObjTags t;
+    t.add_tag("colour", "blue");
+    encode(t, tags);
+  }
+  attrs[RGW_ATTR_TAGS] = tags;
+  /* the null version, on the head */
+  ASSERT_NO_FATAL_FAILURE(put(name, 'a', null_fh, attrs));
+  struct rgw_file_handle* fh = nullptr;
+  struct stat st{};
+  ASSERT_EQ(0, rgw_lookup(fs, null_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  mode_t mode = 0604;
+  auto set = [&](uint32_t mask) {
+    struct stat m{};
+    m.st_mode = mode;
+    m.st_uid = 1000;
+    m.st_gid = 1001;
+    return rgw_setattr(fs, fh, &m, mask, RGW_SETATTR_FLAG_NONE);
+  };
+  ASSERT_EQ(0, set(RGW_SETATTR_MODE | RGW_SETATTR_UID | RGW_SETATTR_GID));
+  if (! replaced) {
+    ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_ENABLED, 0));
+  }
+  rgw_open_fd fd = nullptr;
+  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
+  auto write = [&] {
+    struct iovec iov{const_cast<char*>("x"), 1};
+    uint64_t n = 0;
+    return rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE);
+  };
+  if (write_first) {
+    ASSERT_EQ(0, write());
+    mode = 0614;			// changed once its session is built
+    ASSERT_EQ(0, set(RGW_SETATTR_MODE));
+  }
+  const auto head = head_of(name);
+  if (replaced) {
+    rgw::sal::Attrs other;
+    other[RGW_ATTR_META_PREFIX "file-permissions"].append("0100666");
+    other[RGW_ATTR_META_PREFIX "probe"].append("the replacement's");
+    ASSERT_NO_FATAL_FAILURE(put(name, 'b', null_fh, other));
+    ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_ENABLED, 0));
+  } else {
+    /* the key's only version:  its head is stripped to tracking-only, not
+     * removed (design §2.2) */
+    ASSERT_EQ(0, rgw_unlink_version(fs, null_fh, name.c_str(), "null", 0));
+    EXPECT_TRUE(versions_of(name, null_fh).empty());
+    ASSERT_TRUE(exists(head)) << "removed with the writer's FSIO state";
+    {
+      buffer::list bl;
+      EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.info", bl));
+      EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.idtag", bl));
+      EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.idtag", bl));
+      EXPECT_LE(0, data.getxattr(head, "user.rgw.fsio.hdr", bl));
+    }
+  }
+  if (! write_first) {
+    ASSERT_EQ(0, write());
+  }
+  auto shows = [&](const char* when) {
+    struct stat s{};
+    ASSERT_EQ(0, rgw_getattr(fs, fh, &s, RGW_GETATTR_FLAG_NONE)) << when;
+    EXPECT_EQ(mode, s.st_mode & 07777) << when;
+    EXPECT_EQ(1000u, s.st_uid) << when;
+    EXPECT_EQ(1001u, s.st_gid) << when;
+    EXPECT_EQ(SIZE, static_cast<size_t>(s.st_size))
+      << when << ":  built from the removed content:  'x' over its 'a's";
+  };
+  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));	// publishes
+  std::string published;
+  const auto v = versions_of(name, null_fh);
+  ASSERT_EQ(replaced ? 2u : 1u, v.size());
+  for (const auto& e : v) {
+    if (e.id != "null") {
+      published = e.id;
+    }
+  }
+  ASSERT_FALSE(published.empty());
+  shows("published");
+  {
+    const DoutPrefix dp(g_ceph_context, ceph_subsys_rgw, "fsio_put test: ");
+    auto* driver = rgw::g_rgwlib->get_driver();
+    std::unique_ptr<rgw::sal::Bucket> b;
+    rgw_bucket key;
+    key.name = rgw::get_rgwfh(null_fh)->bucket_name();
+    ASSERT_EQ(0, driver->load_bucket(&dp, key, &b, null_yield));
+    auto obj = b->get_object(rgw_obj_key(name, published));
+    ASSERT_EQ(0, obj->get_obj_attrs(null_yield, &dp));
+    auto got = obj->get_attrs();
+    EXPECT_EQ("kept", got[RGW_ATTR_META_PREFIX "probe"].to_str());
+    EXPECT_TRUE(tags.contents_equal(got[RGW_ATTR_TAGS])) << "the S3 tags";
+  }
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+}
+
 TEST(FsioPut, NullVersionRemovedUnderAWriterKeepsItsAttributes) {
   if (!ready) {
     GTEST_SKIP() << "INIT failed";
@@ -1926,49 +2043,27 @@ TEST(FsioPut, NullVersionRemovedUnderAWriterKeepsItsAttributes) {
   if (fsio_off) {
     GTEST_SKIP() << "the session is FSIO's";
   }
-  const auto name = fmt::format("null-removed-writer-{}", getpid());
-  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_SUSPENDED, 0));
-  put(name, 'a', null_fh);		// the null version, on the head
-  struct rgw_file_handle* fh = nullptr;
-  struct stat st{};
-  ASSERT_EQ(0, rgw_lookup(fs, null_fh, name.c_str(), &fh, &st, 0,
-			  RGW_LOOKUP_FLAG_FILE));
-  {
-    struct stat m{};
-    m.st_mode = 0604;			// the parent's own, to be kept
-    ASSERT_EQ(0, rgw_setattr(fs, fh, &m, RGW_SETATTR_MODE,
-			     RGW_SETATTR_FLAG_NONE));
+  null_gone_under_writer(false, false);
+}
+
+TEST(FsioPut, NullVersionRemovedAfterAWriteKeepsItsAttributes) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
   }
-  ASSERT_EQ(0, rgw_set_versioning(fs, null_fh, RGW_VERSIONING_ENABLED, 0));
-  rgw_open_fd fd = nullptr;
-  ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
-  const auto head = head_of(name);
-  /* removed under the writer, before its first write:  the key's only
-   * version, so its head is stripped to tracking-only, not removed
-   * (design §2.2) */
-  ASSERT_EQ(0, rgw_unlink_version(fs, null_fh, name.c_str(), "null", 0));
-  EXPECT_TRUE(versions_of(name, null_fh).empty());
-  ASSERT_TRUE(exists(head)) << "removed with the writer's FSIO state";
-  {
-    buffer::list bl;
-    EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.info", bl));
-    EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.olh.idtag", bl));
-    EXPECT_EQ(-ENODATA, data.getxattr(head, "user.rgw.idtag", bl));
-    EXPECT_LE(0, data.getxattr(head, "user.rgw.fsio.hdr", bl));
+  if (fsio_off) {
+    GTEST_SKIP() << "the session is FSIO's";
   }
-  struct iovec iov{const_cast<char*>("x"), 1};
-  uint64_t n = 0;
-  ASSERT_EQ(0, rgw_writev(fd, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
-  ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));	// publishes
-  const auto v = versions_of(name, null_fh);
-  ASSERT_EQ(1u, v.size()) << "the publish's version alone";
-  EXPECT_NE("null", v[0].id);
-  ASSERT_EQ(0, rgw_getattr(fs, fh, &st, RGW_GETATTR_FLAG_NONE));
-  EXPECT_EQ(0604u, st.st_mode & 07777)
-    << "the removed null version's mode, from its leaf clone";
-  EXPECT_EQ(SIZE, static_cast<size_t>(st.st_size))
-    << "built from the removed content:  'x' over its 'a's";
-  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
+  null_gone_under_writer(true, false);
+}
+
+TEST(FsioPut, NullVersionReplacedAfterAWriteKeepsItsAttributes) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the session is FSIO's";
+  }
+  null_gone_under_writer(true, true);
 }
 
 /* design §2.2 (DECISIONS 2026-12-08):  the key's only version removed

@@ -7979,7 +7979,20 @@ int RadosFSIOObject::versioned_live_attrs(
     a.tags = t == xa.end() ? ceph::buffer::list{} : t->second;
     return a;
   };
-  const auto parent = fsio_lineage_tag(px);
+  auto parent = fsio_lineage_tag(px);
+  if (!counted) {
+    /* joined on the null version:  the session's own, the head's content
+     * replaced or gone since */
+    cls_rgw_fsio_hdr hdr;
+    if (int r = read_header(dpp, &hdr); r < 0) {
+      return r;
+    }
+    for (const auto& e : hdr.chunk_sets) {
+      if (e.id == wcs && e.shadow) {
+	parent = e.shadow->parent_lineage_tag;
+      }
+    }
+  }
   cls_rgw_fsio::attr_state s;
   const bool object = cur.kind != VersionTarget::Kind::MARKER;
   s.object = object;
@@ -7988,7 +8001,9 @@ int RadosFSIOObject::versioned_live_attrs(
     s.lineage_tag = cur.lineage_tag;
   }
   s.replaced = std::move(records);
-  if (parent && !px.empty()) {
+  /* the head may hold a later null version by now:  its record then */
+  const bool joined = parent && fsio_lineage_tag(px) == parent;
+  if (joined) {
     s.replaced[*parent].parent_attrs = fields(px);
   }
   s.sessions[wcs].parent_lineage_tag = parent;
@@ -8003,7 +8018,7 @@ int RadosFSIOObject::versioned_live_attrs(
 		cur.lineage_tag.value_or("none"), s.replaced.size(),
 		live.replaced);
   /* the source's own xattrs, the composed attributes over them */
-  *x = live.replaced && !px.empty() ? px : cur.xattrs;
+  *x = live.replaced && joined ? px : cur.xattrs;
   const auto base = cls_rgw_fsio::load_head_attrs(
     std::map<std::string, ceph::buffer::list>(x->begin(), x->end()));
   for (auto& [k, v] : cls_rgw_fsio::store_head_attrs(base, live.attrs)) {
@@ -9086,7 +9101,9 @@ int RadosFSIOObject::versioned_publish_attrs(const DoutPrefixProvider* dpp,
   }
   s.replaced = std::move(records);
   const auto& parent = p->parent_lineage_tag;
-  if (parent && !px.empty()) {
+  /* the head may hold a later null version by now:  its record then */
+  const bool joined = parent && fsio_lineage_tag(px) == parent;
+  if (joined) {
     s.replaced[*parent].parent_attrs = fields(px);
   }
   auto& sa = s.sessions[wcs];

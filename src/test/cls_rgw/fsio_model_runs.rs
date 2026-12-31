@@ -376,6 +376,8 @@ fn quick() -> Vec<Run> {
     v.push(run("quick-v-attrs-ww-crash", V_ATTRS_WW_CRASH));
     v.push(run("quick-v-attrs-marker-create", V_ATTRS_MARKER_CREATE));
     v.push(run("quick-v-attrs-null", V_ATTRS_NULL));
+    /* W42:  one writer, whose search finishes */
+    v.push(run("quick-v-attrs-null-w", V_ATTRS_NULL_W));
     /* the validity fence, the lease and grace (DECISIONS 2026-12-08):  one
      * writer with crashes and zombies, an S3 operation between its step
      * 3a and its link, and the expirer's completion and finalize */
@@ -813,6 +815,12 @@ const V_ATTRS_NULL: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART",
                             ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
                             ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
                             ("FSIO_MODEL_RESENDS", "0")];
+
+const V_ATTRS_NULL_W: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_VSTART", "null"),
+                              ("FSIO_MODEL_ATTRS", "1"), ("FSIO_MODEL_ROLES", "w"),
+                              ("FSIO_MODEL_S3_OPS", "1"), ("FSIO_MODEL_CRASHES", "0"),
+                              ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
+                              ("FSIO_MODEL_RESENDS", "0")];
 
 const V_ATTRS_W_ZOMBIE: Env = &[("FSIO_MODEL_VERSIONED", "1"), ("FSIO_MODEL_ATTRS", "1"),
                                 ("FSIO_MODEL_ROLES", "w"), ("FSIO_MODEL_S3_OPS", "1")];
@@ -1629,6 +1637,9 @@ fn skip_table() -> Vec<Check> {
            ("FSIO_MODEL_CRASHES", "0"),
            ("FSIO_MODEL_ZOMBIES", "0"), ("FSIO_MODEL_EXPIRER_CRASHES", "0"),
            ("FSIO_MODEL_RESENDS", "0")], true),
+        /* W42:  the null version's attributes, for the sessions built from
+         * it, as it is removed or replaced */
+        ("NULL_REPLACED_KEEPS_ATTRS", null, V_ATTRS_NULL_W, true),
         /* the locking design's §6.3 (2026-12-09):  a write-delegated
          * writer builds from the content it joined */
         ("DELEGATED_WRITER_KEEPS_GENERATION", unv, DELEG_WW, true),
