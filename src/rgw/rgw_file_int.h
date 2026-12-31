@@ -62,6 +62,10 @@
 #define RGW_RWMODE (RGW_RWXMODE &			\
 		      ~(S_IXUSR | S_IXGRP | S_IXOTH))
 
+/* an FSIO-served file with no mode of its own (an S3 PUT's), AWS S3 Files'
+ * default (FSIO_RADOS_DESIGN.md §4.6) */
+#define RGW_FSIO_DEFAULT_MODE (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+
 
 namespace rgw {
 
@@ -1241,7 +1245,9 @@ namespace rgw {
     }
 
     /* §4.6:  what the driver shows of an FSIO-served file:  its size,
-     * times, and the identity fields the object has;  the view kept for
+     * times, and identity, a default for each field the object does not
+     * have (never the handle's last, which a replaced object's was);  the
+     * setid bits, which S3 can write, are not shown.  The view is kept for
      * its changes.  Under mtx */
     void set_fsio_stat(const struct stat& st,
 		       const rgw::sal::FSIOView& view) {
@@ -1249,15 +1255,11 @@ namespace rgw {
       state.mtime = st.st_mtim;
       state.ctime = st.st_ctim;
       state.atime = st.st_atim;
-      if (view.has_uid) {
-	state.owner_uid = st.st_uid;
-      }
-      if (view.has_gid) {
-	state.owner_gid = st.st_gid;
-      }
-      if (view.has_mode) {
-	state.unix_mode = st.st_mode;
-      }
+      state.owner_uid = view.has_uid ? st.st_uid : 0;
+      state.owner_gid = view.has_gid ? st.st_gid : 0;
+      state.unix_mode = view.has_mode ?
+	(st.st_mode & ~(S_ISUID | S_ISGID)) :
+	((st.st_mode & S_IFMT) | RGW_FSIO_DEFAULT_MODE);
       if (auto* f = std::get_if<file>(&variant_type)) {
 	/* §4.7 rule 7:  the published content replaced, or a live session
 	 * with data written appearing or growing:  the next READ revalidates

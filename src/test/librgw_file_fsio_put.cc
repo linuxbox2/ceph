@@ -816,6 +816,7 @@ TEST(FsioPut, OverwriteIdentityOfAnObjectWithNoKeys) {
   /* rgw_lookup() fills no stat:  the handle's, by GETATTR */
   ASSERT_EQ(0, rgw_getattr(fs2, fh2, &st, RGW_GETATTR_FLAG_NONE));
   const mode_t shown = st.st_mode & 07777;	// the default for no key
+  EXPECT_EQ(0644u, shown);
   rgw_open_fd fd = nullptr;
   ASSERT_EQ(0, rgw_open2(fs, fh, &fd, nullptr, O_RDWR, 0));
   struct iovec iov{const_cast<char*>("x"), 1};
@@ -846,6 +847,81 @@ TEST(FsioPut, OverwriteIdentityOfAnObjectWithNoKeys) {
   rgw_fh_rele(fs2, b2, RGW_FH_RELE_FLAG_NONE);
   rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
   rgw_umount(fs2, RGW_UMOUNT_FLAG_NONE);
+}
+
+/* §4.6:  what NFS shows of an object S3 wrote:  root:root 0644 with no
+ * identity keys;  the keys' owner and mode with them, but not the setid
+ * bits;  and once S3 replaces it with one that has none, the defaults
+ * again, not the replaced object's */
+TEST(FsioPut, IdentityOfAnObjectS3Wrote) {
+  if (!ready) {
+    GTEST_SKIP() << "INIT failed";
+  }
+  if (fsio_off) {
+    GTEST_SKIP() << "the identity shown is FSIO's";
+  }
+  /* a mount of its own each time:  no handle has the object cached */
+  auto shown = [](const std::string& name, struct stat* st) {
+    struct rgw_fs* f = nullptr;
+    ASSERT_EQ(0, rgw_mount2(lrgw, uid.c_str(), access_key.c_str(),
+			    secret_key.c_str(), "/", &f, RGW_MOUNT_FLAG_NONE));
+    struct rgw_file_handle *b = nullptr, *h = nullptr;
+    ASSERT_EQ(0, rgw_lookup(f, f->root_fh, bucket_name.c_str(), &b, st, 0,
+			    RGW_LOOKUP_FLAG_NONE));
+    ASSERT_EQ(0, rgw_lookup(f, b, name.c_str(), &h, st, 0,
+			    RGW_LOOKUP_FLAG_FILE));
+    ASSERT_EQ(0, rgw_getattr(f, h, st, RGW_GETATTR_FLAG_NONE));
+    rgw_fh_rele(f, h, RGW_FH_RELE_FLAG_NONE);
+    rgw_fh_rele(f, b, RGW_FH_RELE_FLAG_NONE);
+    rgw_umount(f, RGW_UMOUNT_FLAG_NONE);
+  };
+  auto keys = [](const char* mode) {
+    rgw::sal::Attrs a;
+    a[RGW_ATTR_META_PREFIX "file-owner"].append("1000");
+    a[RGW_ATTR_META_PREFIX "file-group"].append("1001");
+    a[RGW_ATTR_META_PREFIX "file-permissions"].append(mode);
+    return a;
+  };
+  struct stat st{};
+
+  const auto none = fmt::format("s3-nokeys-{}", getpid());
+  ASSERT_NO_FATAL_FAILURE(put(none, 'a'));
+  ASSERT_NO_FATAL_FAILURE(shown(none, &st));
+  EXPECT_EQ(mode_t(S_IFREG | 0644), st.st_mode);
+  EXPECT_EQ(0u, st.st_uid);
+  EXPECT_EQ(0u, st.st_gid);
+
+  const auto setid = fmt::format("s3-setid-{}", getpid());
+  ASSERT_NO_FATAL_FAILURE(put(setid, 'a', nullptr, keys("0106755")));
+  ASSERT_NO_FATAL_FAILURE(shown(setid, &st));
+  EXPECT_EQ(mode_t(S_IFREG | 0755), st.st_mode) << "no setid bits";
+  EXPECT_EQ(1000u, st.st_uid);
+  EXPECT_EQ(1001u, st.st_gid);
+
+  /* a handle that has shown the first object's identity */
+  const auto name = fmt::format("s3-replaced-{}", getpid());
+  ASSERT_NO_FATAL_FAILURE(put(name, 'a', nullptr, keys("0100600")));
+  struct rgw_file_handle* fh = nullptr;
+  ASSERT_EQ(0, rgw_lookup(fs, bucket_fh, name.c_str(), &fh, &st, 0,
+			  RGW_LOOKUP_FLAG_FILE));
+  ASSERT_EQ(0, rgw_getattr(fs, fh, &st, RGW_GETATTR_FLAG_NONE));
+  EXPECT_EQ(mode_t(S_IFREG | 0600), st.st_mode);
+  EXPECT_EQ(1000u, st.st_uid);
+  ASSERT_NO_FATAL_FAILURE(put(name, 'b'));
+  /* past rgw_nfs_attr_revalidate_secs, whatever invalidation came */
+  const auto until = std::chrono::steady_clock::now() +
+    g_ceph_context->_conf.get_val<std::chrono::seconds>(
+      "rgw_nfs_attr_revalidate_secs") + std::chrono::seconds(5);
+  do {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ASSERT_EQ(0, rgw_getattr(fs, fh, &st, RGW_GETATTR_FLAG_NONE));
+  } while (st.st_mode != mode_t(S_IFREG | 0644) &&
+	   std::chrono::steady_clock::now() < until);
+  EXPECT_EQ(mode_t(S_IFREG | 0644), st.st_mode)
+    << "the replaced object's mode";
+  EXPECT_EQ(0u, st.st_uid) << "the replaced object's owner";
+  EXPECT_EQ(0u, st.st_gid) << "the replaced object's group";
+  rgw_fh_rele(fs, fh, RGW_FH_RELE_FLAG_NONE);
 }
 
 /* A.6:  what the update callback last received */

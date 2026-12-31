@@ -1678,7 +1678,11 @@ namespace rgw {
     /* an empty change sends nothing and returns no stat (C4) */
     if (rc == 0 && ! empty && f->fsio_view.valid) {
       ++f->inval_seq;			// a read under way may be the older
-      rgw_fh->set_fsio_stat(st, f->fsio_view);	// the post-change stat
+      if (st.st_mode) {
+	rgw_fh->set_fsio_stat(st, f->fsio_view);	// the post-change stat
+      } else {
+	f->expire_attrs();		// made, but its re-read failed
+      }
     }
     return rc;
   }
@@ -5381,7 +5385,7 @@ namespace rgw {
     id->uid = (o->present & cls_rgw_fsio_identity::UID) ? o->uid : 0;
     id->gid = (o->present & cls_rgw_fsio_identity::GID) ? o->gid : 0;
     id->mode = (o->present & cls_rgw_fsio_identity::MODE) ? o->mode :
-      (RGW_RWMODE | S_IFREG);
+      (RGW_FSIO_DEFAULT_MODE | S_IFREG);
     return 1;
   }
 
