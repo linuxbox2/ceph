@@ -3525,6 +3525,21 @@ namespace rgw {
     int rc = 0;
     if (reads) {
       rc = ask(RGWOpenRequest::FLAG_NONE);
+      /* S3 says EACCES, not ENOENT, of a name with no object to a user who
+       * may not list the bucket:  which it is, by the object.  Published
+       * since, it is asked of again */
+      if (rc == -EACCES) {
+        const DoutPrefix dp(cct, dout_subsys, "rgw open: ");
+        std::unique_ptr<rgw::sal::Bucket> b;
+        if (driver->load_bucket(
+	      &dp, rgw_bucket(fs->get_user()->user_id.tenant, bkt_name), &b,
+	      null_yield) == 0) {
+          const int r = b->get_object(rgw_obj_key(obj_name))->get_obj_attrs(
+	    null_yield, &dp);
+          rc = r == -ENOENT ? r :
+	    r == 0 ? ask(RGWOpenRequest::FLAG_NONE) : rc;
+        }
+      }
       /* §3.1 step 1:  a name created and not yet published has no S3
        * object, which a read open's object load requires;  bucket-only,
        * and the driver's join returns ENOENT for a name that does not exist

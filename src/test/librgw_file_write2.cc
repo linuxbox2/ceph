@@ -3569,6 +3569,65 @@ TEST(OPEN2, AUTHZ_A_WRITER_CANNOT_READ)
   (void) s3_delete(name);
 }
 
+/* a user that may read and write objects and not list the bucket:  S3 tells
+ * it EACCES of a name with no object.  It creates a file read-write, and opens
+ * it again before it is published;  an object it may not read stays EACCES */
+TEST(OPEN2, AUTHZ_A_USER_WHO_CANNOT_LIST_CREATES)
+{
+  LimitedUser u;
+  ASSERT_EQ(0, u.start());
+  const std::string name{"authz-nolist"}, other{"authz-nolist-other"};
+  (void) s3_delete(name);
+  ASSERT_EQ(0, s3_put(other, "original"));
+  rgw_file_handle *fh = nullptr, *ofh = nullptr;
+  ASSERT_EQ(0, u.lookup(other, &ofh));
+  ASSERT_EQ(0, u.allow(R"("s3:GetObject","s3:PutObject")"));
+  ASSERT_EQ(0, rgw_lookup(u.m, u.bfh, name.c_str(), &fh, nullptr, 0,
+			  RGW_LOOKUP_FLAG_CREATE));
+
+  rgw_open_args args{};
+  args.createmode = RGW_CREATEMODE_UNCHECKED;
+  rgw_open_fd a{}, b{};
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &a, &args, O_RDWR, RGW_OPEN_FLAG_NONE));
+  ASSERT_EQ(0, rgw_open2(u.m, fh, &b, nullptr, O_RDONLY, RGW_OPEN_FLAG_NONE))
+    << "again, not yet published";
+  char x[] = "XX", buf[16];
+  struct iovec iov{x, 2};
+  uint64_t n = 0;
+  ASSERT_EQ(0, rgw_writev(a, &iov, 1, 0, &n, RGW_WRITE_FLAG_NONE));
+  EXPECT_EQ(2, limited_read(b, buf, 2));
+  for (auto fd : {b, a}) {
+    ASSERT_EQ(0, rgw_close2(fd, RGW_CLOSE_FLAG_NONE));
+    ASSERT_EQ(0, rgw_release2(fd, RGW_RELEASE_FLAG_NONE));
+  }
+  EXPECT_EQ("XX", s3_contents(name));
+
+  /* no s3:GetObject:  an object there, and a name with none */
+  ASSERT_EQ(0, u.allow(R"("s3:PutObject")"));
+  rgw_open_fd r{};
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, ofh, &r, nullptr, O_RDONLY,
+			       RGW_OPEN_FLAG_NONE));
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, ofh, &r, nullptr, O_RDWR,
+			       RGW_OPEN_FLAG_NONE));
+  const std::string none{"authz-nolist-none"};
+  rgw_file_handle* nfh = nullptr;
+  ASSERT_EQ(0, rgw_lookup(u.m, u.bfh, none.c_str(), &nfh, nullptr, 0,
+			  RGW_LOOKUP_FLAG_CREATE));
+  EXPECT_EQ(-EACCES, rgw_open2(u.m, nfh, &r, &args, O_RDWR,
+			       RGW_OPEN_FLAG_NONE)) << "created unread";
+  ASSERT_EQ(0, rgw_open2(u.m, nfh, &r, &args, O_WRONLY, RGW_OPEN_FLAG_NONE))
+    << "a create to write alone";
+  ASSERT_EQ(0, rgw_close2(r, RGW_CLOSE_FLAG_NONE));
+  ASSERT_EQ(0, rgw_release2(r, RGW_RELEASE_FLAG_NONE));
+
+  for (auto h : {fh, ofh, nfh}) {
+    ASSERT_EQ(0, rgw_fh_rele(u.m, h, RGW_FH_RELE_FLAG_NONE));
+  }
+  for (const auto& o : {name, other, none}) {
+    (void) s3_delete(o);
+  }
+}
+
 /* a right taken away between two opens is missed by the second, though the
  * first is still held;  given back, an open has it */
 TEST(OPEN2, AUTHZ_EACH_OPEN_ASKS_AGAIN)
